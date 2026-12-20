@@ -8,7 +8,7 @@ use dive_model::{
     Role, StreamGuard, StreamRequest,
 };
 use dive_protocol::{
-    Command, CoordinateSpace, LineParser, Mode, MouseButton, Point, command::ParseContext,
+    Command, CoordinateSpace, LineParser, Mode, MouseButton, Point, TaskOp, command::ParseContext,
 };
 use dive_safety::{Verdict, risk_score};
 use futures_util::StreamExt;
@@ -74,6 +74,14 @@ pub enum HarnessEvent {
     SpeakRequested {
         text: String,
     },
+    Steered {
+        count: usize,
+        total_chars: usize,
+    },
+    TaskUpdated {
+        op: TaskOp,
+        summary: String,
+    },
     Finished {
         status: RunStatus,
         turns: u32,
@@ -81,6 +89,30 @@ pub enum HarnessEvent {
 }
 
 pub type HarnessObserver = Arc<dyn Fn(HarnessEvent) + Send + Sync>;
+
+/// Optional hook invoked for `Command::Task { op: TaskOp::Delegate, text }`.
+/// Receives `(task_id, raw_text)` and may return an `AbortHandle` managed by `TaskManager`.
+pub type TaskDelegator =
+    Arc<dyn Fn(String, String) -> Option<tokio::task::AbortHandle> + Send + Sync>;
+
+enum CommandOutcome {
+    Continue { executed: bool, mutating: bool, done: bool },
+    SteerInterrupt,
+    Stop,
+    Deny,
+    NeedsConfirm((Command, String)),
+}
+
+struct TurnExecState<'a> {
+    scope: dive_capture::CaptureScope,
+    turns: u32,
+    frame: &'a dive_capture::Frame,
+    latest_table: Option<&'a ElementTable>,
+    records: &'a mut Vec<DispatchRecord>,
+    turn_summaries: &'a mut Vec<String>,
+    turn_notes: &'a mut Vec<String>,
+    pending_inspect: &'a mut Option<dive_capture::Frame>,
+}
 
 #[derive(Debug, Clone)]
 pub struct RunReport {
@@ -380,6 +412,8 @@ pub struct Brain {
     max_turns: u32,
     decider: Option<Arc<dyn Decider>>,
     observer: Option<HarnessObserver>,
+    delegator: Option<TaskDelegator>,
+    speculative_streaming: bool,
     settle_delay: Duration,
     retry_base_delay: Duration,
 }
@@ -392,6 +426,8 @@ impl Brain {
             max_turns: max_turns.max(1),
             decider: None,
             observer: None,
+            delegator: None,
+            speculative_streaming: true,
             settle_delay: Duration::from_millis(120),
             retry_base_delay: Duration::from_millis(150),
         }
@@ -404,6 +440,16 @@ impl Brain {
 
     pub fn with_observer(mut self, observer: HarnessObserver) -> Self {
         self.observer = Some(observer);
+        self
+    }
+
+    pub fn with_task_delegator(mut self, delegator: TaskDelegator) -> Self {
+        self.delegator = Some(delegator);
+        self
+    }
+
+    pub fn with_speculative_streaming(mut self, enabled: bool) -> Self {
+        self.speculative_streaming = enabled;
         self
     }
 
@@ -442,7 +488,19 @@ impl Brain {
                         detail: Some(format!("transient error (attempt {attempt}): {msg}")),
                     });
                     if !delay.is_zero() {
-                        tokio::time::sleep(delay).await;
+                        let cancelled = self.session.cancel_notified();
+                        tokio::pin!(cancelled);
+                        cancelled.as_mut().enable();
+                        if self.session.kill_switch.is_killed() || self.session.is_interrupted() {
+                            return Err("kill switch or user takeover active".to_string());
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = &mut cancelled => {
+                                return Err("kill switch or user takeover active".to_string());
+                            }
+                            _ = tokio::time::sleep(delay) => {}
+                        }
                     }
                 }
                 Err(err) => return Err(err.to_string()),
@@ -520,6 +578,370 @@ impl Brain {
         }
     }
 
+    async fn execute_single_command(
+        &self,
+        mut cmd: Command,
+        grounded_el: Option<u32>,
+        state: &mut TurnExecState<'_>,
+    ) -> Result<CommandOutcome, String> {
+        if self.session.kill_switch.is_killed() || self.session.is_interrupted() {
+            return Ok(CommandOutcome::Stop);
+        }
+        if self.session.steering.has_pending() {
+            return Ok(CommandOutcome::SteerInterrupt);
+        }
+        let is_done = matches!(cmd, Command::Done { .. });
+
+        // Point-grounding check: fail closed if a raw click/double hits a secure field,
+        // and in Background mode upgrade single left-click on a pressable AX element
+        // (preferring exact `grounded_el` from Tier 1/2 to avoid Norm1000 rounding loss).
+        if let Some(table) = state.latest_table {
+            let pt_opt = match &cmd {
+                Command::Click { x, y, .. } | Command::DoubleClick { x, y } => {
+                    Some(Point::new(*x, *y))
+                }
+                _ => None,
+            };
+            if let Some(pt) = pt_opt {
+                match Resolver::resolve_point(table, pt) {
+                    Err(GroundingError::SecureField) => {
+                        let deny = Verdict::Deny {
+                            reason: "refusing click targeting secure password field".to_string(),
+                        };
+                        let summary = safe_command_summary(&cmd);
+                        self.emit(HarnessEvent::CommandEvaluated {
+                            summary,
+                            verdict: deny.clone(),
+                            executed: false,
+                            target: cmd.target_point(),
+                        });
+                        state.records.push(DispatchRecord {
+                            command: cmd,
+                            verdict: deny,
+                            executed: false,
+                            via: None,
+                        });
+                        return Ok(CommandOutcome::Deny);
+                    }
+                    Ok(gt)
+                        if self.session.mode() == Mode::Background
+                            && matches!(
+                                cmd,
+                                Command::Click { button: MouseButton::Left, count: 1, .. }
+                            ) =>
+                    {
+                        let candidate_n = grounded_el.or(gt.element_n);
+                        if let Some(el_n) = candidate_n
+                            && table
+                                .elements
+                                .iter()
+                                .find(|e| e.n == el_n && e.enabled && !e.is_secure_field())
+                                .is_some_and(|e| is_pressable_ax_role(&e.role))
+                        {
+                            cmd = Command::ElementPress { n: el_n };
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut summary = safe_command_summary(&cmd);
+        let mut target = cmd.target_point();
+        let stale_snapshot = match &cmd {
+            Command::ElementPress { n }
+            | Command::ElementFocus { n }
+            | Command::ElementType { n, .. } => {
+                state.latest_table.and_then(|t| t.elements.iter().find(|e| e.n == *n).cloned())
+            }
+            _ => None,
+        };
+
+        // SafetyGate + Governance run FIRST; Decider may only monotonically tighten
+        // Allow -> Confirm, and every verdict is audited.
+        let mutating = cmd.is_mutating();
+        let frame_for_decider = state.frame.clone();
+        let mut rec = self
+            .session
+            .dispatch_with_escalation(
+                cmd,
+                Some(format!("turn-{}", state.turns)),
+                Some(|c: &Command| {
+                    let c = c.clone();
+                    let f = frame_for_decider.clone();
+                    async move { self.check_decider(&c, Some(&f)).await }
+                }),
+            )
+            .await;
+
+        // One-shot stale-element recovery through Tier 2 AX matching and full re-gating.
+        if !rec.executed
+            && is_stale_backend_error(&rec.verdict)
+            && let Some(snap) = stale_snapshot
+            && !self.session.steering.has_pending()
+            && self.session.observe_once(state.scope).is_ok()
+            && let Some(refreshed) = self.session.elements.latest()
+            && let Ok(gt) = Resolver::resolve_stale_recovery(&snap, &refreshed)
+            && let Some(new_n) = gt.element_n
+        {
+            let retry_cmd = match &rec.command {
+                Command::ElementPress { .. } => Some(Command::ElementPress { n: new_n }),
+                Command::ElementFocus { .. } => Some(Command::ElementFocus { n: new_n }),
+                Command::ElementType { text, .. } => {
+                    Some(Command::ElementType { n: new_n, text: text.clone() })
+                }
+                _ => None,
+            };
+            if let Some(rcmd) = retry_cmd {
+                summary = safe_command_summary(&rcmd);
+                target = rcmd.target_point();
+                let retry_frame =
+                    self.session.frames.latest().unwrap_or_else(|| state.frame.clone());
+                rec = self
+                    .session
+                    .dispatch_with_escalation(
+                        rcmd,
+                        Some(format!("turn-{}-retry", state.turns)),
+                        Some(|c: &Command| {
+                            let c = c.clone();
+                            let f = retry_frame.clone();
+                            async move { self.check_decider(&c, Some(&f)).await }
+                        }),
+                    )
+                    .await;
+            }
+        }
+
+        self.emit(HarnessEvent::CommandEvaluated {
+            summary: summary.clone(),
+            verdict: rec.verdict.clone(),
+            executed: rec.executed,
+            target,
+        });
+        state.turn_summaries.push(summary);
+        if rec.executed && matches!(rec.verdict, Verdict::Allow) {
+            match &rec.command {
+                Command::Draw(d) => {
+                    self.emit(HarnessEvent::DrawRequested { cmd: d.clone() });
+                }
+                Command::Say { text } => {
+                    let safe = dive_safety::redact(text, &[]);
+                    self.emit(HarnessEvent::SpeakRequested { text: safe });
+                }
+                Command::Inspect { rect } => {
+                    let jpeg_bytes = state.frame.jpeg.clone();
+                    let r = *rect;
+                    let crop_res = tokio::task::spawn_blocking(move || {
+                        dive_vision::crop_and_zoom_jpeg(&jpeg_bytes, r, 640)
+                    })
+                    .await
+                    .map_err(|e| format!("inspect task failed: {e}"))
+                    .and_then(|res| res);
+                    match crop_res {
+                        Ok((zjpeg, zw, zh)) => {
+                            *state.pending_inspect = Some(dive_capture::Frame {
+                                seq: state.frame.seq,
+                                width: zw,
+                                height: zh,
+                                captured_at: state.frame.captured_at,
+                                display: state.frame.display.clone(),
+                                changed: true,
+                                changed_rect: None,
+                                jpeg: bytes::Bytes::from(zjpeg),
+                            });
+                            state
+                                .turn_notes
+                                .push(format!("Zoomed inspect crop attached ({zw}x{zh})."));
+                        }
+                        Err(err) => {
+                            state.turn_notes.push(format!("Inspect crop unavailable ({err})."));
+                        }
+                    }
+                }
+                Command::Task { op, text } => {
+                    let mode = self.session.mode();
+                    match op {
+                        TaskOp::Status => {
+                            let report = self.session.tasks.status_report();
+                            self.emit(HarnessEvent::TaskUpdated {
+                                op: *op,
+                                summary: report.clone(),
+                            });
+                            state.turn_notes.push(report);
+                        }
+                        TaskOp::Add | TaskOp::Delegate
+                            if matches!(mode, Mode::DryRun | Mode::Guide) =>
+                        {
+                            let note =
+                                format!("Task {op:?} skipped in {mode:?} mode (preview only).");
+                            self.emit(HarnessEvent::TaskUpdated { op: *op, summary: note.clone() });
+                            state.turn_notes.push(note);
+                        }
+                        TaskOp::Stop if matches!(mode, Mode::DryRun | Mode::Guide) => {
+                            let note =
+                                format!("Task stop skipped in {mode:?} mode (preview only).");
+                            self.emit(HarnessEvent::TaskUpdated { op: *op, summary: note.clone() });
+                            state.turn_notes.push(note);
+                        }
+                        TaskOp::Add => {
+                            if let Some(m) = dive_safety::check_text_deny(text, &[]) {
+                                return match m {
+                                    dive_safety::DenyMatch::HardDeny(reason) => {
+                                        let r = format!("task add denied by safety rule: {reason}");
+                                        state.records.push(DispatchRecord {
+                                            command: rec.command,
+                                            verdict: Verdict::Deny { reason: r },
+                                            executed: false,
+                                            via: None,
+                                        });
+                                        Ok(CommandOutcome::Deny)
+                                    }
+                                    dive_safety::DenyMatch::RequireConfirm(reason) => {
+                                        let r = format!("task add requires confirmation: {reason}");
+                                        let pending = (rec.command.clone(), r.clone());
+                                        state.records.push(DispatchRecord {
+                                            command: rec.command,
+                                            verdict: Verdict::Confirm { reason: r },
+                                            executed: false,
+                                            via: None,
+                                        });
+                                        Ok(CommandOutcome::NeedsConfirm(pending))
+                                    }
+                                };
+                            }
+                            if self.session.kill_switch.is_killed() || self.session.is_interrupted()
+                            {
+                                return Ok(CommandOutcome::Stop);
+                            }
+                            match self.session.tasks.add(text, false) {
+                                Ok(item) => {
+                                    let short_id: String = item.id.chars().take(8).collect();
+                                    let note = format!("Task added [{short_id}]: {}", item.summary);
+                                    self.emit(HarnessEvent::TaskUpdated {
+                                        op: *op,
+                                        summary: note.clone(),
+                                    });
+                                    state.turn_notes.push(note);
+                                }
+                                Err(err) => {
+                                    let note = format!("Task add rejected: {err}");
+                                    self.emit(HarnessEvent::TaskUpdated {
+                                        op: *op,
+                                        summary: note.clone(),
+                                    });
+                                    state.turn_notes.push(note);
+                                }
+                            }
+                        }
+                        TaskOp::Delegate => {
+                            if let Some(m) = dive_safety::check_text_deny(text, &[]) {
+                                return match m {
+                                    dive_safety::DenyMatch::HardDeny(reason) => {
+                                        let r = format!(
+                                            "task delegate denied by safety rule: {reason}"
+                                        );
+                                        state.records.push(DispatchRecord {
+                                            command: rec.command,
+                                            verdict: Verdict::Deny { reason: r },
+                                            executed: false,
+                                            via: None,
+                                        });
+                                        Ok(CommandOutcome::Deny)
+                                    }
+                                    dive_safety::DenyMatch::RequireConfirm(reason) => {
+                                        let r = format!(
+                                            "task delegate requires confirmation: {reason}"
+                                        );
+                                        let pending = (rec.command.clone(), r.clone());
+                                        state.records.push(DispatchRecord {
+                                            command: rec.command,
+                                            verdict: Verdict::Confirm { reason: r },
+                                            executed: false,
+                                            via: None,
+                                        });
+                                        Ok(CommandOutcome::NeedsConfirm(pending))
+                                    }
+                                };
+                            }
+                            if self.session.kill_switch.is_killed() || self.session.is_interrupted()
+                            {
+                                return Ok(CommandOutcome::Stop);
+                            }
+                            match self.session.tasks.add(text, true) {
+                                Ok(item) => {
+                                    let mut status_word = "queued";
+                                    if self.session.kill_switch.is_killed()
+                                        || self.session.is_interrupted()
+                                    {
+                                        self.session.tasks.stop_all();
+                                        return Ok(CommandOutcome::Stop);
+                                    }
+                                    if let Some(delegator) = &self.delegator
+                                        && let Some(handle) =
+                                            delegator(item.id.clone(), text.clone())
+                                    {
+                                        if self.session.tasks.attach_handle(&item.id, handle) {
+                                            if self.session.kill_switch.is_killed()
+                                                || self.session.is_interrupted()
+                                            {
+                                                self.session.tasks.stop_all();
+                                                return Ok(CommandOutcome::Stop);
+                                            }
+                                            status_word = "running";
+                                        } else {
+                                            status_word = "stopped";
+                                        }
+                                    }
+                                    let short_id: String = item.id.chars().take(8).collect();
+                                    let note = format!(
+                                        "Task delegated [{short_id}] ({status_word}): {}",
+                                        item.summary
+                                    );
+                                    self.emit(HarnessEvent::TaskUpdated {
+                                        op: *op,
+                                        summary: note.clone(),
+                                    });
+                                    state.turn_notes.push(note);
+                                }
+                                Err(err) => {
+                                    let note = format!("Task delegate rejected: {err}");
+                                    self.emit(HarnessEvent::TaskUpdated {
+                                        op: *op,
+                                        summary: note.clone(),
+                                    });
+                                    state.turn_notes.push(note);
+                                }
+                            }
+                        }
+                        TaskOp::Stop => {
+                            let count = self.session.tasks.stop_all();
+                            let note = format!("Stopped {count} active task(s).");
+                            self.emit(HarnessEvent::TaskUpdated { op: *op, summary: note.clone() });
+                            state.turn_notes.push(note);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        match &rec.verdict {
+            Verdict::Deny { .. } => {
+                state.records.push(rec);
+                Ok(CommandOutcome::Deny)
+            }
+            Verdict::Confirm { reason } => {
+                let pending = (rec.command.clone(), reason.clone());
+                state.records.push(rec);
+                Ok(CommandOutcome::NeedsConfirm(pending))
+            }
+            Verdict::Allow => {
+                let executed = rec.executed;
+                state.records.push(rec);
+                Ok(CommandOutcome::Continue { executed, mutating, done: is_done })
+            }
+        }
+    }
+
     pub async fn run(&self, prompt: &str) -> Result<RunReport, String> {
         let busy = BusyGuard::try_acquire(self.session.agent_busy.clone())?;
         self.run_with_guard(prompt, busy).await
@@ -530,7 +952,14 @@ impl Brain {
         prompt: &str,
         _busy: BusyGuard,
     ) -> Result<RunReport, String> {
+        struct SteerClearGuard<'a>(&'a Session);
+        impl Drop for SteerClearGuard<'_> {
+            fn drop(&mut self) {
+                self.0.steering.clear();
+            }
+        }
         self.session.clear_interrupt();
+        let _steer_clear = SteerClearGuard(&self.session);
 
         let scope = self.session.scope();
         self.session.observe_once(scope)?;
@@ -726,29 +1155,84 @@ impl Brain {
                 Vec::new();
             let mut raw_buf = String::new();
             let mut grounding_err: Option<String> = None;
-            while let Some(item) = stream.next().await {
-                if self.session.kill_switch.is_killed() || self.session.is_interrupted() {
-                    self.session.release_all_inputs();
-                    self.emit(HarnessEvent::Finished { status: RunStatus::Stopped, turns });
-                    return Ok(RunReport {
-                        status: RunStatus::Stopped,
-                        used_instant_channel: false,
-                        turns,
-                        records,
-                        pending_confirm: None,
-                    });
+            let mut parse_err: Option<String> = None;
+            let mut done = false;
+            let mut any_mutating = false;
+            let mut executed_count = 0usize;
+            let mut turn_summaries = Vec::new();
+            let mut turn_notes = Vec::new();
+            let mut steered_mid_turn = false;
+            let mut cancelled_mid_turn = false;
+            let mut early_return: Option<RunReport> = None;
+
+            loop {
+                let next_item = {
+                    let steered = self.session.steering.notified();
+                    let cancelled = self.session.cancel_notified();
+                    tokio::pin!(steered);
+                    tokio::pin!(cancelled);
+                    // Register waiters BEFORE checking flags to eliminate lost wakeups.
+                    steered.as_mut().enable();
+                    cancelled.as_mut().enable();
+                    if self.session.kill_switch.is_killed() || self.session.is_interrupted() {
+                        cancelled_mid_turn = true;
+                        break;
+                    }
+                    if self.session.steering.has_pending() {
+                        steered_mid_turn = true;
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = &mut cancelled => {
+                            cancelled_mid_turn = true;
+                            break;
+                        }
+                        _ = &mut steered => {
+                            steered_mid_turn = true;
+                            break;
+                        }
+                        item = stream.next() => item,
+                    }
+                };
+                if cancelled_mid_turn
+                    || self.session.kill_switch.is_killed()
+                    || self.session.is_interrupted()
+                {
+                    cancelled_mid_turn = true;
+                    break;
                 }
+                let Some(item) = next_item else {
+                    break;
+                };
                 let chunk = item.map_err(|e| e.to_string())?;
                 if let Some(text) = guard.push(chunk) {
                     raw_buf.push_str(&text);
+                    // Parse & ground ALL complete lines currently buffered in this chunk before
+                    // executing any of them (prevents partial side effects on malformed tails).
+                    let mut chunk_batch: Vec<(Command, Option<u32>)> = Vec::new();
                     while let Some(nl) = raw_buf.find('\n') {
                         let line = raw_buf[..nl].to_string();
                         raw_buf.drain(..=nl);
                         match resolve_line_with_grounding(&line, latest_table.as_ref(), &ctx) {
                             Ok(resolved) => {
                                 let gn = resolved.grounded_element;
-                                for entry in parser.feed(&format!("{}\n", resolved.line), &ctx) {
-                                    parsed.push((entry, gn));
+                                let entries = parser.feed(&format!("{}\n", resolved.line), &ctx);
+                                for entry in entries {
+                                    if self.speculative_streaming {
+                                        match entry {
+                                            Ok(c) => chunk_batch.push((c, gn)),
+                                            Err(err) => {
+                                                parse_err = Some(err.to_string());
+                                                break;
+                                            }
+                                        }
+                                    } else {
+                                        parsed.push((entry, gn));
+                                    }
+                                }
+                                if parse_err.is_some() {
+                                    break;
                                 }
                             }
                             Err(err) => {
@@ -757,7 +1241,74 @@ impl Brain {
                             }
                         }
                     }
-                    if grounding_err.is_some() {
+                    if grounding_err.is_some() || parse_err.is_some() {
+                        break;
+                    }
+                    if self.speculative_streaming {
+                        for (cmd, gn) in chunk_batch {
+                            let mut exec_state = TurnExecState {
+                                scope,
+                                turns,
+                                frame: &frame,
+                                latest_table: latest_table.as_ref(),
+                                records: &mut records,
+                                turn_summaries: &mut turn_summaries,
+                                turn_notes: &mut turn_notes,
+                                pending_inspect: &mut pending_inspect,
+                            };
+                            match self.execute_single_command(cmd, gn, &mut exec_state).await? {
+                                CommandOutcome::Continue { executed, mutating, done: is_done } => {
+                                    if executed {
+                                        executed_count += 1;
+                                        if mutating {
+                                            any_mutating = true;
+                                        }
+                                    }
+                                    if is_done {
+                                        done = true;
+                                        break;
+                                    }
+                                }
+                                CommandOutcome::SteerInterrupt => {
+                                    steered_mid_turn = true;
+                                    break;
+                                }
+                                CommandOutcome::Stop => {
+                                    cancelled_mid_turn = true;
+                                    break;
+                                }
+                                CommandOutcome::Deny => {
+                                    self.emit(HarnessEvent::Finished {
+                                        status: RunStatus::Denied,
+                                        turns,
+                                    });
+                                    early_return = Some(RunReport {
+                                        status: RunStatus::Denied,
+                                        used_instant_channel: false,
+                                        turns,
+                                        records: std::mem::take(&mut records),
+                                        pending_confirm: None,
+                                    });
+                                    break;
+                                }
+                                CommandOutcome::NeedsConfirm(pending) => {
+                                    self.emit(HarnessEvent::Finished {
+                                        status: RunStatus::NeedsConfirm,
+                                        turns,
+                                    });
+                                    early_return = Some(RunReport {
+                                        status: RunStatus::NeedsConfirm,
+                                        used_instant_channel: false,
+                                        turns,
+                                        records: std::mem::take(&mut records),
+                                        pending_confirm: Some(pending),
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if done || steered_mid_turn || cancelled_mid_turn || early_return.is_some() {
                         break;
                     }
                 }
@@ -765,290 +1316,147 @@ impl Brain {
                     break;
                 }
             }
-            if let Some(err) = grounding_err {
-                self.emit(HarnessEvent::Finished { status: RunStatus::Denied, turns });
-                return Err(format!("grounding failed: {err}"));
-            }
-            if !guard.diverged {
-                if !raw_buf.trim().is_empty() {
-                    match resolve_line_with_grounding(&raw_buf, latest_table.as_ref(), &ctx) {
-                        Ok(resolved) => {
-                            let gn = resolved.grounded_element;
-                            for entry in parser.feed(&resolved.line, &ctx) {
-                                parsed.push((entry, gn));
-                            }
-                        }
-                        Err(err) => {
-                            self.emit(HarnessEvent::Finished { status: RunStatus::Denied, turns });
-                            return Err(format!("grounding failed: {err}"));
-                        }
-                    }
-                }
-                for entry in parser.finish(guard.truncated, &ctx) {
-                    parsed.push((entry, None));
-                }
-            } else {
-                self.emit(HarnessEvent::Finished { status: RunStatus::Stuck, turns });
+            // Drop the model stream immediately on early exit / steering / cancel.
+            drop(stream);
+            if cancelled_mid_turn
+                || self.session.kill_switch.is_killed()
+                || self.session.is_interrupted()
+            {
+                self.session.release_all_inputs();
+                self.emit(HarnessEvent::Finished { status: RunStatus::Stopped, turns });
                 return Ok(RunReport {
-                    status: RunStatus::Stuck,
+                    status: RunStatus::Stopped,
                     used_instant_channel: false,
                     turns,
                     records,
                     pending_confirm: None,
                 });
             }
-
-            // Validate the entire turn BEFORE executing any command (no partial side effects).
-            let mut validated_cmds = Vec::with_capacity(parsed.len());
-            for (entry, gn) in parsed {
-                match entry {
-                    Ok(c) => validated_cmds.push((c, gn)),
-                    Err(err) => {
-                        self.emit(HarnessEvent::Finished { status: RunStatus::Stuck, turns });
-                        return Err(format!("invalid model command: {err}"));
-                    }
-                }
+            if let Some(report) = early_return {
+                return Ok(report);
+            }
+            if let Some(err) = grounding_err {
+                self.emit(HarnessEvent::Finished { status: RunStatus::Denied, turns });
+                return Err(format!("grounding failed: {err}"));
+            }
+            if let Some(err) = parse_err {
+                self.emit(HarnessEvent::Finished { status: RunStatus::Stuck, turns });
+                return Err(format!("invalid model command: {err}"));
             }
 
-            let mut done = false;
-            let mut any_mutating = false;
-            let mut executed_count = 0usize;
-            let mut turn_summaries = Vec::new();
-            let mut inspect_note: Option<String> = None;
-
-            for (mut cmd, grounded_el) in validated_cmds {
-                if self.session.kill_switch.is_killed() || self.session.is_interrupted() {
-                    self.session.release_all_inputs();
-                    self.emit(HarnessEvent::Finished { status: RunStatus::Stopped, turns });
+            if !steered_mid_turn && !done {
+                if !guard.diverged {
+                    if !guard.truncated && !raw_buf.trim().is_empty() {
+                        match resolve_line_with_grounding(&raw_buf, latest_table.as_ref(), &ctx) {
+                            Ok(resolved) => {
+                                let gn = resolved.grounded_element;
+                                for entry in parser.feed(&format!("{}\n", resolved.line), &ctx) {
+                                    parsed.push((entry, gn));
+                                }
+                            }
+                            Err(err) => {
+                                self.emit(HarnessEvent::Finished {
+                                    status: RunStatus::Denied,
+                                    turns,
+                                });
+                                return Err(format!("grounding failed: {err}"));
+                            }
+                        }
+                    }
+                    for entry in parser.finish(guard.truncated, &ctx) {
+                        parsed.push((entry, None));
+                    }
+                } else {
+                    self.emit(HarnessEvent::Finished { status: RunStatus::Stuck, turns });
                     return Ok(RunReport {
-                        status: RunStatus::Stopped,
+                        status: RunStatus::Stuck,
                         used_instant_channel: false,
                         turns,
                         records,
                         pending_confirm: None,
                     });
                 }
-                if matches!(cmd, Command::Done { .. }) {
-                    done = true;
+
+                // Validate all remaining parsed commands BEFORE executing them (no partial side effects
+                // on malformed trailing/buffered output).
+                let mut validated_cmds = Vec::with_capacity(parsed.len());
+                for (entry, gn) in parsed {
+                    match entry {
+                        Ok(c) => validated_cmds.push((c, gn)),
+                        Err(err) => {
+                            self.emit(HarnessEvent::Finished { status: RunStatus::Stuck, turns });
+                            return Err(format!("invalid model command: {err}"));
+                        }
+                    }
                 }
 
-                // Point-grounding check: fail closed if a raw click/double hits a secure field,
-                // and in Background mode upgrade single left-click on a pressable AX element
-                // (preferring exact `grounded_el` from Tier 1/2 to avoid Norm1000 rounding loss).
-                if let Some(table) = latest_table.as_ref() {
-                    let pt_opt = match &cmd {
-                        Command::Click { x, y, .. } | Command::DoubleClick { x, y } => {
-                            Some(Point::new(*x, *y))
-                        }
-                        _ => None,
+                for (cmd, grounded_el) in validated_cmds {
+                    let mut exec_state = TurnExecState {
+                        scope,
+                        turns,
+                        frame: &frame,
+                        latest_table: latest_table.as_ref(),
+                        records: &mut records,
+                        turn_summaries: &mut turn_summaries,
+                        turn_notes: &mut turn_notes,
+                        pending_inspect: &mut pending_inspect,
                     };
-                    if let Some(pt) = pt_opt {
-                        match Resolver::resolve_point(table, pt) {
-                            Err(GroundingError::SecureField) => {
-                                let deny = Verdict::Deny {
-                                    reason: "refusing click targeting secure password field"
-                                        .to_string(),
-                                };
-                                let summary = safe_command_summary(&cmd);
-                                self.emit(HarnessEvent::CommandEvaluated {
-                                    summary,
-                                    verdict: deny.clone(),
-                                    executed: false,
-                                    target: cmd.target_point(),
-                                });
-                                records.push(DispatchRecord {
-                                    command: cmd,
-                                    verdict: deny,
-                                    executed: false,
-                                    via: None,
-                                });
-                                self.emit(HarnessEvent::Finished {
-                                    status: RunStatus::Denied,
-                                    turns,
-                                });
-                                return Ok(RunReport {
-                                    status: RunStatus::Denied,
-                                    used_instant_channel: false,
-                                    turns,
-                                    records,
-                                    pending_confirm: None,
-                                });
-                            }
-                            Ok(gt)
-                                if self.session.mode() == Mode::Background
-                                    && matches!(
-                                        cmd,
-                                        Command::Click { button: MouseButton::Left, count: 1, .. }
-                                    ) =>
-                            {
-                                let candidate_n = grounded_el.or(gt.element_n);
-                                if let Some(el_n) = candidate_n
-                                    && table
-                                        .elements
-                                        .iter()
-                                        .find(|e| e.n == el_n && e.enabled && !e.is_secure_field())
-                                        .is_some_and(|e| is_pressable_ax_role(&e.role))
-                                {
-                                    cmd = Command::ElementPress { n: el_n };
+                    match self.execute_single_command(cmd, grounded_el, &mut exec_state).await? {
+                        CommandOutcome::Continue { executed, mutating, done: is_done } => {
+                            if executed {
+                                executed_count += 1;
+                                if mutating {
+                                    any_mutating = true;
                                 }
                             }
-                            _ => {}
+                            if is_done {
+                                done = true;
+                                break;
+                            }
+                        }
+                        CommandOutcome::SteerInterrupt => {
+                            steered_mid_turn = true;
+                            break;
+                        }
+                        CommandOutcome::Stop => {
+                            self.session.release_all_inputs();
+                            self.emit(HarnessEvent::Finished { status: RunStatus::Stopped, turns });
+                            return Ok(RunReport {
+                                status: RunStatus::Stopped,
+                                used_instant_channel: false,
+                                turns,
+                                records,
+                                pending_confirm: None,
+                            });
+                        }
+                        CommandOutcome::Deny => {
+                            self.emit(HarnessEvent::Finished { status: RunStatus::Denied, turns });
+                            return Ok(RunReport {
+                                status: RunStatus::Denied,
+                                used_instant_channel: false,
+                                turns,
+                                records,
+                                pending_confirm: None,
+                            });
+                        }
+                        CommandOutcome::NeedsConfirm(pending) => {
+                            self.emit(HarnessEvent::Finished {
+                                status: RunStatus::NeedsConfirm,
+                                turns,
+                            });
+                            return Ok(RunReport {
+                                status: RunStatus::NeedsConfirm,
+                                used_instant_channel: false,
+                                turns,
+                                records,
+                                pending_confirm: Some(pending),
+                            });
                         }
                     }
-                }
-
-                let mut summary = safe_command_summary(&cmd);
-                let mut target = cmd.target_point();
-                let stale_snapshot = match &cmd {
-                    Command::ElementPress { n }
-                    | Command::ElementFocus { n }
-                    | Command::ElementType { n, .. } => latest_table
-                        .as_ref()
-                        .and_then(|t| t.elements.iter().find(|e| e.n == *n).cloned()),
-                    _ => None,
-                };
-
-                // SafetyGate + Governance run FIRST; Decider may only monotonically tighten
-                // Allow -> Confirm, and every verdict is audited.
-                let mutating = cmd.is_mutating();
-                let frame_for_decider = frame.clone();
-                let mut rec = self
-                    .session
-                    .dispatch_with_escalation(
-                        cmd,
-                        Some(format!("turn-{turns}")),
-                        Some(|c: &Command| {
-                            let c = c.clone();
-                            let f = frame_for_decider.clone();
-                            async move { self.check_decider(&c, Some(&f)).await }
-                        }),
-                    )
-                    .await;
-
-                // One-shot stale-element recovery through Tier 2 AX matching and full re-gating.
-                if !rec.executed
-                    && is_stale_backend_error(&rec.verdict)
-                    && let Some(snap) = stale_snapshot
-                    && self.session.observe_once(scope).is_ok()
-                    && let Some(refreshed) = self.session.elements.latest()
-                    && let Ok(gt) = Resolver::resolve_stale_recovery(&snap, &refreshed)
-                    && let Some(new_n) = gt.element_n
-                {
-                    let retry_cmd = match &rec.command {
-                        Command::ElementPress { .. } => Some(Command::ElementPress { n: new_n }),
-                        Command::ElementFocus { .. } => Some(Command::ElementFocus { n: new_n }),
-                        Command::ElementType { text, .. } => {
-                            Some(Command::ElementType { n: new_n, text: text.clone() })
-                        }
-                        _ => None,
-                    };
-                    if let Some(rcmd) = retry_cmd {
-                        summary = safe_command_summary(&rcmd);
-                        target = rcmd.target_point();
-                        let retry_frame = self.session.frames.latest().unwrap_or(frame.clone());
-                        rec = self
-                            .session
-                            .dispatch_with_escalation(
-                                rcmd,
-                                Some(format!("turn-{turns}-retry")),
-                                Some(|c: &Command| {
-                                    let c = c.clone();
-                                    let f = retry_frame.clone();
-                                    async move { self.check_decider(&c, Some(&f)).await }
-                                }),
-                            )
-                            .await;
-                    }
-                }
-
-                self.emit(HarnessEvent::CommandEvaluated {
-                    summary: summary.clone(),
-                    verdict: rec.verdict.clone(),
-                    executed: rec.executed,
-                    target,
-                });
-                turn_summaries.push(summary);
-                if rec.executed {
-                    executed_count += 1;
-                    if mutating {
-                        any_mutating = true;
-                    }
-                    if matches!(rec.verdict, Verdict::Allow) {
-                        match &rec.command {
-                            Command::Draw(d) => {
-                                self.emit(HarnessEvent::DrawRequested { cmd: d.clone() });
-                            }
-                            Command::Say { text } => {
-                                let safe = dive_safety::redact(text, &[]);
-                                self.emit(HarnessEvent::SpeakRequested { text: safe });
-                            }
-                            Command::Inspect { rect } => {
-                                let jpeg_bytes = frame.jpeg.clone();
-                                let r = *rect;
-                                let crop_res = tokio::task::spawn_blocking(move || {
-                                    dive_vision::crop_and_zoom_jpeg(&jpeg_bytes, r, 640)
-                                })
-                                .await
-                                .map_err(|e| format!("inspect task failed: {e}"))
-                                .and_then(|res| res);
-                                match crop_res {
-                                    Ok((zjpeg, zw, zh)) => {
-                                        pending_inspect = Some(dive_capture::Frame {
-                                            seq: frame.seq,
-                                            width: zw,
-                                            height: zh,
-                                            captured_at: frame.captured_at,
-                                            display: frame.display.clone(),
-                                            changed: true,
-                                            changed_rect: None,
-                                            jpeg: bytes::Bytes::from(zjpeg),
-                                        });
-                                        inspect_note = Some(format!(
-                                            " Zoomed inspect crop attached ({zw}x{zh})."
-                                        ));
-                                    }
-                                    Err(err) => {
-                                        inspect_note =
-                                            Some(format!(" Inspect crop unavailable ({err})."));
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                match &rec.verdict {
-                    Verdict::Deny { .. } => {
-                        records.push(rec);
-                        self.emit(HarnessEvent::Finished { status: RunStatus::Denied, turns });
-                        return Ok(RunReport {
-                            status: RunStatus::Denied,
-                            used_instant_channel: false,
-                            turns,
-                            records,
-                            pending_confirm: None,
-                        });
-                    }
-                    Verdict::Confirm { reason } => {
-                        let pending = (rec.command.clone(), reason.clone());
-                        records.push(rec);
-                        self.emit(HarnessEvent::Finished {
-                            status: RunStatus::NeedsConfirm,
-                            turns,
-                        });
-                        return Ok(RunReport {
-                            status: RunStatus::NeedsConfirm,
-                            used_instant_channel: false,
-                            turns,
-                            records,
-                            pending_confirm: Some(pending),
-                        });
-                    }
-                    Verdict::Allow => records.push(rec),
                 }
             }
 
-            if done {
+            if done && !steered_mid_turn && !self.session.steering.has_pending() {
                 self.emit(HarnessEvent::Finished { status: RunStatus::Completed, turns });
                 return Ok(RunReport {
                     status: RunStatus::Completed,
@@ -1059,9 +1467,63 @@ impl Brain {
                 });
             }
 
-            // Settle + verify next observation frame.
-            if any_mutating && !self.settle_delay.is_zero() {
-                tokio::time::sleep(self.settle_delay).await;
+            // Settle + verify next observation frame (interruptible by cancel or mid-flight steering).
+            if any_mutating
+                && !steered_mid_turn
+                && !self.session.steering.has_pending()
+                && !self.settle_delay.is_zero()
+            {
+                let steered = self.session.steering.notified();
+                let cancelled = self.session.cancel_notified();
+                tokio::pin!(steered);
+                tokio::pin!(cancelled);
+                // Register waiters BEFORE checking flags to avoid lost wakeups.
+                steered.as_mut().enable();
+                cancelled.as_mut().enable();
+                if self.session.kill_switch.is_killed() || self.session.is_interrupted() {
+                    self.session.release_all_inputs();
+                    self.emit(HarnessEvent::Finished { status: RunStatus::Stopped, turns });
+                    return Ok(RunReport {
+                        status: RunStatus::Stopped,
+                        used_instant_channel: false,
+                        turns,
+                        records,
+                        pending_confirm: None,
+                    });
+                }
+                if self.session.steering.has_pending() {
+                    steered_mid_turn = true;
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = &mut cancelled => {
+                            self.session.release_all_inputs();
+                            self.emit(HarnessEvent::Finished { status: RunStatus::Stopped, turns });
+                            return Ok(RunReport {
+                                status: RunStatus::Stopped,
+                                used_instant_channel: false,
+                                turns,
+                                records,
+                                pending_confirm: None,
+                            });
+                        }
+                        _ = &mut steered => {
+                            steered_mid_turn = true;
+                        }
+                        _ = tokio::time::sleep(self.settle_delay) => {}
+                    }
+                }
+            }
+            if self.session.kill_switch.is_killed() || self.session.is_interrupted() {
+                self.session.release_all_inputs();
+                self.emit(HarnessEvent::Finished { status: RunStatus::Stopped, turns });
+                return Ok(RunReport {
+                    status: RunStatus::Stopped,
+                    used_instant_channel: false,
+                    turns,
+                    records,
+                    pending_confirm: None,
+                });
             }
             self.session.observe_once(scope)?;
             let next_frame = self.session.frames.latest();
@@ -1069,42 +1531,74 @@ impl Brain {
             let el_count = self.session.elements.latest().map(|t| t.elements.len()).unwrap_or(0);
             self.emit(HarnessEvent::TurnObserved { turn: turns, changed, element_count: el_count });
 
-            let sig = turn_summaries.join(";");
-            if pending_inspect.is_some() && last_sig.as_deref() != Some(sig.as_str()) {
-                stall_streak = 0;
-            } else if turn_summaries.is_empty()
-                || (!changed && last_sig.as_deref() == Some(sig.as_str()))
-            {
-                stall_streak += 1;
+            let steer_msgs = if steered_mid_turn || self.session.steering.has_pending() {
+                self.session.steering.drain_all()
             } else {
-                stall_streak = 0;
-            }
-            last_sig = Some(sig);
+                Vec::new()
+            };
+            let extra_note = if turn_notes.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", turn_notes.join(" "))
+            };
 
-            if stall_streak >= MAX_STALL_TURNS {
-                self.emit(HarnessEvent::Finished { status: RunStatus::Stuck, turns });
-                return Ok(RunReport {
-                    status: RunStatus::Stuck,
-                    used_instant_channel: false,
-                    turns,
-                    records,
-                    pending_confirm: None,
+            if !steer_msgs.is_empty() {
+                if turns < self.max_turns {
+                    let total_chars: usize = steer_msgs.iter().map(|m| m.chars().count()).sum();
+                    self.emit(HarnessEvent::Steered { count: steer_msgs.len(), total_chars });
+                }
+                stall_streak = 0;
+                last_sig = None;
+                let assistant_msg = if turn_summaries.is_empty() {
+                    "(interrupted by user steering)".to_string()
+                } else {
+                    turn_summaries.join("\n")
+                };
+                history.push_back(Message { role: Role::Assistant, content: assistant_msg });
+                history.push_back(Message {
+                    role: Role::User,
+                    content: format!(
+                        "Observation after turn {turns}: executed={executed_count}, screen_changed={changed}, elements={el_count}.{extra_note}\nUser steering update:\n{}",
+                        steer_msgs.join("\n")
+                    ),
+                });
+            } else {
+                let sig = turn_summaries.join(";");
+                if pending_inspect.is_some() && last_sig.as_deref() != Some(sig.as_str()) {
+                    stall_streak = 0;
+                } else if turn_summaries.is_empty()
+                    || (!changed && last_sig.as_deref() == Some(sig.as_str()))
+                {
+                    stall_streak += 1;
+                } else {
+                    stall_streak = 0;
+                }
+                last_sig = Some(sig);
+
+                if stall_streak >= MAX_STALL_TURNS {
+                    self.emit(HarnessEvent::Finished { status: RunStatus::Stuck, turns });
+                    return Ok(RunReport {
+                        status: RunStatus::Stuck,
+                        used_instant_channel: false,
+                        turns,
+                        records,
+                        pending_confirm: None,
+                    });
+                }
+
+                let assistant_msg = if turn_summaries.is_empty() {
+                    "(no commands emitted)".to_string()
+                } else {
+                    turn_summaries.join("\n")
+                };
+                history.push_back(Message { role: Role::Assistant, content: assistant_msg });
+                history.push_back(Message {
+                    role: Role::User,
+                    content: format!(
+                        "Observation after turn {turns}: executed={executed_count}, screen_changed={changed}, elements={el_count}.{extra_note} Continue or emit done \"summary\"."
+                    ),
                 });
             }
-
-            let assistant_msg = if turn_summaries.is_empty() {
-                "(no commands emitted)".to_string()
-            } else {
-                turn_summaries.join("\n")
-            };
-            history.push_back(Message { role: Role::Assistant, content: assistant_msg });
-            let extra_note = inspect_note.unwrap_or_default();
-            history.push_back(Message {
-                role: Role::User,
-                content: format!(
-                    "Observation after turn {turns}: executed={executed_count}, screen_changed={changed}, elements={el_count}.{extra_note} Continue or emit done \"summary\"."
-                ),
-            });
             while history.len() > MAX_HISTORY_MESSAGES && history.len() >= 3 {
                 // Keep original user goal at index 0 and evict (assistant, user) pairs
                 // together so strict user/assistant alternation is always preserved.
@@ -1759,5 +2253,319 @@ mod tests {
         assert_eq!(r1.grounded_element, Some(1));
         let r2 = resolve_line_with_grounding("`click @\"Save\"`", Some(&table), &ctx_norm).unwrap();
         assert_eq!(r2.grounded_element, Some(1));
+    }
+
+    #[tokio::test]
+    async fn speculative_streaming_executes_first_line_before_stream_eof() {
+        struct DelayedSecondLineProvider {
+            delay: Duration,
+        }
+        #[async_trait::async_trait]
+        impl Provider for DelayedSecondLineProvider {
+            fn name(&self) -> &str {
+                "fake:delayed"
+            }
+            fn is_offline(&self) -> bool {
+                true
+            }
+            async fn stream(&self, _req: StreamRequest) -> Result<ProviderStream, ProviderError> {
+                let d = self.delay;
+                let s = futures_util::stream::unfold(0u8, move |step| async move {
+                    match step {
+                        0 => Some((Ok(StreamChunk::Plain("say \"fast\"\n".into())), 1)),
+                        1 => {
+                            tokio::time::sleep(d).await;
+                            Some((Ok(StreamChunk::Plain("done \"ok\"\n".into())), 2))
+                        }
+                        2 => Some((Ok(StreamChunk::Done { truncated: false }), 3)),
+                        _ => None,
+                    }
+                });
+                Ok(Box::pin(s))
+            }
+        }
+
+        // Speculative mode: line 1 executes well before the 250ms delayed EOF.
+        let session_spec =
+            Arc::new(Session::new(fake_backends(), Arc::new(LocalGovernance::new(None))));
+        let speak_at_spec = Arc::new(parking_lot::Mutex::new(None::<std::time::Instant>));
+        let speak_at_spec_cb = speak_at_spec.clone();
+        let brain_spec = Brain::new(
+            session_spec,
+            Arc::new(DelayedSecondLineProvider { delay: Duration::from_millis(250) }),
+            2,
+        )
+        .with_settle_delay(Duration::from_millis(0))
+        .with_speculative_streaming(true)
+        .with_observer(Arc::new(move |ev| {
+            if matches!(ev, HarnessEvent::SpeakRequested { .. }) {
+                *speak_at_spec_cb.lock() = Some(std::time::Instant::now());
+            }
+        }));
+        let t0 = std::time::Instant::now();
+        let rep_spec = brain_spec.run("speak quickly then finish").await.unwrap();
+        let total_spec = t0.elapsed();
+        let speak_elapsed_spec = speak_at_spec.lock().expect("speak fired").duration_since(t0);
+        assert_eq!(rep_spec.status, RunStatus::Completed);
+        assert!(
+            speak_elapsed_spec < Duration::from_millis(120),
+            "expected speculative first line < 120ms, got {speak_elapsed_spec:?}"
+        );
+        assert!(
+            total_spec >= Duration::from_millis(200),
+            "expected full stream >= 200ms, got {total_spec:?}"
+        );
+
+        // Buffered mode: line 1 waits until after the 250ms delayed EOF.
+        let session_buf =
+            Arc::new(Session::new(fake_backends(), Arc::new(LocalGovernance::new(None))));
+        let speak_at_buf = Arc::new(parking_lot::Mutex::new(None::<std::time::Instant>));
+        let speak_at_buf_cb = speak_at_buf.clone();
+        let brain_buf = Brain::new(
+            session_buf,
+            Arc::new(DelayedSecondLineProvider { delay: Duration::from_millis(250) }),
+            2,
+        )
+        .with_settle_delay(Duration::from_millis(0))
+        .with_speculative_streaming(false)
+        .with_observer(Arc::new(move |ev| {
+            if matches!(ev, HarnessEvent::SpeakRequested { .. }) {
+                *speak_at_buf_cb.lock() = Some(std::time::Instant::now());
+            }
+        }));
+        let t1 = std::time::Instant::now();
+        let rep_buf = brain_buf.run("speak after buffering").await.unwrap();
+        let speak_elapsed_buf = speak_at_buf.lock().expect("speak fired").duration_since(t1);
+        assert_eq!(rep_buf.status, RunStatus::Completed);
+        assert!(
+            speak_elapsed_buf >= Duration::from_millis(200),
+            "expected buffered first line >= 200ms, got {speak_elapsed_buf:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mid_flight_steering_cancels_stale_stream_and_redirects_next_turn() {
+        struct SteerableProvider {
+            turn: AtomicU32,
+            turn2_prompts: Arc<parking_lot::Mutex<Vec<String>>>,
+        }
+        #[async_trait::async_trait]
+        impl Provider for SteerableProvider {
+            fn name(&self) -> &str {
+                "fake:steerable"
+            }
+            fn is_offline(&self) -> bool {
+                true
+            }
+            async fn stream(&self, req: StreamRequest) -> Result<ProviderStream, ProviderError> {
+                let t = self.turn.fetch_add(1, Ordering::SeqCst);
+                if t == 0 {
+                    let s = futures_util::stream::unfold(0u8, move |step| async move {
+                        match step {
+                            0 => Some((Ok(StreamChunk::Plain("say \"first\"\n".into())), 1)),
+                            1 => {
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                Some((Ok(StreamChunk::Plain("click 10 10\n".into())), 2))
+                            }
+                            2 => Some((Ok(StreamChunk::Done { truncated: false }), 3)),
+                            _ => None,
+                        }
+                    });
+                    Ok(Box::pin(s))
+                } else {
+                    let user_msgs: Vec<String> = req
+                        .messages
+                        .iter()
+                        .filter(|m| matches!(m.role, Role::User))
+                        .map(|m| m.content.clone())
+                        .collect();
+                    *self.turn2_prompts.lock() = user_msgs;
+                    Ok(Box::pin(futures_util::stream::iter(vec![
+                        Ok(StreamChunk::Plain("say \"redirected\"\ndone \"steered\"\n".into())),
+                        Ok(StreamChunk::Done { truncated: false }),
+                    ])))
+                }
+            }
+        }
+
+        let session = Arc::new(Session::new(fake_backends(), Arc::new(LocalGovernance::new(None))));
+        let turn2_prompts = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let provider = Arc::new(SteerableProvider {
+            turn: AtomicU32::new(0),
+            turn2_prompts: turn2_prompts.clone(),
+        });
+        let steered_events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let steered_cb = steered_events.clone();
+        let steer_session = session.clone();
+        let steered_once = Arc::new(AtomicBool::new(false));
+        let steer_flag = steered_once.clone();
+
+        let brain = Brain::new(session.clone(), provider, 4)
+            .with_settle_delay(Duration::from_millis(0))
+            .with_observer(Arc::new(move |ev| match ev {
+                HarnessEvent::SpeakRequested { text } if text == "first" => {
+                    if !steer_flag.swap(true, Ordering::SeqCst) {
+                        let _ = steer_session.steer("actually press Save");
+                    }
+                }
+                HarnessEvent::Steered { count, total_chars } => {
+                    steered_cb.lock().push((count, total_chars));
+                }
+                _ => {}
+            }));
+
+        let t0 = std::time::Instant::now();
+        let rep = brain.run("start original plan").await.unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(rep.status, RunStatus::Completed);
+        assert_eq!(rep.turns, 2);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "expected stale 2s stream to cancel immediately, took {elapsed:?}"
+        );
+        assert!(
+            !rep.records.iter().any(|r| matches!(r.command, Command::Click { .. })),
+            "stale click must never execute after steering"
+        );
+        assert_eq!(*steered_events.lock(), vec![(1, "actually press Save".chars().count())]);
+        let t2 = turn2_prompts.lock();
+        assert!(t2.iter().any(|m| m.contains("actually press Save")));
+    }
+
+    #[tokio::test]
+    async fn command_task_add_status_delegate_stop_and_emergency_cleanup() {
+        struct TaskScriptProvider {
+            turn: AtomicU32,
+            turn2_user: Arc<parking_lot::Mutex<String>>,
+        }
+        #[async_trait::async_trait]
+        impl Provider for TaskScriptProvider {
+            fn name(&self) -> &str {
+                "fake:tasks"
+            }
+            fn is_offline(&self) -> bool {
+                true
+            }
+            async fn stream(&self, req: StreamRequest) -> Result<ProviderStream, ProviderError> {
+                let t = self.turn.fetch_add(1, Ordering::SeqCst);
+                let out = if t == 0 {
+                    "task add \"draft report sk-1234567890abcdefghijklmnop\"\ntask delegate \"fetch metrics\"\ntask status\n"
+                } else {
+                    if let Some(last) =
+                        req.messages.iter().rev().find(|m| matches!(m.role, Role::User))
+                    {
+                        *self.turn2_user.lock() = last.content.clone();
+                    }
+                    "task stop\ndone \"tasks handled\"\n"
+                };
+                Ok(Box::pin(futures_util::stream::iter(vec![
+                    Ok(StreamChunk::Plain(out.into())),
+                    Ok(StreamChunk::Done { truncated: false }),
+                ])))
+            }
+        }
+
+        let session = Arc::new(Session::new(fake_backends(), Arc::new(LocalGovernance::new(None))));
+        let turn2_user = Arc::new(parking_lot::Mutex::new(String::new()));
+        let provider = Arc::new(TaskScriptProvider {
+            turn: AtomicU32::new(0),
+            turn2_user: turn2_user.clone(),
+        });
+        let spawned_handles =
+            Arc::new(parking_lot::Mutex::new(Vec::<tokio::task::JoinHandle<()>>::new()));
+        let spawned_cb = spawned_handles.clone();
+        let delegator: TaskDelegator = Arc::new(move |_id, _text| {
+            let jh = tokio::spawn(async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            });
+            let abort = jh.abort_handle();
+            spawned_cb.lock().push(jh);
+            Some(abort)
+        });
+
+        // In DryRun mode, mutating task operations preview without creating tasks.
+        let dry_brain = Brain::new(
+            session.clone(),
+            Arc::new(FakeProvider::scripted(vec![
+                "task add \"preview only\"\ntask delegate \"should not spawn\"\ndone \"ok\"\n"
+                    .into(),
+            ])),
+            2,
+        )
+        .with_settle_delay(Duration::from_millis(0))
+        .with_task_delegator(delegator.clone());
+        let dry_rep = dry_brain.run("preview tasks").await.unwrap();
+        assert_eq!(dry_rep.status, RunStatus::Completed);
+        assert!(session.tasks.list().is_empty());
+        assert!(spawned_handles.lock().is_empty());
+
+        session.set_mode(Mode::Background).await.unwrap();
+        // Dangerous task delegate text must fail closed with Denied.
+        let deny_brain = Brain::new(
+            session.clone(),
+            Arc::new(FakeProvider::scripted(vec!["task delegate \"rm -rf /tmp/x\"\n".into()])),
+            2,
+        )
+        .with_settle_delay(Duration::from_millis(0))
+        .with_task_delegator(delegator.clone());
+        let deny_rep = deny_brain.run("dangerous delegate").await.unwrap();
+        assert_eq!(deny_rep.status, RunStatus::Denied);
+        assert!(session.tasks.list().is_empty());
+
+        let brain = Brain::new(session.clone(), provider, 3)
+            .with_settle_delay(Duration::from_millis(0))
+            .with_task_delegator(delegator);
+
+        let rep = brain.run("coordinate background tasks").await.unwrap();
+        assert_eq!(rep.status, RunStatus::Completed);
+        let feedback = turn2_user.lock().clone();
+        assert!(feedback.contains("draft report"));
+        assert!(!feedback.contains("sk-1234567890"));
+        assert!(feedback.contains("fetch metrics"));
+        assert_eq!(session.tasks.active_count(), 0);
+        let list = session.tasks.list();
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().all(|t| t.status == crate::tasks::TaskStatus::Stopped));
+        assert!(list.iter().all(|t| !t.summary.contains("sk-1234567890")));
+        let jh = spawned_handles.lock().pop().expect("delegated task handle spawned");
+        assert!(jh.await.unwrap_err().is_cancelled());
+
+        // Emergency stop must also abort running delegated tasks and clear steering.
+        let item = session.tasks.add("keep running", true).unwrap();
+        let jh2 = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        session.tasks.attach_handle(&item.id, jh2.abort_handle());
+        session.agent_busy.store(true, Ordering::SeqCst);
+        session.steer("pending steer").unwrap();
+        session.emergency_stop_sync("test kill");
+        assert!(!session.steering.has_pending());
+        assert_eq!(session.tasks.active_count(), 0);
+        assert!(jh2.await.unwrap_err().is_cancelled());
+    }
+
+    #[test]
+    fn steering_queue_rejects_idle_killed_empty_oversized_and_overflow() {
+        let session = Session::new(fake_backends(), Arc::new(LocalGovernance::new(None)));
+        // Reject when idle.
+        assert!(session.steer("redirect").is_err());
+
+        // Reject empty / whitespace and oversized payloads when busy.
+        session.agent_busy.store(true, Ordering::SeqCst);
+        assert!(session.steer("   ").is_err());
+        let big = "a".repeat(crate::tasks::MAX_STEER_BYTES + 1);
+        assert!(session.steer(&big).is_err());
+
+        // Fill up to MAX_STEER_QUEUE; next push must fail closed.
+        for i in 0..crate::tasks::MAX_STEER_QUEUE {
+            assert_eq!(session.steer(&format!("msg-{i}")).unwrap(), i + 1);
+        }
+        assert!(session.steer("overflow").is_err());
+
+        // Reject when kill switch active.
+        session.kill_switch.trigger("stop");
+        assert!(session.steer("after kill").is_err());
+        session.steering.clear();
+        assert!(!session.steering.has_pending());
     }
 }

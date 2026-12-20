@@ -2912,9 +2912,11 @@ dependencies = [
  "criterion",
  "dive-capture",
  "dive-governance",
+ "dive-grounding",
  "dive-mcp",
  "dive-overlay",
  "dive-protocol",
+ "dive-runtime",
  "dive-safety",
 ]
 

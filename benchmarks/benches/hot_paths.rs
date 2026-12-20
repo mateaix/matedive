@@ -1,12 +1,14 @@
 use criterion::{Criterion, criterion_group, criterion_main};
 use dive_capture::{ChangeGate, mask_rects_bgra};
 use dive_governance::{compute_hmac_signature, verify_hmac_signature};
+use dive_grounding::{ElementTable, Resolver};
 use dive_mcp::constant_time_eq;
 use dive_overlay::{BuddyAnimator, DrawBoard};
 use dive_protocol::{
-    CoordinateSpace, DrawCommand, DrawShape, Mode, Platform, Point, Rect,
+    AxElement, CoordinateSpace, DrawCommand, DrawShape, Mode, Platform, Point, Rect,
     command::{ParseContext, parse_line},
 };
+use dive_runtime::{SteeringQueue, TaskManager};
 use dive_safety::{GateConfig, GateContext, SafetyGate, check_text_deny};
 use std::hint::black_box;
 
@@ -133,6 +135,60 @@ fn bench_crypto_mcp_token_and_gov_hmac(c: &mut Criterion) {
     });
 }
 
+fn bench_steering_queue_push_drain(c: &mut Criterion) {
+    let steering = SteeringQueue::new();
+    c.bench_function("steering_queue_push_drain", |b| {
+        b.iter(|| {
+            let _ = black_box(steering.push(black_box("focus Save Changes")).unwrap());
+            black_box(steering.drain_all());
+        });
+    });
+}
+
+fn bench_semantic_grounding_resolve(c: &mut Criterion) {
+    let elements: Vec<AxElement> = (1u32..=20)
+        .map(|n| AxElement {
+            n,
+            role: "AXButton".into(),
+            title: Some(if n == 14 { "Save Changes".into() } else { format!("Action {n}") }),
+            label: None,
+            placeholder: None,
+            id: Some(format!("btn-{n}")),
+            value: None,
+            help: None,
+            ancestor: None,
+            dialog: None,
+            frame: Rect::new((n as f64) * 50.0, 100.0, 80.0, 32.0),
+            enabled: true,
+            layer: None,
+        })
+        .collect();
+    let table = ElementTable {
+        id: "bench".into(),
+        frame_seq: 1,
+        width: 1280,
+        height: 800,
+        display: None,
+        elements,
+    };
+    c.bench_function("semantic_grounding_resolve_20ax", |b| {
+        b.iter(|| {
+            black_box(Resolver::resolve_semantic(&table, black_box("Save Changes"), None).unwrap());
+        });
+    });
+}
+
+fn bench_task_manager_add_list(c: &mut Criterion) {
+    let tasks = TaskManager::new();
+    let _ = tasks.add("warmup report", false);
+    c.bench_function("task_manager_add_list_64cap", |b| {
+        b.iter(|| {
+            let _ = black_box(tasks.add(black_box("draft report"), false).unwrap());
+            black_box(tasks.list());
+        });
+    });
+}
+
 criterion_group!(
     benches,
     bench_protocol_parse_line,
@@ -140,5 +196,8 @@ criterion_group!(
     bench_capture_change_gate_and_mask_1280x800,
     bench_overlay_buddy_tick_and_hit_test,
     bench_crypto_mcp_token_and_gov_hmac,
+    bench_steering_queue_push_drain,
+    bench_semantic_grounding_resolve,
+    bench_task_manager_add_list,
 );
 criterion_main!(benches);

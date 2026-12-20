@@ -1,4 +1,5 @@
 use crate::approval::{ApprovalError, ApprovalStore, PendingApprovalView};
+use crate::tasks::{SteeringQueue, TaskManager};
 use chrono::Utc;
 use dive_action::{Backends, HeldState, plan_command};
 use dive_capture::{CaptureScope, FrameRing};
@@ -50,9 +51,12 @@ pub struct Session {
     pub governance: Arc<LocalGovernance>,
     pub kill_switch: KillSwitch,
     pub approvals: ApprovalStore,
+    pub steering: SteeringQueue,
+    pub tasks: TaskManager,
     pub egress: Mutex<EgressPolicy>,
     pub agent_busy: Arc<AtomicBool>,
     user_interrupted: AtomicBool,
+    cancel_notify: tokio::sync::Notify,
     mode: Mutex<Mode>,
     locale: Mutex<Locale>,
     drive_consent: Mutex<bool>,
@@ -74,9 +78,12 @@ impl Session {
             governance,
             kill_switch: KillSwitch::default(),
             approvals: ApprovalStore::new(),
+            steering: SteeringQueue::new(),
+            tasks: TaskManager::new(),
             egress: Mutex::new(EgressPolicy::default()),
             agent_busy: Arc::new(AtomicBool::new(false)),
             user_interrupted: AtomicBool::new(false),
+            cancel_notify: tokio::sync::Notify::new(),
             mode: Mutex::new(Mode::DryRun),
             locale: Mutex::new(Locale::En),
             drive_consent: Mutex::new(false),
@@ -123,10 +130,17 @@ impl Session {
             .map_err(|e| e.to_string())
     }
 
+    pub fn cancel_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.cancel_notify.notified()
+    }
+
     pub fn trigger_user_takeover(&self) {
         self.user_interrupted.store(true, Ordering::SeqCst);
+        self.steering.clear();
+        self.tasks.stop_all();
         self.approvals.cancel();
         self.release_all_inputs();
+        self.cancel_notify.notify_waiters();
     }
 
     pub fn is_interrupted(&self) -> bool {
@@ -142,12 +156,30 @@ impl Session {
         self.backends.input.release_all(&mut held);
     }
 
-    /// Unified runtime emergency stop: trips kill switch, releases held inputs,
-    /// cancels any pending approval, and records a governance audit event.
+    /// Enqueues a mid-flight steering directive for the currently active agent run.
+    /// Fails closed if the kill switch is active, user takeover is active, or no run is in flight.
+    pub fn steer(&self, text: &str) -> Result<usize, String> {
+        if self.kill_switch.is_killed() {
+            return Err("kill switch active".to_string());
+        }
+        if self.is_interrupted() {
+            return Err("user takeover active".to_string());
+        }
+        if !self.agent_busy.load(Ordering::SeqCst) {
+            return Err("no active agent run to steer".to_string());
+        }
+        self.steering.push(text)
+    }
+
+    /// Unified runtime emergency stop: trips kill switch, clears steering, stops delegated
+    /// tasks, releases held inputs, cancels any pending approval, and records audit event.
     pub fn emergency_stop_sync(&self, reason: &str) {
         self.kill_switch.trigger(reason);
+        self.steering.clear();
+        self.tasks.stop_all();
         self.approvals.cancel();
         self.release_all_inputs();
+        self.cancel_notify.notify_waiters();
     }
 
     pub async fn record_emergency_stop_audit(&self, reason: &str) {

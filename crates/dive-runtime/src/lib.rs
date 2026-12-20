@@ -7,12 +7,14 @@ pub mod instant;
 pub mod mcp;
 pub mod prompt;
 pub mod session;
+pub mod tasks;
 
 pub use approval::{ApprovalError, ApprovalStore, PendingApproval, PendingApprovalView};
 pub use harness::{
-    Brain, HarnessEvent, HarnessObserver, RunReport, RunStatus, safe_command_summary,
+    Brain, HarnessEvent, HarnessObserver, RunReport, RunStatus, TaskDelegator, safe_command_summary,
 };
 pub use instant::match_instant;
 pub use mcp::{McpTaskRecord, SessionMcpHandler};
 pub use prompt::build_system_prompt;
 pub use session::{RuntimeStatus, Session};
+pub use tasks::{SteeringQueue, TaskManager, TaskStatus, TaskSummary};

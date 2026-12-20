@@ -13,6 +13,8 @@ dive-capture.workspace = true
 dive-overlay.workspace = true
 dive-mcp.workspace = true
 dive-governance.workspace = true
+dive-runtime.workspace = true
+dive-grounding.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true

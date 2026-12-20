@@ -19,7 +19,13 @@
 | **R11** | Persistence, Keychain & control-plane hosting: OS Keychain secret storage, atomic settings/audit JSONL, desktop-hosted loopback MCP/Governance + `RemoteTaskIngress` consumer | Completed | `06af3ad` |
 | **R12** | macOS capture & multi-display depth: persistent `SCStream` + quiet-stream watchdog, multi-display overlays, `dive-grounding::Resolver` wired into `Brain` | Completed | `10bae26` |
 | **R13** | Real macOS `FixtureApp` GUI E2E & UI modularization: real window/AX/background-input/password-mask/takeover E2E, split `FloatingAssistant.tsx`, P2 hygiene | Completed | `4b45e10` |
-| **R14** | Final hardening, full adversarial review, regression & distributable macOS `.app`/`.dmg` release | Completed | Pending push |
+| **R14** | Final hardening, full adversarial review, regression & distributable macOS `.app`/`.dmg` release | Completed | `b3e2549` |
+| **R15** | Mid-flight dynamic steering, speculative streaming line execution, real `Command::Task` delegation & live macOS `SCStream`/`AXPress` fixes | Completed | Pending push |
+| **R16** | Skydive-grade minimalist top-center floating pill HUD & on-overlay clickable Stop/Takeover pill | Planned | — |
+| **R17** | Real-time perception depth: own-window exclusion, target-app `sourceRect` cropping & delta-box Live video | Planned | — |
+| **R18** | In-situ tutoring annotations (`Step` badges, `Answer` cards, TTL fade, dismiss) & full Live tool synergy | Planned | — |
+| **R19** | Native execution reliability, takeover pause/resume UX & early-endpointing voice | Planned | — |
+| **R20** | Dual-benchmark performance shootout, expanded closed-loop E2E, final adversarial audit & release | Planned | — |
 
 ## Architectural Decision Log (ADR)
 
@@ -491,3 +497,50 @@ Independent reviewer subagent (`R13 Adversarial Reviewer`) audited `tests/e2e/*`
 
 ### Final Adversarial Review Summary (R14)
 Independent reviewer subagent (`R14 Final Adversarial Reviewer`) audited `crates/*`, `apps/desktop/*`, `tests/e2e/*`, `benchmarks/*`, `xtask/*`, `packaging/macos/*`, and `protocols/*`. Reported **0 P0 / 2 P1 / 6 P2** (DAG, safety, privacy, zero Vue, zero OpenSSL/JVM/DB, CSP/capabilities/entitlements/`Info.plist` parity, and Freefall read-only all verified passing). Fixed all **2 P1** and **5 P2** findings (`P2-5` non-fatal persistence error propagation noted as a minor follow-up). All post-review regression checks, benchmarks, and `.app`/`.dmg` release builds passed cleanly.
+
+## R15 Execution Log
+
+### Dual-Benchmark Gap Addressed
+- **ChatGPT Skydive gap**: `Brain::run` previously rejected concurrent steering while busy (no mid-flight redirection), waited for full stream EOF before executing line 1, and treated `Command::Task` as a no-op.
+- **Freefall gap**: Freefall dispatches streamed command lines incrementally for lower first-action latency and supports task coordination; R15 closes both gaps natively in Rust with fail-closed safety, privacy redaction, and lost-wakeup-free cancellation.
+
+### Completed Capabilities
+- `crates/dive-runtime/src/tasks.rs` (exported via `src/lib.rs`):
+  - Added bounded `SteeringQueue` (`MAX_STEER_QUEUE = 16`, `MAX_STEER_BYTES = 2_048`) with explicit fail-closed rejections (empty, oversized, overflow) and `tokio::sync::Notify` signaling.
+  - Added bounded, redacted `TaskManager` (`MAX_TRACKED_TASKS = 64`, `MAX_TASK_TEXT_BYTES = 1_024`) with control/angle-char sanitization, terminal-first eviction, `AbortHandle` lifecycle (`attach_handle -> bool`), and `stop_all()`.
+- `crates/dive-runtime/src/session.rs`: wired `steering`, `tasks`, `cancel_notify`, `Session::steer` (rejects when killed, interrupted, or idle), and immediate steering/task/cancel cleanup in `trigger_user_takeover` and `emergency_stop_sync`.
+- `crates/dive-runtime/src/harness.rs`:
+  - Implemented **incremental speculative streaming execution** (`speculative_streaming: true` default, configurable) parsing/grounding each chunk's complete `\n`-terminated batch before executing any line in that chunk, breaking immediately on `Command::Done`, `Deny`, `NeedsConfirm`, `Stop`, or steering.
+  - Implemented **mid-flight dynamic steering** and **immediate takeover/kill cancellation** across `stream.next()`, `settle_delay`, and `stream_with_retry` backoff (using `enable()` before flag checks to eliminate lost wakeups), plus `SteerClearGuard` and `done` deferral when steering is pending.
+  - Implemented real **`Command::Task` (`Add`, `Delegate`, `Status`, `Stop`)** with `TaskDelegator` hook, skipping mutating task ops in `DryRun`/`Guide`, gating `Add`/`Delegate` through `dive_safety::check_text_deny` (`HardDeny` → `Deny`, `RequireConfirm` → `NeedsConfirm`), and eliminating post-stop `attach_handle` TOCTOU.
+  - Added metadata-only `HarnessEvent::Steered { count, total_chars }` and redacted `HarnessEvent::TaskUpdated { op, summary }`.
+  - Fixed final-line `grounded_element` retention and skipped grounding on truncated tails (`!guard.truncated`).
+- `apps/desktop/src-tauri/src/lib.rs`: added `"main"`-restricted `steer_agent_task` & `get_session_tasks` commands, handled `HarnessEvent::Steered`/`TaskUpdated` (using generic overlay labels instead of raw task text), and removed racing overlay writes in `steer_agent_task`.
+- **Bonus live macOS E2E bug fixes** (surfaced when `FixtureApp` ran onscreen live):
+  - `crates/dive-macos/src/capture.rs`: fixed `CmTime` `Encode` struct name from `"CMTime"` to `"?"` to match `ScreenCaptureKit`'s `{?=qiIq}` signature (eliminated `objc2` debug-assertion panic on `setMinimumFrameInterval:`).
+  - `crates/dive-macos/src/ax.rs`: added `AX_ACTION_TIMEOUT_S = 1.5` via RAII `ActionTimeoutGuard` around `perform_action`, `set_focused`, and `set_value_with_settle` (eliminated `-25204` `kAXErrorCannotComplete` during `NSButton` `AXPress`).
+- `benchmarks/Cargo.toml` & `benchmarks/benches/hot_paths.rs`: added 3 isolated Criterion benchmarks (`steering_queue_push_drain`, `semantic_grounding_resolve_20ax`, `task_manager_add_list_64cap`).
+
+### Test, Benchmark & Live E2E Evidence (R15)
+- `cd apps/desktop && npm test`: **6/6 passed** (Vitest 5.1.2: 5-language 106-key parity + overlay math).
+- `cd apps/desktop && npm run build`: **PASS** (`tsc --noEmit && vite build`, 107 ms; `dist/assets/index-Cpmk_vfz.js` 291.02 kB).
+- `cargo run -p xtask -- check`: **PASS** (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `Info.plist` byte parity).
+- `cargo test --workspace`: **91/91 passed, 0 failed, 0 ignored** (incl. `dive-runtime` 14/14 with 4 new R15 tests proving speculative first-line dispatch `< 120 ms` vs buffered `>= 200 ms`, mid-flight stale 2s stream cancel `< 500 ms`, `Command::Task` DryRun-skip/HardDeny/delegate/stop/emergency cleanup, and `SteeringQueue` bounds; **`matedive-e2e` 4/4 incl. live macOS `e2e_macos_fixture_app_lifecycle_and_safety` passing onscreen with `AXPress -> SUBMITTED:` and masked JPEG verification**).
+- `cargo build -p matedive-desktop`: **PASS**.
+- `cargo run -p xtask -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- `cargo run -p xtask -- bench` (Criterion `0.8.2`, `--quick`, arm64 release):
+  - `protocol_parse_line`: **639.89 ns** `[638.15 ns .. 646.89 ns]`
+  - `safety_gate_evaluate_and_deny`: **3.4694 µs** `[3.4601 µs .. 3.5068 µs]`
+  - `capture_change_gate_and_mask_1280x800`: **101.48 µs** `[100.99 µs .. 101.60 µs]`
+  - `overlay_buddy_tick_and_hit_test`: **35.287 ns** `[34.592 ns .. 35.461 ns]`
+  - `crypto_mcp_token_and_gov_hmac`: **381.07 ns** `[381.04 ns .. 381.22 ns]`
+  - `steering_queue_push_drain`: **40.278 ns** `[39.999 ns .. 40.348 ns]`
+  - `semantic_grounding_resolve_20ax`: **4.6864 µs** `[4.6860 µs .. 4.6865 µs]`
+  - `task_manager_add_list_64cap`: **8.4451 µs** `[8.4260 µs .. 8.5216 µs]`
+- Read-only reference repo: `git -C /Users/mate/Codes/Open-Source/ai/freefall status --short` returned empty.
+
+### Adversarial Review Summary (R15)
+Independent reviewer subagent (`R15 Adversarial Reviewer`) audited `tasks.rs`, `lib.rs`, `session.rs`, `harness.rs`, `apps/desktop/src-tauri/src/lib.rs`, and `benchmarks/*`. Reported **0 P0 / 4 P1 / 5 P2**. Fixed **all 4 P1** (`enable()` before `has_pending()` lost wakeup; `cancel_notify` immediate stream/sleep/retry cancel; `DryRun`/`Guide` skip + `check_text_deny` + post-stop `attach_handle -> bool`; per-chunk batch parse/ground before speculative execute + immediate `Done` break) and **all 5 P2** (final-line `grounded_element` & truncated tail guard; control/angle-char task sanitization & generic overlay task labels; `SteerClearGuard` + takeover reject + non-racing `steer_agent_task` + bounded `Steered` emit; terminal-first task eviction; split Criterion benchmarks). Re-ran full verification suite with 91/91 passing.
+
+### Next Round (R16)
+Build the Skydive-grade minimalist top-center floating pill HUD (animated orb, inline command/mid-flight steer bar, persistent Stop button, expandable settings drawer) and on-overlay clickable Stop/Takeover pill beside the AI cursor, with full 5-language i18n parity.

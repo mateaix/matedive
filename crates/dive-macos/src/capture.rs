@@ -475,7 +475,7 @@ mod stream {
 
     unsafe impl objc2::encode::Encode for CmTime {
         const ENCODING: objc2::encode::Encoding = objc2::encode::Encoding::Struct(
-            "CMTime",
+            "?",
             &[i64::ENCODING, i32::ENCODING, u32::ENCODING, i64::ENCODING],
         );
     }

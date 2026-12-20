@@ -10,6 +10,7 @@ use std::sync::Arc;
 pub const AX_MAX_NODES: usize = 4000;
 pub const AX_MAX_ELEMENTS: usize = 150;
 pub const AX_TIMEOUT_S: f32 = 0.08;
+pub const AX_ACTION_TIMEOUT_S: f32 = 1.5;
 
 /// Safe macOS `AXUIElement` backend with RAII `CFRelease`, strict `CFGetTypeID` checks,
 /// cycle detection, transient-layer priority, fail-closed secure-field pruning (never reads
@@ -146,7 +147,7 @@ impl AccessibilityBackend for MacAccessibility {
 
 #[cfg(target_os = "macos")]
 mod ax_ffi {
-    use super::{AX_MAX_NODES, AX_TIMEOUT_S};
+    use super::{AX_ACTION_TIMEOUT_S, AX_MAX_NODES, AX_TIMEOUT_S};
     use dive_grounding::is_stale;
     use dive_protocol::{AxElement, AxLayer, Rect};
     use objc2_core_foundation::{CFArray, CFBoolean, CFString, CGPoint, CGSize};
@@ -526,7 +527,21 @@ mod ax_ffi {
         Ok(())
     }
 
+    struct ActionTimeoutGuard<'a>(&'a AxRef);
+    impl<'a> ActionTimeoutGuard<'a> {
+        fn new(el: &'a AxRef) -> Self {
+            unsafe { AXUIElementSetMessagingTimeout(el.as_ptr(), AX_ACTION_TIMEOUT_S) };
+            Self(el)
+        }
+    }
+    impl Drop for ActionTimeoutGuard<'_> {
+        fn drop(&mut self) {
+            unsafe { AXUIElementSetMessagingTimeout(self.0.as_ptr(), AX_TIMEOUT_S) };
+        }
+    }
+
     pub fn perform_action(el: &AxRef, action: &str) -> Result<(), String> {
+        let _guard = ActionTimeoutGuard::new(el);
         let act = CFString::from_str(action);
         let rc = unsafe {
             AXUIElementPerformAction(el.as_ptr(), (act.as_ref() as *const CFString).cast())
@@ -535,6 +550,7 @@ mod ax_ffi {
     }
 
     pub fn set_focused(el: &AxRef, focused: bool) -> Result<(), String> {
+        let _guard = ActionTimeoutGuard::new(el);
         let attr = CFString::from_str("AXFocused");
         let val = CFBoolean::new(focused);
         let rc = unsafe {
@@ -549,6 +565,7 @@ mod ax_ffi {
 
     /// Sets `AXValue` and polls every 10ms up to 200ms so async Electron/Chromium DOMs commit.
     pub fn set_value_with_settle(el: &AxRef, text: &str) -> Result<(), String> {
+        let _guard = ActionTimeoutGuard::new(el);
         let attr = CFString::from_str("AXValue");
         let val = CFString::from_str(text);
         let rc = unsafe {

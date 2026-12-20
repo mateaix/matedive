@@ -783,6 +783,17 @@ async fn run_agent_prompt(
                 });
             }
         }
+        HarnessEvent::Steered { .. } => {
+            overlay.set_state(BuddyVisualState::Working, Some("Redirecting...".into()));
+        }
+        HarnessEvent::TaskUpdated { op, .. } => {
+            let label = match op {
+                dive_protocol::TaskOp::Stop => "Tasks stopped",
+                dive_protocol::TaskOp::Delegate => "Task delegated",
+                _ => "Task updated",
+            };
+            overlay.set_state(BuddyVisualState::Working, Some(label.into()));
+        }
         HarnessEvent::Finished { status, .. } => {
             let visual = match status {
                 RunStatus::Completed => BuddyVisualState::Done,
@@ -820,6 +831,25 @@ async fn run_agent_prompt(
         turns: rep.turns,
         summary_lines,
     })
+}
+
+#[tauri::command]
+fn steer_agent_task(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    text: String,
+) -> Result<usize, String> {
+    require_window(&window, "main")?;
+    state.session.steer(&text)
+}
+
+#[tauri::command]
+fn get_session_tasks(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Vec<dive_runtime::TaskSummary>, String> {
+    require_window(&window, "main")?;
+    Ok(state.session.tasks.list())
 }
 
 #[tauri::command]
@@ -1482,6 +1512,8 @@ pub fn run() {
             get_provider_config,
             set_provider_config,
             run_agent_prompt,
+            steer_agent_task,
+            get_session_tasks,
             run_instant_command,
             get_voice_status,
             set_stt_config,
