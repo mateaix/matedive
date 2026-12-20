@@ -1,7 +1,6 @@
-use crate::{AppState, emergency_stop, tray::toggle_assistant};
+use crate::{AppState, TALK_HOTKEY, emergency_stop, tray::toggle_assistant};
 use dive_overlay::BuddyVisualState;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::Ordering;
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
@@ -50,48 +49,49 @@ pub fn register_hotkeys(app: &AppHandle) -> HotkeyStatus {
                 if state.session.kill_switch.is_killed() {
                     return;
                 }
-                if state
-                    .hotkey_talking
-                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_err()
-                {
+                let Some(token) = state.talk.try_acquire(TALK_HOTKEY) else {
                     return;
-                }
+                };
                 let app_handle = app.clone();
                 let voice = state.voice.clone();
                 let overlay = state.overlay.clone();
-                let talking = state.hotkey_talking.clone();
+                let talk = state.talk.clone();
                 tauri::async_runtime::spawn_blocking(move || match voice.start_listening() {
                     Ok(()) => {
-                        if !talking.load(Ordering::SeqCst)
-                            || app_handle.state::<AppState>().session.kill_switch.is_killed()
-                        {
-                            voice.stop_all();
-                            overlay.end_listening();
+                        let killed = app_handle.state::<AppState>().session.kill_switch.is_killed();
+                        if !talk.is_current(token) || killed {
+                            // Never stop a newer UI mic session that started after release.
+                            if talk.is_idle() || killed {
+                                voice.stop_all();
+                                overlay.end_listening();
+                            }
                             return;
                         }
                         overlay.set_state(BuddyVisualState::Listening, Some("Listening...".into()));
                     }
                     Err(err) => {
-                        talking.store(false, Ordering::SeqCst);
+                        if talk.is_current(token) {
+                            talk.release(TALK_HOTKEY);
+                        }
                         overlay.set_state(BuddyVisualState::Error, Some("Mic error".into()));
                         let _ = app_handle.emit_to("main", "voice://error", err);
                     }
                 });
             }
             ShortcutState::Released => {
-                if !state.hotkey_talking.swap(false, Ordering::SeqCst) {
+                let Some(token) = state.talk.release(TALK_HOTKEY) else {
                     return;
-                }
+                };
+                let expected_epoch = token >> 2;
                 state.overlay.end_listening();
                 let app_handle = app.clone();
                 let voice = state.voice.clone();
                 let overlay = state.overlay.clone();
-                let talking = state.hotkey_talking.clone();
+                let talk = state.talk.clone();
                 let keep_local = state.session.keep_local();
                 tauri::async_runtime::spawn(async move {
                     let res = voice.stop_and_transcribe(keep_local).await;
-                    if talking.load(Ordering::SeqCst)
+                    if talk.epoch() != expected_epoch
                         || app_handle.state::<AppState>().session.kill_switch.is_killed()
                     {
                         return;

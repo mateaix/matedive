@@ -363,3 +363,183 @@ fn e2e_macos_host_perception_probe() {
     let _perms = check_permissions();
     let _windows = list_onscreen_windows();
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn e2e_macos_fixture_app_lifecycle_and_safety() {
+    use dive_action::{AccessibilityBackend, ProcessProbe};
+    use dive_capture::{CaptureBackend, CaptureScope, TargetBinding};
+    use dive_macos::ax::MacAccessibility;
+    use dive_macos::capture::MacCapture;
+    use dive_macos::permissions::check_permissions;
+    use dive_macos::process::MacProcessProbe;
+    use dive_macos::windows::list_onscreen_windows;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command as ProcCommand, Stdio};
+    use std::sync::mpsc;
+
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let bin = env!("CARGO_BIN_EXE_fixture_app");
+    let child = ProcCommand::new(bin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn fixture_app");
+    // Wrap in ChildGuard immediately so even a panic taking stdout cannot orphan the GUI process.
+    let mut guard = ChildGuard(child);
+    let stdout = guard.0.stdout.take().expect("fixture_app stdout");
+
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let ready_line = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("fixture_app failed to emit READY within 10s");
+    let pid: u32 = ready_line
+        .trim()
+        .strip_prefix("READY pid=")
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("unexpected READY marker")
+        .parse()
+        .expect("invalid fixture_app pid");
+    eprintln!("fixture_app stdout: {}", ready_line.trim());
+
+    let start_time_us = MacProcessProbe
+        .start_time_us(pid)
+        .expect("expected valid start_time_us for live fixture_app");
+    assert!(start_time_us > 0);
+
+    let secure_rects = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let ax = MacAccessibility::new(secure_rects.clone());
+    let cap = MacCapture::new(secure_rects);
+    let binding = TargetBinding { pid, start_time_us };
+    let wrong_binding = TargetBinding { pid, start_time_us: start_time_us.saturating_add(1) };
+
+    let perms = check_permissions();
+    // Verify PID-reuse rejection specifically (not vacuously satisfied by missing TCC).
+    let wrong_err = cap
+        .grab(CaptureScope::Private(wrong_binding))
+        .expect_err("wrong PID start_time_us binding must fail closed");
+    if perms.screen_recording {
+        assert!(
+            wrong_err.contains("PID")
+                || wrong_err.contains("reused")
+                || wrong_err.contains("exited"),
+            "expected PID-reuse error, got: {wrong_err}"
+        );
+    }
+
+    // Always verify user-takeover blocks further dispatch on a live Session.
+    let session = Session::new(fake_backends(), Arc::new(LocalGovernance::new(None)));
+    session.trigger_user_takeover();
+    let rec = session.dispatch(Command::Wait { ms: 10 }, None).await;
+    assert!(!rec.executed);
+    assert!(matches!(rec.verdict, Verdict::Deny { .. }));
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut fx_wins;
+    loop {
+        fx_wins = list_onscreen_windows().into_iter().filter(|w| w.pid == pid).collect::<Vec<_>>();
+        if !fx_wins.is_empty() || std::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    if !perms.accessibility || !perms.screen_recording || fx_wins.is_empty() {
+        if !perms.accessibility {
+            assert!(ax.elements(CaptureScope::Private(binding)).is_empty());
+        }
+        if !perms.screen_recording {
+            assert!(cap.grab(CaptureScope::Private(binding)).is_err());
+        }
+        eprintln!(
+            "fixture_app live window note: accessibility={} screen_recording={} onscreen_wins={} (fail-closed checks verified; live AXPress + JPEG mask require an active interactive desktop Space)",
+            perms.accessibility,
+            perms.screen_recording,
+            fx_wins.len()
+        );
+        return;
+    }
+
+    // With full TCC permissions AND an onscreen FixtureApp window, verify real AX traversal,
+    // password pruning into secure_rects, zero secret leak, masked Private capture, and AXPress delivery.
+    let ax_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut els;
+    let mut sec_rects;
+    loop {
+        els = ax.elements(CaptureScope::Private(binding));
+        sec_rects = ax.secure_rects(CaptureScope::Private(binding));
+        if !sec_rects.is_empty() && els.iter().any(|e| e.display_name() == Some("Fixture Submit")) {
+            break;
+        }
+        if std::time::Instant::now() >= ax_deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        els.iter().all(|e| {
+            !e.is_secure_field()
+                && e.display_name() != Some("Fixture Secret")
+                && e.title.as_deref().is_none_or(|s| !s.contains("TOPSECRET-12345"))
+                && e.value.as_deref().is_none_or(|s| !s.contains("TOPSECRET-12345"))
+                && e.label.as_deref().is_none_or(|s| !s.contains("TOPSECRET-12345"))
+        }),
+        "NSSecureTextField or its value must never appear in AX element list"
+    );
+    assert!(
+        !sec_rects.is_empty(),
+        "expected NSSecureTextField rect to be recorded in secure_rects (saw {} elements)",
+        els.len()
+    );
+    let frame = cap
+        .grab(CaptureScope::Private(binding))
+        .expect("live Private capture failed despite screen_recording permission");
+    assert!(!frame.jpeg.is_empty());
+    // Decode JPEG and verify the center of each projected secure_rect is masked black (luma <= 20).
+    if let Some(disp) = frame.display.as_ref()
+        && let Some(mapping) = dive_protocol::Mapping::new(disp.clone(), frame.width, frame.height)
+    {
+        let decoded = image::load_from_memory_with_format(&frame.jpeg, image::ImageFormat::Jpeg)
+            .expect("decode captured JPEG")
+            .to_rgb8();
+        for sr in &sec_rects {
+            let shot = mapping.rect_to_shot(*sr);
+            let cx = (shot.x + shot.w / 2.0).round() as i64;
+            let cy = (shot.y + shot.h / 2.0).round() as i64;
+            if cx >= 0 && cy >= 0 && (cx as u32) < decoded.width() && (cy as u32) < decoded.height()
+            {
+                let px = decoded.get_pixel(cx as u32, cy as u32);
+                assert!(
+                    px[0] <= 20 && px[1] <= 20 && px[2] <= 20,
+                    "expected masked black pixel at secure rect center ({cx},{cy}), got {px:?}"
+                );
+            }
+        }
+    }
+
+    let submit = els
+        .iter()
+        .find(|e| e.display_name() == Some("Fixture Submit"))
+        .expect("expected Fixture Submit button in live AX tree");
+    ax.perform_press(submit.n).expect("AXPress Fixture Submit failed");
+    let submitted_line = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("fixture_app did not emit SUBMITTED: after AXPress");
+    assert!(submitted_line.starts_with("SUBMITTED:"), "unexpected output: {submitted_line}");
+}

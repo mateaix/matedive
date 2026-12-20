@@ -295,8 +295,13 @@ impl OverlayController {
         }
         s.confirm = None;
         s.confirm_result = Some((confirm_id.to_string(), approved));
-        s.buddy.set_state(if approved { BuddyVisualState::Done } else { BuddyVisualState::Idle });
-        s.buddy.show_bubble(if approved { "Approved" } else { "Cancelled" });
+        // Defer `Done` until `resolve_approval` confirms execution.
+        s.buddy.set_state(if approved {
+            BuddyVisualState::Working
+        } else {
+            BuddyVisualState::Idle
+        });
+        s.buddy.show_bubble(if approved { "Checking..." } else { "Cancelled" });
         drop(s);
         self.wake_loop();
         Ok(approved)

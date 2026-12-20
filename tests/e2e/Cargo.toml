@@ -17,10 +17,21 @@ dive-model.workspace = true
 dive-overlay.workspace = true
 dive-mcp.workspace = true
 dive-runtime.workspace = true
+parking_lot.workspace = true
+
+[[bin]]
+name = "fixture_app"
+path = "src/bin/fixture_app.rs"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSGeometry", "NSObject"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSGraphics", "NSWindow", "NSView", "NSControl", "NSTextField", "NSSecureTextField", "NSButton", "NSResponder", "objc2-core-foundation"] }
 
 [dev-dependencies]
 axum.workspace = true
 chrono.workspace = true
+image.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

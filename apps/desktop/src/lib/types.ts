@@ -1,0 +1,151 @@
+import type { LocaleCode } from '../i18n';
+
+export interface PendingApprovalView {
+  confirm_id: string;
+  summary: string;
+  reason: string;
+  mode: string;
+  remaining_ms: number;
+}
+
+export interface ConfirmReplyOutcome {
+  approved: boolean;
+  executed: boolean;
+  preview: boolean;
+}
+
+export interface RuntimeStatus {
+  version: string;
+  platform: string;
+  mode: string;
+  locale: LocaleCode;
+  drive_consent: boolean;
+  killed: boolean;
+  keep_local: boolean;
+  agent_busy: boolean;
+  pending_approval: PendingApprovalView | null;
+  device_id: string;
+  audit_count: number;
+}
+
+export interface HotkeyStatus {
+  toggle_assistant: string;
+  hold_to_talk: string;
+  emergency_stop: string;
+  warnings: string[];
+}
+
+export interface AuditEvent {
+  event_id: string;
+  timestamp: string;
+  mode: string;
+  verdict: string;
+  summary: string;
+}
+
+export interface MacPermissions {
+  screen_recording: boolean;
+  accessibility: boolean;
+  listen_events: boolean;
+  post_events: boolean;
+}
+
+export interface WindowInfo {
+  window_id: number;
+  pid: number;
+  owner_name: string;
+  title: string;
+}
+
+export interface ObserveSummary {
+  seq: number;
+  width: number;
+  height: number;
+  changed: boolean;
+  element_count: number;
+  secure_field_count: number;
+}
+
+export type ProviderKind = 'openai' | 'openai-compat' | 'anthropic' | 'gemini';
+
+export interface ProviderStatus {
+  kind: ProviderKind;
+  model: string;
+  base_url: string;
+  has_api_key: boolean;
+  coordinate_space: string;
+}
+
+export interface AgentRunResult {
+  status: string;
+  used_instant_channel: boolean;
+  turns: number;
+  summary_lines: string[];
+}
+
+export interface VoiceStatus {
+  mic_available: boolean;
+  listening: boolean;
+  speaking: boolean;
+  stt_configured: boolean;
+  stt_model: string | null;
+  stt_base_url: string | null;
+  has_api_key: boolean;
+}
+
+export interface TranscriptResult {
+  transcript: string;
+  stopped: boolean;
+  silence: boolean;
+  cancelled: boolean;
+}
+
+export type LiveKind = 'openai-realtime' | 'gemini-live';
+
+export interface LiveUsage {
+  in_text: number;
+  in_audio: number;
+  in_image: number;
+  out_text: number;
+  out_audio: number;
+}
+
+export interface LiveUiStatus {
+  connected: boolean;
+  kind: LiveKind;
+  model: string;
+  url: string;
+  has_api_key: boolean;
+  mic_streaming: boolean;
+  video_streaming: boolean;
+  usage: LiveUsage;
+  last_error: string | null;
+}
+
+export interface LiveTranscriptEvent {
+  role: 'user' | 'agent';
+  text: string;
+  is_final: boolean;
+}
+
+export interface ControlPlaneStatus {
+  mcp_running: boolean;
+  mcp_addr: string | null;
+  gov_running: boolean;
+  gov_addr: string | null;
+  audit_path: string | null;
+  remote_tasks_handled: number;
+}
+
+export interface McpStartInfo {
+  addr: string;
+  bearer_token: string;
+}
+
+export interface GovStartInfo {
+  addr: string;
+  bearer_token: string;
+  hmac_secret: string;
+}
+
+export type TranslateFn = (key: string, params?: Record<string, string | number>) => string;

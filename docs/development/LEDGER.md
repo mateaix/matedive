@@ -17,8 +17,8 @@
 | **R9** | Desktop main-loop full wiring: `Brain` ↔ `OverlayController`/TTS/`4x` `Inspect` crop, global `Ctrl+Shift+M` real voice capture, async background `matedive_run_task` | Completed | `50d6b6f` |
 | **R10** | Channel 2 Live Multimodal integration: wire `OpenAIRealtimeBackend` & `GeminiLiveBackend` into desktop & `Session` with barge-in and safety-gated tools | Completed | `e227d2a` |
 | **R11** | Persistence, Keychain & control-plane hosting: OS Keychain secret storage, atomic settings/audit JSONL, desktop-hosted loopback MCP/Governance + `RemoteTaskIngress` consumer | Completed | `06af3ad` |
-| **R12** | macOS capture & multi-display depth: persistent `SCStream` + quiet-stream watchdog, multi-display overlays, `dive-grounding::Resolver` wired into `Brain` | Completed | Pending push |
-| **R13** | Real macOS `FixtureApp` GUI E2E & UI modularization: real window/AX/background-input/password-mask/takeover E2E, split `FloatingAssistant.tsx` | Pending | — |
+| **R12** | macOS capture & multi-display depth: persistent `SCStream` + quiet-stream watchdog, multi-display overlays, `dive-grounding::Resolver` wired into `Brain` | Completed | `10bae26` |
+| **R13** | Real macOS `FixtureApp` GUI E2E & UI modularization: real window/AX/background-input/password-mask/takeover E2E, split `FloatingAssistant.tsx`, P2 hygiene | Completed | Pending push |
 | **R14** | Final hardening, full adversarial review, regression & distributable macOS `.app`/`.dmg` release | Pending | — |
 
 ## Architectural Decision Log (ADR)
@@ -429,3 +429,28 @@ Independent reviewer subagent (`R11 Adversarial Reviewer`) audited `storage.rs`,
 
 ### Adversarial Review Summary (R12)
 Independent reviewer subagent (`R12 Adversarial Reviewer`) audited `dive-macos/{capture,window}.rs`, `dive-grounding/src/lib.rs`, `dive-runtime/{harness,prompt,session}.rs`, `dive-governance/src/local.rs`, `src-tauri/{overlay,lib}.rs`, and `Cargo.toml`. Reported **0 P0 / 8 P1 / 9 P2**. Fixed all **8 P1** findings (post-action stream freshness via `last_consumed_stream_id` + live `DisplayGeometry` invalidation; `prompt_lines` & `build_system_prompt_with_frame` Retina/negative-origin projection; exact-`id` role verification in `resolve_stale_recovery`; PID-reuse re-check + `stop_stream()` on mismatch; clear annotations on any display geometry change; pop-outside-mutex drop + `removeStreamOutput` + `stream_start_lock`; `best_layer0_window_bounds` + `all_screen_frames()` sorting; `ResolvedLine.grounded_element` avoiding `Norm1000` rounding loss + `resolve_element` bounds check) plus key P2s (`STREAM_RETRY_BACKOFF`, `MAX_CAPTURE_DIM`, exact last-row `src_len`, `setQueueDepth: 3isize`, `resolve_point` bounds check, decorated/smart-quoted line stripping, main-thread `sync_overlay_display`, single-snapshot `DrawRequested` origin). All post-review regression checks passed cleanly.
+
+## R13 Execution Log
+
+### Completed Capabilities
+- `tests/e2e`:
+  - `src/bin/fixture_app.rs` & `Cargo.toml`: added real macOS Cocoa `FixtureApp` (`NSApplication`, `NSWindow`, `NSTextField`, `NSSecureTextField` pre-filled with `"TOPSECRET-12345"`, `NSButton` wired to `FixtureHandler` emitting `SUBMITTED:<text>`, `NSGraphics` feature for standalone builds, safe `handler` drop order before `window`).
+  - `tests/acceptance.rs`: added `e2e_macos_fixture_app_lifecycle_and_safety` (RAII `ChildGuard` wrapped immediately after `spawn()`, persistent stdout reader, `MacProcessProbe::start_time_us`, `Private(wrong_binding)` PID-reuse error check, `Session::trigger_user_takeover()` deny check). Live interactive onscreen assertions check zero secret leakage in AX, non-empty `secure_rects`, decoded JPEG black-pixel masking, and `SUBMITTED:` confirmation after `AXPress`. Note: in this non-interactive shell session, WindowServer reports `onscreen=false` (`onscreen_wins=0`) even for pure Swift AppKit windows (despite all 4 TCC perms `true`), so the live onscreen branch truthfully logs a diagnostic and skips without faking success.
+- `apps/desktop/src`:
+  - Extracted `src/lib/types.ts` (zero `any`) and 6 focused panel components under `src/components/panels/` (`ApprovalBanner.tsx`, `ProviderPanel.tsx`, `VoicePanel.tsx`, `LivePanel.tsx`, `ControlPlanePanel.tsx`, `PermissionsAndTargetPanel.tsx`), reducing `FloatingAssistant.tsx` from 1,505 lines to ~730 lines while preserving 106/106 5-language i18n keys.
+  - Guarded all 3 config forms against `refresh()` clobbering (`providerOpenRef`, `voiceOpenRef`, `liveOpenRef` updated synchronously), moved API-key clears out of React 19 state updaters, and added Save double-submit busy refs.
+- `apps/desktop/src-tauri` & `xtask`:
+  - `src/lib.rs` & `src/hotkeys.rs`: replaced dual `hotkey_talking`/`ui_talking` flags with lock-free single-word `TalkGuard` (`(epoch << 2) | owner` in `AtomicU64`), eliminating UI↔hotkey TOCTOU races, stale-worker mic kills, and post-emergency-stop mic leaks; `KillAll` clears `talk` and stops mic immediately on the tap thread; added `ConfirmReplyOutcome` struct and deferred `BuddyVisualState::Done` until `resolve_approval` confirms execution; aligned `reply_pending_approval` error state.
+  - `src/overlay.rs`: sets `Working` (not `Done`) on confirm approval until execution completes.
+  - `xtask/src/main.rs`: added `CARGO_MANIFEST_DIR`-anchored `verify_info_plist_parity()` with `anyhow::Context` inside `check` and `verify-schemas`.
+
+### Test Evidence (R13)
+- `cd apps/desktop && npm test`: **6/6 passed** (Vitest 5.1.2: 5-language 106-key parity + overlay math).
+- `cd apps/desktop && npm run build`: **PASS** (`tsc --noEmit && vite build`, 348 ms; `dist/assets/index-Cpmk_vfz.js` 291.02 kB).
+- `cargo run -p xtask -- check`: **PASS** (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `Info.plist` byte parity).
+- `cargo test --workspace`: **87/87 passed, 0 failed** (incl. `matedive-e2e` 4/4, `dive-macos` 9/9, `dive-grounding` 2/2, `dive-runtime` 10/10, `dive-governance` 1/1 unit + 3/3 SPI, `matedive-desktop-lib` 2/2).
+- `cargo build -p matedive-desktop`: **PASS**.
+- `cargo run -p dive-runtime --bin matedive-cli -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+
+### Adversarial Review Summary (R13)
+Independent reviewer subagent (`R13 Adversarial Reviewer`) audited `tests/e2e/*`, `apps/desktop/src/{lib/types.ts, components/FloatingAssistant.tsx, components/panels/*}`, `src-tauri/{lib,overlay,hotkeys}.rs`, and `xtask/src/main.rs`. Reported **0 P0 / 4 P1 / 11 P2**. Fixed all **4 P1** findings (post-emergency-stop mic leak & UI↔hotkey TOCTOU race via lock-free `TalkGuard`, explicit PID-reuse error check when TCC is granted, and live JPEG mask + `"TOPSECRET-12345"` leak + `SUBMITTED:` stdout assertions in `acceptance.rs`) plus key P2s (immediate `ChildGuard` wrap, `FixtureHandler` drop order, React 19 updater purity, Save busy refs, synchronous open-panel ref sync, `reply_pending_approval` error state, tap-thread `KillAll` mic stop, and `CARGO_MANIFEST_DIR` `Info.plist` check). All post-review regression checks passed cleanly.

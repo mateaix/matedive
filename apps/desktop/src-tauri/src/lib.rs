@@ -85,6 +85,102 @@ pub struct AgentRunResult {
     pub summary_lines: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ConfirmReplyOutcome {
+    pub approved: bool,
+    pub executed: bool,
+    pub preview: bool,
+}
+
+pub const TALK_IDLE: u64 = 0;
+pub const TALK_UI: u64 = 1;
+pub const TALK_HOTKEY: u64 = 2;
+
+/// Lock-free single-word ownership + epoch guard eliminating UI↔hotkey TOCTOU races,
+/// stale-worker mic kills, and post-emergency-stop mic leaks.
+/// Encodes `(epoch << 2) | owner` in a single `AtomicU64`.
+pub struct TalkGuard {
+    state: std::sync::atomic::AtomicU64,
+}
+
+impl Default for TalkGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TalkGuard {
+    pub const fn new() -> Self {
+        Self { state: std::sync::atomic::AtomicU64::new(0) }
+    }
+
+    pub fn try_acquire(&self, owner: u64) -> Option<u64> {
+        let mut cur = self.state.load(std::sync::atomic::Ordering::SeqCst);
+        loop {
+            if cur & 3 != TALK_IDLE {
+                return None;
+            }
+            let next = ((cur >> 2).wrapping_add(1) << 2) | (owner & 3);
+            match self.state.compare_exchange_weak(
+                cur,
+                next,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(next),
+                Err(obs) => cur = obs,
+            }
+        }
+    }
+
+    pub fn release(&self, owner: u64) -> Option<u64> {
+        let mut cur = self.state.load(std::sync::atomic::Ordering::SeqCst);
+        loop {
+            if cur & 3 != (owner & 3) {
+                return None;
+            }
+            let next = (cur >> 2) << 2;
+            match self.state.compare_exchange_weak(
+                cur,
+                next,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(cur),
+                Err(obs) => cur = obs,
+            }
+        }
+    }
+
+    pub fn force_clear(&self) {
+        let mut cur = self.state.load(std::sync::atomic::Ordering::SeqCst);
+        loop {
+            let next = (cur >> 2).wrapping_add(1) << 2;
+            match self.state.compare_exchange_weak(
+                cur,
+                next,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            ) {
+                Ok(_) => return,
+                Err(obs) => cur = obs,
+            }
+        }
+    }
+
+    pub fn is_current(&self, token: u64) -> bool {
+        self.state.load(std::sync::atomic::Ordering::SeqCst) == token
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.state.load(std::sync::atomic::Ordering::SeqCst) & 3 == TALK_IDLE
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.state.load(std::sync::atomic::Ordering::SeqCst) >> 2
+    }
+}
+
 pub struct AppState {
     pub session: Arc<Session>,
     pub overlay: Arc<OverlayController>,
@@ -97,7 +193,7 @@ pub struct AppState {
     pub live: Arc<LiveController>,
     pub servers: Arc<ControlPlaneManager>,
     pub settings: Mutex<PersistedSettings>,
-    pub hotkey_talking: Arc<std::sync::atomic::AtomicBool>,
+    pub talk: Arc<TalkGuard>,
     #[cfg(target_os = "macos")]
     pub _event_tap: Mutex<Option<dive_macos::MacInputTap>>,
 }
@@ -352,7 +448,7 @@ fn set_drive_consent(
 /// Runs `emergency_stop_sync` strictly once on the caller thread, then spawns ONLY the async audit write.
 pub fn emergency_stop(app: &AppHandle, reason: &str) {
     let state = app.state::<AppState>();
-    state.hotkey_talking.store(false, std::sync::atomic::Ordering::SeqCst);
+    state.talk.force_clear();
     state.session.emergency_stop_sync(reason);
     state.session.governance.clear_queued_tasks();
     state.live.stop_sync();
@@ -425,6 +521,8 @@ async fn reply_pending_approval(
     let summary = safe_command_summary(&rec.command);
     if rec.executed {
         state.overlay.set_state(BuddyVisualState::Done, Some(summary.clone()));
+    } else if accepted {
+        state.overlay.set_state(BuddyVisualState::Error, Some(summary.clone()));
     } else {
         state.overlay.set_state(BuddyVisualState::Idle, Some(summary.clone()));
     }
@@ -934,7 +1032,7 @@ async fn overlay_reply_confirm(
     state: State<'_, AppState>,
     confirm_id: String,
     approved: bool,
-) -> Result<bool, String> {
+) -> Result<ConfirmReplyOutcome, String> {
     if window.label() != "overlay" && window.label() != "main" {
         return Err("unauthorized window".to_string());
     }
@@ -952,10 +1050,19 @@ async fn overlay_reply_confirm(
                 BuddyVisualState::Idle
             };
             state.overlay.set_state(visual, Some(summary));
-            Ok(rec.executed)
+            Ok(ConfirmReplyOutcome { approved: res, executed: rec.executed, preview: false })
         }
-        Err(err) if err == "no pending approval" => Ok(res),
-        Err(err) => Err(err),
+        Err(err) if err == "no pending approval" => {
+            state.overlay.set_state(
+                if res { BuddyVisualState::Done } else { BuddyVisualState::Idle },
+                Some(if res { "Preview approved".into() } else { "Cancelled".into() }),
+            );
+            Ok(ConfirmReplyOutcome { approved: res, executed: false, preview: true })
+        }
+        Err(err) => {
+            state.overlay.set_state(BuddyVisualState::Error, Some(err.clone()));
+            Err(err)
+        }
     }
 }
 
@@ -994,7 +1101,23 @@ fn voice_start_listening(window: WebviewWindow, state: State<'_, AppState>) -> R
     if state.session.kill_switch.is_killed() {
         return Err("kill switch active".to_string());
     }
-    state.voice.start_listening()?;
+    let Some(token) = state.talk.try_acquire(TALK_UI) else {
+        return Err("microphone is already active".to_string());
+    };
+    if let Err(err) = state.voice.start_listening() {
+        if state.talk.is_current(token) {
+            state.talk.release(TALK_UI);
+        }
+        return Err(err);
+    }
+    // Re-check after CoreAudio open so emergency_stop / fast-release can never leak an open mic.
+    if !state.talk.is_current(token) || state.session.kill_switch.is_killed() {
+        if state.talk.is_idle() || state.session.kill_switch.is_killed() {
+            state.voice.stop_all();
+            state.overlay.end_listening();
+        }
+        return Err("listening cancelled".to_string());
+    }
     state.overlay.set_state(BuddyVisualState::Listening, Some("Listening...".into()));
     Ok(())
 }
@@ -1006,8 +1129,20 @@ async fn voice_stop_and_transcribe(
     state: State<'_, AppState>,
 ) -> Result<TranscriptResult, String> {
     require_window(&window, "main")?;
+    let Some(token) = state.talk.release(TALK_UI) else {
+        return Ok(TranscriptResult {
+            transcript: String::new(),
+            stopped: false,
+            silence: true,
+            cancelled: true,
+        });
+    };
+    let expected_epoch = token >> 2;
     let mut res = state.voice.stop_and_transcribe(state.session.keep_local()).await?;
-    if res.cancelled || state.session.kill_switch.is_killed() {
+    if res.cancelled
+        || state.session.kill_switch.is_killed()
+        || state.talk.epoch() != expected_epoch
+    {
         res.cancelled = true;
         res.transcript.clear();
         return Ok(res);
@@ -1238,6 +1373,7 @@ pub fn run() {
     let init_provider = Arc::new(Mutex::new(init_cfg.clone().and_then(|c| build_provider(c).ok())));
     let servers = Arc::new(ControlPlaneManager::new(audit_path_str));
 
+    let talk = Arc::new(TalkGuard::new());
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -1253,7 +1389,7 @@ pub fn run() {
             live: live.clone(),
             servers,
             settings: Mutex::new(persisted),
-            hotkey_talking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            talk: talk.clone(),
             #[cfg(target_os = "macos")]
             _event_tap: Mutex::new(None),
         })
@@ -1279,19 +1415,21 @@ pub fn run() {
                 let sess = session.clone();
                 let ov = overlay.clone();
                 let h2 = handle.clone();
+                let talk_tap = talk.clone();
+                let voice_tap = voice.clone();
                 let cb: dive_macos::TapCallback = Arc::new(move |action| match action {
                     dive_safety::InterruptAction::KillAll => {
-                        // Trip kill switch & release inputs IMMEDIATELY on the tap thread so a hung
-                        // main thread can never delay emergency stop.
+                        // Trip kill switch, cancel talk epoch, and release inputs/mic IMMEDIATELY
+                        // on the tap thread so a hung main thread can never delay emergency stop.
                         sess.emergency_stop_sync("Esc pressed twice");
                         sess.governance.clear_queued_tasks();
+                        talk_tap.force_clear();
+                        voice_tap.stop_all();
                         let h3 = h2.clone();
                         let sess2 = sess.clone();
                         let _ = h2.run_on_main_thread(move || {
                             let st = h3.state::<AppState>();
-                            st.hotkey_talking.store(false, std::sync::atomic::Ordering::SeqCst);
                             st.live.stop_sync();
-                            st.voice.stop_all();
                             st.overlay.cancel_confirm("Emergency stop (Esc ×2)");
                             st.overlay.clear_annotations();
                             st.overlay.set_state(
