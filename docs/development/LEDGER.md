@@ -1144,6 +1144,29 @@ Customizable Global Hotkeys — validated shortcut parser + conflict check (no d
 ### Adversarial Review Summary (R32)
 Independent reviewer subagent (`R32 Adversarial Reviewer`) returned **NO-GO** (1 P0, 4 P1, 6 P2). Fixed **P0-1** (`storage.rs` test missing `hotkeys`), **all 4 P1** (P1-1 transactional `save_settings` rollback without mutating `state.settings` early; P1-2 startup `effective_hk` stored instead of invalid config; P1-3 checked rollback status + `active_hotkeys` serialization mutex; P1-4 `e.code` capture fixing macOS `Option+Shift+M`/`K`), and key **P2s** (`Shift`-only chord rejection, platform-aware default toggle, bare `Escape` cancel, disabled inputs while busy, `CmdOrCtrl`/`Key*`/`Digit*`/duplicate-mod display cleanup, early `raw.len() > 64` check, expanded unit tests). Post-fix full verification passed 121/121 Cargo + 10/10 Vitest cleanly.
 
+## Round 41 — Cross-Platform Private File Hardening (`dive-safety::private_fs`) & Storage Unification (2026-12-20)
+
+### Benchmark Gap & Target
+Inspired by `agent-desktop`'s `PrivateFileOps` seam (clean-room MIT implementation; zero copied code), MateDive previously duplicated Unix-only atomic file I/O across `notes.rs`, `history.rs`, and `storage.rs` without shared `O_DIRECTORY|O_NOFOLLOW|O_NONBLOCK`, owner/hard-link verification, deepest-ancestor symlink checks, or Windows sharing-violation retry policy.
+
+### Completed Capabilities
+- `crates/dive-safety/src/private_fs.rs` & `lib.rs`:
+  - Added unified primitives: `ensure_private_dir`, `temporary_file_name`, `read_bounded_private`, `write_atomic_private`, `remove_private_file_if_exists`.
+  - Added pure cross-platform policy helpers: `validate_private_owner(file_uid, current_uid, nlink)` (allowing `nlink <= 1` for APFS concurrent-rename `fstat` snapshots) and `should_retry_atomic_replace(kind, raw_os_error, attempt, max_attempts, is_windows)` (handling Windows `ERROR_ACCESS_DENIED = 5`, `ERROR_SHARING_VIOLATION = 32`, `ERROR_LOCK_VIOLATION = 33`).
+  - Checked deepest existing ancestor in `ensure_private_dir` (refusing missing leaves under symlink dirs without breaking macOS `/var -> /private/var`), created dirs with `DirBuilderExt::mode(0o700)`, enforced `O_DIRECTORY|O_NOFOLLOW|O_NONBLOCK` + `uid == euid` + `fchmod(0o700)`, ran `fchmod(0o600)` before `f.sync_all()`, bounded reads with `take(max_bytes.saturating_add(1))`, and enforced owner/hard-link checks on `remove_private_file_if_exists`.
+  - Added unit tests covering modes, bounds (`max_bytes == 0`), file/dir/ancestor/dangling symlinks, hardlinks (read/write/remove), concurrent atomic writes, owner/retry policies, and temp nonce uniqueness.
+- Refactored `crates/dive-runtime/src/notes.rs`, `crates/dive-runtime/src/history.rs`, and `apps/desktop/src-tauri/src/storage.rs` onto `dive_safety::private_fs` (removing ~234 lines of duplicated file I/O).
+
+### Test Evidence (R41)
+- `cargo clippy -p dive-safety -p dive-runtime --all-targets -- -D warnings`: **PASS**.
+- `cargo test -p dive-safety -p dive-runtime -p matedive-desktop`: **PASS** (`dive-safety` 21/21, `dive-runtime` 23/23, `matedive-cli` 3/3, `matedive-desktop-lib` 10/10, 0 failed, 0 ignored).
+- `cargo run -p dive-runtime --bin matedive-cli -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- Note: unrelated brand/icon files modified concurrently outside R41 scope (incl. `crates/dive-macos/src/window.rs` clippy warning `items_after_test_module` and `apps/desktop/src-tauri/src/tray.rs` deprecation warning) were left untouched and excluded from the R41 commit.
+- Read-only reference repos: `freefall` and `agent-desktop` both clean.
+
+### Adversarial Review Summary (R41)
+Independent reviewer subagent (`R41 Adversarial Reviewer`) initially returned **NO-GO** (1 P1, 4 P2, 4 P3). Fixed **P1-1** (deepest-ancestor symlink check + explicit dangling symlink dir refusal in `ensure_private_dir`), **P2-2** (Windows raw OS errors `5 | 32 | 33`), **P2-4** (`remove_private_file_if_exists` owner/hardlink guard), **P2-5** (`DirBuilderExt::mode(0o700)` eliminating `0o755` window), and **key P3s** (`nlink <= 1` doc comment, `fchmod` before `f.sync_all()`, expanded edge-case tests). (P2-3 dirfd-relative `openat`/`renameat` tracked as future Unix hardening.) Post-fix crate checks and tests passed cleanly.
+
 ## Round 40 — Multi-Platform Roadmap + `PlatformCapabilities` & `DeliveryPhase` Contract (2026-12-20)
 
 ### Benchmark Gap & Target

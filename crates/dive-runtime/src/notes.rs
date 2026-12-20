@@ -140,94 +140,18 @@ fn normalize_loaded(raw: PersistedNotes) -> PersistedNotes {
     out
 }
 
-#[cfg(unix)]
-fn check_non_symlink_dir(dir: &Path) -> Result<(), String> {
-    let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("notes dir stat failed: {e}"))?;
-    if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
-        return Err("notes directory must be a real directory (not a symlink)".to_string());
-    }
-    Ok(())
-}
-
 fn load_notes_file(path: &Path) -> PersistedNotes {
-    use std::io::Read;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let Ok(f) = opts.open(path) else {
+    let Ok(Some(bytes)) =
+        dive_safety::private_fs::read_bounded_private(path, MAX_NOTES_FILE_BYTES as usize)
+    else {
         return PersistedNotes::default();
     };
-    let Ok(meta) = f.metadata() else {
-        return PersistedNotes::default();
-    };
-    if !meta.file_type().is_file() || meta.len() > MAX_NOTES_FILE_BYTES {
-        return PersistedNotes::default();
-    }
-    let mut bytes = Vec::with_capacity(meta.len().min(MAX_NOTES_FILE_BYTES) as usize);
-    if f.take(MAX_NOTES_FILE_BYTES + 1).read_to_end(&mut bytes).is_err()
-        || bytes.len() as u64 > MAX_NOTES_FILE_BYTES
-    {
-        return PersistedNotes::default();
-    }
     serde_json::from_slice::<PersistedNotes>(&bytes).map(normalize_loaded).unwrap_or_default()
 }
 
 fn save_notes_file(path: &Path, data: &PersistedNotes) -> Result<(), String> {
-    use std::io::Write;
-    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
-        return Err("notes path has no parent directory".to_string());
-    };
-    if !parent.exists() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("notes dir create failed: {e}"))?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        check_non_symlink_dir(parent)?;
-        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("notes dir chmod failed: {e}"))?;
-    }
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
-    {
-        return Err("refusing to overwrite symlink or non-regular notes file".to_string());
-    }
     let payload = serde_json::to_vec(data).map_err(|e| format!("notes encode: {e}"))?;
-    if payload.len() as u64 > MAX_NOTES_FILE_BYTES {
-        return Err("notes store exceeds maximum file size".to_string());
-    }
-    let tmp = parent.join(format!(".app_notes.{}.tmp", Uuid::new_v4()));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut f = opts.open(&tmp).map_err(|e| format!("notes tmp open failed: {e}"))?;
-    if let Err(e) = f.write_all(&payload).and_then(|()| f.sync_all()) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("notes write failed: {e}"));
-    }
-    #[cfg(unix)]
-    if let Err(e) = {
-        use std::os::unix::fs::PermissionsExt;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))
-    } {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("notes file chmod failed: {e}"));
-    }
-    drop(f);
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("notes rename failed: {e}"));
-    }
-    Ok(())
+    dive_safety::private_fs::write_atomic_private(path, &payload, MAX_NOTES_FILE_BYTES as usize)
 }
 
 /// Bounded, secret-redacted, policy-gated per-app working memory store.

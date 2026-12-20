@@ -88,99 +88,18 @@ fn normalize_loaded(raw: PersistedHistory) -> PersistedHistory {
     PersistedHistory { entries }
 }
 
-#[cfg(unix)]
-fn check_non_symlink_dir(dir: &Path) -> Result<(), String> {
-    let meta =
-        std::fs::symlink_metadata(dir).map_err(|e| format!("history dir stat failed: {e}"))?;
-    if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
-        return Err("history directory must be a real directory (not a symlink)".to_string());
-    }
-    Ok(())
-}
-
 fn load_history_file(path: &Path) -> PersistedHistory {
-    use std::io::Read;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let Ok(f) = opts.open(path) else {
+    let Ok(Some(bytes)) =
+        dive_safety::private_fs::read_bounded_private(path, MAX_HISTORY_FILE_BYTES as usize)
+    else {
         return PersistedHistory::default();
     };
-    let Ok(meta) = f.metadata() else {
-        return PersistedHistory::default();
-    };
-    if !meta.file_type().is_file() || meta.len() > MAX_HISTORY_FILE_BYTES {
-        return PersistedHistory::default();
-    }
-    let mut bytes = Vec::with_capacity(meta.len().min(MAX_HISTORY_FILE_BYTES) as usize);
-    if f.take(MAX_HISTORY_FILE_BYTES + 1).read_to_end(&mut bytes).is_err()
-        || bytes.len() as u64 > MAX_HISTORY_FILE_BYTES
-    {
-        return PersistedHistory::default();
-    }
     serde_json::from_slice::<PersistedHistory>(&bytes).map(normalize_loaded).unwrap_or_default()
 }
 
 fn save_history_file(path: &Path, data: &PersistedHistory) -> Result<(), String> {
-    use std::io::Write;
-    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
-        return Err("history path has no parent directory".to_string());
-    };
-    if !parent.exists() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("history dir create failed: {e}"))?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        check_non_symlink_dir(parent)?;
-        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("history dir chmod failed: {e}"))?;
-    }
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
-    {
-        return Err("refusing to overwrite symlink or non-regular history file".to_string());
-    }
     let payload = serde_json::to_vec(data).map_err(|e| format!("history encode: {e}"))?;
-    if payload.len() as u64 > MAX_HISTORY_FILE_BYTES {
-        return Err("history store exceeds maximum file size".to_string());
-    }
-    let tmp = parent.join(format!(".run_history.{}.tmp", Uuid::new_v4()));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let write_res = (|| -> Result<(), String> {
-        let mut f = opts.open(&tmp).map_err(|e| format!("history temp open: {e}"))?;
-        f.write_all(&payload).map_err(|e| format!("history temp write: {e}"))?;
-        f.sync_all().map_err(|e| format!("history temp sync: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            f.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| format!("history chmod: {e}"))?;
-        }
-        drop(f);
-        if let Ok(meta) = std::fs::symlink_metadata(path)
-            && (meta.file_type().is_symlink() || !meta.file_type().is_file())
-        {
-            return Err("refusing to replace symlink or non-regular history file".to_string());
-        }
-        std::fs::rename(&tmp, path).map_err(|e| format!("history rename: {e}"))?;
-        Ok(())
-    })();
-    if write_res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    write_res
+    dive_safety::private_fs::write_atomic_private(path, &payload, MAX_HISTORY_FILE_BYTES as usize)
 }
 
 struct HistoryInner {

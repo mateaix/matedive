@@ -156,77 +156,18 @@ pub fn save_settings(settings: &PersistedSettings) -> Result<(), String> {
 }
 
 pub fn load_settings_from(path: &Path) -> PersistedSettings {
-    use std::io::Read;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let Ok(f) = opts.open(path) else {
+    let Ok(Some(bytes)) =
+        dive_safety::private_fs::read_bounded_private(path, MAX_SETTINGS_BYTES as usize)
+    else {
         return PersistedSettings::default();
     };
-    let Ok(meta) = f.metadata() else {
-        return PersistedSettings::default();
-    };
-    if !meta.file_type().is_file() || meta.len() > MAX_SETTINGS_BYTES {
-        return PersistedSettings::default();
-    }
-    let mut bytes = Vec::with_capacity(meta.len().min(MAX_SETTINGS_BYTES) as usize);
-    if f.take(MAX_SETTINGS_BYTES + 1).read_to_end(&mut bytes).is_err()
-        || bytes.len() as u64 > MAX_SETTINGS_BYTES
-    {
-        return PersistedSettings::default();
-    }
     serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
 pub fn save_settings_to(path: &Path, settings: &PersistedSettings) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| "settings path missing parent directory".to_string())?;
-    std::fs::create_dir_all(parent).map_err(|e| format!("failed to create data dir: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let pmeta = std::fs::symlink_metadata(parent)
-            .map_err(|e| format!("failed to inspect data dir: {e}"))?;
-        if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
-            return Err("refusing to write settings inside symlink/non-directory".to_string());
-        }
-        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("failed to secure data dir permissions: {e}"))?;
-        if let Ok(meta) = std::fs::symlink_metadata(path)
-            && meta.file_type().is_symlink()
-        {
-            return Err("refusing to overwrite symlink settings file".to_string());
-        }
-    }
     let data = serde_json::to_vec_pretty(settings)
         .map_err(|e| format!("failed to serialize settings: {e}"))?;
-    if data.len() as u64 > MAX_SETTINGS_BYTES {
-        return Err("settings payload exceeds maximum size".to_string());
-    }
-    let tmp = parent.join(format!(".settings-{}.tmp", uuid::Uuid::new_v4()));
-    {
-        use std::io::Write;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp).map_err(|e| format!("failed to create temp settings: {e}"))?;
-        f.write_all(&data).map_err(|e| format!("failed to write temp settings: {e}"))?;
-        f.sync_all().map_err(|e| format!("failed to sync temp settings: {e}"))?;
-    }
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("failed to commit settings atomically: {e}")
-    })
+    dive_safety::private_fs::write_atomic_private(path, &data, MAX_SETTINGS_BYTES as usize)
 }
 
 #[cfg(test)]

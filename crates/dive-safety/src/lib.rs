@@ -7,6 +7,7 @@ pub mod deny;
 pub mod egress;
 pub mod gate;
 pub mod interrupt;
+pub mod private_fs;
 pub mod redact;
 pub mod risk;
 
