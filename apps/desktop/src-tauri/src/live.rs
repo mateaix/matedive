@@ -702,7 +702,7 @@ impl LiveController {
                         frame.width,
                         frame.height,
                         frames_sent,
-                        b.supports_delta_crop(),
+                        b.accepts_delta_crop(),
                     );
                     let (payload_opt, caption_opt, is_crop) = match action {
                         LiveFrameAction::Skip => {

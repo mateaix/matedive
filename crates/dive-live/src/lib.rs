@@ -63,6 +63,11 @@ pub trait LiveBackend: Send + Sync {
     fn supports_delta_crop(&self) -> bool {
         false
     }
+    /// Returns `true` when the backend can accept a localized delta crop right now
+    /// without evicting the base full frame out of context.
+    fn accepts_delta_crop(&self) -> bool {
+        self.supports_delta_crop()
+    }
     fn take_events(&self) -> Option<tokio::sync::mpsc::Receiver<LiveEvent>> {
         None
     }
@@ -257,7 +262,7 @@ mod tests {
 
     #[tokio::test]
     async fn openai_realtime_loopback_ws_protocol_and_interrupt() {
-        use futures_util::{SinkExt, StreamExt};
+        use futures_util::StreamExt;
         use tokio::net::TcpListener;
         use tokio_tungstenite::accept_hdr_async;
         use tokio_tungstenite::tungstenite::Message;
@@ -280,19 +285,16 @@ mod tests {
             })
             .await
             .unwrap();
-            let (mut tx, mut rx) = ws.split();
-            // Receive session.update, audio, cancel, function_call_output, response.create
+            let (_tx, mut rx) = ws.split();
+            // Receive all frames until close so we also assert no unexpected trailing messages.
             let mut received = Vec::new();
-            for _ in 0..5 {
-                if let Some(Ok(Message::Text(t))) = rx.next().await {
-                    received.push(t.to_string());
+            while let Some(Ok(msg)) = rx.next().await {
+                match msg {
+                    Message::Text(t) => received.push(t.to_string()),
+                    Message::Close(_) => break,
+                    _ => {}
                 }
             }
-            tx.send(Message::Text("{\"type\":\"response.cancelled\"}".into())).await.unwrap();
-            tx.send(Message::Text("{\"type\":\"response.audio.delta\",\"delta\":\"AAAA\"}".into()))
-                .await
-                .unwrap();
-            tx.send(Message::Text("{\"type\":\"response.done\"}".into())).await.unwrap();
             (seen_auth, seen_beta, received)
         });
 
@@ -301,23 +303,48 @@ mod tests {
         cfg.api_key = Some(LiveSecret::new("sk-rt-test-1111"));
         let backend = OpenAIRealtimeBackend::connect(cfg).await.unwrap();
         assert!(backend.endpoint_url().is_some());
-        assert!(!backend.supports_delta_crop());
+        assert_eq!(backend.max_fps(), 0.5);
+        assert!(backend.supports_delta_crop());
+        assert!(!backend.accepts_delta_crop());
         let mut events = backend.take_events().unwrap();
+        let _ = &mut events;
         backend.send_audio(&vec![0u8; 320], 16_000).await.unwrap();
+        // Empty, oversized JPEG, and oversized caption all fail closed without advancing seq.
+        assert!(backend.send_image(&[]).await.is_err());
+        assert!(backend.send_image(&vec![0u8; MAX_LIVE_MSG_BYTES]).await.is_err());
+        let huge_caption = "x".repeat(MAX_LIVE_MSG_BYTES);
+        assert!(
+            backend
+                .send_image_with_caption(&[0xff, 0xd8, 0xff, 0xd9], Some(&huge_caption))
+                .await
+                .is_err()
+        );
+        // 1) Full frame -> img_000001 (enables delta crop)
+        backend.send_image(&[0xff, 0xd8, 0x01, 0xd9]).await.unwrap();
+        assert!(backend.accepts_delta_crop());
+        // 2) Delta crop with secret in caption -> img_000002 (at keep_images=2, next must rebase)
+        backend
+            .send_image_with_caption(
+                &[0xff, 0xd8, 0x02, 0xd9],
+                Some("Delta crop [10,20,100,80] Bearer sk-rt-test-1111"),
+            )
+            .await
+            .unwrap();
+        assert!(!backend.accepts_delta_crop());
+        // 3) Full-frame rebase -> img_000003 deletes img_000002 (crop) BEFORE img_000001 (base)
+        backend.send_image_with_caption(&[0xff, 0xd8, 0x03, 0xd9], Some("   ")).await.unwrap();
+        assert!(backend.accepts_delta_crop());
         backend.interrupt().await.unwrap();
         backend
             .send_tool_result("call-1", "matedive_observe", &serde_json::json!({ "ok": true }))
             .await
             .unwrap();
-
-        assert_eq!(events.recv().await.unwrap(), LiveEvent::Interrupted);
-        assert!(matches!(events.recv().await.unwrap(), LiveEvent::AudioOut { .. }));
-        assert_eq!(events.recv().await.unwrap(), LiveEvent::TurnComplete);
         backend.close().await.unwrap();
 
         let (auth, beta, received) = srv.await.unwrap();
         assert_eq!(auth, "Bearer sk-rt-test-1111");
         assert_eq!(beta, "realtime=v1");
+        assert_eq!(received.len(), 10);
         assert!(received[0].contains("session.update"));
         for tool in [
             "matedive_observe",
@@ -333,9 +360,201 @@ mod tests {
             assert!(received[0].contains(tool), "missing tool {tool} in OpenAI session.update");
         }
         assert!(received[1].contains("input_audio_buffer.append"));
-        assert!(received[2].contains("response.cancel"));
-        assert!(received[3].contains("function_call_output"));
-        assert!(received[4].contains("response.create"));
+        use base64::Engine;
+        let img1: serde_json::Value = serde_json::from_str(&received[2]).unwrap();
+        assert_eq!(img1["type"], "conversation.item.create");
+        assert_eq!(img1["item"]["id"], "img_000001");
+        assert_eq!(img1["item"]["type"], "message");
+        assert_eq!(img1["item"]["role"], "user");
+        let img1_c = img1["item"]["content"].as_array().unwrap();
+        assert_eq!(img1_c.len(), 1);
+        assert_eq!(img1_c[0]["type"], "input_image");
+        let b64_1 = img1_c[0]["image_url"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("data:image/jpeg;base64,")
+            .unwrap();
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD.decode(b64_1).unwrap(),
+            vec![0xff, 0xd8, 0x01, 0xd9]
+        );
+
+        let img2: serde_json::Value = serde_json::from_str(&received[3]).unwrap();
+        assert_eq!(img2["item"]["id"], "img_000002");
+        assert_eq!(img2["item"]["type"], "message");
+        assert_eq!(img2["item"]["role"], "user");
+        let img2_c = img2["item"]["content"].as_array().unwrap();
+        assert_eq!(img2_c.len(), 2);
+        assert_eq!(img2_c[0]["type"], "input_text");
+        let cap_text = img2_c[0]["text"].as_str().unwrap();
+        assert!(cap_text.contains("Delta crop [10,20,100,80]"));
+        assert!(cap_text.contains("[REDACTED]"));
+        assert!(!cap_text.contains("sk-rt-test-1111"));
+        let b64_2 = img2_c[1]["image_url"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("data:image/jpeg;base64,")
+            .unwrap();
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD.decode(b64_2).unwrap(),
+            vec![0xff, 0xd8, 0x02, 0xd9]
+        );
+
+        let img3: serde_json::Value = serde_json::from_str(&received[4]).unwrap();
+        assert_eq!(img3["item"]["id"], "img_000003");
+        assert_eq!(img3["item"]["type"], "message");
+        assert_eq!(img3["item"]["role"], "user");
+        let img3_c = img3["item"]["content"].as_array().unwrap();
+        assert_eq!(img3_c.len(), 1);
+        let b64_3 = img3_c[0]["image_url"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("data:image/jpeg;base64,")
+            .unwrap();
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD.decode(b64_3).unwrap(),
+            vec![0xff, 0xd8, 0x03, 0xd9]
+        );
+
+        // Reverse-order rebase eviction: crop (img_000002) deleted BEFORE base (img_000001).
+        let del_crop: serde_json::Value = serde_json::from_str(&received[5]).unwrap();
+        assert_eq!(del_crop["type"], "conversation.item.delete");
+        assert_eq!(del_crop["item_id"], "img_000002");
+        let del_base: serde_json::Value = serde_json::from_str(&received[6]).unwrap();
+        assert_eq!(del_base["type"], "conversation.item.delete");
+        assert_eq!(del_base["item_id"], "img_000001");
+
+        assert!(received[7].contains("response.cancel"));
+        assert!(received[8].contains("function_call_output"));
+        assert!(received[9].contains("response.create"));
+    }
+
+    #[tokio::test]
+    async fn openai_realtime_concurrent_images_preserve_create_before_delete_and_usage_fallback() {
+        use futures_util::{SinkExt, StreamExt};
+        use std::collections::HashSet;
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = accept_async(stream).await.unwrap();
+            let (mut tx, mut rx) = ws.split();
+            tx.send(Message::Text("{\"type\":\"response.cancelled\"}".into())).await.unwrap();
+            tx.send(Message::Text(
+                "{\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}".into(),
+            ))
+            .await
+            .unwrap();
+            tx.send(Message::Text(
+                "{\"type\":\"conversation.item.input_audio_transcription.delta\",\"delta\":\"yo\"}"
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            tx.send(Message::Text(
+                "{\"type\":\"response.output_audio.delta\",\"delta\":\"AAAA\"}".into(),
+            ))
+            .await
+            .unwrap();
+            tx.send(Message::Text(
+                "{\"type\":\"response.done\",\"response\":{\"status\":\"cancelled\",\"usage\":{\"input_tokens\":15,\"input_token_details\":{\"text_tokens\":10,\"audio_tokens\":5,\"image_tokens\":42},\"output_tokens\":10,\"output_token_details\":{\"text_tokens\":3,\"audio_tokens\":7}}}}".into(),
+            ))
+            .await
+            .unwrap();
+            // Null / empty *_token_details must fall back to input_tokens / output_tokens.
+            tx.send(Message::Text(
+                "{\"type\":\"response.done\",\"response\":{\"usage\":{\"input_tokens\":21,\"input_token_details\":null,\"output_tokens\":9,\"output_token_details\":{}}}}".into(),
+            ))
+            .await
+            .unwrap();
+            let mut received = Vec::new();
+            while let Some(Ok(msg)) = rx.next().await {
+                match msg {
+                    Message::Text(t) => received.push(t.to_string()),
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+            received
+        });
+
+        let mut cfg = LiveConfig::new(LiveKind::OpenaiRealtime, "gpt-realtime");
+        cfg.url = Some(format!("ws://{addr}/v1/realtime"));
+        cfg.api_key = Some(LiveSecret::new("sk-rt-conc-2222"));
+        let backend = Arc::new(OpenAIRealtimeBackend::connect(cfg).await.unwrap());
+        let mut events = backend.take_events().unwrap();
+
+        let mut tasks = Vec::new();
+        for i in 0..8u8 {
+            let b = Arc::clone(&backend);
+            tasks.push(tokio::spawn(async move {
+                b.send_image(&[0xff, 0xd8, i, 0xd9]).await.unwrap();
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+
+        assert_eq!(events.recv().await.unwrap(), LiveEvent::Interrupted);
+        assert_eq!(events.recv().await.unwrap(), LiveEvent::TranscriptOut { text: "hi".into() });
+        assert_eq!(
+            events.recv().await.unwrap(),
+            LiveEvent::TranscriptIn { text: "yo".into(), is_final: false }
+        );
+        assert!(matches!(events.recv().await.unwrap(), LiveEvent::AudioOut { .. }));
+        assert_eq!(events.recv().await.unwrap(), LiveEvent::Interrupted);
+        assert_eq!(
+            events.recv().await.unwrap(),
+            LiveEvent::Usage(Usage {
+                in_text: 10,
+                in_audio: 5,
+                in_image: 42,
+                out_text: 3,
+                out_audio: 7,
+            })
+        );
+        assert_eq!(events.recv().await.unwrap(), LiveEvent::TurnComplete);
+        assert_eq!(
+            events.recv().await.unwrap(),
+            LiveEvent::Usage(Usage {
+                in_text: 21,
+                in_audio: 0,
+                in_image: 0,
+                out_text: 9,
+                out_audio: 0,
+            })
+        );
+        assert_eq!(events.recv().await.unwrap(), LiveEvent::TurnComplete);
+        backend.close().await.unwrap();
+
+        let received = srv.await.unwrap();
+        let mut live_ids = HashSet::new();
+        let mut creates = 0usize;
+        let mut deletes = 0usize;
+        for raw in &received[1..] {
+            let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+            match v["type"].as_str() {
+                Some("conversation.item.create") => {
+                    let id = v["item"]["id"].as_str().unwrap().to_string();
+                    assert!(live_ids.insert(id), "duplicate item id created");
+                    creates += 1;
+                }
+                Some("conversation.item.delete") => {
+                    let id = v["item_id"].as_str().unwrap();
+                    assert!(live_ids.remove(id), "deleted item {id} before create or twice");
+                    deletes += 1;
+                }
+                other => panic!("unexpected frame type: {other:?}"),
+            }
+        }
+        assert_eq!(creates, 8);
+        assert_eq!(deletes, 6);
+        assert_eq!(live_ids.len(), 2);
     }
 
     #[tokio::test]

@@ -909,3 +909,39 @@ Independent reviewer subagent (`R25 Adversarial Reviewer`) reported **0 P0 / 7 P
 
 ### Next Round (R26)
 Implement `OpenAIRealtimeBackend` live vision (`input_image` data URL + `supports_delta_crop() == true` + atomic `Vec<Message>` batching) with strict loopback WS JSON/base64 verification.
+
+## R26 Execution Log
+
+### Dual-Benchmark Gap Addressed
+- **Freefall gap**: Freefall's `src/freefall/live/openai.py` sends screen frames as still `input_image` conversation items (`max_fps = 0.5`), tracks `_crops_since_full` / `keep_images = 2`, and deletes old items (retiring dependent crops in reverse order before their base frame) so OpenAI Realtime's 128K context does not fill up and re-bill stale images. MateDive's `OpenAIRealtimeBackend` previously had `max_fps() == 0.0`, `supports_delta_crop() == false`, and sent zero images.
+- **Skydive gap**: Live screen sharing previously only worked on `GeminiLiveBackend`; R26 brings real-time vision parity to `OpenAIRealtimeBackend` with atomic create/eviction batching and linearizable concurrency.
+
+### Completed Capabilities
+- `crates/dive-live/src/lib.rs`:
+  - Added object-safe default trait method `LiveBackend::accepts_delta_crop(&self) -> bool { self.supports_delta_crop() }`.
+  - Expanded `openai_realtime_loopback_ws_protocol_and_interrupt` (9 -> 10 frames drained until `Close`) verifying `max_fps == 0.5`, `supports_delta_crop == true`, `accepts_delta_crop` transitions (`false -> true -> false -> true`), empty/oversized JPEG & oversized caption fail-closed rejection, secret scrubbing (`[REDACTED]`), decoded JPEG bytes for all 3 frames, whitespace-only caption omission, and reverse-order rebase eviction (`img_000002` crop deleted before `img_000001` base).
+  - Added `openai_realtime_concurrent_images_preserve_create_before_delete_and_usage_fallback` testing 8 concurrent `send_image` tasks (asserting every `delete` follows its `create`, 8 creates, 6 deletes, 2 retained), GA Realtime event aliases, `response.done` `status == "cancelled"`, and `null` / `{}` `*_token_details` fallback to `input_tokens` / `output_tokens`.
+- `crates/dive-live/src/openai_realtime.rs`:
+  - Upgraded `tx` to `mpsc::Sender<Vec<Message>>` with `send_json_batch` enforcing `MAX_LIVE_MSG_BYTES` on outgoing messages and atomic batching on `send_text` and `send_tool_result`; enforced `MAX_LIVE_MSG_BYTES` on `session.update` in `connect()`.
+  - Added bounded `ImageHistory` (`MAX_IMAGE_ITEMS = 2`, `seq`, `items`, `crops_since_full`) serialized by `image_send_lock: tokio::sync::Mutex<()>` across `reserve().await` -> `image_state` transition -> `permit.send(batch)` so concurrent callers cannot invert FIFO wire ordering.
+  - Set `max_fps() -> 0.5`, `supports_delta_crop() -> true`, dynamic `accepts_delta_crop()`, and reverse-order rebase eviction when a full frame follows dependent crops.
+  - Implemented inherent & trait `send_image` / `send_image_with_caption` (pre-checking base64 + raw caption length before scrubbing/encoding, omitting blank captions, zero `response.create` on passive frames).
+  - Added GA Realtime delta aliases (`response.output_audio.delta`, `response.output_audio_transcript.delta`, `response.output_text.delta`, `conversation.item.input_audio_transcription.delta`), `response.done` `status == "cancelled"` -> `Interrupted`, `input_token_details.image_tokens` parsing, and Freefall-parity `null`/`{}` details fallback.
+  - Reused `self.shutdown_sync()` in `Drop`.
+- `apps/desktop/src-tauri/src/live.rs`:
+  - Wired `b.accepts_delta_crop()` into `decide_live_frame(...)` so `LiveController` automatically rebases with a full frame instead of evicting the base frame out of context.
+
+### Test Evidence (R26)
+- `cargo fmt --all -- --check`: **PASS**.
+- `cargo run -p xtask -- check`: **PASS** (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `Info.plist` byte parity).
+- `cargo run -p xtask -- verify-schemas`: **PASS** (`schema_spec` 4/4, `governance_spi` 3/3).
+- `cargo test --workspace`: **110/110 passed, 0 failed, 0 ignored** (incl. `dive-live` 5/5 in 0.03s, `matedive-e2e` 5/5 in 0.91s).
+- `cargo build -p matedive-desktop`: **PASS**.
+- `cargo run -p xtask -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- Read-only reference repo: `git -C /Users/mate/Codes/Open-Source/ai/freefall status --short` returned empty.
+
+### Adversarial Review Summary (R26)
+Independent reviewer subagent (`R26 Adversarial Reviewer`) initially returned **NO-GO** (0 P0 / 3 P1 / 5 P2). Fixed **all 3 P1** findings (P1-1 base-frame eviction mismatch via `LiveBackend::accepts_delta_crop()` + `crops_since_full` reverse-order rebase wired into `live.rs`; P1-2 concurrent `reserve().await` wire-order inversion via `image_send_lock`; P1-3 oversized caption allocation amplification via pre-check before `scrub_live_secret`/encoding) and **4 P2s** (P2-1 `null`/`{}` `*_token_details` fallback, P2-2 GA delta event aliases, P2-3 `session.update` `MAX_LIVE_MSG_BYTES` cap, P2-4 `Drop` reusing `shutdown_sync()`, P2-5 expanded assertions + concurrent WS test). Beta `session.update` header/shape kept unchanged to stay compatible with `OpenAI-Beta: realtime=v1` endpoints. All post-fix workspace checks and tests passed cleanly.
+
+### Next Round (R27)
+Smart cross-app canonical alias resolver in `dive-protocol::links` + richer AX ancestor/dialog context in `dive-grounding` & `dive-macos`.
