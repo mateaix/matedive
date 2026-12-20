@@ -2,6 +2,7 @@ use crate::permissions::check_permissions;
 use dive_action::AccessibilityBackend;
 use dive_capture::CaptureScope;
 use dive_grounding::rank_elements;
+pub use dive_grounding::sanitize_ax_context;
 use dive_protocol::{AxElement, Rect};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -420,18 +421,25 @@ mod ax_ffi {
         )
     }
 
+    struct AxQueueEntry {
+        node: AxRef,
+        layer: Option<AxLayer>,
+        ancestor: Option<String>,
+        dialog: Option<String>,
+    }
+
     pub fn collect_app_elements(pid: u32) -> (Vec<AxElement>, Vec<Rect>, HashMap<u32, AxRef>) {
         let Some(app) = AxRef::from_owned(unsafe { AXUIElementCreateApplication(pid as i32) })
         else {
             return (Vec::new(), Vec::new(), HashMap::new());
         };
-        let mut queue: VecDeque<(AxRef, Option<AxLayer>)> = VecDeque::new();
+        let mut queue: VecDeque<AxQueueEntry> = VecDeque::new();
         let mut seen: HashSet<usize> = HashSet::new();
         for w in attr_children(&app, "AXWindows") {
-            queue.push_back((w, None));
+            queue.push_back(AxQueueEntry { node: w, layer: None, ancestor: None, dialog: None });
         }
         for c in attr_children(&app, "AXChildren") {
-            queue.push_back((c, None));
+            queue.push_back(AxQueueEntry { node: c, layer: None, ancestor: None, dialog: None });
         }
 
         let mut elements = Vec::new();
@@ -440,7 +448,13 @@ mod ax_ffi {
         let mut visited = 0usize;
         let mut next_id = 1u32;
 
-        while let Some((node, inherited_layer)) = queue.pop_front() {
+        while let Some(AxQueueEntry {
+            node,
+            layer: inherited_layer,
+            ancestor: inherited_ancestor,
+            dialog: inherited_dialog,
+        }) = queue.pop_front()
+        {
             if visited >= AX_MAX_NODES {
                 break;
             }
@@ -462,19 +476,58 @@ mod ax_ffi {
                 continue;
             }
 
-            let cur_layer = layer_of(&role, subrole.as_deref()).or(inherited_layer);
+            let own_layer = layer_of(&role, subrole.as_deref());
+            let cur_layer = own_layer.or(inherited_layer);
             let reported_role = normalize_role(&role, subrole.as_deref());
+            let is_dialog_or_sheet = matches!(own_layer, Some(AxLayer::Dialog | AxLayer::Sheet));
+            let kept_frame = if is_kept_role(&reported_role) { attr_frame(&node) } else { None };
+            let is_kept = kept_frame.is_some();
+            let skip_descend = is_kept
+                && matches!(
+                    reported_role.as_str(),
+                    "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox"
+                );
+            let children =
+                if skip_descend { Vec::new() } else { attr_children(&node, "AXChildren") };
 
-            if is_kept_role(&reported_role)
-                && let Some(frame) = attr_frame(&node)
-            {
+            // Only query AXTitle/AXDescription on kept controls, dialogs/sheets, or non-kept
+            // container nodes that actually have children (avoids wasted IPC on leaf nodes).
+            let need_labels = is_kept || is_dialog_or_sheet || !children.is_empty();
+            let (title, label) = if need_labels {
+                (
+                    attr_string(&node, "AXTitle").filter(|s| !s.trim().is_empty()),
+                    attr_string(&node, "AXDescription").filter(|s| !s.trim().is_empty()),
+                )
+            } else {
+                (None, None)
+            };
+            let own_ctx = title
+                .as_deref()
+                .or(label.as_deref())
+                .and_then(|s| super::sanitize_ax_context(s, 80));
+
+            let next_dialog = if is_dialog_or_sheet {
+                title
+                    .as_deref()
+                    .or(label.as_deref())
+                    .and_then(|s| super::sanitize_ax_context(s, 120))
+                    .or_else(|| inherited_dialog.clone())
+            } else {
+                inherited_dialog.clone()
+            };
+
+            if let Some(frame) = kept_frame {
                 let id = next_id;
                 next_id += 1;
+                let ancestor = inherited_ancestor.clone().filter(|a| {
+                    own_ctx.as_deref().is_none_or(|n| !n.eq_ignore_ascii_case(a))
+                        && next_dialog.as_deref().is_none_or(|d| !d.eq_ignore_ascii_case(a))
+                });
                 elements.push(AxElement {
                     n: id,
                     role: reported_role.clone(),
-                    title: attr_string(&node, "AXTitle"),
-                    label: attr_string(&node, "AXDescription"),
+                    title,
+                    label,
                     placeholder: attr_string(&node, "AXPlaceholderValue"),
                     id: attr_string(&node, "AXIdentifier"),
                     value: if matches!(
@@ -486,26 +539,35 @@ mod ax_ffi {
                         None
                     },
                     help: attr_string(&node, "AXHelp"),
-                    ancestor: None,
-                    dialog: None,
+                    ancestor,
+                    dialog: next_dialog.clone(),
                     frame,
                     enabled: attr_bool(&node, "AXEnabled").unwrap_or(true),
                     layer: cur_layer,
                 });
                 handles.insert(id, node.clone());
-                if matches!(
-                    reported_role.as_str(),
-                    "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox"
-                ) {
+                if skip_descend {
                     continue;
                 }
             }
 
-            for child in attr_children(&node, "AXChildren") {
+            let next_ancestor = if reported_role != "AXApplication" {
+                own_ctx.or(inherited_ancestor)
+            } else {
+                inherited_ancestor
+            };
+
+            for child in children {
+                let entry = AxQueueEntry {
+                    node: child,
+                    layer: cur_layer,
+                    ancestor: next_ancestor.clone(),
+                    dialog: next_dialog.clone(),
+                };
                 if cur_layer.is_some() {
-                    queue.push_front((child, cur_layer));
+                    queue.push_front(entry);
                 } else {
-                    queue.push_back((child, cur_layer));
+                    queue.push_back(entry);
                 }
             }
         }
@@ -631,7 +693,7 @@ pub fn verify_value_settled(readback: Option<&str>, expected: &str) -> Result<()
 
 #[cfg(test)]
 mod settle_tests {
-    use super::verify_value_settled;
+    use super::{sanitize_ax_context, verify_value_settled};
 
     #[test]
     fn verify_value_settled_catches_uncommitted_writes_without_leaking_text() {
@@ -645,5 +707,20 @@ mod settle_tests {
         assert!(mismatch.contains("expected 10 chars, got 10 chars"));
         let missing = verify_value_settled(None, "secret-new").unwrap_err();
         assert!(!missing.contains("secret"));
+    }
+
+    #[test]
+    fn sanitize_ax_context_strips_controls_quotes_and_truncates_cjk() {
+        assert_eq!(
+            sanitize_ax_context(
+                "  Confirm\n\t\"Delete\x07\u{2028}Row\" 'x' <y>\u{202E}\u{200B}  ",
+                80
+            )
+            .as_deref(),
+            Some("Confirm Delete Row x y")
+        );
+        assert_eq!(sanitize_ax_context("确认删除文件确认", 4).as_deref(), Some("确认删除"));
+        assert_eq!(sanitize_ax_context(" \n\t\x00\u{200B}\u{FEFF} ", 80), None);
+        assert_eq!(sanitize_ax_context("hello", 0), None);
     }
 }

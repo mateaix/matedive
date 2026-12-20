@@ -1,3 +1,4 @@
+use crate::Platform;
 use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
 use url::Url;
@@ -35,19 +36,12 @@ pub fn validate_open_target(raw: &str) -> Result<(), LinkError> {
     let folded: String = trimmed.nfkc().collect();
 
     // Detect scheme-like prefix even after NFKC folding (e.g. fullwidth colon `：`).
-    if let Some(colon) = folded.find(':') {
-        let prefix = &folded[..colon];
-        if !prefix.is_empty()
-            && prefix.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-            && prefix.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-        {
-            let scheme = prefix.to_ascii_lowercase();
-            return match scheme.as_str() {
-                "http" | "https" => validate_http_url(&folded),
-                "mailto" => validate_mailto_url(&folded),
-                other => Err(LinkError::DisallowedScheme(other.to_string())),
-            };
-        }
+    if let Some(scheme) = has_scheme_prefix(&folded) {
+        return match scheme.as_str() {
+            "http" | "https" => validate_http_url(&folded),
+            "mailto" => validate_mailto_url(&folded),
+            other => Err(LinkError::DisallowedScheme(other.to_string())),
+        };
     }
 
     // Plain app/folder name: reject CLI flags and filesystem paths (check both raw and NFKC-folded)
@@ -97,6 +91,88 @@ fn validate_mailto_url(raw: &str) -> Result<(), LinkError> {
     Ok(())
 }
 
+fn has_scheme_prefix(folded: &str) -> Option<String> {
+    let colon = folded.find(':')?;
+    let prefix = &folded[..colon];
+    if !prefix.is_empty()
+        && prefix.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && prefix.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        Some(prefix.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Validates an `open` command target and resolves well-known cross-app aliases
+/// (e.g. `"vscode"` -> `"Visual Studio Code"`, `"微信"` -> `"WeChat"`) while leaving
+/// URLs and unknown plain app names unchanged. Always runs `validate_open_target` first
+/// so schemes, flags, paths, and NFKC spoofing fail closed.
+pub fn resolve_app_alias(raw: &str, platform: Platform) -> Result<String, LinkError> {
+    validate_open_target(raw)?;
+    let trimmed = raw.trim();
+    let folded: String = trimmed.nfkc().collect();
+    if has_scheme_prefix(&folded).is_some() {
+        return Ok(folded);
+    }
+    let key = folded.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let canonical = match key.as_str() {
+        "vscode" | "vs code" | "code" | "visual studio code" => Some("Visual Studio Code"),
+        "chrome" | "google chrome" => Some("Google Chrome"),
+        "edge" | "ms edge" | "microsoft edge" => Some("Microsoft Edge"),
+        "firefox" | "mozilla firefox" => Some("Firefox"),
+        "brave" | "brave browser" => Some("Brave Browser"),
+        "arc" => Some("Arc"),
+        "safari" if platform == Platform::Macos => Some("Safari"),
+        "iterm" | "iterm2" if platform == Platform::Macos => Some("iTerm2"),
+        "settings" | "system settings" | "system preferences" | "preferences"
+            if platform == Platform::Macos =>
+        {
+            Some("System Settings")
+        }
+        "settings" | "system settings" | "preferences" => Some("Settings"),
+        "finder" | "files" if platform == Platform::Macos => Some("Finder"),
+        "explorer" | "file explorer" | "files" if platform == Platform::Windows => {
+            Some("File Explorer")
+        }
+        "files" | "file manager" if platform == Platform::Linux => Some("Files"),
+        "terminal" | "term" => Some("Terminal"),
+        "notepad" if platform == Platform::Windows => Some("Notepad"),
+        "textedit" | "text edit" if platform == Platform::Macos => Some("TextEdit"),
+        "calc" | "calculator" => Some("Calculator"),
+        "calendar" if platform == Platform::Macos => Some("Calendar"),
+        "mail" if platform == Platform::Macos => Some("Mail"),
+        "notes" if platform == Platform::Macos => Some("Notes"),
+        "messages" | "imessage" if platform == Platform::Macos => Some("Messages"),
+        "music" | "apple music" if platform == Platform::Macos => Some("Music"),
+        "preview" if platform == Platform::Macos => Some("Preview"),
+        "activity monitor" if platform == Platform::Macos => Some("Activity Monitor"),
+        "xcode" if platform == Platform::Macos => Some("Xcode"),
+        "slack" => Some("Slack"),
+        "discord" => Some("Discord"),
+        "telegram" => Some("Telegram"),
+        "spotify" => Some("Spotify"),
+        "zoom" if platform == Platform::Macos => Some("zoom.us"),
+        "zoom" => Some("Zoom"),
+        "notion" => Some("Notion"),
+        "obsidian" => Some("Obsidian"),
+        "figma" => Some("Figma"),
+        "docker" | "docker desktop" => Some("Docker"),
+        "word" | "ms word" | "microsoft word" => Some("Microsoft Word"),
+        "excel" | "ms excel" | "microsoft excel" => Some("Microsoft Excel"),
+        "ppt" | "powerpoint" | "ms powerpoint" | "microsoft powerpoint" => {
+            Some("Microsoft PowerPoint")
+        }
+        "outlook" | "ms outlook" | "microsoft outlook" => Some("Microsoft Outlook"),
+        "teams" | "ms teams" | "microsoft teams" => Some("Microsoft Teams"),
+        "wechat" | "weixin" | "微信" => Some("WeChat"),
+        "dingtalk" | "钉钉" => Some("DingTalk"),
+        "feishu" | "lark" | "飞书" => Some("Lark"),
+        _ => None,
+    };
+    Ok(canonical.unwrap_or(trimmed).to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,5 +206,43 @@ mod tests {
             validate_open_target("mailto:a@b.com?attach=/etc/hosts"),
             Err(LinkError::DisallowedMailtoParam("attach".to_string()))
         );
+    }
+
+    #[test]
+    fn resolves_cross_platform_app_aliases_and_fails_closed() {
+        assert_eq!(
+            resolve_app_alias("  vs   code ", Platform::Macos).unwrap(),
+            "Visual Studio Code"
+        );
+        assert_eq!(resolve_app_alias("chrome", Platform::Linux).unwrap(), "Google Chrome");
+        assert_eq!(resolve_app_alias("微信", Platform::Macos).unwrap(), "WeChat");
+        assert_eq!(resolve_app_alias("settings", Platform::Macos).unwrap(), "System Settings");
+        assert_eq!(resolve_app_alias("settings", Platform::Windows).unwrap(), "Settings");
+        assert_eq!(resolve_app_alias("explorer", Platform::Windows).unwrap(), "File Explorer");
+        assert_eq!(resolve_app_alias("files", Platform::Macos).unwrap(), "Finder");
+        assert_eq!(resolve_app_alias("files", Platform::Linux).unwrap(), "Files");
+        assert_eq!(resolve_app_alias("zoom", Platform::Macos).unwrap(), "zoom.us");
+        assert_eq!(resolve_app_alias("zoom", Platform::Linux).unwrap(), "Zoom");
+        // NFKC-folded alias still resolves safely.
+        assert_eq!(resolve_app_alias("ｃｈｒｏｍｅ", Platform::Macos).unwrap(), "Google Chrome");
+        // URLs (returned NFKC-folded) and unknown plain names remain unchanged.
+        assert_eq!(
+            resolve_app_alias("https://example.com/code", Platform::Macos).unwrap(),
+            "https://example.com/code"
+        );
+        assert_eq!(
+            resolve_app_alias("https\u{FF1A}//example.com/ok", Platform::Macos).unwrap(),
+            "https://example.com/ok"
+        );
+        assert_eq!(
+            resolve_app_alias("mailto:dev@example.com?subject=Hi", Platform::Macos).unwrap(),
+            "mailto:dev@example.com?subject=Hi"
+        );
+        assert_eq!(resolve_app_alias("MyCustomApp", Platform::Macos).unwrap(), "MyCustomApp");
+        // Dangerous targets fail closed.
+        assert!(resolve_app_alias("file:///etc/passwd", Platform::Macos).is_err());
+        assert!(resolve_app_alias("-a Terminal", Platform::Macos).is_err());
+        assert!(resolve_app_alias("javascript\u{FF1A}alert(1)", Platform::Macos).is_err());
+        assert!(resolve_app_alias("https://user:pass@example.com", Platform::Macos).is_err());
     }
 }

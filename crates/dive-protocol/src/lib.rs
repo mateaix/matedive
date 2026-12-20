@@ -11,7 +11,7 @@ pub mod wire;
 
 pub use command::{Command, DrawCommand, DrawShape, LineError, LineParser, TaskOp, parse_line};
 pub use keys::{KeyCombo, normalize_key, parse_combo};
-pub use links::validate_open_target;
+pub use links::{resolve_app_alias, validate_open_target};
 pub use mapping::Mapping;
 pub use media::{MEDIA_HEADER_LEN, MediaError, MediaFrame, MediaKind};
 pub use types::{

@@ -1,4 +1,4 @@
-use dive_protocol::{Command, Platform, parse_combo, validate_open_target};
+use dive_protocol::{Command, Platform, parse_combo, resolve_app_alias};
 
 pub const NOTCH_PX: f64 = 120.0;
 
@@ -52,9 +52,9 @@ pub fn match_instant(
         let target = text[5..].trim().trim_matches('"');
         if !target.is_empty()
             && target.split_whitespace().count() <= 4
-            && validate_open_target(target).is_ok()
+            && let Ok(resolved) = resolve_app_alias(target, platform)
         {
-            return Some(Command::Open { target: target.to_string() });
+            return Some(Command::Open { target: resolved });
         }
     }
     if let Some(rest) = lower.strip_prefix("press ")
@@ -79,6 +79,37 @@ mod tests {
             match_instant("Open Safari", Platform::Macos, 640.0, 400.0),
             Some(Command::Open { ref target }) if target == "Safari"
         ));
+        assert!(matches!(
+            match_instant("open vscode", Platform::Macos, 640.0, 400.0),
+            Some(Command::Open { ref target }) if target == "Visual Studio Code"
+        ));
+        assert!(matches!(
+            match_instant("open 微信", Platform::Macos, 640.0, 400.0),
+            Some(Command::Open { ref target }) if target == "WeChat"
+        ));
+        assert!(matches!(
+            match_instant("open settings", Platform::Macos, 640.0, 400.0),
+            Some(Command::Open { ref target }) if target == "System Settings"
+        ));
+        assert!(matches!(
+            match_instant("open settings", Platform::Windows, 640.0, 400.0),
+            Some(Command::Open { ref target }) if target == "Settings"
+        ));
+        assert!(matches!(
+            match_instant("open https://example.com", Platform::Macos, 640.0, 400.0),
+            Some(Command::Open { ref target }) if target == "https://example.com"
+        ));
+        assert!(matches!(
+            match_instant("open \"vs code\"", Platform::Macos, 640.0, 400.0),
+            Some(Command::Open { ref target }) if target == "Visual Studio Code"
+        ));
+        assert!(matches!(
+            match_instant("open ｃｈｒｏｍｅ", Platform::Macos, 640.0, 400.0),
+            Some(Command::Open { ref target }) if target == "Google Chrome"
+        ));
+        assert!(
+            match_instant("open one two three four five", Platform::Macos, 640.0, 400.0).is_none()
+        );
         assert!(match_instant("open file:///etc/passwd", Platform::Macos, 640.0, 400.0).is_none());
         assert!(match_instant("open -a Terminal", Platform::Macos, 640.0, 400.0).is_none());
         assert!(

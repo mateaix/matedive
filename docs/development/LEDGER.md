@@ -945,3 +945,40 @@ Independent reviewer subagent (`R26 Adversarial Reviewer`) initially returned **
 
 ### Next Round (R27)
 Smart cross-app canonical alias resolver in `dive-protocol::links` + richer AX ancestor/dialog context in `dive-grounding` & `dive-macos`.
+
+## R27 Execution Log
+
+### Dual-Benchmark Gap Addressed
+- **Freefall gap**: Freefall's `elements.py` and `commands.py` track `ancestor` (nearest named container) and `dialog` (title/text of enclosing sheet/dialog) to disambiguate unnamed icon buttons and duplicate controls (e.g. `"Delete"` in `"Invoice A"` vs `"Invoice B"`). MateDive's `dive-macos/src/ax.rs` previously left both fields as `None`, and `dive-grounding` ignored them.
+- **Cross-platform UX gap**: Channel 1 instant `open <app>` commands previously required exact bundle/app names instead of recognizing common aliases (`"vscode"`, `"chrome"`, `"微信"`, `"settings"`, `"explorer"`).
+
+### Completed Capabilities
+- `crates/dive-protocol/src/{links,lib}.rs`:
+  - Reused `has_scheme_prefix` across `validate_open_target` and added `resolve_app_alias(raw, platform)` supporting cross-platform English/CJK aliases (`Macos`, `Windows`, `Linux`). Always validates via `validate_open_target` first (fail-closed) and returns NFKC-folded valid URLs unchanged.
+  - Added `resolves_cross_platform_app_aliases_and_fails_closed` test covering aliases, NFKC folding, URL passthrough, and scheme/flag/credential rejection.
+- `crates/dive-runtime/src/instant.rs`:
+  - Wired `resolve_app_alias(target, platform)` into Channel 1 `"open <target>"` instant commands + expanded unit tests (`"open vscode"`, `"open 微信"`, `"open settings"` per platform, `"open \"vs code\""`, `"open ｃｈｒｏｍｅ"`, >4-word rejection).
+- `crates/dive-grounding/src/lib.rs`:
+  - Added single shared bounded `sanitize_ax_context(raw, max_chars)` stripping quotes (`'`, `"`), angle brackets (`<`, `>`), Unicode bidi overrides/isolates (`\u{202A}..=\u{202E}`, `\u{2066}..=\u{2069}`), and zero-width/BOM format chars (`\u{200B}..=\u{200F}`, `\u{2060}..=\u{2064}`, `\u{FEFF}`), collapsing control chars & whitespace without allocating unbounded intermediate buffers.
+  - Updated `ElementTable::prompt_lines` to sanitize `el.role`, append deduplicated `in '<ancestor>'` / `dialog '<dialog>'` (suppressing `ancestor == name` and `ancestor == dialog` before truncation).
+  - Split `query_matches_own_label_norm` and `query_matches_element_norm`: sibling controls in a `"Login"` dialog remain targetable, while unnamed `AXSecureTextField`s matching via `ancestor`/`dialog` still fail closed with `GroundingError::SecureField` instead of falling back to coordinates; 1-char ASCII tokens (`"A"`, `"B"`, `"1"`, `"2"`) require exact whole-word match inside `ctx` (no false substring hits like `"a"` inside `"draft"`).
+  - Hardened `Resolver::resolve_stale_recovery` to fail closed (`Err(GroundingError::NotFound)`) when snapshot context (`ancestor`/`dialog`) mismatches or is ambiguous on duplicate `id` or `(role, display_name)` candidates (preventing wrong-row destructive clicks).
+  - Added `ancestor_and_dialog_context_disambiguates_and_preserves_secure_isolation` test.
+- `crates/dive-macos/src/ax.rs`:
+  - Replaced raw tuple queue with `AxQueueEntry` (clearing `clippy::type_complexity`), populated `ancestor` and `dialog` from `AXTitle`/`AXDescription` (ignoring whitespace-only `AXTitle`, never reading `AXValue` or descending into secure fields), and gated `AXTitle`/`AXDescription` IPC strictly to kept controls, dialogs/sheets, or non-kept containers with children (eliminating wasted IPC on leaf non-kept nodes).
+  - Reused and re-exported `dive_grounding::sanitize_ax_context`; added `sanitize_ax_context_strips_controls_quotes_and_truncates_cjk` test.
+
+### Test Evidence (R27)
+- `cargo fmt --all -- --check`: **PASS**.
+- `cargo run -p xtask -- check`: **PASS** (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `Info.plist` byte parity).
+- `cargo run -p xtask -- verify-schemas`: **PASS** (`schema_spec` 4/4, `governance_spi` 3/3).
+- `cargo test --workspace`: **113/113 passed, 0 failed, 0 ignored** (incl. `dive-grounding` 3/3, `dive-protocol` +1, `dive-macos` +1, `matedive-e2e` 5/5).
+- `cargo build -p matedive-desktop`: **PASS**.
+- `cargo run -p xtask -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- Read-only reference repo: `git -C /Users/mate/Codes/Open-Source/ai/freefall status --short` returned empty.
+
+### Adversarial Review Summary (R27)
+Independent reviewer subagent (`R27 Adversarial Reviewer`) initially returned **No-Go** (0 P0 / 4 P1 / 4+ P2). Fixed **all 4 P1** findings (P1-1 single-quote/angle-bracket/bidi/ZWSP sanitization & `el.role` sanitization via shared bounded `sanitize_ax_context`; P1-2 fail-closed `resolve_stale_recovery` ambiguity check; P1-3 unnamed `AXSecureTextField` context guard in `resolve_semantic`; P1-4 `AXTitle`/`AXDescription` IPC gating on leaf non-kept nodes) and key **P2s** (NFKC-folded URL passthrough in `resolve_app_alias`, `has_scheme_prefix` reuse, whitespace-only `AXTitle` handling, pre-truncation `ancestor`/`dialog`/`name` dedup, double trim/lowercase removal, and 1-char whole-word context token matching). Post-fix verification passed 113/113 tests cleanly.
+
+### Next Round (R28)
+`Brain` bounded 1-retry recovery for stale targets & `AXSetValue` readback/settle mismatches in `Mode::Drive` (respecting `kill_switch`/`is_interrupted`/`steering`, never hijacking focus in `Background`/`Guide`/`DryRun`).
