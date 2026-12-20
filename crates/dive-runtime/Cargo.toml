@@ -31,6 +31,9 @@ uuid.workspace = true
 name = "matedive-cli"
 path = "src/bin/matedive-cli.rs"
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 jpeg-encoder.workspace = true
 

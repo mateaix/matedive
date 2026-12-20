@@ -878,6 +878,28 @@ fn get_session_tasks(
 }
 
 #[tauri::command]
+fn get_app_notes(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<std::collections::BTreeMap<String, Vec<dive_runtime::AppNote>>, String> {
+    require_window(&window, "main")?;
+    Ok(state.session.notes.list_all())
+}
+
+#[tauri::command]
+fn clear_app_notes(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    app_key: Option<String>,
+) -> Result<(), String> {
+    require_window(&window, "main")?;
+    match app_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(key) => state.session.notes.clear_app(key),
+        None => state.session.notes.clear_all(),
+    }
+}
+
+#[tauri::command]
 async fn resume_agent_task(
     window: WebviewWindow,
     state: State<'_, AppState>,
@@ -1564,6 +1586,9 @@ pub fn run() {
     let (backends, secure_rects) = (dive_action::fake_backends(), Arc::new(Mutex::new(Vec::new())));
 
     let session = Arc::new(Session::new(backends, governance));
+    if let Some(notes_path) = storage::app_notes_path() {
+        session.notes.attach_file(notes_path);
+    }
     if let Some(loc) = persisted.locale {
         session.set_locale(loc);
     }
@@ -1720,6 +1745,8 @@ pub fn run() {
             dismiss_takeover,
             steer_agent_task,
             get_session_tasks,
+            get_app_notes,
+            clear_app_notes,
             run_instant_command,
             get_voice_status,
             set_stt_config,

@@ -758,6 +758,32 @@ impl Brain {
                         }
                     }
                 }
+                Command::Note { text } => {
+                    let mode = self.session.mode();
+                    if matches!(mode, Mode::DryRun | Mode::Guide) {
+                        state
+                            .turn_notes
+                            .push(format!("Note skipped in {mode:?} mode (preview only)."));
+                    } else {
+                        let app_key = self.session.active_app_key();
+                        let policy = self.session.governance.effective_policy().await;
+                        if self.session.kill_switch.is_killed() || self.session.is_interrupted() {
+                            return Ok(CommandOutcome::Stop);
+                        }
+                        match self.session.notes.add(&app_key, text, &policy.extra_deny_substrings)
+                        {
+                            Ok(note) => {
+                                state.turn_notes.push(format!(
+                                    "Saved note for {app_key} ({} chars).",
+                                    note.text.chars().count()
+                                ));
+                            }
+                            Err(err) => {
+                                state.turn_notes.push(format!("Note rejected: {err}"));
+                            }
+                        }
+                    }
+                }
                 Command::Task { op, text } => {
                     let mode = self.session.mode();
                     match op {
@@ -1054,7 +1080,7 @@ impl Brain {
             let frame_map = latest_table
                 .as_ref()
                 .and_then(|t| t.display.as_ref().map(|d| (d, t.width, t.height)));
-            let sys_prompt = build_system_prompt_with_frame(
+            let mut sys_prompt = build_system_prompt_with_frame(
                 self.session.mode(),
                 self.session.platform,
                 self.provider.coordinate_space(),
@@ -1062,6 +1088,12 @@ impl Brain {
                 &els,
                 frame_map,
             );
+            if let Some(notes_block) =
+                self.session.notes.prompt_block(&self.session.active_app_key())
+            {
+                sys_prompt.push_str("\n\n");
+                sys_prompt.push_str(&notes_block);
+            }
             let mut messages = Vec::with_capacity(history.len() + 1);
             messages.push(Message { role: Role::System, content: sys_prompt });
             messages.extend(history.iter().cloned());

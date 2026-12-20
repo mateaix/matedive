@@ -1,4 +1,5 @@
 use crate::approval::{ApprovalError, ApprovalStore, PendingApprovalView};
+use crate::notes::AppNotesStore;
 use crate::tasks::{SteeringQueue, TaskManager};
 use chrono::Utc;
 use dive_action::{Backends, HeldState, plan_command};
@@ -56,6 +57,7 @@ pub struct Session {
     pub approvals: ApprovalStore,
     pub steering: SteeringQueue,
     pub tasks: TaskManager,
+    pub notes: AppNotesStore,
     pub egress: Mutex<EgressPolicy>,
     pub agent_busy: Arc<AtomicBool>,
     user_interrupted: AtomicBool,
@@ -84,6 +86,7 @@ impl Session {
             approvals: ApprovalStore::new(),
             steering: SteeringQueue::new(),
             tasks: TaskManager::new(),
+            notes: AppNotesStore::new(),
             egress: Mutex::new(EgressPolicy::default()),
             agent_busy: Arc::new(AtomicBool::new(false)),
             user_interrupted: AtomicBool::new(false),
@@ -109,6 +112,16 @@ impl Session {
 
     pub fn scope(&self) -> CaptureScope {
         *self.scope.lock()
+    }
+
+    /// Stable working-memory scope key including `start_time_us` to prevent PID-reuse leakage.
+    pub fn active_app_key(&self) -> String {
+        match *self.scope.lock() {
+            CaptureScope::FullScreen => "global".to_string(),
+            CaptureScope::Private(binding) => {
+                format!("pid-{}-{}", binding.pid, binding.start_time_us)
+            }
+        }
     }
 
     pub fn set_keep_local(&self, enabled: bool) {

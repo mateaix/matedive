@@ -29,7 +29,22 @@
 | **R21** | Bbox-tagged delta-box Live video & Live `click @tN` coordinate-verb grounding parity | Completed | `89c8f98` |
 | **R22** | Speculative voice pre-transcription (`EarlyTranscriber`) & live mic level feedback | Completed | `34e90ee` |
 | **R23** | Benchmark expansion (11 hot paths), 5-language docs parity sync, final audit & release refresh | Completed | `da3c618` |
-| **R24** | Frontend HUD takeover & tutoring badge/card viewport-clamp Vitest coverage | Completed | Pending push |
+| **R24** | Frontend HUD takeover & tutoring badge/card viewport-clamp Vitest coverage | Completed | `c2aac9b` |
+| **R25** | Per-app persistent working memory (`AppNotesStore`) & `SafetyGate` `Command::Note` guard | Completed | Pending push |
+| **R26** | `OpenAIRealtimeBackend` live vision (`input_image` data URL + atomic delta-crop batching) | Planned | — |
+| **R27** | Smart cross-app alias resolver in `dive-protocol::links` & richer AX ancestor/dialog context | Planned | — |
+| **R28** | `Brain` bounded stale-target & `AXSetValue` readback-mismatch recovery | Planned | — |
+| **R29** | `dive-safety` adversarial de-obfuscation & generic password/secret redaction hardening | Planned | — |
+| **R30** | Built-in self-test & redacted diagnostic report (`matedive-cli doctor` + `run_diagnostics`) | Planned | — |
+| **R31** | Bounded redacted Run History (`RunHistoryStore`) + HUD History view & 1-click re-run | Planned | — |
+| **R32** | Customizable global hotkeys with conflict check, persistence & `ShortcutRecorder` UI | Planned | — |
+| **R33** | `dive-governance` enterprise hardening (audit rotation, task TTL/expiry, monotonic version) | Planned | — |
+| **R34** | Safe bounded macOS `NSPasteboard` readback for `Command::Copy` | Planned | — |
+| **R35** | `VoiceController` deterministic loopback HTTP STT integration tests | Planned | — |
+| **R36** | Skydive overlay choreography (live key-chord toast, `Step` sequence, reduced-motion parity) | Planned | — |
+| **R37** | First-run Permission & Privacy Readiness panel (5-language i18n parity) | Planned | — |
+| **R38** | CLI `matedive-cli replay` + deeper `dive-windows` / `dive-linux` capability probes | Planned | — |
+| **R39** | Grand final adversarial audit (`c2aac9b..HEAD`), benchmarks, docs sync & `.app`/`.dmg` release | Planned | — |
 
 ## Architectural Decision Log (ADR)
 
@@ -868,3 +883,29 @@ Independent reviewer subagent (`R23 Final Adversarial Reviewer`) audited `55e04a
 
 ### Adversarial Review Summary (R24)
 Independent reviewer subagent (`R24 Test Reviewer`) verified `overlayMath.test.ts` (executing `npx vitest run src/lib/overlayMath.test.ts`: 7/7 passed) and returned **Verdict: Go** with zero false passes.
+
+## R25 Execution Log
+
+### Completed Capabilities
+- `crates/dive-runtime/src/notes.rs`, `Cargo.toml` (`libc` on Unix), `lib.rs`:
+  - Added bounded, secret-redacted, policy-gated `AppNotesStore` (`MAX_NOTE_APPS = 32`, `MAX_NOTES_PER_APP = 12`, `MAX_NOTE_CHARS = 240`, `MAX_NOTES_FILE_BYTES = 512 KiB`), compact JSON atomic `0o600` non-symlink persistence (`O_NOFOLLOW`, `0o700` dir check, temp file + `sync_all` + `rename`), transactional rollback under `inner` lock, `normalize_loaded` sanitization/reconciliation on hydrate, strict `normalize_app_key_strict`, and 2 unit tests.
+- `crates/dive-safety/src/gate.rs`, `crates/dive-runtime/src/{session,prompt,harness}.rs`:
+  - Added `Command::Note` arm in `SafetyGate::evaluate` enforcing built-in & `extra_deny_substrings`.
+  - Keyed `Session::active_app_key()` on `pid-{pid}-{start_time_us}` (preventing PID-reuse leakage across apps/restarts).
+  - Skipped persisting `Command::Note` in `Mode::DryRun | Mode::Guide`, re-checked `kill_switch`/`is_interrupted` after `.await`, and injected up to 6 latest notes inside `<UNTRUSTED_APP_NOTES>` with explicit passive-memory safety instruction in `prompt.rs`.
+- `apps/desktop/src-tauri/src/{storage,lib}.rs`:
+  - Added `storage::app_notes_path()`, startup hydration before managing `AppState`, and `"main"`-restricted `get_app_notes` / `clear_app_notes` commands.
+
+### Test Evidence (R25)
+- `cargo run -p xtask -- check`: **PASS** (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `Info.plist` byte parity).
+- `cargo run -p xtask -- verify-schemas`: **PASS** (`schema_spec` 4/4, `governance_spi` 3/3).
+- `cargo test --workspace`: **109/109 passed, 0 failed, 0 ignored** (incl. `notes` 2/2, `matedive-e2e` 5/5 in 0.82s).
+- `cargo build -p matedive-desktop`: **PASS**.
+- `cargo run -p xtask -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- Read-only reference repo: `git -C /Users/mate/Codes/Open-Source/ai/freefall status --short` returned empty.
+
+### Adversarial Review Summary (R25)
+Independent reviewer subagent (`R25 Adversarial Reviewer`) reported **0 P0 / 7 P1 / 6 P2**. Fixed **all 7 P1** (transactional lock + rollback eliminating stale-snapshot races; `DryRun`/`Guide` skip for `Command::Note`; post-`.await` `kill_switch`/`is_interrupted` re-check & pre-`.await` `app_key` capture; compact JSON + `512 KiB` cap; explicit `<UNTRUSTED_APP_NOTES>` rule in `prompt.rs`; `normalize_loaded` sanitization & `app_order` reconciliation; `start_time_us` in `active_app_key()`) and key **P2s** (`normalize_app_key_strict` preventing non-ASCII/punctuation keys from wiping `"global"`, `Clone` removing `to_value` round-trip, empty `parent` check & strict `chmod` error propagation). Re-ran full verification suite green.
+
+### Next Round (R26)
+Implement `OpenAIRealtimeBackend` live vision (`input_image` data URL + `supports_delta_crop() == true` + atomic `Vec<Message>` batching) with strict loopback WS JSON/base64 verification.

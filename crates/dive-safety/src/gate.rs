@@ -235,7 +235,8 @@ impl SafetyGate {
             Command::Task {
                 op: dive_protocol::TaskOp::Add | dive_protocol::TaskOp::Delegate,
                 text,
-            } => {
+            }
+            | Command::Note { text } => {
                 if let Some(m) = check_text_deny(text, &cfg.extra_deny_substrings) {
                     return deny_match_to_verdict(m);
                 }

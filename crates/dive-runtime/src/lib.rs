@@ -5,6 +5,7 @@ pub mod approval;
 pub mod harness;
 pub mod instant;
 pub mod mcp;
+pub mod notes;
 pub mod prompt;
 pub mod session;
 pub mod tasks;
@@ -16,6 +17,7 @@ pub use harness::{
 };
 pub use instant::match_instant;
 pub use mcp::{McpTaskRecord, SessionMcpHandler};
+pub use notes::{AppNote, AppNotesStore, normalize_app_key};
 pub use prompt::build_system_prompt;
 pub use session::{RuntimeStatus, Session};
 pub use tasks::{SteeringQueue, TaskManager, TaskStatus, TaskSummary};
