@@ -1144,8 +1144,41 @@ Customizable Global Hotkeys — validated shortcut parser + conflict check (no d
 ### Adversarial Review Summary (R32)
 Independent reviewer subagent (`R32 Adversarial Reviewer`) returned **NO-GO** (1 P0, 4 P1, 6 P2). Fixed **P0-1** (`storage.rs` test missing `hotkeys`), **all 4 P1** (P1-1 transactional `save_settings` rollback without mutating `state.settings` early; P1-2 startup `effective_hk` stored instead of invalid config; P1-3 checked rollback status + `active_hotkeys` serialization mutex; P1-4 `e.code` capture fixing macOS `Option+Shift+M`/`K`), and key **P2s** (`Shift`-only chord rejection, platform-aware default toggle, bare `Escape` cancel, disabled inputs while busy, `CmdOrCtrl`/`Key*`/`Digit*`/duplicate-mod display cleanup, early `raw.len() > 64` check, expanded unit tests). Post-fix full verification passed 121/121 Cargo + 10/10 Vitest cleanly.
 
-### Next Round (R38)
-CLI power tools (`matedive-cli replay <script-or-stdin>` offline dry-run/safety-audit command with byte cap, symlink rejection, zero OS side effects) + deeper `dive-windows` / `dive-linux` keycode/modifier/display-server probe tests.
+### Next Round (R39)
+Grand Final Whole-Repo Audit, Criterion hot-path benchmarks, sync `docs/architecture/freefall-parity-matrix.md` and all 5 root READMEs (`en`, `zh-CN`, `ja`, `es`, `ko`), full regression (Vitest, Vite, `xtask check`, `verify-schemas`, `cargo test --workspace`, `smoke`, `doctor`), and macOS `.app`/`.dmg` release bundle verification.
+
+## Round 38 — `matedive-cli replay` Offline Safety Auditor & Deeper Windows/Linux Tests (2026-12-20)
+
+### Benchmark Gap & Target
+Operators and CI pipelines need a zero-side-effect offline script auditor to validate command sequences against MateDive's mode rules, hard-deny obfuscation filters, held-modifier combos, and secret redaction before live desktop execution. R38 also strengthens cross-platform keycode, modifier, and display-server probe coverage in `dive-windows` and `dive-linux`.
+
+### Completed Capabilities
+- `crates/dive-runtime/src/bin/matedive-cli.rs`:
+  - Added `matedive-cli replay [file|-] --mode <dry-run|guide|background|drive> [--drive-consent] [--json]` performing zero OS input, capture, or network egress.
+  - Enforced bounded safe input (`MAX_REPLAY_BYTES = 256 KiB`, `MAX_REPLAY_LINES = 2_000`), symlink/non-regular file rejection (`O_NOFOLLOW | O_NONBLOCK` on Unix), fast-fail `fmeta.len()` check before reading, NUL-byte rejection, leading `\u{FEFF}` BOM stripping, and standalone `\r` rejection.
+  - Tracked `HeldState` across lines via `plan_command` **only on `Verdict::Allow`** (so denied `hold`/`release` cannot mutate simulated modifier state) and passed `held.snapshot_keys()` into `GateContext`.
+  - Replaced raw parse error echoing with fixed-category `safe_parse_error_reason(&LineError)` so arbitrary non-pattern tokens in `UnknownVerb`, `InvalidArgs` (schemes/keys/numbers), etc. never leak; redacted/sanitized verdict reasons via `sanitize_replay_text`.
+  - Added explicit `DryRun` caveat on `Command::Copy` noting that `copy` requires confirmation in `background`/`drive` and is denied in `guide`.
+  - Added unit tests `replay_audits_modes_blocks_obfuscated_denies_and_redacts_secrets` and `replay_strips_bom_and_rejects_cr_and_nul`.
+- `crates/dive-safety/src/gate.rs`:
+  - Added `merge_held_modifiers(combo, ctx.held_keys)` in `Command::Press` so `hold command` + `press w` cannot bypass close/quit confirmation guards, and `hold control` + `press m` triggers split-line `TypedLine` submission deny checks.
+  - Added unit test `held_modifiers_merge_into_press_shortcut_checks`.
+- `crates/dive-linux/src/lib.rs` & `crates/dive-windows/src/lib.rs`:
+  - Trimmed whitespace-only env vars (`.trim().is_empty()`) in `detect_display_server` and expanded `dive-linux`/`dive-windows` unit tests covering whitespace env fallback, keycodes/keysyms, and modifiers.
+
+### Test Evidence (R38)
+- `cargo fmt --all -- --check`: **PASS**.
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS**.
+- `cargo test --workspace`: **141/141 passed, 0 failed, 0 ignored** (incl. `matedive-cli` 3/3, `dive-safety` 19/19, `dive-runtime` 22/22, `dive-linux` 1/1, `dive-windows` 1/1, `matedive-desktop-lib` 10/10, `matedive-e2e` 5/5).
+- `cargo run -p dive-runtime --bin matedive-cli -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- Live `matedive-cli replay` checks:
+  - Benign stdin `--json` (`scroll`, `type` with `sk-proj-...`, `done`): exited `0`, `type(44 chars)` redacted, zero raw secret leakage.
+  - Obfuscated `type "r\m -rf /tmp/x"`: exited non-zero, `[deny] type(13 chars) — destructive rm -rf`.
+  - Opaque secret in invalid verb & disallowed URL scheme (`opaque_raw_secret_xyz123`): exited non-zero, emitted fixed categories `"unknown command verb"` / `"invalid arguments"`, zero secret echo.
+- Read-only reference repo: `git -C /Users/mate/Codes/Open-Source/ai/freefall status -s` returned empty.
+
+### Adversarial Review Summary (R38)
+Independent reviewer subagent (`R38 Adversarial Reviewer`) reported **0 P0, 2 P1, 5 P2, 7 P3**. Fixed **both P1** (P1-1 `HeldState`/`plan_command` tracking across lines only on `Allow` + `merge_held_modifiers` in `SafetyGate`; P1-2 fixed-category `safe_parse_error_reason`), **key P2s** (P2-3 `DryRun` `Command::Copy` caveat, P2-4 BOM strip & standalone `\r` reject, P2-5 fast-fail `fmeta.len()` + NUL reject, `.trim().is_empty()` in `dive-linux`), and expanded tests. Post-fix full regression passed **141/141 Cargo**. (Remaining low-priority notes: `f1..f20`/punctuation key coverage in `dive-windows`/`dive-linux` and URL path/email redaction in `open(...)` summaries.)
 
 ## Round 37 — First-Run Permission & Privacy Readiness Panel + 5-Language i18n (2026-12-20)
 

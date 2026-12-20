@@ -154,6 +154,9 @@ impl SafetyGate {
                 Verdict::Allow
             }
             Command::Press { combo } => {
+                // Merge held modifiers so `hold command` + `press w` cannot bypass shortcut guards.
+                let effective = merge_held_modifiers(combo, ctx.held_keys);
+                let combo = &effective;
                 // Always confirm quit/close even when confirmations are turned off!
                 if is_close_combo(combo) {
                     return Verdict::Confirm {
@@ -299,6 +302,19 @@ fn deny_match_to_verdict(m: DenyMatch) -> Verdict {
         DenyMatch::HardDeny(r) => Verdict::Deny { reason: r },
         DenyMatch::RequireConfirm(r) => Verdict::Confirm { reason: r },
     }
+}
+
+fn merge_held_modifiers(combo: &KeyCombo, held_keys: &[String]) -> KeyCombo {
+    let mut modifiers = combo.modifiers.clone();
+    for m in dive_protocol::keys::MODIFIER_ORDER {
+        if held_keys.iter().any(|k| k == m) && !modifiers.iter().any(|x| x == m) {
+            modifiers.push((*m).to_string());
+        }
+    }
+    modifiers.sort_by_key(|m| {
+        dive_protocol::keys::MODIFIER_ORDER.iter().position(|x| x == m).unwrap_or(usize::MAX)
+    });
+    KeyCombo { modifiers, key: combo.key.clone() }
 }
 
 fn is_line_submit_combo(c: &KeyCombo) -> bool {
@@ -564,5 +580,32 @@ mod tests {
         let mut drive_ctx = ctx(Mode::Drive, &[]);
         drive_ctx.drive_consent = true;
         assert!(matches!(gate.evaluate(&copy, &drive_ctx, &cfg), Verdict::Confirm { .. }));
+    }
+
+    #[test]
+    fn held_modifiers_merge_into_press_shortcut_checks() {
+        let gate = SafetyGate::new();
+        let cfg = GateConfig { confirmations_enabled: false, ..GateConfig::default() };
+        let press_w = Command::Press { combo: KeyCombo { modifiers: vec![], key: "w".into() } };
+        let held = vec!["command".to_string()];
+        let mut c = ctx(Mode::Drive, &[]);
+        c.drive_consent = true;
+        c.held_keys = &held;
+        assert!(matches!(gate.evaluate(&press_w, &c, &cfg), Verdict::Confirm { .. }));
+
+        let press_m = Command::Press { combo: KeyCombo { modifiers: vec![], key: "m".into() } };
+        let mut type_ctx = ctx(Mode::Drive, &[]);
+        type_ctx.drive_consent = true;
+        assert_eq!(
+            gate.evaluate(&Command::Type { text: "rm ".into() }, &type_ctx, &cfg),
+            Verdict::Allow
+        );
+        assert_eq!(
+            gate.evaluate(&Command::Type { text: "-rf /tmp/x".into() }, &type_ctx, &cfg),
+            Verdict::Allow
+        );
+        let held_ctrl = vec!["control".to_string()];
+        c.held_keys = &held_ctrl;
+        assert!(matches!(gate.evaluate(&press_m, &c, &cfg), Verdict::Deny { .. }));
     }
 }

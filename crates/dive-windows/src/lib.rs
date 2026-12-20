@@ -53,8 +53,40 @@ mod tests {
 
     #[test]
     fn maps_windows_vk_codes() {
-        assert_eq!(virtual_key("a"), Some(0x41));
-        assert_eq!(virtual_key("return"), Some(0x0D));
-        assert_eq!(virtual_key("forwarddelete"), Some(0x2E));
+        assert_eq!(platform(), Platform::Windows);
+        assert_eq!(WINDOWS_DRIVE_TYPE_CHAR_LIMIT, 1000);
+        assert_eq!(capabilities(), &["ax.elements", "ax.query"]);
+
+        for (i, ch) in ('a'..='z').enumerate() {
+            assert_eq!(virtual_key(&ch.to_string()), Some(0x41 + i as u16));
+        }
+        for (i, ch) in ('0'..='9').enumerate() {
+            assert_eq!(virtual_key(&ch.to_string()), Some(0x30 + i as u16));
+        }
+        for (name, expected) in [
+            ("delete", 0x08),
+            ("tab", 0x09),
+            ("return", 0x0D),
+            ("shift", 0x10),
+            ("control", 0x11),
+            ("option", 0x12),
+            ("escape", 0x1B),
+            ("space", 0x20),
+            ("pageup", 0x21),
+            ("pagedown", 0x22),
+            ("end", 0x23),
+            ("home", 0x24),
+            ("left", 0x25),
+            ("up", 0x26),
+            ("right", 0x27),
+            ("down", 0x28),
+            ("forwarddelete", 0x2E),
+            ("command", 0x5B),
+        ] {
+            assert_eq!(virtual_key(name), Some(expected), "key={name}");
+        }
+        for unknown in ["", "A", "unknown", "f99", "ctrl"] {
+            assert_eq!(virtual_key(unknown), None, "expected None for {unknown:?}");
+        }
     }
 }
