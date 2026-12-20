@@ -19,11 +19,17 @@ dive-overlay.workspace = true
 dive-protocol.workspace = true
 dive-runtime.workspace = true
 dive-safety.workspace = true
+parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri.workspace = true
 tauri-plugin-global-shortcut.workspace = true
 tauri-plugin-opener.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dive-macos.workspace = true
 
 [lints]
 workspace = true

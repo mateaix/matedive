@@ -13,14 +13,36 @@
     "macOSPrivateApi": true,
     "windows": [
       {
+        "label": "main",
         "title": "MateDive",
-        "width": 720,
-        "height": 520,
+        "url": "index.html?view=assistant",
+        "width": 410,
+        "height": 640,
+        "minWidth": 360,
+        "minHeight": 460,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
         "resizable": true
+      },
+      {
+        "label": "overlay",
+        "title": "MateDive Overlay",
+        "url": "index.html?view=overlay",
+        "width": 1280,
+        "height": 800,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "shadow": false,
+        "skipTaskbar": true,
+        "focus": false,
+        "resizable": false,
+        "visible": false
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost"
     }
   },
   "bundle": {

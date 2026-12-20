@@ -985,6 +985,9 @@ version = "0.1.0"
 dependencies = [
  "dive-protocol",
  "libc",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
 ]
 
 [[package]]
@@ -1018,6 +1021,7 @@ dependencies = [
  "dive-protocol",
  "dive-safety",
  "serde",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -2497,16 +2501,20 @@ version = "0.1.0"
 dependencies = [
  "dive-action",
  "dive-governance",
+ "dive-macos",
  "dive-overlay",
  "dive-protocol",
  "dive-runtime",
  "dive-safety",
+ "parking_lot 0.13.0",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-global-shortcut",
  "tauri-plugin-opener",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

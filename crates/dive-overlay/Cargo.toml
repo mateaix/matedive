@@ -9,6 +9,7 @@ license.workspace = true
 dive-protocol.workspace = true
 dive-safety.workspace = true
 serde.workspace = true
+unicode-normalization.workspace = true
 
 [lints]
 workspace = true

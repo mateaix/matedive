@@ -2,7 +2,10 @@
 //! (`p_starttime` against PID reuse), and private CGEvent field constants.
 //! Full ScreenCaptureKit, AXUIElement, CGEventTap, and NSPanel bindings arrive in R2/R3.
 
+pub mod window;
+
 use dive_protocol::Platform;
+pub use window::{OverlayLayer, notch_safe_panel_origin, quartz_to_appkit_y};
 
 /// Private CGEvent integer fields required so `CGEventPostToPid` routes mouse
 /// events to inactive AppKit windows in Background mode.

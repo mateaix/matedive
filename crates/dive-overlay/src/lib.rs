@@ -1,240 +1,127 @@
-//! Independent AI cursor physics (`Flight` quadratic Bezier + `BuddySpring`),
-//! screen annotation budget & anti-phishing filter (`DrawBudget`, `asks_for_secret`,
-//! `strip_links`), and `ConfirmGuard` (500ms settle + hover pause + timeout=deny).
+//! Independent AI cursor physics (`BuddyAnimator`, `Flight` quadratic Bezier,
+//! `BuddySpring`), screen annotation board & anti-phishing guard (`DrawBoard`,
+//! `DrawBudget`, `asks_for_secret`, `strip_links`), and `ConfirmGuard`.
 
-use dive_protocol::Point;
-use dive_safety::is_sensitive_field;
-use serde::{Deserialize, Serialize};
-use std::time::{Duration, Instant};
+pub mod board;
+pub mod confirm;
+pub mod cursor;
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct FlightSample {
-    pub pos: Point,
-    pub tilt_deg: f64,
-    pub scale: f64,
-    pub done: bool,
-}
-
-/// Quadratic Bézier flight animation matching Freefall's `Flight.swift`.
-#[derive(Debug, Clone, Copy)]
-pub struct Flight {
-    pub start: Point,
-    pub control: Point,
-    pub target: Point,
-    pub duration_s: f64,
-}
-
-impl Flight {
-    pub fn new(start: Point, target: Point, speed_factor: f64) -> Self {
-        let dx = target.x - start.x;
-        let dy = target.y - start.y;
-        let d = (dx * dx + dy * dy).sqrt();
-        let lift = (d * 0.22).min(110.0);
-        let mid = Point::new((start.x + target.x) / 2.0, (start.y + target.y) / 2.0);
-        let (mut nx, mut ny) = if d > 1e-3 { (-dy / d, dx / d) } else { (0.0, -1.0) };
-        if ny > 0.0 {
-            nx = -nx;
-            ny = -ny;
-        }
-        let control = Point::new(mid.x + nx * lift, mid.y + ny * lift);
-        let base_dur = (d / 900.0).clamp(0.55, 1.2);
-        let duration_s = base_dur / speed_factor.max(0.1);
-        Self { start, control, target, duration_s }
-    }
-
-    pub fn sample(&self, elapsed_s: f64) -> FlightSample {
-        let raw_u = (elapsed_s / self.duration_s).clamp(0.0, 1.0);
-        let u = if raw_u < 0.5 {
-            4.0 * raw_u * raw_u * raw_u
-        } else {
-            1.0 - (-2.0 * raw_u + 2.0).powi(3) / 2.0
-        };
-        let inv = 1.0 - u;
-        let x = inv * inv * self.start.x + 2.0 * inv * u * self.control.x + u * u * self.target.x;
-        let y = inv * inv * self.start.y + 2.0 * inv * u * self.control.y + u * u * self.target.y;
-
-        let tx = 2.0 * inv * (self.control.x - self.start.x)
-            + 2.0 * u * (self.target.x - self.control.x);
-        let ty = 2.0 * inv * (self.control.y - self.start.y)
-            + 2.0 * u * (self.target.y - self.control.y);
-        let w = (std::f64::consts::PI * u).sin();
-        let angle_deg = ty.atan2(tx).to_degrees();
-        let tilt_deg = ((angle_deg + 135.0) * w).clamp(-40.0, 40.0);
-        let scale = 1.0 + 0.12 * w;
-        FlightSample { pos: Point::new(x, y), tilt_deg, scale, done: raw_u >= 1.0 }
-    }
-}
-
-/// Damped Euler spring for pointer-following companion (`k=120`, `damp=2*sqrt(k)*0.72`).
-#[derive(Debug, Clone, Copy)]
-pub struct BuddySpring {
-    pub pos: Point,
-    pub vel: Point,
-    pub k: f64,
-    pub damp: f64,
-}
-
-impl BuddySpring {
-    pub fn new(initial: Point) -> Self {
-        let k: f64 = 120.0;
-        let damp = 2.0 * k.sqrt() * 0.72;
-        Self { pos: initial, vel: Point::new(0.0, 0.0), k, damp }
-    }
-
-    pub fn step(&mut self, target: Point, dt: f64) {
-        let dt = dt.clamp(0.0, 0.05);
-        let ax = (target.x - self.pos.x) * self.k - self.vel.x * self.damp;
-        let ay = (target.y - self.pos.y) * self.k - self.vel.y * self.damp;
-        self.vel.x += ax * dt;
-        self.vel.y += ay * dt;
-        self.pos.x += self.vel.x * dt;
-        self.pos.y += self.vel.y * dt;
-    }
-}
-
-/// Rate and count limits for model-drawn annotations.
-#[derive(Debug, Clone)]
-pub struct DrawBudget {
-    pub max_per_turn: usize,
-    pub max_kept: usize,
-    pub max_answers_per_turn: usize,
-    pub turn_used: usize,
-    pub kept_used: usize,
-    pub answers_used: usize,
-}
-
-impl Default for DrawBudget {
-    fn default() -> Self {
-        Self {
-            max_per_turn: 12,
-            max_kept: 8,
-            max_answers_per_turn: 2,
-            turn_used: 0,
-            kept_used: 0,
-            answers_used: 0,
-        }
-    }
-}
-
-impl DrawBudget {
-    pub fn new_turn(&mut self) {
-        self.turn_used = 0;
-        self.answers_used = 0;
-    }
-
-    pub fn try_consume(&mut self, keep: bool, is_answer: bool) -> bool {
-        if self.turn_used >= self.max_per_turn {
-            return false;
-        }
-        if keep && self.kept_used >= self.max_kept {
-            return false;
-        }
-        if is_answer && self.answers_used >= self.max_answers_per_turn {
-            return false;
-        }
-        self.turn_used += 1;
-        if keep {
-            self.kept_used += 1;
-        }
-        if is_answer {
-            self.answers_used += 1;
-        }
-        true
-    }
-}
-
-/// Blocks overlay cards/labels from phishing credentials or 2FA codes.
-pub fn asks_for_secret(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    (lower.contains("enter")
-        || lower.contains("type")
-        || lower.contains("provide")
-        || lower.contains("输入"))
-        && is_sensitive_field(&lower)
-}
-
-/// Strips markdown links so model-drawn text cards can never become clickable phishing links.
-pub fn strip_links(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    let bytes = text.as_bytes();
-    while i < bytes.len() {
-        if bytes[i] == b'['
-            && let Some(mid) = text[i..].find("](")
-            && let Some(end) = text[i + mid + 2..].find(')')
-        {
-            out.push_str(&text[i + 1..i + mid]);
-            i += mid + 2 + end + 1;
-            continue;
-        }
-        let ch = text[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out.replace("https://", "").replace("http://", "")
-}
-
-/// Confirmation pill guard: 500ms settle delay, hover pause, timeout = deny.
-#[derive(Debug, Clone)]
-pub struct ConfirmGuard {
-    shown_at: Instant,
-    settle: Duration,
-    timeout: Duration,
-    paused_at: Option<Instant>,
-    paused_total: Duration,
-}
-
-impl ConfirmGuard {
-    pub fn new(shown_at: Instant, timeout: Duration) -> Self {
-        Self {
-            shown_at,
-            settle: Duration::from_millis(500),
-            timeout,
-            paused_at: None,
-            paused_total: Duration::ZERO,
-        }
-    }
-
-    pub fn set_hovered(&mut self, hovered: bool, now: Instant) {
-        if hovered && self.paused_at.is_none() {
-            self.paused_at = Some(now);
-        } else if !hovered && let Some(start) = self.paused_at.take() {
-            self.paused_total += now.saturating_duration_since(start);
-        }
-    }
-
-    pub fn is_expired(&self, now: Instant) -> bool {
-        let active_pause =
-            self.paused_at.map(|p| now.saturating_duration_since(p)).unwrap_or_default();
-        now.saturating_duration_since(self.shown_at)
-            .saturating_sub(self.paused_total + active_pause)
-            >= self.timeout
-    }
-
-    pub fn can_approve(&self, now: Instant, is_injected_event: bool) -> bool {
-        !is_injected_event
-            && !self.is_expired(now)
-            && now.saturating_duration_since(self.shown_at) >= self.settle
-    }
-}
+pub use board::{
+    AnnotationItem, DrawBoard, DrawBoardError, DrawBudget, HIT_STROKE_BAND_PT,
+    MAX_ACTIVE_ANNOTATIONS, MAX_KEPT_ANNOTATIONS, asks_for_secret, strip_links,
+};
+pub use confirm::{ConfirmGuard, ConfirmSnapshot};
+pub use cursor::{
+    BuddyAnimator, BuddySnapshot, BuddySpring, BuddyVisualState, ClickRipple, CometDot, Flight,
+    FlightSample, SpeechBubble, cubic_ease_in_out,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dive_protocol::{DrawCommand, DrawShape, Point, Rect};
+    use std::time::{Duration, Instant};
 
     #[test]
-    fn flight_arcs_upward_and_confirm_guard_enforces_settle() {
+    fn flight_arcs_upward_and_emits_comet_trail() {
         let f = Flight::new(Point::new(0.0, 400.0), Point::new(800.0, 400.0), 1.0);
         let mid = f.sample(f.duration_s / 2.0);
         assert!(mid.pos.y < 400.0, "arc should lift upward");
         assert!(f.sample(f.duration_s).done);
+        let trail = f.comet_trail(f.duration_s / 2.0);
+        assert_eq!(trail.len(), 12);
+        assert!(trail[0].opacity > trail[11].opacity);
+    }
 
+    #[test]
+    fn buddy_animator_preview_skips_ripple() {
+        let mut buddy = BuddyAnimator::new(Point::new(100.0, 100.0));
+        buddy.fly_to(Point::new(500.0, 300.0), true);
+        let mut saw_ripple = false;
+        for _ in 0..80 {
+            let snap = buddy.step(0.016, None);
+            if snap.ripple.is_some() {
+                saw_ripple = true;
+            }
+        }
+        assert!(!saw_ripple);
+    }
+
+    #[test]
+    fn draw_board_guards_secrets_links_and_outline_hit_test() {
+        let mut board = DrawBoard::new();
+        let phishing = DrawCommand {
+            shape: DrawShape::Label,
+            target_rect: Some(Rect::new(10.0, 10.0, 120.0, 30.0)),
+            from: None,
+            to: None,
+            element: None,
+            text: Some("请输入您的密码".into()),
+            color: None,
+            keep: false,
+        };
+        assert_eq!(board.add(phishing, &[]), Err(DrawBoardError::PhishingCopyRejected));
+
+        let over_pw = DrawCommand {
+            shape: DrawShape::Box,
+            target_rect: Some(Rect::new(50.0, 50.0, 100.0, 40.0)),
+            from: None,
+            to: None,
+            element: None,
+            text: None,
+            color: None,
+            keep: false,
+        };
+        assert_eq!(
+            board.add(over_pw, &[Rect::new(80.0, 60.0, 40.0, 20.0)]),
+            Err(DrawBoardError::OverlapsSecureField)
+        );
+
+        let box_cmd = DrawCommand {
+            shape: DrawShape::Box,
+            target_rect: Some(Rect::new(100.0, 100.0, 200.0, 120.0)),
+            from: None,
+            to: None,
+            element: None,
+            text: Some("Check [Docs](HTTPS://evil.test)".into()),
+            color: None,
+            keep: false,
+        };
+        let id = board.add(box_cmd, &[]).unwrap();
+        assert_eq!(board.items()[0].text.as_deref(), Some("Check Docs"));
+        // Interior is click-through!
+        assert_eq!(board.hit_test(Point::new(200.0, 160.0)), None);
+        // Border hits the annotation id!
+        assert_eq!(board.hit_test(Point::new(100.0, 160.0)), Some(id.as_str()));
+    }
+
+    #[test]
+    fn confirm_guard_enforces_settle_hover_pause_and_rejects_injected() {
         let t0 = Instant::now();
-        let g = ConfirmGuard::new(t0, Duration::from_secs(60));
+        let mut g = ConfirmGuard::with_details("c1", "Send email", t0, Duration::from_secs(10));
         assert!(!g.can_approve(t0 + Duration::from_millis(200), false));
         assert!(!g.can_approve(t0 + Duration::from_millis(800), true));
         assert!(g.can_approve(t0 + Duration::from_millis(800), false));
-        assert!(asks_for_secret("Please enter your password here"));
-        assert_eq!(strip_links("See [Docs](https://evil.test)"), "See Docs");
+
+        g.set_hovered(true, t0 + Duration::from_secs(2));
+        assert!((g.remaining_s(t0 + Duration::from_secs(8)) - 8.0).abs() < 0.05);
+        g.set_hovered(false, t0 + Duration::from_secs(8));
+        assert!(!g.is_expired(t0 + Duration::from_secs(12)));
+        // Homoglyph + zero-width phishing bypass must fail
+        assert!(asks_for_secret("\u{0415}nt\u{200b}er your password"));
+        assert!(asks_for_secret("Confirma tu contraseña"));
+        // Fixed-point & balanced-paren link stripping
+        assert_eq!(strip_links("htjavascript:tp://evil.test"), "evil.test");
+        assert_eq!(strip_links("[not a link] safe [x](javascript:foo(1))"), "[not a link] safe x");
+
+        // Zero-distance flight & NaN safety
+        let mut b = BuddyAnimator::new(Point::new(100.0, 100.0));
+        b.fly_to(Point::new(100.0, 100.0), false);
+        let s = b.step(f64::NAN, Some(Point::new(f64::NAN, 0.0)));
+        assert!(s.pos.x.is_finite() && s.tilt_deg == 0.0 && s.scale == 1.0);
+
+        // Hover pause is capped at MAX_HOVER_PAUSE (30s) so timeout can never stall forever
+        g.set_hovered(true, t0 + Duration::from_secs(10));
+        assert!(g.is_expired(t0 + Duration::from_secs(50)));
     }
 }

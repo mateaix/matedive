@@ -18,4 +18,6 @@ pub use interrupt::{
     EVENT_TAG, InputArbiter, InterruptAction, KillSwitch, PointerTolerance, UserInputEvent,
 };
 pub use redact::{error_text, redact};
-pub use risk::{is_backs_out, is_risky, is_sensitive_field, risk_score};
+pub use risk::{
+    is_backs_out, is_risky, is_sensitive_field, risk_score, strip_invisible_and_fold_homoglyphs,
+};

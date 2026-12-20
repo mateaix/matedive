@@ -1,0 +1,486 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { X } from 'lucide-react';
+import { useI18n } from '../i18n';
+import {
+  cubicEaseOut,
+  isTauriHost,
+  stateColor,
+  upwardArcControl,
+  type AnnotationItem,
+  type OverlaySnapshot,
+} from '../lib/overlayMath';
+
+const INITIAL_SNAPSHOT: OverlaySnapshot = {
+  visible: true,
+  buddy: {
+    pos: { x: 280, y: 220 },
+    tilt_deg: 0,
+    scale: 1,
+    state: 'idle',
+    trail: [],
+    ripple: null,
+    mic_level: 0,
+    shake_x: 0,
+    breath_phase: 0,
+    bubble: null,
+    active_anim: false,
+  },
+  annotations: [],
+  confirm: null,
+};
+
+function drawDropCursor(
+  ctx: CanvasRenderingContext2D,
+  snap: OverlaySnapshot['buddy'],
+  timeSec: number,
+  reducedMotion: boolean,
+) {
+  const color = stateColor(snap.state);
+
+  if (!reducedMotion) {
+    for (const dot of snap.trail) {
+      ctx.save();
+      ctx.globalAlpha = dot.opacity;
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.arc(dot.pos.x, dot.pos.y, dot.diameter / 2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    if (snap.ripple) {
+      ctx.save();
+      ctx.globalAlpha = snap.ripple.opacity;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(snap.ripple.pos.x, snap.ripple.pos.y, snap.ripple.radius, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    if (snap.state === 'listening') {
+      const pulse = 0.5 + 0.5 * Math.sin(timeSec * 6);
+      for (let i = 0; i < 2; i++) {
+        const r = 18 + i * 10 + pulse * 6 + snap.mic_level * 14;
+        ctx.save();
+        ctx.globalAlpha = 0.35 - i * 0.12;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(snap.pos.x + 12, snap.pos.y + 12, r, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+  }
+
+  const breathScale = reducedMotion ? 1 : 1 + snap.breath_phase * 0.035;
+  const breathLift = reducedMotion ? 0 : -1.5 * snap.breath_phase;
+  const shakeX = reducedMotion ? 0 : snap.shake_x;
+  const totalScale = snap.scale * breathScale;
+
+  ctx.save();
+  ctx.translate(snap.pos.x + shakeX, snap.pos.y + breathLift);
+  ctx.rotate((snap.tilt_deg * Math.PI) / 180);
+  ctx.scale(totalScale, totalScale);
+
+  ctx.shadowColor = color;
+  ctx.shadowBlur = snap.state === 'idle' ? 10 : 18;
+  ctx.fillStyle = color;
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.moveTo(3, 3);
+  ctx.bezierCurveTo(10, 3, 25, 10, 25, 18);
+  ctx.arc(16, 18, 9, 0, Math.PI * 1.15);
+  ctx.bezierCurveTo(6, 22, 3, 10, 3, 3);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = 'rgba(255,255,255,0.45)';
+  ctx.beginPath();
+  ctx.ellipse(13, 12, 3.2, 2.0, -0.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  if (snap.state === 'thinking' && !reducedMotion) {
+    const phase = (timeSec % 1.1) / 1.1;
+    ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(15.5, 17, 6.5, phase * Math.PI * 2, phase * Math.PI * 2 + 1.4);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+function drawAnnotation(
+  ctx: CanvasRenderingContext2D,
+  item: AnnotationItem,
+  reducedMotion: boolean,
+) {
+  const k = reducedMotion ? 1 : cubicEaseOut(item.progress);
+  ctx.save();
+  ctx.globalAlpha = Math.max(0.2, k);
+
+  if ((item.shape === 'box' || item.shape === 'highlight') && item.rect) {
+    const { x, y, w, h } = item.rect;
+    ctx.lineJoin = 'round';
+    ctx.shadowColor = item.color;
+    ctx.shadowBlur = 8;
+    ctx.strokeStyle = 'rgba(0,0,0,0.32)';
+    ctx.lineWidth = 5;
+    ctx.strokeRect(x, y, w, h);
+
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = item.color;
+    ctx.lineWidth = 2.4;
+    ctx.strokeRect(x, y, w, h);
+
+    if (item.shape === 'highlight') {
+      ctx.fillStyle = `${item.color}22`;
+      ctx.fillRect(x, y, w, h);
+    }
+  } else if ((item.shape === 'circle' || item.shape === 'ellipse') && item.rect) {
+    const cx = item.rect.x + item.rect.w / 2;
+    const cy = item.rect.y + item.rect.h / 2;
+    const rx = Math.max(8, item.rect.w / 2);
+    const ry = Math.max(8, item.rect.h / 2);
+    ctx.shadowColor = item.color;
+    ctx.shadowBlur = 8;
+    ctx.strokeStyle = item.color;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2 * k);
+    ctx.stroke();
+  } else if ((item.shape === 'arrow' || item.shape === 'line') && item.from && item.to) {
+    const ctrl =
+      item.shape === 'arrow'
+        ? upwardArcControl(item.from, item.to)
+        : { x: (item.from.x + item.to.x) / 2, y: (item.from.y + item.to.y) / 2 };
+
+    ctx.shadowColor = item.color;
+    ctx.shadowBlur = 6;
+    ctx.strokeStyle = 'rgba(0,0,0,0.32)';
+    ctx.lineWidth = 5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(item.from.x, item.from.y);
+    ctx.quadraticCurveTo(ctrl.x, ctrl.y, item.to.x, item.to.y);
+    ctx.stroke();
+
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = item.color;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(item.from.x, item.from.y);
+    ctx.quadraticCurveTo(ctrl.x, ctrl.y, item.to.x, item.to.y);
+    ctx.stroke();
+
+    if (item.shape === 'arrow') {
+      const ang = Math.atan2(item.to.y - ctrl.y, item.to.x - ctrl.x);
+      ctx.fillStyle = item.color;
+      ctx.beginPath();
+      ctx.moveTo(item.to.x, item.to.y);
+      ctx.lineTo(item.to.x - 12 * Math.cos(ang - 0.45), item.to.y - 12 * Math.sin(ang - 0.45));
+      ctx.lineTo(item.to.x - 12 * Math.cos(ang + 0.45), item.to.y - 12 * Math.sin(ang + 0.45));
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+}
+
+export function OverlayStage() {
+  const { t } = useI18n();
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const snapRef = useRef<OverlaySnapshot>(INITIAL_SNAPSHOT);
+  const hoveredRef = useRef<Set<string>>(new Set());
+  const rafRef = useRef<number>(0);
+  const [snap, setSnap] = useState<OverlaySnapshot>(INITIAL_SNAPSHOT);
+  const [reducedMotion, setReducedMotion] = useState(false);
+
+  const syncClickThrough = useCallback(() => {
+    if (isTauriHost()) {
+      const ignore = hoveredRef.current.size === 0;
+      void invoke('overlay_set_click_through', { ignore }).catch(() => undefined);
+    }
+  }, []);
+
+  const enterInteractive = useCallback(
+    (id: string) => {
+      hoveredRef.current.add(id);
+      syncClickThrough();
+    },
+    [syncClickThrough],
+  );
+
+  const leaveInteractive = useCallback(
+    (id: string) => {
+      hoveredRef.current.delete(id);
+      syncClickThrough();
+    },
+    [syncClickThrough],
+  );
+
+  const scheduleDraw = useCallback(() => {
+    if (rafRef.current) return;
+    const render = (tsMs: number) => {
+      rafRef.current = 0;
+      const canvas = canvasRef.current;
+      const cur = snapRef.current;
+      if (canvas) {
+        const dpr = window.devicePixelRatio || 1;
+        const w = window.innerWidth;
+        const h = window.innerHeight;
+        if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+          canvas.width = Math.round(w * dpr);
+          canvas.height = Math.round(h * dpr);
+        }
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          ctx.clearRect(0, 0, w, h);
+          if (cur.visible) {
+            for (const item of cur.annotations) {
+              drawAnnotation(ctx, item, reducedMotion);
+            }
+            drawDropCursor(ctx, cur.buddy, tsMs / 1000, reducedMotion);
+          }
+        }
+      }
+
+      const continuous =
+        cur.visible &&
+        !reducedMotion &&
+        (cur.buddy.active_anim ||
+          cur.buddy.state === 'listening' ||
+          cur.buddy.state === 'thinking' ||
+          cur.annotations.some((a) => a.progress < 1));
+      if (continuous) {
+        rafRef.current = window.requestAnimationFrame(render);
+      }
+    };
+    rafRef.current = window.requestAnimationFrame(render);
+  }, [reducedMotion]);
+
+  // Prune disappeared interactive IDs so click-through can never get trapped.
+  useEffect(() => {
+    const valid = new Set<string>();
+    if (snap.visible) {
+      for (const a of snap.annotations) valid.add(a.id);
+      if (snap.confirm) valid.add(snap.confirm.confirm_id);
+    }
+    let changed = false;
+    for (const id of Array.from(hoveredRef.current)) {
+      if (!valid.has(id)) {
+        hoveredRef.current.delete(id);
+        changed = true;
+      }
+    }
+    if (changed) syncClickThrough();
+    scheduleDraw();
+  }, [snap, scheduleDraw, syncClickThrough]);
+
+  useEffect(() => {
+    const mq = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+    const initialReduced = Boolean(mq?.matches);
+    setReducedMotion(initialReduced);
+    if (isTauriHost()) {
+      void invoke('overlay_set_reduced_motion', { enabled: initialReduced }).catch(() => undefined);
+    }
+    const onChange = (e: MediaQueryListEvent) => {
+      setReducedMotion(e.matches);
+      if (isTauriHost()) {
+        void invoke('overlay_set_reduced_motion', { enabled: e.matches }).catch(() => undefined);
+      }
+    };
+    mq?.addEventListener('change', onChange);
+
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    if (isTauriHost()) {
+      void invoke<OverlaySnapshot>('get_overlay_snapshot')
+        .then((initial) => {
+          if (cancelled) return;
+          snapRef.current = initial;
+          setSnap(initial);
+        })
+        .catch(() => undefined);
+      void listen<OverlaySnapshot>('overlay://snapshot', (ev) => {
+        if (cancelled) return;
+        snapRef.current = ev.payload;
+        setSnap(ev.payload);
+      }).then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      });
+    }
+
+    const onResize = () => scheduleDraw();
+    window.addEventListener('resize', onResize);
+
+    return () => {
+      cancelled = true;
+      mq?.removeEventListener('change', onChange);
+      window.removeEventListener('resize', onResize);
+      unlisten?.();
+      if (rafRef.current) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = 0;
+      }
+    };
+  }, [scheduleDraw]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && snapRef.current.confirm && isTauriHost()) {
+        void invoke('overlay_reply_confirm', {
+          confirmId: snapRef.current.confirm.confirm_id,
+          approved: false,
+        }).catch(() => undefined);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  if (!snap.visible) return null;
+
+  const confirm = snap.confirm;
+  const ringPct =
+    confirm && confirm.countdown_s > 0
+      ? Math.max(0, Math.min(1, confirm.remaining_s / confirm.countdown_s))
+      : 0;
+  const circumference = 2 * Math.PI * 14;
+  const bubbleLeft = Math.max(12, Math.min(window.innerWidth - 260, snap.buddy.pos.x + 30));
+  const confirmLeft = Math.max(16, Math.min(window.innerWidth - 360, snap.buddy.pos.x + 28));
+  const confirmTop = Math.max(16, Math.min(window.innerHeight - 90, snap.buddy.pos.y + 34));
+
+  return (
+    <div className="pointer-events-none fixed inset-0 overflow-hidden select-none">
+      <canvas ref={canvasRef} className="fixed inset-0 h-full w-full" />
+
+      {snap.buddy.bubble && (
+        <div
+          className="fixed max-w-[240px] rounded-xl border border-slate-700/70 bg-slate-900/90 px-3 py-1.5 text-xs text-slate-100 shadow-lg backdrop-blur"
+          style={{ left: bubbleLeft, top: Math.max(12, snap.buddy.pos.y - 6) }}
+        >
+          {snap.buddy.bubble.text}
+        </div>
+      )}
+
+      {snap.annotations.map((ann) =>
+        ann.rect && ann.text ? (
+          <div
+            key={ann.id}
+            onMouseEnter={() => enterInteractive(ann.id)}
+            onMouseLeave={() => leaveInteractive(ann.id)}
+            className="pointer-events-auto fixed flex items-center gap-1.5 rounded-md border border-slate-700/80 bg-slate-950/90 px-2 py-0.5 text-[11px] font-medium text-slate-100 shadow"
+            style={{ left: ann.rect.x, top: Math.max(6, ann.rect.y - 24) }}
+          >
+            <span className="flex h-3.5 w-3.5 items-center justify-center rounded-sm bg-sky-500 text-[9px] font-bold text-slate-950">
+              M
+            </span>
+            <span>{ann.text}</span>
+            <button
+              type="button"
+              aria-label={t('confirm.cancel')}
+              onClick={() => {
+                if (isTauriHost()) {
+                  void invoke('overlay_dismiss_annotation', { id: ann.id }).catch(() => undefined);
+                }
+                leaveInteractive(ann.id);
+              }}
+              className="ml-0.5 rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        ) : null,
+      )}
+
+      {confirm && (
+        <div
+          onMouseEnter={() => {
+            enterInteractive(confirm.confirm_id);
+            if (isTauriHost()) {
+              void invoke('overlay_set_confirm_hovered', { hovered: true }).catch(() => undefined);
+            }
+          }}
+          onMouseLeave={() => {
+            leaveInteractive(confirm.confirm_id);
+            if (isTauriHost()) {
+              void invoke('overlay_set_confirm_hovered', { hovered: false }).catch(() => undefined);
+            }
+          }}
+          className="pointer-events-auto fixed flex items-center gap-3 rounded-2xl border border-amber-400/50 bg-slate-950/95 px-4 py-2.5 text-xs text-slate-100 shadow-2xl backdrop-blur"
+          style={{ left: confirmLeft, top: confirmTop }}
+        >
+          <svg className="h-9 w-9 shrink-0 -rotate-90" viewBox="0 0 36 36">
+            <circle cx="18" cy="18" r="14" stroke="#334155" strokeWidth="3" fill="none" />
+            <circle
+              cx="18"
+              cy="18"
+              r="14"
+              stroke={confirm.hovered ? '#fbbf24' : '#f59e0b'}
+              strokeWidth="3"
+              fill="none"
+              strokeDasharray={circumference}
+              strokeDashoffset={circumference * (1 - ringPct)}
+              strokeLinecap="round"
+            />
+          </svg>
+          <div className="max-w-[180px]">
+            <p className="font-medium text-amber-100">{confirm.summary}</p>
+            <p className="text-[10px] text-slate-400">
+              {confirm.hovered ? t('confirm.paused') : `${Math.ceil(confirm.remaining_s)}s`}
+            </p>
+          </div>
+          <div className="flex gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                if (isTauriHost()) {
+                  void invoke('overlay_reply_confirm', {
+                    confirmId: confirm.confirm_id,
+                    approved: false,
+                  }).catch(() => undefined);
+                }
+                leaveInteractive(confirm.confirm_id);
+              }}
+              className="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-slate-200 hover:bg-slate-700"
+            >
+              {t('confirm.cancel')}
+            </button>
+            <button
+              type="button"
+              disabled={!confirm.settled}
+              onClick={() => {
+                if (isTauriHost()) {
+                  void invoke('overlay_reply_confirm', {
+                    confirmId: confirm.confirm_id,
+                    approved: true,
+                  }).catch(() => undefined);
+                }
+                leaveInteractive(confirm.confirm_id);
+              }}
+              className="rounded-lg bg-amber-500 px-2.5 py-1 font-medium text-slate-950 hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {confirm.settled ? t('confirm.approve') : t('confirm.settling')}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -6,8 +6,8 @@
 
 | Round | Focus | Status | Commit |
 | :--- | :--- | :--- | :--- |
-| **R1** | Source analysis, parity matrix, Edition 2024 / Resolver 3 workspace, 5-language i18n, core protocols, safety, governance SPI, runtime smoke loop, React 19 + Tauri 2 shell | Completed | Pending push |
-| **R2** | Desktop prototype & interactive overlay: system tray, global hotkeys, floating assistant, independent AI cursor, target highlight, screen annotations, state animations | Pending | — |
+| **R1** | Source analysis, parity matrix, Edition 2024 / Resolver 3 workspace, 5-language i18n, core protocols, safety, governance SPI, runtime smoke loop, React 19 + Tauri 2 shell | Completed | `3f021e2` |
+| **R2** | Desktop prototype & interactive overlay: system tray, global hotkeys, floating assistant, independent AI cursor, target highlight, screen annotations, state animations | Completed | Pending push |
 | **R3** | Native macOS perception & execution: ScreenCaptureKit + watchdog, ChangeGate, `AXUIElement` tree, window detection, `CGEvent` / `CGEventPostToPid` (fields 91/92), `CGEventTap` | Pending | — |
 | **R4** | Rust Agent Harness: real cloud/local model HTTP/SSE adapters (OpenAI, Anthropic, Gemini, Ollama/OpenAI-compat), `Decider`, streaming planning, execution, verification, recovery | Pending | — |
 | **R5** | Real-time multimodal interaction: `cpal` mic capture, streaming STT/TTS, barge-in, OpenAI Realtime / Gemini Live | Pending | — |
@@ -67,5 +67,30 @@ Independent reviewer subagent (`R1 Adversarial Reviewer`) audited workspace DAG,
 - Tighten `apps/desktop/src-tauri/tauri.conf.json` CSP before release (R8).
 - Add real OS adapters in R2 (`NSPanel`, tray, hotkeys, React Canvas AI cursor & annotations) and R3 (ScreenCaptureKit + watchdog, `AXUIElement`, `CGEventPostToPid` fields 91/92, `CGEventTap`).
 
-### Next Round Plan (R2)
-Build the interactive desktop prototype & overlay on macOS: tray icon + menu, global hotkeys (`Ctrl+Space` hold / `Shift+Cmd+Space` command box), notch-safe floating command panel, per-display non-activating `NSPanel` overlays, React Canvas independent AI cursor (Bézier flight + spring + comet trail + ripples), target highlight & drawing annotations, and state animations.
+### Next Round Plan (R3)
+Implement native macOS perception & execution in `dive-macos`, `dive-capture`, and `dive-action`:
+- `ProcessIdentity` (`sysctl KERN_PROC_PID` `p_starttime`) against PID reuse
+- `ScreenCaptureKit` capture stream + quiet-stream `SCScreenshotManager` watchdog + Retina pixel <-> Quartz point mapping + fail-closed `SecureFieldMask`
+- `AXUIElement` traversal (transient layers first, secure field pruning, 1.0pt staleness re-check)
+- `CGEvent` / `CGEventPostToPid` (fields 91/92, 20-UTF16 chunking, `EVENT_TAG`) + Carbon TIS cached on main thread + listen-only `CGEventTap` interrupt & double-Esc kill switch
+- True `NSPanel` (`NonactivatingPanel`) upgrade + real `secure_rects` wired to `DrawBoard` + trusted OS event gate for `overlay_reply_confirm`
+
+## R2 Execution Log
+
+### Completed Capabilities
+- `dive-overlay`: modular `cursor.rs` (`BuddyAnimator`, `BuddyVisualState`, quadratic Bézier `Flight`, 12-dot comet trail, `ClickRipple`, CJK-aware `SpeechBubble`, `reduced_motion`), `board.rs` (`DrawBoard` 24/8 caps, homoglyph-safe `asks_for_secret`, fixed-point balanced-paren `strip_links`, `Erase`, `OverlapsSecureField` incl. arrow bounds, ellipse/Bézier `hit_test` outline bands), `confirm.rs` (`ConfirmGuard` 500ms settle, 30s capped hover pause, timeout = deny).
+- `dive-macos`: `window.rs` (`OverlayLayer`, `quartz_to_appkit_y`, `notch_safe_panel_origin`, dynamic main-thread + `isKindOfClass` guarded `configure_overlay_nswindow`, `primary_screen_frame` via `NSScreen::screens().firstObject()`).
+- `apps/desktop/src-tauri`: `overlay.rs` (`OverlayController` on-demand 60 Hz event loop, startup hidden-until-configured), `tray.rs` (left-click toggle + mode/overlay/clear/stop/quit menu), `hotkeys.rs` (distinct `Shift+Cmd/Ctrl+Space`, `Ctrl+Shift+M`, `Alt+Shift+Esc`), `lib.rs` (least-privilege window-label checks, coord/color/length validation, `set_drive_consent` & kill-switch cancel confirmations), split capabilities (`default.json` + `overlay.json`), strict CSP.
+- `apps/desktop/src`: React 19 `FloatingAssistant.tsx` & `OverlayStage.tsx` (Retina `<canvas>`, hovered-ID Set click-through, async `listen` cleanup guard, on-demand rAF, full `prefers-reduced-motion`), `lib/overlayMath.ts`, 48-key 5-language i18n (`en`, `zh-CN`, `ja`, `es`, `ko`).
+
+### Test Evidence (R2)
+- `cd apps/desktop && npm test`: **6/6 passed** (Vitest 5.1.2: 5-language 48-key parity + overlay math).
+- `cd apps/desktop && npm run build`: **PASS** (`tsc --noEmit && vite build`, 136 ms).
+- `cargo fmt --all -- --check`: **PASS**.
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings).
+- `cargo test --workspace`: **44/44 passed, 0 failed** (incl. `dive-overlay` 4/4, `dive-macos` 2/2, `matedive-desktop` 1/1).
+- `cargo build -p matedive-desktop`: **PASS** (links full macOS Tauri 2 + `objc2` binary).
+- `cargo run -p dive-runtime --bin matedive-cli -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+
+### Adversarial Review Summary (R2)
+Independent reviewer subagent (`R2 Adversarial Reviewer`) audited `dive-overlay`, `dive-macos`, `src-tauri`, and React components. Fixed all 4 P0 + 6 P1 findings (split capabilities + strict CSP + `window.label()` auth, dynamic main-thread & `isKindOfClass` check + `NSScreen::screens().firstObject()`, `DrawBudget` turn bug + IPC input validation + confirmation anti-phishing, homoglyph-folded `asks_for_secret` & fixed-point balanced-paren `strip_links`, hover-ID Set click-through + `StrictMode` listen cleanup, on-demand rAF + full `reduced_motion`, 30s capped `ConfirmGuard` hover pause + cancel on kill/consent-revoke, `Erase` + arrow bounds + ellipse/Bézier `hit_test`, NaN/zero-distance/CJK bubble guards, distinct `Ctrl+Shift+M` hotkey + safe `end_listening` + startup-hidden overlay).

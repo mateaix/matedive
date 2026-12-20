@@ -73,6 +73,11 @@ hex = "0.4.3"
 base64 = "0.23.1"
 jsonschema = "0.66.1"
 
+# macOS native bindings (latest stable versions)
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSGeometry", "NSArray"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSWindow", "NSScreen", "NSColor", "NSView", "NSResponder", "objc2-core-foundation"] }
+
 # Desktop (Tauri 2)
 tauri = { version = "2.13.1", features = ["tray-icon", "macos-private-api"] }
 tauri-build = "2.8.1"

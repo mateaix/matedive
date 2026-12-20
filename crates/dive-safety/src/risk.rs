@@ -1,6 +1,6 @@
 use unicode_normalization::UnicodeNormalization;
 
-fn strip_invisible_and_fold_homoglyphs(raw: &str) -> String {
+pub fn strip_invisible_and_fold_homoglyphs(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for c in raw.nfkc() {
         if matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{feff}' | '\u{00ad}')
@@ -121,11 +121,17 @@ const SENSITIVE_FIELD_STEMS: &[&str] = &[
     "password",
     "passwd",
     "passcode",
+    "passphrase",
     "pin",
     "cvv",
     "cvc",
     "card number",
     "credit card",
+    "security code",
+    "verification code",
+    "recovery code",
+    "backup code",
+    "credential",
     "iban",
     "routing",
     "ssn",
@@ -139,12 +145,28 @@ const SENSITIVE_FIELD_STEMS: &[&str] = &[
     "private key",
     "api key",
     "secret",
+    "token",
     "密码",
     "验证码",
     "银行卡",
     "私钥",
+    "安全码",
     "パスワード",
+    "暗証番号",
+    "認証コード",
+    "秘密鍵",
+    "クレジットカード",
     "비밀번호",
+    "인증번호",
+    "보안코드",
+    "개인키",
+    "신용카드",
+    "패스워드",
+    "contraseña",
+    "contrasena",
+    "clave",
+    "tarjeta",
+    "codigo",
 ];
 
 const BACKS_OUT_WORDS: &[&str] = &[

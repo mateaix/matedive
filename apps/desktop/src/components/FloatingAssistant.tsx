@@ -1,0 +1,488 @@
+import { useCallback, useEffect, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import {
+  Activity,
+  ArrowUpRight,
+  Eraser,
+  Globe,
+  Mic,
+  Minimize2,
+  MousePointerClick,
+  OctagonX,
+  RotateCcw,
+  ShieldAlert,
+  ShieldCheck,
+  Square,
+  Terminal,
+} from 'lucide-react';
+import { useI18n, type LocaleCode } from '../i18n';
+import { isTauriHost, stateColor, type BuddyVisualState } from '../lib/overlayMath';
+
+interface RuntimeStatus {
+  version: string;
+  platform: string;
+  mode: string;
+  locale: LocaleCode;
+  drive_consent: boolean;
+  killed: boolean;
+  device_id: string;
+  audit_count: number;
+}
+
+interface HotkeyStatus {
+  toggle_assistant: string;
+  hold_to_talk: string;
+  emergency_stop: string;
+  warnings: string[];
+}
+
+interface AuditEvent {
+  event_id: string;
+  timestamp: string;
+  mode: string;
+  verdict: string;
+  summary: string;
+}
+
+const MODES: Array<{ id: string; labelKey: string }> = [
+  { id: 'dry-run', labelKey: 'mode.dryRun' },
+  { id: 'guide', labelKey: 'mode.guide' },
+  { id: 'background', labelKey: 'mode.background' },
+  { id: 'drive', labelKey: 'mode.drive' },
+];
+
+export function FloatingAssistant() {
+  const { locale, setLocale, t, locales } = useI18n();
+  const [status, setStatus] = useState<RuntimeStatus | null>(null);
+  const [hotkeys, setHotkeys] = useState<HotkeyStatus | null>(null);
+  const [audits, setAudits] = useState<AuditEvent[]>([]);
+  const [attached, setAttached] = useState(false);
+  const [prompt, setPrompt] = useState('');
+  const [output, setOutput] = useState('');
+  const [listening, setListening] = useState(false);
+  const [visualState, setVisualState] = useState<BuddyVisualState>('idle');
+
+  const refresh = useCallback(async () => {
+    if (!isTauriHost()) return;
+    try {
+      const [s, hk, a] = await Promise.all([
+        invoke<RuntimeStatus>('get_runtime_status'),
+        invoke<HotkeyStatus>('get_hotkey_status'),
+        invoke<AuditEvent[]>('get_recent_audits', { limit: 6 }),
+      ]);
+      setStatus(s);
+      setHotkeys(hk);
+      setAudits(a.slice().reverse());
+      setAttached(true);
+    } catch {
+      setAttached(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+    if (!isTauriHost()) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void listen<{ buddy: { state: BuddyVisualState } }>('overlay://snapshot', (ev) => {
+      if (!cancelled) setVisualState(ev.payload.buddy.state);
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [refresh]);
+
+  const handleMode = async (mode: string) => {
+    if (!isTauriHost()) return;
+    try {
+      await invoke('set_mode', { mode });
+      await refresh();
+    } catch (err) {
+      setOutput(t('command.error', { error: String(err) }));
+    }
+  };
+
+  const handleConsent = async (consent: boolean) => {
+    if (!isTauriHost()) return;
+    try {
+      await invoke('set_drive_consent', { consent });
+      await refresh();
+    } catch (err) {
+      setOutput(t('command.error', { error: String(err) }));
+    }
+  };
+
+  const handleRun = async (textToRun: string) => {
+    if (!textToRun.trim()) return;
+    setVisualState('working');
+    try {
+      if (!isTauriHost()) {
+        setOutput(`preview: ${textToRun}`);
+        return;
+      }
+      const res = await invoke<string>('run_instant_command', { text: textToRun });
+      setOutput(res);
+      if (res.includes('Deny')) setVisualState('error');
+      else if (res.includes('Confirm')) setVisualState('waiting-for-user');
+      else setVisualState('done');
+      await refresh();
+    } catch (err) {
+      setOutput(t('command.error', { error: String(err) }));
+      setVisualState('error');
+    }
+  };
+
+  const handleTalk = (active: boolean) => {
+    setListening(active);
+    const next: BuddyVisualState = active ? 'listening' : 'idle';
+    setVisualState(next);
+    if (isTauriHost()) {
+      void invoke('overlay_set_state', {
+        visualState: next,
+        bubble: active ? t('command.listening') : null,
+      }).catch(() => undefined);
+    }
+  };
+
+  const flySample = () => {
+    setVisualState('working');
+    if (isTauriHost()) {
+      const x = 180 + Math.round(Math.random() * 520);
+      const y = 140 + Math.round(Math.random() * 340);
+      void invoke('overlay_fly_to', { x, y, preview: false }).catch(() => undefined);
+    }
+  };
+
+  const addSampleHighlight = () => {
+    if (isTauriHost()) {
+      void invoke('overlay_add_annotation', {
+        input: {
+          shape: 'highlight',
+          x: 240,
+          y: 180,
+          w: 220,
+          h: 72,
+          text: t('overlay.sampleTarget'),
+          color: '#38bdf8',
+          keep: false,
+        },
+      }).catch(() => undefined);
+    }
+  };
+
+  const addSampleArrow = () => {
+    if (isTauriHost()) {
+      void invoke('overlay_add_annotation', {
+        input: {
+          shape: 'arrow',
+          x: 160,
+          y: 340,
+          w: 220,
+          h: -120,
+          text: null,
+          color: '#22c55e',
+          keep: false,
+        },
+      }).catch(() => undefined);
+    }
+  };
+
+  const requestSampleConfirm = () => {
+    setVisualState('waiting-for-user');
+    if (isTauriHost()) {
+      void invoke('overlay_request_confirm', {
+        summary: t('overlay.sampleConfirm'),
+        countdownS: 20,
+      }).catch(() => undefined);
+    }
+  };
+
+  const clearInk = () => {
+    if (isTauriHost()) {
+      void invoke('overlay_clear_annotations').catch(() => undefined);
+    }
+  };
+
+  const toggleKill = async () => {
+    if (!isTauriHost()) return;
+    if (status?.killed) {
+      await invoke('reset_kill_switch');
+      setVisualState('idle');
+    } else {
+      await invoke('trigger_kill_switch');
+      setVisualState('error');
+    }
+    await refresh();
+  };
+
+  return (
+    <main className="flex h-screen flex-col gap-3 rounded-2xl border border-slate-700/70 bg-slate-950/92 p-4 text-slate-100 shadow-2xl backdrop-blur-xl">
+      {/* Draggable Title Bar */}
+      <header
+        data-tauri-drag-region
+        className="flex items-center justify-between gap-2 border-b border-slate-800/80 pb-3"
+      >
+        <div className="flex items-center gap-2.5" data-tauri-drag-region>
+          <span
+            className="flex h-8 w-8 items-center justify-center rounded-xl shadow-md"
+            style={{ backgroundColor: `${stateColor(visualState)}26`, border: `1px solid ${stateColor(visualState)}88` }}
+          >
+            <span
+              className="h-3.5 w-3.5 rounded-full"
+              style={{ backgroundColor: stateColor(visualState) }}
+            />
+          </span>
+          <div>
+            <h1 className="text-sm font-semibold tracking-tight text-white">{t('brand.name')}</h1>
+            <p className="text-[11px] text-slate-400">{t('brand.tagline')}</p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <label className="flex items-center gap-1 rounded-md border border-slate-800 bg-slate-900 px-1.5 py-1 text-[11px]">
+            <Globe className="h-3.5 w-3.5 text-sky-400" />
+            <span className="sr-only">{t('locale.label')}</span>
+            <select
+              value={locale}
+              onChange={(e) => setLocale(e.target.value as LocaleCode)}
+              className="bg-transparent text-slate-100 focus:outline-none"
+            >
+              {locales.map((l) => (
+                <option key={l.code} value={l.code} className="bg-slate-900">
+                  {l.displayName}
+                </option>
+              ))}
+            </select>
+          </label>
+          {attached && (
+            <button
+              type="button"
+              title={t('window.hide')}
+              onClick={() => void invoke('toggle_assistant_window')}
+              className="rounded-md p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+            >
+              <Minimize2 className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+      </header>
+
+      <div className="flex flex-1 flex-col gap-3 overflow-y-auto pr-0.5">
+        {/* Status & Emergency Stop */}
+        <section className="rounded-xl border border-slate-800/80 bg-slate-900/70 p-3">
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <span className="flex items-center gap-1.5 text-xs font-medium text-slate-200">
+              <Activity className="h-3.5 w-3.5 text-emerald-400" />
+              {attached ? t('status.connected') : t('status.browserPreview')}
+            </span>
+            <button
+              type="button"
+              onClick={() => void toggleKill()}
+              className={`flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium ${
+                status?.killed
+                  ? 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30'
+                  : 'bg-rose-500/20 text-rose-300 hover:bg-rose-500/30'
+              }`}
+            >
+              {status?.killed ? (
+                <>
+                  <RotateCcw className="h-3 w-3" /> {t('status.reset')}
+                </>
+              ) : (
+                <>
+                  <OctagonX className="h-3 w-3" /> {t('status.stop')}
+                </>
+              )}
+            </button>
+          </div>
+
+          <div className="grid grid-cols-4 gap-1.5">
+            {MODES.map((m) => {
+              const active = (status?.mode ?? 'dry-run') === m.id;
+              const locked = m.id === 'drive' && !status?.drive_consent;
+              return (
+                <button
+                  type="button"
+                  key={m.id}
+                  disabled={locked}
+                  title={locked ? t('mode.driveLocked') : undefined}
+                  onClick={() => void handleMode(m.id)}
+                  className={`rounded-md border px-1.5 py-1 text-[11px] transition ${
+                    active
+                      ? 'border-sky-400 bg-sky-500/20 text-sky-200'
+                      : 'border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700 hover:text-slate-200 disabled:opacity-45'
+                  }`}
+                >
+                  {t(m.labelKey)}
+                </button>
+              );
+            })}
+          </div>
+
+          <label className="mt-2 flex cursor-pointer items-center justify-between text-[11px] text-slate-400">
+            <span className="flex items-center gap-1.5">
+              <ShieldCheck className="h-3.5 w-3.5 text-sky-400" />
+              {t('mode.driveConsent')}
+            </span>
+            <input
+              type="checkbox"
+              checked={Boolean(status?.drive_consent)}
+              onChange={(e) => void handleConsent(e.target.checked)}
+              className="accent-sky-500"
+            />
+          </label>
+        </section>
+
+        {/* Instant Command & Push-to-Talk */}
+        <section className="rounded-xl border border-slate-800/80 bg-slate-900/70 p-3">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleRun(prompt);
+            }}
+            className="flex gap-1.5"
+          >
+            <input
+              value={prompt}
+              onChange={(e) => setPrompt(e.target.value)}
+              placeholder={t('command.placeholder')}
+              className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+            />
+            <button
+              type="button"
+              title={t('command.talk')}
+              onPointerDown={() => handleTalk(true)}
+              onPointerUp={() => handleTalk(false)}
+              onPointerCancel={() => listening && handleTalk(false)}
+              onPointerLeave={() => listening && handleTalk(false)}
+              onBlur={() => listening && handleTalk(false)}
+              className={`rounded-md border px-2 py-1.5 ${
+                listening
+                  ? 'border-emerald-400 bg-emerald-500/20 text-emerald-300'
+                  : 'border-slate-700 bg-slate-950 text-slate-300 hover:text-white'
+              }`}
+            >
+              <Mic className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="submit"
+              className="rounded-md bg-sky-500 px-3 py-1.5 text-xs font-medium text-slate-950 hover:bg-sky-400"
+            >
+              {t('command.run')}
+            </button>
+          </form>
+
+          <div className="mt-2 flex flex-wrap gap-1">
+            {['scroll down', 'zoom in', 'undo'].map((chip) => (
+              <button
+                key={chip}
+                type="button"
+                onClick={() => {
+                  setPrompt(chip);
+                  void handleRun(chip);
+                }}
+                className="rounded border border-slate-800 bg-slate-950/70 px-2 py-0.5 font-mono text-[10px] text-slate-300 hover:border-slate-600"
+              >
+                {chip}
+              </button>
+            ))}
+          </div>
+
+          <p className="mt-2 flex items-center gap-1.5 truncate font-mono text-[11px] text-slate-400">
+            <Terminal className="h-3 w-3 shrink-0" />
+            <span className="truncate">{output || t('command.resultIdle')}</span>
+          </p>
+        </section>
+
+        {/* Interactive Overlay Controls */}
+        <section className="rounded-xl border border-slate-800/80 bg-slate-900/70 p-3">
+          <h2 className="mb-2 text-xs font-medium text-slate-200">{t('overlay.title')}</h2>
+          <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+            <button
+              type="button"
+              onClick={flySample}
+              className="flex items-center justify-center gap-1.5 rounded-md border border-slate-700 bg-slate-950 px-2 py-1.5 hover:border-sky-500"
+            >
+              <MousePointerClick className="h-3.5 w-3.5 text-sky-400" />
+              {t('overlay.fly')}
+            </button>
+            <button
+              type="button"
+              onClick={addSampleHighlight}
+              className="flex items-center justify-center gap-1.5 rounded-md border border-slate-700 bg-slate-950 px-2 py-1.5 hover:border-sky-500"
+            >
+              <Square className="h-3.5 w-3.5 text-cyan-400" />
+              {t('overlay.highlight')}
+            </button>
+            <button
+              type="button"
+              onClick={addSampleArrow}
+              className="flex items-center justify-center gap-1.5 rounded-md border border-slate-700 bg-slate-950 px-2 py-1.5 hover:border-emerald-500"
+            >
+              <ArrowUpRight className="h-3.5 w-3.5 text-emerald-400" />
+              {t('overlay.arrow')}
+            </button>
+            <button
+              type="button"
+              onClick={requestSampleConfirm}
+              className="flex items-center justify-center gap-1.5 rounded-md border border-slate-700 bg-slate-950 px-2 py-1.5 hover:border-amber-500"
+            >
+              <ShieldAlert className="h-3.5 w-3.5 text-amber-400" />
+              {t('overlay.confirmPreview')}
+            </button>
+            <button
+              type="button"
+              onClick={clearInk}
+              className="col-span-2 flex items-center justify-center gap-1.5 rounded-md border border-slate-800 bg-slate-950/60 px-2 py-1 text-slate-300 hover:border-slate-600"
+            >
+              <Eraser className="h-3.5 w-3.5" />
+              {t('overlay.clear')}
+            </button>
+          </div>
+        </section>
+
+        {/* Global Hotkeys & Audit Feed */}
+        <section className="rounded-xl border border-slate-800/80 bg-slate-900/70 p-3 text-[11px]">
+          <h2 className="mb-1.5 font-medium text-slate-200">{t('hotkey.title')}</h2>
+          <div className="grid grid-cols-3 gap-1 text-[10px] text-slate-400">
+            <div>
+              <span className="block text-slate-500">{t('hotkey.toggle')}</span>
+              <code className="text-slate-200">{hotkeys?.toggle_assistant ?? 'Shift+Cmd+Space'}</code>
+            </div>
+            <div>
+              <span className="block text-slate-500">{t('hotkey.talk')}</span>
+              <code className="text-slate-200">{hotkeys?.hold_to_talk ?? 'Ctrl+Shift+M'}</code>
+            </div>
+            <div>
+              <span className="block text-slate-500">{t('hotkey.stop')}</span>
+              <code className="text-slate-200">{hotkeys?.emergency_stop ?? 'Alt+Shift+Esc'}</code>
+            </div>
+          </div>
+
+          <div className="mt-3 border-t border-slate-800 pt-2">
+            <h3 className="mb-1 font-medium text-slate-300">
+              {t('audit.title')} ({status?.audit_count ?? 0})
+            </h3>
+            {audits.length === 0 ? (
+              <p className="text-[10px] text-slate-500">{t('audit.empty')}</p>
+            ) : (
+              <ul className="space-y-1 font-mono text-[10px] text-slate-400">
+                {audits.map((a) => (
+                  <li key={a.event_id} className="flex justify-between gap-2 truncate">
+                    <span className="truncate">{a.summary}</span>
+                    <span className="shrink-0 uppercase text-sky-400">{a.verdict}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </section>
+      </div>
+    </main>
+  );
+}
