@@ -6,6 +6,8 @@ use dive_voice::{
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -50,6 +52,10 @@ struct SttHolder {
 /// always supersede in-flight capture open or STT requests cleanly.
 pub struct VoiceController {
     generation: Arc<AtomicU64>,
+    capture_gen: Arc<AtomicU64>,
+    cancel_notify: Mutex<Arc<tokio::sync::Notify>>,
+    #[cfg(test)]
+    drained_bytes: Arc<AtomicUsize>,
     mic: Mutex<Option<MicCapture>>,
     drain_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     spec_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
@@ -79,6 +85,10 @@ impl VoiceController {
         });
         Self {
             generation: Arc::new(AtomicU64::new(0)),
+            capture_gen: Arc::new(AtomicU64::new(0)),
+            cancel_notify: Mutex::new(Arc::new(tokio::sync::Notify::new())),
+            #[cfg(test)]
+            drained_bytes: Arc::new(AtomicUsize::new(0)),
             mic: Mutex::new(None),
             drain_task: Mutex::new(None),
             spec_task: Arc::new(Mutex::new(None)),
@@ -183,26 +193,110 @@ impl VoiceController {
     ) -> Result<(), String> {
         self.stop_all();
         let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let my_cap_gen = self.capture_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let cancel = Arc::new(tokio::sync::Notify::new());
+        *self.cancel_notify.lock() = cancel.clone();
         self.pcm_buf.lock().clear();
         self.early.lock().reset();
-        let (mut cap, mut rx) = MicCapture::start(DEFAULT_CAPTURE_RATE)?;
+        let (mut cap, rx) = MicCapture::start(DEFAULT_CAPTURE_RATE)?;
         if self.generation.load(Ordering::SeqCst) != my_gen {
             cap.stop();
             return Err("listening cancelled".to_string());
         }
+        let task = self.spawn_pcm_drain(my_gen, my_cap_gen, cancel, rx, session, move |lvl, dt| {
+            overlay.set_mic_level(lvl, dt);
+        });
+        let mut mic_slot = self.mic.lock();
+        if self.generation.load(Ordering::SeqCst) != my_gen {
+            task.abort();
+            cap.stop();
+            return Err("listening cancelled".to_string());
+        }
+        *mic_slot = Some(cap);
+        *self.drain_task.lock() = Some(task);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn start_with_test_rx(
+        &self,
+        session: Arc<dive_runtime::Session>,
+        rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    ) {
+        self.stop_all();
+        let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let my_cap_gen = self.capture_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let cancel = Arc::new(tokio::sync::Notify::new());
+        *self.cancel_notify.lock() = cancel.clone();
+        self.drained_bytes.store(0, Ordering::SeqCst);
+        self.pcm_buf.lock().clear();
+        self.early.lock().reset();
+        let task = self.spawn_pcm_drain(my_gen, my_cap_gen, cancel, rx, session, |_, _| {});
+        if self.generation.load(Ordering::SeqCst) != my_gen {
+            task.abort();
+            return;
+        }
+        *self.drain_task.lock() = Some(task);
+    }
+
+    #[cfg(test)]
+    fn set_test_stt_provider(&self, model: &str, base_url: &str, provider: Arc<dyn SttProvider>) {
+        let cfg = OpenAISttConfig {
+            base_url: Some(base_url.to_string()),
+            model: model.to_string(),
+            api_key: None,
+            language: None,
+            timeout_secs: 30,
+        };
+        *self.stt.lock() = Some(SttHolder { cfg, provider });
+    }
+
+    #[cfg(test)]
+    async fn wait_for_drained_bytes(&self, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while self.drained_bytes.load(Ordering::SeqCst) < expected && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            self.drained_bytes.load(Ordering::SeqCst) >= expected,
+            "timed out waiting for drained_bytes >= {expected} (got {})",
+            self.drained_bytes.load(Ordering::SeqCst)
+        );
+    }
+
+    fn spawn_pcm_drain<F>(
+        &self,
+        my_gen: u64,
+        my_cap_gen: u64,
+        cancel: Arc<tokio::sync::Notify>,
+        mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        session: Arc<dive_runtime::Session>,
+        on_meter: F,
+    ) -> tokio::task::JoinHandle<()>
+    where
+        F: Fn(f64, f64) + Send + 'static,
+    {
         let buf = self.pcm_buf.clone();
         let early = self.early.clone();
         let stt_ref = self.stt.clone();
         let spec_slot = self.spec_task.clone();
         let gen_ref = self.generation.clone();
-        let task = tokio::spawn(async move {
+        let cap_gen_ref = self.capture_gen.clone();
+        #[cfg(test)]
+        let drained_ref = self.drained_bytes.clone();
+        tokio::spawn(async move {
             let mut last_meter = Instant::now();
             while let Some(chunk) = rx.recv().await {
-                if gen_ref.load(Ordering::SeqCst) != my_gen {
+                if gen_ref.load(Ordering::SeqCst) != my_gen
+                    || cap_gen_ref.load(Ordering::SeqCst) != my_cap_gen
+                {
                     break;
                 }
                 let (take_len, should_spec) = {
                     let mut g = buf.lock();
+                    if cap_gen_ref.load(Ordering::SeqCst) != my_cap_gen {
+                        break;
+                    }
                     let remain = MAX_UTTERANCE_BYTES.saturating_sub(g.len());
                     if remain == 0 {
                         break;
@@ -216,16 +310,21 @@ impl VoiceController {
                     let fire = early.lock().feed(slice);
                     (take, fire)
                 };
+                #[cfg(test)]
+                drained_ref.fetch_add(take_len, Ordering::SeqCst);
                 let now = Instant::now();
                 if now.saturating_duration_since(last_meter) >= Duration::from_millis(66) {
                     let dt = now.saturating_duration_since(last_meter).as_secs_f64();
                     last_meter = now;
-                    if gen_ref.load(Ordering::SeqCst) == my_gen {
-                        overlay.set_mic_level(normalized_mic_level(&chunk[..take_len]), dt);
+                    if gen_ref.load(Ordering::SeqCst) == my_gen
+                        && cap_gen_ref.load(Ordering::SeqCst) == my_cap_gen
+                    {
+                        on_meter(normalized_mic_level(&chunk[..take_len]), dt);
                     }
                 }
                 if should_spec {
                     if gen_ref.load(Ordering::SeqCst) != my_gen
+                        || cap_gen_ref.load(Ordering::SeqCst) != my_cap_gen
                         || session.kill_switch.is_killed()
                         || session.is_interrupted()
                     {
@@ -253,8 +352,13 @@ impl VoiceController {
                     }
                     let (spec_id, snap_audio) = {
                         let g = buf.lock();
-                        if gen_ref.load(Ordering::SeqCst) != my_gen {
+                        if gen_ref.load(Ordering::SeqCst) != my_gen
+                            || cap_gen_ref.load(Ordering::SeqCst) != my_cap_gen
+                        {
                             break;
+                        }
+                        if g.is_empty() {
+                            continue;
                         }
                         let id = early.lock().mark_speculated();
                         (id, g.clone())
@@ -262,6 +366,7 @@ impl VoiceController {
                     let s_clone = session.clone();
                     let e_clone = early.clone();
                     let g_clone = gen_ref.clone();
+                    let c_clone = cancel.clone();
                     let jh = tokio::spawn(async move {
                         let policy =
                             dive_governance::PolicyEngine::effective_policy(&*s_clone.governance)
@@ -294,7 +399,17 @@ impl VoiceController {
                             return;
                         }
                         let (trimmed, _) = trim_silence_with_vad(&snap_audio, DEFAULT_CAPTURE_RATE);
-                        match provider.transcribe(&trimmed, DEFAULT_CAPTURE_RATE).await {
+                        let res = tokio::select! {
+                            biased;
+                            _ = c_clone.notified() => {
+                                if g_clone.load(Ordering::SeqCst) == my_gen {
+                                    e_clone.lock().clear_speculation(spec_id);
+                                }
+                                return;
+                            }
+                            r = provider.transcribe(&trimmed, DEFAULT_CAPTURE_RATE) => r,
+                        };
+                        match res {
                             Ok(raw) if g_clone.load(Ordering::SeqCst) == my_gen => {
                                 e_clone.lock().store_result(spec_id, clean_transcript(&raw));
                             }
@@ -305,8 +420,11 @@ impl VoiceController {
                             }
                         }
                     });
-                    if gen_ref.load(Ordering::SeqCst) == my_gen {
-                        if let Some(prev) = spec_slot.lock().replace(jh) {
+                    let mut slot = spec_slot.lock();
+                    if gen_ref.load(Ordering::SeqCst) == my_gen
+                        && cap_gen_ref.load(Ordering::SeqCst) == my_cap_gen
+                    {
+                        if let Some(prev) = slot.replace(jh) {
                             prev.abort();
                         }
                     } else {
@@ -315,16 +433,7 @@ impl VoiceController {
                     }
                 }
             }
-        });
-        let mut mic_slot = self.mic.lock();
-        if self.generation.load(Ordering::SeqCst) != my_gen {
-            task.abort();
-            cap.stop();
-            return Err("listening cancelled".to_string());
-        }
-        *mic_slot = Some(cap);
-        *self.drain_task.lock() = Some(task);
-        Ok(())
+        })
     }
 
     /// Stops capture, checks speech energy, enforces `keep_local` & governance
@@ -335,6 +444,7 @@ impl VoiceController {
         session: &dive_runtime::Session,
     ) -> Result<TranscriptResult, String> {
         let my_gen = self.generation.load(Ordering::SeqCst);
+        let cancel = self.cancel_notify.lock().clone();
         let cancelled = |raw_ms: u32, sent_ms: u32, vad_end_reason: Option<&'static str>| {
             Ok(TranscriptResult {
                 transcript: String::new(),
@@ -352,6 +462,9 @@ impl VoiceController {
             if self.generation.load(Ordering::SeqCst) != my_gen {
                 return cancelled(0, 0, None);
             }
+            // Bump capture_gen BEFORE aborting drain_task so any in-flight poll stops
+            // before mark_speculated(), on_meter(), or replacing spec_task.
+            self.capture_gen.fetch_add(1, Ordering::SeqCst);
             if let Some(mut cap) = mic_slot.take() {
                 cap.stop();
             }
@@ -438,8 +551,17 @@ impl VoiceController {
         let cached = if self.early.lock().has_active_speculation() {
             if let Some(jh) = pending_spec {
                 let abort = jh.abort_handle();
-                if tokio::time::timeout(Duration::from_millis(250), jh).await.is_err() {
-                    abort.abort();
+                tokio::select! {
+                    biased;
+                    _ = cancel.notified() => {
+                        abort.abort();
+                        return cancelled(raw_ms, sent_ms, vad_end_reason);
+                    }
+                    res = tokio::time::timeout(Duration::from_millis(250), jh) => {
+                        if res.is_err() {
+                            abort.abort();
+                        }
+                    }
                 }
             }
             if self.generation.load(Ordering::SeqCst) != my_gen {
@@ -507,10 +629,15 @@ impl VoiceController {
         if self.generation.load(Ordering::SeqCst) != my_gen {
             return cancelled(raw_ms, sent_ms, vad_end_reason);
         }
-        let raw = provider
-            .transcribe(&trimmed_audio, DEFAULT_CAPTURE_RATE)
-            .await
-            .map_err(|e| e.to_string())?;
+        let raw = tokio::select! {
+            biased;
+            _ = cancel.notified() => {
+                return cancelled(raw_ms, sent_ms, vad_end_reason);
+            }
+            res = provider.transcribe(&trimmed_audio, DEFAULT_CAPTURE_RATE) => {
+                res.map_err(|e| e.to_string())?
+            }
+        };
         if self.generation.load(Ordering::SeqCst) != my_gen {
             return cancelled(raw_ms, sent_ms, vad_end_reason);
         }
@@ -552,6 +679,8 @@ impl VoiceController {
     /// audio open/STT operations, and kills TTS playback.
     pub fn stop_all(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
+        self.capture_gen.fetch_add(1, Ordering::SeqCst);
+        self.cancel_notify.lock().notify_waiters();
         if let Some(mut cap) = self.mic.lock().take() {
             cap.stop();
         }
@@ -564,5 +693,388 @@ impl VoiceController {
         self.early.lock().reset();
         self.pcm_buf.lock().clear();
         self.tts.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::Json;
+    use axum::body::Bytes;
+    use axum::extract::State;
+    use axum::http::HeaderMap;
+    use axum::routing::post;
+    use dive_governance::{AuditSink, LocalGovernance, PolicyBundle, PolicyEngine};
+    use dive_protocol::Mode;
+    use std::collections::VecDeque;
+
+    struct MockSttState {
+        hits: AtomicU64,
+        finished: AtomicU64,
+        started_notify: tokio::sync::Notify,
+        finished_notify: tokio::sync::Notify,
+        responses: Mutex<VecDeque<String>>,
+        delay_ms: Mutex<u64>,
+        seen_auth: Mutex<Vec<Option<String>>>,
+        seen_multipart_ok: Mutex<Vec<bool>>,
+    }
+
+    async fn mock_transcribe(
+        State(st): State<Arc<MockSttState>>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Json<serde_json::Value> {
+        st.hits.fetch_add(1, Ordering::SeqCst);
+        st.seen_auth
+            .lock()
+            .push(headers.get("authorization").and_then(|v| v.to_str().ok()).map(str::to_string));
+        let body_lossy = String::from_utf8_lossy(&body);
+        let has_file = body_lossy.contains("name=\"file\"");
+        let has_model = body_lossy.contains("name=\"model\"");
+        st.seen_multipart_ok.lock().push(has_file && has_model);
+        st.started_notify.notify_waiters();
+        let delay = *st.delay_ms.lock();
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        let text = st.responses.lock().pop_front().unwrap_or_else(|| "fallback text".to_string());
+        st.finished.fetch_add(1, Ordering::SeqCst);
+        st.finished_notify.notify_waiters();
+        Json(serde_json::json!({ "text": text }))
+    }
+
+    async fn spawn_mock_stt(
+        responses: Vec<&str>,
+        delay_ms: u64,
+    ) -> (String, Arc<MockSttState>, tokio::task::JoinHandle<()>) {
+        let state = Arc::new(MockSttState {
+            hits: AtomicU64::new(0),
+            finished: AtomicU64::new(0),
+            started_notify: tokio::sync::Notify::new(),
+            finished_notify: tokio::sync::Notify::new(),
+            responses: Mutex::new(responses.into_iter().map(str::to_string).collect()),
+            delay_ms: Mutex::new(delay_ms),
+            seen_auth: Mutex::new(Vec::new()),
+            seen_multipart_ok: Mutex::new(Vec::new()),
+        });
+        let app = axum::Router::new()
+            .route("/v1/audio/transcriptions", post(mock_transcribe))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}/v1"), state, handle)
+    }
+
+    fn tone_pcm(amp: f32, ms: usize) -> Vec<u8> {
+        let rate = DEFAULT_CAPTURE_RATE as usize;
+        let count = (rate * ms) / 1000;
+        let mut out = Vec::with_capacity(count * 2);
+        for i in 0..count {
+            let v = ((i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin() * amp * 32767.0)
+                as i16;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    fn silence_pcm(ms: usize) -> Vec<u8> {
+        let rate = DEFAULT_CAPTURE_RATE as usize;
+        vec![0u8; ((rate * ms) / 1000) * 2]
+    }
+
+    async fn wait_for_hits(state: &MockSttState, expected: u64) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while state.hits.load(Ordering::SeqCst) < expected && Instant::now() < deadline {
+            tokio::select! {
+                _ = state.started_notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        }
+        assert_eq!(
+            state.hits.load(Ordering::SeqCst),
+            expected,
+            "timed out waiting for {expected} STT HTTP hit(s)"
+        );
+    }
+
+    async fn wait_for_finished(state: &MockSttState, expected: u64) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while state.finished.load(Ordering::SeqCst) < expected && Instant::now() < deadline {
+            tokio::select! {
+                _ = state.finished_notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        }
+        assert_eq!(
+            state.finished.load(Ordering::SeqCst),
+            expected,
+            "timed out waiting for {expected} STT HTTP completion(s)"
+        );
+    }
+
+    async fn wait_for_spec_cached(voice: &VoiceController) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Some(jh) = voice.spec_task.lock().as_ref()
+                && jh.is_finished()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("timed out waiting for speculative task to finish");
+    }
+
+    struct CountingRemoteStt {
+        calls: AtomicU64,
+    }
+
+    #[async_trait::async_trait]
+    impl SttProvider for CountingRemoteStt {
+        fn name(&self) -> &str {
+            "counting-remote"
+        }
+        fn is_local(&self) -> bool {
+            false
+        }
+        async fn transcribe(
+            &self,
+            _pcm16_le: &[u8],
+            _sample_rate: u32,
+        ) -> Result<String, dive_voice::SttError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok("should never execute".into())
+        }
+    }
+
+    fn make_session() -> (Arc<dive_runtime::Session>, Arc<LocalGovernance>) {
+        let gov = Arc::new(LocalGovernance::default());
+        let session =
+            Arc::new(dive_runtime::Session::new(dive_action::fake_backends(), gov.clone()));
+        (session, gov)
+    }
+
+    #[tokio::test]
+    async fn speculative_early_stt_hits_and_detects_stop_phrase() {
+        let (base_url, state, srv) = spawn_mock_stt(vec!["  open settings  ", "unused"], 0).await;
+        let (session, _gov) = make_session();
+        let voice = VoiceController::new();
+        voice
+            .hydrate_stt_config(SttConfigInput {
+                model: "whisper-local".into(),
+                base_url: Some(base_url),
+                api_key: Some("test-stt-token-123".into()),
+            })
+            .unwrap();
+
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        voice.start_with_test_rx(session.clone(), rx);
+        tx.send(tone_pcm(0.5, 450)).await.unwrap();
+        tx.send(silence_pcm(700)).await.unwrap();
+        wait_for_finished(&state, 1).await;
+        wait_for_spec_cached(&voice).await;
+
+        let res = voice.stop_and_transcribe(&session).await.unwrap();
+        assert!(res.speculative_hit);
+        assert!(!res.cancelled);
+        assert!(!res.silence);
+        assert!(!res.stopped);
+        assert_eq!(res.transcript, "open settings");
+        assert_eq!(state.hits.load(Ordering::SeqCst), 1, "must not fire duplicate fallback call");
+        assert_eq!(state.seen_auth.lock()[0].as_deref(), Some("Bearer test-stt-token-123"));
+        assert!(state.seen_multipart_ok.lock()[0]);
+        srv.abort();
+
+        // Verify stop phrase ("stop") sets stopped=true and host change drops previous API key.
+        let (stop_url, stop_state, stop_srv) = spawn_mock_stt(vec!["stop."], 0).await;
+        voice
+            .hydrate_stt_config(SttConfigInput {
+                model: "whisper-local".into(),
+                base_url: Some(stop_url),
+                api_key: None,
+            })
+            .unwrap();
+        let (tx2, rx2) = tokio::sync::mpsc::channel(16);
+        voice.start_with_test_rx(session.clone(), rx2);
+        tx2.send(tone_pcm(0.5, 450)).await.unwrap();
+        tx2.send(silence_pcm(700)).await.unwrap();
+        wait_for_finished(&stop_state, 1).await;
+        wait_for_spec_cached(&voice).await;
+        let stop_res = voice.stop_and_transcribe(&session).await.unwrap();
+        assert!(stop_res.speculative_hit);
+        assert!(stop_res.stopped);
+        assert!(
+            stop_state.seen_auth.lock()[0].is_none(),
+            "API key must not be reused across different base URLs"
+        );
+        stop_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn voiced_burst_invalidates_speculative_cache_and_falls_back() {
+        let (base_url, state, srv) =
+            spawn_mock_stt(vec!["first draft", "final complete command"], 0).await;
+        let (session, _gov) = make_session();
+        let voice = VoiceController::new();
+        voice
+            .hydrate_stt_config(SttConfigInput {
+                model: "whisper-local".into(),
+                base_url: Some(base_url),
+                api_key: None,
+            })
+            .unwrap();
+
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let speech = tone_pcm(0.5, 450);
+        let silence = silence_pcm(700);
+        let burst = tone_pcm(0.5, 120);
+        let total = speech.len() + silence.len() + burst.len();
+        voice.start_with_test_rx(session.clone(), rx);
+        tx.send(speech).await.unwrap();
+        tx.send(silence).await.unwrap();
+        wait_for_finished(&state, 1).await;
+        wait_for_spec_cached(&voice).await;
+
+        // Trailing voiced burst invalidates cached speculative result deterministically.
+        tx.send(burst).await.unwrap();
+        voice.wait_for_drained_bytes(total).await;
+
+        let res = voice.stop_and_transcribe(&session).await.unwrap();
+        assert!(!res.speculative_hit);
+        assert_eq!(res.transcript, "final complete command");
+        assert_eq!(state.hits.load(Ordering::SeqCst), 2);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn mid_utterance_policy_and_keep_local_block_and_audit_egress() {
+        // Case A: Mid-utterance governance allowed_providers revokes STT after speculative caching.
+        let (base_url, state, srv) = spawn_mock_stt(vec!["draft"], 0).await;
+        let (session, gov) = make_session();
+        let voice = VoiceController::new();
+        voice
+            .hydrate_stt_config(SttConfigInput {
+                model: "whisper-local".into(),
+                base_url: Some(base_url),
+                api_key: None,
+            })
+            .unwrap();
+
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        voice.start_with_test_rx(session.clone(), rx);
+        tx.send(tone_pcm(0.5, 450)).await.unwrap();
+        tx.send(silence_pcm(700)).await.unwrap();
+        wait_for_finished(&state, 1).await;
+        wait_for_spec_cached(&voice).await;
+
+        gov.apply_remote_policy(PolicyBundle {
+            policy_id: "deny-stt".into(),
+            version: 2,
+            allowed_modes: vec![Mode::DryRun, Mode::Guide, Mode::Background, Mode::Drive],
+            allowed_providers: Some(vec!["ollama".into()]),
+            extra_deny_substrings: vec![],
+            require_confirm_for_all_mutations: false,
+            allow_drive_mode: true,
+            max_actions_per_minute: 60,
+        })
+        .await
+        .unwrap();
+
+        let err = voice.stop_and_transcribe(&session).await.unwrap_err();
+        assert!(err.contains("governance policy"), "unexpected err: {err}");
+        assert_eq!(state.hits.load(Ordering::SeqCst), 1, "must not run fallback call");
+        let audits = gov.recent(10).await;
+        assert!(audits.iter().any(|e| e.event_type == "egress.blocked"));
+        srv.abort();
+
+        // Case A2: Policy already revoked BEFORE pause -> zero speculative or fallback HTTP calls.
+        let (pre_url, pre_state, pre_srv) = spawn_mock_stt(vec!["never"], 0).await;
+        voice
+            .hydrate_stt_config(SttConfigInput {
+                model: "whisper-local".into(),
+                base_url: Some(pre_url),
+                api_key: None,
+            })
+            .unwrap();
+        let (tx_pre, rx_pre) = tokio::sync::mpsc::channel(16);
+        let speech = tone_pcm(0.5, 450);
+        let silence = silence_pcm(700);
+        let total = speech.len() + silence.len();
+        voice.start_with_test_rx(session.clone(), rx_pre);
+        tx_pre.send(speech).await.unwrap();
+        tx_pre.send(silence).await.unwrap();
+        voice.wait_for_drained_bytes(total).await;
+        let err_pre = voice.stop_and_transcribe(&session).await.unwrap_err();
+        assert!(err_pre.contains("governance policy"));
+        assert_eq!(pre_state.hits.load(Ordering::SeqCst), 0);
+        pre_srv.abort();
+
+        // Case B: keep_local blocks BOTH speculative pause and final remote STT with zero calls.
+        let (session_b, gov_b) = make_session();
+        session_b.set_keep_local(true);
+        let remote_mock = Arc::new(CountingRemoteStt { calls: AtomicU64::new(0) });
+        let voice_b = VoiceController::new();
+        voice_b.set_test_stt_provider(
+            "whisper-1",
+            "https://api.openai.com/v1",
+            remote_mock.clone(),
+        );
+        let (tx_b, rx_b) = tokio::sync::mpsc::channel(16);
+        let speech_b = tone_pcm(0.5, 450);
+        let silence_b = silence_pcm(700);
+        let total_b = speech_b.len() + silence_b.len();
+        voice_b.start_with_test_rx(session_b.clone(), rx_b);
+        tx_b.send(speech_b).await.unwrap();
+        tx_b.send(silence_b).await.unwrap();
+        voice_b.wait_for_drained_bytes(total_b).await;
+        let err_b = voice_b.stop_and_transcribe(&session_b).await.unwrap_err();
+        assert!(err_b.contains("privacy policy"), "unexpected err: {err_b}");
+        assert_eq!(remote_mock.calls.load(Ordering::SeqCst), 0);
+        let audits_b = gov_b.recent(10).await;
+        assert!(audits_b.iter().any(|e| e.event_type == "egress.blocked"));
+    }
+
+    #[tokio::test]
+    async fn stop_all_mid_flight_supersedes_stop_and_transcribe() {
+        let (base_url, state, srv) = spawn_mock_stt(vec!["late reply"], 400).await;
+        let (session, _gov) = make_session();
+        let voice = Arc::new(VoiceController::new());
+        voice
+            .hydrate_stt_config(SttConfigInput {
+                model: "whisper-local".into(),
+                base_url: Some(base_url),
+                api_key: None,
+            })
+            .unwrap();
+
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let speech = tone_pcm(0.5, 450);
+        let total = speech.len();
+        voice.start_with_test_rx(session.clone(), rx);
+        tx.send(speech).await.unwrap();
+        voice.wait_for_drained_bytes(total).await;
+
+        let v_stop = voice.clone();
+        let st_wait = state.clone();
+        let t0 = Arc::new(Mutex::new(None));
+        let t0_stop = t0.clone();
+        let cancel_task = tokio::spawn(async move {
+            wait_for_hits(&st_wait, 1).await;
+            *t0_stop.lock() = Some(Instant::now());
+            v_stop.stop_all();
+        });
+        let res = voice.stop_and_transcribe(&session).await.unwrap();
+        cancel_task.await.unwrap();
+        let elapsed = t0.lock().expect("cancel fired after HTTP hit").elapsed();
+        assert!(res.cancelled, "expected cancelled=true after mid-flight stop_all");
+        assert!(res.transcript.is_empty());
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "stop_all must cancel in-flight STT promptly (took {elapsed:?})"
+        );
+        srv.abort();
     }
 }

@@ -1144,8 +1144,35 @@ Customizable Global Hotkeys — validated shortcut parser + conflict check (no d
 ### Adversarial Review Summary (R32)
 Independent reviewer subagent (`R32 Adversarial Reviewer`) returned **NO-GO** (1 P0, 4 P1, 6 P2). Fixed **P0-1** (`storage.rs` test missing `hotkeys`), **all 4 P1** (P1-1 transactional `save_settings` rollback without mutating `state.settings` early; P1-2 startup `effective_hk` stored instead of invalid config; P1-3 checked rollback status + `active_hotkeys` serialization mutex; P1-4 `e.code` capture fixing macOS `Option+Shift+M`/`K`), and key **P2s** (`Shift`-only chord rejection, platform-aware default toggle, bare `Escape` cancel, disabled inputs while busy, `CmdOrCtrl`/`Key*`/`Digit*`/duplicate-mod display cleanup, early `raw.len() > 64` check, expanded unit tests). Post-fix full verification passed 121/121 Cargo + 10/10 Vitest cleanly.
 
-### Next Round (R35)
-`VoiceController` deterministic loopback `axum` HTTP `/v1/audio/transcriptions` integration tests (speculative early-STT hit, voiced-burst invalidation, mid-utterance `keep_local` & `allowed_providers` denial + `egress.blocked` audit, generation supersession).
+### Next Round (R36)
+Skydive overlay choreography — live key-chord toast (`⌘K` pill) in `dive-overlay` (`OverlaySnapshot.chord_toast` with TTL auto-fade) + `OverlayView.tsx`, smooth `Step` sequence animation, `prefers-reduced-motion` parity, and Vitest coverage.
+
+## Round 35 — `VoiceController` Loopback `axum` STT Tests & Real Cancellation Hardening (2026-12-20)
+
+### Benchmark Gap & Target
+MateDive's `VoiceController` speculative pause pre-transcription (`EarlyTranscriber`), privacy/governance egress gates, and mid-flight cancellation previously lacked deterministic end-to-end HTTP integration tests against `/v1/audio/transcriptions`. R35 extracts a clean PCM drain seam, hardens stop/cancel race safety, and proves all 4 critical voice lifecycle paths with zero hardware mic dependency.
+
+### Completed Capabilities
+- `apps/desktop/src-tauri/Cargo.toml`: added `async-trait` and `axum` strictly under `[dev-dependencies]` (zero production binary bloat; verified via `cargo tree`).
+- `apps/desktop/src-tauri/src/voice.rs`:
+  - Extracted shared `spawn_pcm_drain()` helper and added `#[cfg(test)]` hooks (`start_with_test_rx`, `set_test_stt_provider`, `wait_for_drained_bytes`).
+  - Fixed capture/drain race with dedicated `capture_gen: Arc<AtomicU64>` bumped in `stop_and_transcribe` before `drain_task.abort()` and checked before `on_meter()`, `mark_speculated()`, empty-buffer guard, and `spec_slot.replace(jh)` under lock (zero leaked speculative tasks or concurrent speculative + fallback HTTP requests).
+  - Added per-generation `cancel_notify: Mutex<Arc<tokio::sync::Notify>>` triggered by `stop_all()`, wrapping speculative HTTP, the 250ms speculative join window, and fallback `provider.transcribe(...)` in `tokio::select! { biased; _ = cancel.notified() => ... }` so `stop_all()` genuinely cancels in-flight STT requests immediately.
+  - Added 4 deterministic integration tests against a real loopback `axum` `POST /v1/audio/transcriptions` server using `Notify` completion signals & `drained_bytes` barriers (zero fixed `sleep(30/40/50ms)` timing assumptions):
+    1. `speculative_early_stt_hits_and_detects_stop_phrase` (verifies `speculative_hit == true`, single HTTP hit, Bearer auth header, multipart `file`+`model`, `is_stop` phrase detection, and host-change API key drop).
+    2. `voiced_burst_invalidates_speculative_cache_and_falls_back` (verifies trailing 120ms voiced burst invalidates cached draft and falls back to HTTP call #2).
+    3. `mid_utterance_policy_and_keep_local_block_and_audit_egress` (Case A: post-cache `allowed_providers` revocation blocks without fallback; Case A2: pre-pause policy revocation yields 0 HTTP hits; Case B: `keep_local` with counting remote `SttProvider` asserts 0 calls across both speculative pause & final path and verifies `egress.blocked` audit).
+    4. `stop_all_mid_flight_supersedes_stop_and_transcribe` (waits for HTTP hit on 400ms-delayed mock, triggers `stop_all()`, asserts `cancelled == true`, empty transcript, and prompt cancellation `< 250ms`).
+
+### Test Evidence (R35)
+- `cargo fmt --all -- --check`: **PASS**.
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS**.
+- `cargo test --workspace`: **134/134 passed, 0 failed, 0 ignored** (`matedive-desktop-lib` **10/10** in 0.89s, `matedive-e2e` 5/5 in 1.46s).
+- `cargo run -p dive-runtime --bin matedive-cli -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- Read-only reference repo: `git -C /Users/mate/Codes/Open-Source/ai/freefall status -s` returned empty.
+
+### Adversarial Review Summary (R35)
+Independent reviewer subagent (`R35 Adversarial Reviewer`) found **0 P0, 3 P1, 2 P2, 3 P3**. Fixed **all 3 P1** (P1-1 `capture_gen` race between `stop_and_transcribe` and `spawn_pcm_drain`; P1-2 real `cancel_notify` `tokio::select!` cancellation in speculative, join-window, and fallback STT paths; P1-3 Case B `keep_local` test sending full speech+silence against counting remote `SttProvider` proving 0 calls), **P2-1** (replaced all fixed `sleep(30/40/50ms)` timing assumptions with `finished_notify` / `wait_for_spec_cached` / `wait_for_drained_bytes`, added pre-pause policy test, cross-host `seen_auth.is_none()` assertion, and `< 250ms` cancellation latency check), and **P3-3** (post-spawn generation check in `start_with_test_rx`). Post-fix full regression passed **134/134 Cargo**. (Pre-existing P2-2 Keychain origin binding on startup hydration noted for future hardening.)
 
 ## Round 34 — Safe Bounded macOS `NSPasteboard` Readback for `Command::Copy` (2026-12-20)
 
