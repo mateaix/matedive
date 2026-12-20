@@ -9,16 +9,18 @@ static SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         Regex::new(r"\b(sk-[A-Za-z0-9_\-]{12,}|AIza[0-9A-Za-z_\-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9\-]{10,}|vck_[A-Za-z0-9_\-]{12,}|gh[pousr]_[A-Za-z0-9]{20,})\b").unwrap(),
         // JWTs
         Regex::new(r"\beyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b").unwrap(),
-        // Authorization / X-API-Key / Cookie headers
-        Regex::new(r"(?i)((?:authorization\s*:\s*(?:bearer|basic)\s+)|(?:x-api-key\s*:\s*)|(?:cookie\s*:\s*))[^\s,;]+").unwrap(),
+        // Authorization / X-API-Key / X-Goog-API-Key / Cookie headers (supports quotes)
+        Regex::new(r#"(?i)((?:authorization\s*:\s*(?:bearer|basic)\s+)|(?:x-(?:goog-)?api-key\s*:\s*)|(?:cookie\s*:\s*))(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)"#).unwrap(),
         // URL user:pass@ across schemes (http, https, ws, wss, ssh, postgres, redis, ftp)
         Regex::new(r"([a-z][a-z0-9+.\-]*://)[^/@\s:]+:[^/@\s]+@").unwrap(),
         // Query secrets
-        Regex::new(r"(?i)([?&](?:api_key|apikey|token|key|sig|signature|access_token)=)[^&\s]+").unwrap(),
+        Regex::new(r"(?i)([?&](?:api_key|apikey|token|key|sig|signature|access_token|refresh_token|client_secret|password|passwd|pwd|secret)=)[^&\s]+").unwrap(),
+        // Key-value / JSON / YAML / env secrets (prefixed, hyphenated, escaped quotes, multiline quoted)
+        Regex::new(r#"(?i)((?:\b|["'])[A-Za-z0-9_\-]*(?:password|passwd|passphrase|secret|api[_-]key|apikey|private[_-]key|refresh[_-]token|access[_-]token|auth[_-]token|session[_-]token|bearer[_-]token|client[_-]secret|api[_-]secret)["']?\s*[:=]\s*|\bpwd["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&}"']+)"#).unwrap(),
     ]
 });
 
-/// Redacts API keys, JWTs, auth headers, URL credentials, and query secrets.
+/// Redacts API keys, JWTs, auth headers, URL credentials, query secrets, and key-value secrets.
 /// Safe on arbitrary UTF-8 boundaries.
 pub fn redact(raw: &str, extra_secrets: &[String]) -> String {
     let clipped = &raw[..raw.floor_char_boundary(MAX_REDACT_LEN.min(raw.len()))];
@@ -36,7 +38,7 @@ pub fn redact(raw: &str, extra_secrets: &[String]) -> String {
 
     for (idx, re) in SECRET_PATTERNS.iter().enumerate() {
         out = match idx {
-            2 | 4 => re.replace_all(&out, "${1}[redacted]").into_owned(),
+            2 | 4 | 5 => re.replace_all(&out, "${1}[redacted]").into_owned(),
             3 => re.replace_all(&out, "${1}[redacted]@").into_owned(),
             _ => re.replace_all(&out, "[redacted]").into_owned(),
         };
@@ -66,6 +68,43 @@ mod tests {
         assert!(!out.contains("sk-1234567890abcdef"));
         assert!(!out.contains("AKIAIOSFODNN7EXAMPLE"));
         assert!(out.contains("[redacted]"));
+    }
+
+    #[test]
+    fn redacts_key_value_json_and_unicode_whitespace_secrets() {
+        let input = concat!(
+            "password=hunter2secret ",
+            "PWD: 'my pass 123' ",
+            "DB_PASSWORD=pg_secret_99 ",
+            "{\"client-secret\": \"cs_999888\", \"refresh_token\": \"rt_abc777\"} ",
+            "{\"password\": \"a\\\"bSECRET_TAIL\"} ",
+            "password='it\\'s_SECRET' ",
+            "private_key=\"-----BEGIN PRIVATE KEY-----\\nMIIE_BODY_XYZ\\n-----END PRIVATE KEY-----\" ",
+            "x-goog-api-key:\u{00a0}goog_header_secret_987 ",
+            "x-api-key: \"quoted_hdr_secret_555\" ",
+            "passwd=oldpw123"
+        );
+        let out = redact(input, &[]);
+        for secret in [
+            "hunter2secret",
+            "my pass 123",
+            "pg_secret_99",
+            "cs_999888",
+            "rt_abc777",
+            "bSECRET_TAIL",
+            "s_SECRET",
+            "MIIE_BODY_XYZ",
+            "goog_header_secret_987",
+            "quoted_hdr_secret_555",
+            "oldpw123",
+        ] {
+            assert!(!out.contains(secret), "leaked secret {secret} in: {out}");
+        }
+        // Benign prose without assignment delimiter must remain readable.
+        assert_eq!(
+            redact("Enter your password to continue", &[]),
+            "Enter your password to continue"
+        );
     }
 
     #[test]

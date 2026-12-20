@@ -1016,3 +1016,34 @@ Independent reviewer subagent (`R28 Adversarial Reviewer`) initially returned **
 
 ### Next Round (R29)
 `dive-safety` adversarial de-obfuscation & redaction hardening (`$IFS`, `$'\x..'`, `base64 -d | sh`, split-line `curl|sh`, `password=`/`pwd:`/`secret=` redaction, full adversarial test matrix).
+
+## R29 Execution Log
+
+### Dual-Benchmark Gap Addressed
+- **Safety & privacy hardening gap**: `dive-safety/src/deny.rs` missed `$IFS` variants (`$IFS$9`, `$IFS$@`, `${IFS:- }`), ANSI-C Unicode `\u`/`\U` escapes, NUL-truncation quote skipping, post-decode bidi stripping, `base64 -d | sh` / `xxd -p -r | sh` / `openssl base64 -d | bash`, CRLF/split-line/intermediate-pipe `curl|sh`, backtick `eval`, and Windows homoglyphs. `dive-safety/src/redact.rs` only redacted query-string secrets and missed standalone/JSON/env/quoted/prefixed/hyphenated secrets.
+
+### Completed Capabilities
+- `crates/dive-safety/src/deny.rs`:
+  - Added `fold_homoglyphs_keep_case_and_punct` preserving ASCII case and `-`/`_` (so `$IFS`, `-rf`, `--recursive`, `base64 -d`, and `--yes-live` stay intact), stripping invisible/bidi/ALM/variation-selector/combining chars after `decode_ansi_c` and in `normalize_windows`.
+  - Extended `decode_ansi_c` with `\uNNNN`, `\UNNNNNNNN`, `\r`, and `consume_until_single_quote` on NUL truncation (`\x00`, `\u0000`, `\U00000000`, `\0`).
+  - Added `replace_ifs_separators` handling `${IFS...}` (including 1-level nesting) and `\$IFS(?:\$[0-9@*_]|\b)` without corrupting benign `$IFS_MODE` / `$IFS_SUDO` identifiers.
+  - Added `encoded payload pipe to shell` (`base64 ... -d|--decode`, `xxd ... -r`, `openssl base64`), `eval remote script` (`eval $(curl)`, backticks, `bash -c "$(curl)"`), CRLF/split-line/intermediate-pipe/`env -S` `curl|sh`, and `AGENT_BYPASS_RE` check on `lower`.
+  - Added 27-payload + 8-benign `blocks_adversarial_ifs_unicode_base64_and_split_line_bypasses` matrix.
+- `crates/dive-safety/src/redact.rs`:
+  - Extended headers to `x-goog-api-key` and quoted header values; added standalone/JSON/YAML/env key-value pattern covering prefixed & hyphenated keys (`password`, `passwd`, `pwd`, `passphrase`, `secret`, `client-secret`, `api-key`, `private_key`, `refresh_token`, `access_token`, etc.) with escaped-quote (`\"`, `\'`) and multiline quoted PEM support.
+  - Added `redacts_key_value_json_and_unicode_whitespace_secrets` (using non-`AIza` header token to genuinely test Pattern 2, plus escaped quotes, prefixed/hyphenated keys, PEM, and benign prose preservation).
+
+### Test Evidence (R29)
+- `cargo fmt --all -- --check`: **PASS**.
+- `cargo run -p xtask -- check`: **PASS** (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `Info.plist` byte parity).
+- `cargo run -p xtask -- verify-schemas`: **PASS** (`schema_spec` 4/4, `governance_spi` 3/3).
+- `cargo test --workspace`: **117/117 passed, 0 failed, 0 ignored** (incl. `dive-safety` 16/16, `matedive-e2e` 5/5 in 1.68s).
+- `cargo build -p matedive-desktop`: **PASS**.
+- `cargo run -p xtask -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- Read-only reference repo: `git -C /Users/mate/Codes/Open-Source/ai/freefall status --short` returned empty.
+
+### Adversarial Review Summary (R29)
+Independent reviewer subagent (`R29 Adversarial Reviewer`) returned **NO-GO** (3 P0, 5 P1, 7 P2). Fixed **all 3 P0** (removed direct delegation to `risk::strip_invisible_and_fold_homoglyphs` that lowercased `$IFS` and turned `-`/`_` into spaces; replaced wrong Cyrillic `у` test with mapped `ѕ`/`о`/`о`) and **all 5 P1** (NUL truncation quote skip, post-decode bidi stripping, `\b` on bare `$IFS`, `$IFS$@`/nested-brace/`xxd -p -r`/`base64 -w 0 -d`/intermediate-pipe/`env -S`/backtick `eval`/Windows homoglyph folding, and escaped-quote/multiline/prefixed/hyphenated key redaction + non-`AIza` header test token). Post-fix full verification passed 117/117 tests cleanly.
+
+### Next Round (R30)
+Built-in Self-Test & Redacted Diagnostic Report (`matedive-cli doctor` + desktop `run_diagnostics` Tauri command exporting secret-free JSON/text health report).
