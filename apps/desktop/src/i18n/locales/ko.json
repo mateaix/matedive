@@ -133,5 +133,20 @@
   "hotkey.reset": "기본값",
   "hotkey.cancel": "취소",
   "hotkey.pressHint": "입력칸을 클릭하고 보조키 + 키를 누르세요 (예: Cmd+Shift+Space).",
-  "hotkey.saved": "전역 단축키가 업데이트되었습니다."
+  "hotkey.saved": "전역 단축키가 업데이트되었습니다.",
+  "readiness.title": "준비 상태 및 개인정보",
+  "readiness.ready": "준비 완료",
+  "readiness.setupNeeded": "설정 필요",
+  "readiness.count": "{granted}/{total}",
+  "readiness.screen": "화면 기록",
+  "readiness.ax": "손쉬운 사용",
+  "readiness.listen": "입력 모니터링",
+  "readiness.post": "제어 이벤트",
+  "readiness.privacyTitle": "로컬 우선 개인정보 보호",
+  "readiness.privacyNote": "JVM이나 외부 DB 없이 독립 실행됩니다. API 키는 OS 키체인에 보관되며 보안 검사는 장애 시 차단(fail-closed)됩니다.",
+  "readiness.keepLocalOn": "로컬 전용 켜짐",
+  "readiness.keepLocalOff": "클라우드 허용",
+  "readiness.runDiagnostics": "진단 실행",
+  "readiness.running": "실행 중...",
+  "readiness.diagSummary": "통과 {pass} · 경고 {warn} · 실패 {fail}"
 }

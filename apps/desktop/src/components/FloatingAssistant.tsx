@@ -49,6 +49,7 @@ import { HotkeysPanel } from './panels/HotkeysPanel';
 import { LivePanel } from './panels/LivePanel';
 import { PermissionsAndTargetPanel } from './panels/PermissionsAndTargetPanel';
 import { ProviderPanel } from './panels/ProviderPanel';
+import { ReadinessPanel } from './panels/ReadinessPanel';
 import { TakeoverBanner } from './panels/TakeoverBanner';
 import { VoicePanel } from './panels/VoicePanel';
 
@@ -1030,6 +1031,15 @@ export function FloatingAssistant() {
           setSttApiKey={setSttApiKey}
           onSave={() => void handleSaveStt()}
           onStopSpeaking={() => void handleStopSpeaking()}
+          t={t}
+        />
+
+        <ReadinessPanel
+          perms={perms}
+          isMacos={status?.platform === 'macos'}
+          keepLocal={Boolean(status?.keep_local)}
+          onRefresh={() => void refresh()}
+          onOpenPrivacy={openPrivacy}
           t={t}
         />
 

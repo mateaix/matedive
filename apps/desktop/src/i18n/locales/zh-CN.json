@@ -133,5 +133,20 @@
   "hotkey.reset": "恢复默认",
   "hotkey.cancel": "取消",
   "hotkey.pressHint": "点击输入框后按下修饰键 + 按键（如 Cmd+Shift+Space）。",
-  "hotkey.saved": "全局快捷键已更新。"
+  "hotkey.saved": "全局快捷键已更新。",
+  "readiness.title": "就绪检查与隐私",
+  "readiness.ready": "已就绪",
+  "readiness.setupNeeded": "需要授权",
+  "readiness.count": "{granted}/{total}",
+  "readiness.screen": "屏幕录制",
+  "readiness.ax": "辅助功能",
+  "readiness.listen": "输入监控",
+  "readiness.post": "控制事件",
+  "readiness.privacyTitle": "本地优先隐私",
+  "readiness.privacyNote": "独立本地运行，无需 JVM 或外部数据库。API 密钥存储在系统钥匙串，安全门禁默认失败阻断（fail-closed）。",
+  "readiness.keepLocalOn": "仅本地已开启",
+  "readiness.keepLocalOff": "允许云端",
+  "readiness.runDiagnostics": "运行诊断",
+  "readiness.running": "诊断中...",
+  "readiness.diagSummary": "{pass} 通过 · {warn} 警告 · {fail} 失败"
 }

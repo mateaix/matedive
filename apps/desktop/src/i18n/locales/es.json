@@ -133,5 +133,20 @@
   "hotkey.reset": "Restablecer",
   "hotkey.cancel": "Cancelar",
   "hotkey.pressHint": "Haz clic en un campo y pulsa modificador + tecla (p. ej. Cmd+Shift+Space).",
-  "hotkey.saved": "Atajos globales actualizados."
+  "hotkey.saved": "Atajos globales actualizados.",
+  "readiness.title": "Preparación y privacidad",
+  "readiness.ready": "Listo",
+  "readiness.setupNeeded": "Configuración pendiente",
+  "readiness.count": "{granted}/{total}",
+  "readiness.screen": "Grabación de pantalla",
+  "readiness.ax": "Accesibilidad",
+  "readiness.listen": "Supervisión de entrada",
+  "readiness.post": "Eventos de control",
+  "readiness.privacyTitle": "Privacidad local primero",
+  "readiness.privacyNote": "Funciona de forma autónoma sin JVM ni base de datos externa. Las claves API se guardan en el llavero del sistema y las reglas de seguridad bloquean ante fallos (fail-closed).",
+  "readiness.keepLocalOn": "Solo local ACTIVO",
+  "readiness.keepLocalOff": "Nube permitida",
+  "readiness.runDiagnostics": "Ejecutar diagnóstico",
+  "readiness.running": "Ejecutando...",
+  "readiness.diagSummary": "OK: {pass} · Avisos: {warn} · Fallos: {fail}"
 }

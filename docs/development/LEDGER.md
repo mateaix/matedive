@@ -1144,8 +1144,34 @@ Customizable Global Hotkeys — validated shortcut parser + conflict check (no d
 ### Adversarial Review Summary (R32)
 Independent reviewer subagent (`R32 Adversarial Reviewer`) returned **NO-GO** (1 P0, 4 P1, 6 P2). Fixed **P0-1** (`storage.rs` test missing `hotkeys`), **all 4 P1** (P1-1 transactional `save_settings` rollback without mutating `state.settings` early; P1-2 startup `effective_hk` stored instead of invalid config; P1-3 checked rollback status + `active_hotkeys` serialization mutex; P1-4 `e.code` capture fixing macOS `Option+Shift+M`/`K`), and key **P2s** (`Shift`-only chord rejection, platform-aware default toggle, bare `Escape` cancel, disabled inputs while busy, `CmdOrCtrl`/`Key*`/`Digit*`/duplicate-mod display cleanup, early `raw.len() > 64` check, expanded unit tests). Post-fix full verification passed 121/121 Cargo + 10/10 Vitest cleanly.
 
-### Next Round (R37)
-First-run Permission & Privacy Readiness panel (`ReadinessPanel.tsx` surfacing all 4 macOS TCC permissions, local-first disclosure, 1-click System Settings links, "Run Diagnostics" wired to R30's `run_diagnostics`, and 5-language i18n parity).
+### Next Round (R38)
+CLI power tools (`matedive-cli replay <script-or-stdin>` offline dry-run/safety-audit command with byte cap, symlink rejection, zero OS side effects) + deeper `dive-windows` / `dive-linux` keycode/modifier/display-server probe tests.
+
+## Round 37 — First-Run Permission & Privacy Readiness Panel + 5-Language i18n (2026-12-20)
+
+### Benchmark Gap & Target
+First-run macOS permission onboarding and privacy transparency are critical for trust when launching a Computer Use Agent. R37 adds a collapsible `ReadinessPanel` surfacing all 4 macOS TCC permissions (`screen_recording`, `accessibility`, `listen_events`, `post_events`), 1-click System Settings links, local-first privacy disclosure, and live wiring to R30's `run_diagnostics` IPC command — with 150-key × 5-language key & `{placeholder}` parity.
+
+### Completed Capabilities
+- `apps/desktop/src/lib/types.ts`: added `DiagnosticStatus`, `DiagnosticCheck`, and `DiagnosticReport` mirroring `dive_runtime::DiagnosticReport`.
+- `apps/desktop/src/lib/readiness.ts` & `readiness.test.ts`:
+  - Added `computeReadinessSummary(perms)` mapping all 4 macOS TCC perms to exact System Settings panes (`post_events` -> `'accessibility'`, `listen_events` -> `'input'`), `isDiagnosticReport(value)` runtime fail-closed payload validator, `summarizeDiagnostics(report)` (strict `report.ok === true && failCount === 0`, unknown statuses counted as fail), and `formatDiagnosticError(err)` (early 240-code-point cap, strips C0/C1 + extended bidi/zero-width/BOM/tag chars, collapses whitespace, handles `Error`/`string`/`{ message }`/`null`).
+  - Added 4 Vitest unit tests covering all-granted/partial/null permissions & pane mappings, payload validation, fail-closed aggregation, and error sanitization.
+- `apps/desktop/src/components/panels/ReadinessPanel.tsx` & `FloatingAssistant.tsx`:
+  - Auto-expands on first load when permissions are missing and re-expands on `true -> false` revocation transitions (never locks `userToggledRef` before `perms` loads), hides macOS TCC grid on non-macOS builds, disables interactive IPC buttons cleanly when `!isTauriHost()`.
+  - Wires `Run Diagnostics` to `invoke<unknown>('run_diagnostics')` with `busyRef` double-submit guard, `mountedRef` unmount safety, `isDiagnosticReport` validation, `onRefresh()` sync after diagnostics resolve, full keyboard/screen-reader accessibility (`aria-controls`, `aria-label`, `aria-busy`, `aria-live="polite"`, `focus-visible:ring-2`, `aria-hidden="true"`), and narrow-width (`380px`) layout hardening.
+- 5-language i18n (`en`, `zh-CN`, `ja`, `es`, `ko`) & `translate.test.ts`:
+  - Added **15 new `readiness.*` keys** (**150 keys × 5 languages** at 100% parity) and upgraded `translate.test.ts` to enforce `{placeholder}` parity across all 5 locale bundles.
+
+### Test Evidence (R37)
+- `cd apps/desktop && npm test`: **16/16 passed** (Vitest 5.1.2, 162ms: `overlayMath` 9/9, `readiness` 4/4, `translate` 3/3 with 150-key & placeholder parity).
+- `cd apps/desktop && npm run build`: **PASS** (`tsc --noEmit && vite build`, 295ms; `dist/assets/index-CxRercjn.js` / `index-CDxL4-p2.js` 330.70 kB).
+- `cargo fmt --all -- --check`: **PASS**.
+- `cargo run -p dive-runtime --bin matedive-cli -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- Read-only reference repo: `git -C /Users/mate/Codes/Open-Source/ai/freefall status -s` returned empty.
+
+### Adversarial Review Summary (R37)
+Independent reviewer subagent (`R37 Adversarial Reviewer`) found **0 P0, 3 P1, 6 P2, 6 P3**. Fixed **all 3 P1** (P1-1 C1/bidi/invisible stripping in `formatDiagnosticError`; P1-2 runtime `isDiagnosticReport` fail-closed validator; P1-3 revocation auto-expand, initial flash fix, and `onRefresh()` sync after diagnostics), **key P2s** (`mountedRef` unmount guard, `!isTauriHost()` disabled buttons + `isMacos` gating, full accessibility attributes, 380px responsive wrapping, expanded `readiness.test.ts` + `{placeholder}` parity check in `translate.test.ts`), and **key P3s** (duplicate-safe React keys, `[overflow-wrap:anywhere]`, `zh-CN`/`es` translation polish). Post-fix verification passed **16/16 Vitest** + Vite build cleanly. (P2-5 duplicate perm buttons between `ReadinessPanel` and `PermissionsAndTargetPanel` noted for optional cleanup.)
 
 ## Round 36 — Skydive Overlay Choreography: Live Key-Chord Toast & Step Pop Animation (2026-12-20)
 

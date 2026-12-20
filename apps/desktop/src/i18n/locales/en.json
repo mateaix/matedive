@@ -133,5 +133,20 @@
   "hotkey.reset": "Reset",
   "hotkey.cancel": "Cancel",
   "hotkey.pressHint": "Click a field and press modifier + key (e.g. Cmd+Shift+Space).",
-  "hotkey.saved": "Global shortcuts updated."
+  "hotkey.saved": "Global shortcuts updated.",
+  "readiness.title": "Readiness & Privacy",
+  "readiness.ready": "Ready",
+  "readiness.setupNeeded": "Setup needed",
+  "readiness.count": "{granted}/{total}",
+  "readiness.screen": "Screen Recording",
+  "readiness.ax": "Accessibility",
+  "readiness.listen": "Input Monitoring",
+  "readiness.post": "Control Events",
+  "readiness.privacyTitle": "Local-First Privacy",
+  "readiness.privacyNote": "Runs standalone with zero JVM or external DB. API keys stay in OS Keychain and safety checks fail closed.",
+  "readiness.keepLocalOn": "Local-only ON",
+  "readiness.keepLocalOff": "Cloud allowed",
+  "readiness.runDiagnostics": "Run Diagnostics",
+  "readiness.running": "Running...",
+  "readiness.diagSummary": "{pass} pass · {warn} warn · {fail} fail"
 }

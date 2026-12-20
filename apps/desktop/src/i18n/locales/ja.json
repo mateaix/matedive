@@ -133,5 +133,20 @@
   "hotkey.reset": "初期化",
   "hotkey.cancel": "キャンセル",
   "hotkey.pressHint": "欄をクリックして修飾キー + キーを押してください（例: Cmd+Shift+Space）。",
-  "hotkey.saved": "グローバルショートカットを更新しました。"
+  "hotkey.saved": "グローバルショートカットを更新しました。",
+  "readiness.title": "準備状況とプライバシー",
+  "readiness.ready": "準備完了",
+  "readiness.setupNeeded": "設定が必要",
+  "readiness.count": "{granted}/{total}",
+  "readiness.screen": "画面収録",
+  "readiness.ax": "アクセシビリティ",
+  "readiness.listen": "入力監視",
+  "readiness.post": "操作イベント",
+  "readiness.privacyTitle": "ローカル優先プライバシー",
+  "readiness.privacyNote": "JVM や外部 DB 不要で単独動作します。API キーは OS キーチェーンに保存され、安全チェックはフェイルクローズで動作します。",
+  "readiness.keepLocalOn": "ローカル限定 ON",
+  "readiness.keepLocalOff": "クラウド許可",
+  "readiness.runDiagnostics": "診断を実行",
+  "readiness.running": "実行中...",
+  "readiness.diagSummary": "成功 {pass} · 警告 {warn} · 失敗 {fail}"
 }

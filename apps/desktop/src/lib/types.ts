@@ -189,4 +189,21 @@ export interface AppNote {
   created_at: string;
 }
 
+export type DiagnosticStatus = 'pass' | 'warn' | 'fail';
+
+export interface DiagnosticCheck {
+  name: string;
+  status: DiagnosticStatus;
+  detail: string;
+}
+
+export interface DiagnosticReport {
+  version: string;
+  os: string;
+  arch: string;
+  generated_at: string;
+  ok: boolean;
+  checks: DiagnosticCheck[];
+}
+
 export type TranslateFn = (key: string, params?: Record<string, string | number>) => string;
