@@ -887,6 +887,129 @@ fn get_app_notes(
 }
 
 #[tauri::command]
+async fn run_diagnostics(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<dive_runtime::DiagnosticReport, String> {
+    require_window(&window, "main")?;
+    let mode = state.session.mode();
+    let keep_local = state.session.keep_local();
+    let killed = state.session.kill_switch.is_killed();
+    let live_connected = state.live.status().connected;
+    let provider_configured = state.provider.lock().is_some();
+    let session = state.session.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut extra = Vec::new();
+        #[cfg(target_os = "macos")]
+        {
+            let perms = dive_macos::permissions::check_permissions();
+            let all_ok = perms.screen_recording
+                && perms.accessibility
+                && perms.listen_events
+                && perms.post_events;
+            extra.push(dive_runtime::DiagnosticCheck {
+                name: "macos_permissions".into(),
+                status: if all_ok {
+                    dive_runtime::DiagnosticStatus::Pass
+                } else {
+                    dive_runtime::DiagnosticStatus::Warn
+                },
+                detail: format!(
+                    "screen_recording={} accessibility={} listen_events={} post_events={}",
+                    perms.screen_recording,
+                    perms.accessibility,
+                    perms.listen_events,
+                    perms.post_events
+                ),
+            });
+            let locked = dive_macos::window::is_screen_locked();
+            extra.push(dive_runtime::DiagnosticCheck {
+                name: "screen_lock".into(),
+                status: if locked {
+                    dive_runtime::DiagnosticStatus::Warn
+                } else {
+                    dive_runtime::DiagnosticStatus::Pass
+                },
+                detail: if locked { "locked" } else { "unlocked" }.into(),
+            });
+        }
+        let dir_check = match storage::settings_path()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+        {
+            Some(dir) => match std::fs::symlink_metadata(&dir) {
+                Ok(meta) if meta.file_type().is_symlink() => dive_runtime::DiagnosticCheck {
+                    name: "storage_dir".into(),
+                    status: dive_runtime::DiagnosticStatus::Fail,
+                    detail: "config directory is a symlink".into(),
+                },
+                Ok(meta) if !meta.is_dir() => dive_runtime::DiagnosticCheck {
+                    name: "storage_dir".into(),
+                    status: dive_runtime::DiagnosticStatus::Fail,
+                    detail: "config path is not a directory".into(),
+                },
+                Ok(meta) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode_bits = meta.permissions().mode() & 0o777;
+                        let status = if mode_bits & 0o077 != 0 {
+                            dive_runtime::DiagnosticStatus::Warn
+                        } else {
+                            dive_runtime::DiagnosticStatus::Pass
+                        };
+                        dive_runtime::DiagnosticCheck {
+                            name: "storage_dir".into(),
+                            status,
+                            detail: format!("present mode=0o{mode_bits:03o}"),
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = meta;
+                        dive_runtime::DiagnosticCheck {
+                            name: "storage_dir".into(),
+                            status: dive_runtime::DiagnosticStatus::Pass,
+                            detail: "present".into(),
+                        }
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    dive_runtime::DiagnosticCheck {
+                        name: "storage_dir".into(),
+                        status: dive_runtime::DiagnosticStatus::Pass,
+                        detail: "not yet created".into(),
+                    }
+                }
+                Err(_) => dive_runtime::DiagnosticCheck {
+                    name: "storage_dir".into(),
+                    status: dive_runtime::DiagnosticStatus::Warn,
+                    detail: "unable to inspect config directory".into(),
+                },
+            },
+            None => dive_runtime::DiagnosticCheck {
+                name: "storage_dir".into(),
+                status: dive_runtime::DiagnosticStatus::Warn,
+                detail: "config directory unavailable".into(),
+            },
+        };
+        extra.push(dir_check);
+
+        let notes_apps = session.notes.list_all().len();
+        extra.push(dive_runtime::DiagnosticCheck {
+            name: "runtime_state".into(),
+            status: dive_runtime::DiagnosticStatus::Pass,
+            detail: format!(
+                "mode={mode:?} keep_local={keep_local} kill_switch={killed} provider_configured={provider_configured} live_connected={live_connected} notes_apps={notes_apps}"
+            ),
+        });
+
+        dive_runtime::run_core_diagnostics(extra)
+    })
+    .await
+    .map_err(|e| format!("diagnostics task failed: {e}"))
+}
+
+#[tauri::command]
 fn clear_app_notes(
     window: WebviewWindow,
     state: State<'_, AppState>,
@@ -1747,6 +1870,7 @@ pub fn run() {
             get_session_tasks,
             get_app_notes,
             clear_app_notes,
+            run_diagnostics,
             run_instant_command,
             get_voice_status,
             set_stt_config,

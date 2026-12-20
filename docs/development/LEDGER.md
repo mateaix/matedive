@@ -1047,3 +1047,35 @@ Independent reviewer subagent (`R29 Adversarial Reviewer`) returned **NO-GO** (3
 
 ### Next Round (R30)
 Built-in Self-Test & Redacted Diagnostic Report (`matedive-cli doctor` + desktop `run_diagnostics` Tauri command exporting secret-free JSON/text health report).
+
+## R30 Execution Log
+
+### Dual-Benchmark Gap Addressed
+- **Freefall gap**: Freefall ships `freefall doctor` to check permissions, API keys (boolean presence only), providers, and data folder integrity without echoing secrets. MateDive previously had `matedive-cli smoke` but no user-facing diagnostics report for CLI or desktop.
+
+### Completed Capabilities
+- `crates/dive-runtime/src/diagnostics.rs` (exported via `src/lib.rs`):
+  - Added `DiagnosticStatus`, `DiagnosticCheck`, `DiagnosticReport`, `run_core_diagnostics(extra_checks)`, and `format_diagnostic_text`.
+  - Runs 5 deterministic offline self-tests: `protocol_parser` (exact `Click`/`Draw` assertions, alias resolver, scheme guard), `safety_gate` (`$IFS`, ANSI-C NUL, `redact` `[redacted]`, `error_text` URL stripping, `ElementFocus` secure-field deny), `governance_policy` (monotonic tightening incl. deny-all `allowed_providers: Some([])` and `require_confirm_for_all_mutations` OR), `app_notes_storage` (in-memory redaction), and `env_providers` (validated via `dive_model::ProviderKind::parse`, strict safe model token allowlist, `dive_mcp::is_valid_token_format` + non-UTF-8 check, boolean `present`/`unset` for all 5 provider keys & base URL without echoing values).
+  - Sanitizes every check name/detail through `dive_safety::error_text` (with runtime env secrets passed in `extra_secrets`), strips Unicode invisible/bidi & control chars, collapses whitespace, and caps detail at `512` chars.
+  - Added 2 unit tests (`core_diagnostics_pass_redact_secrets_and_roundtrip_json`, `env_provider_check_validates_strictly_and_never_echoes_secrets`).
+- `crates/dive-runtime/src/bin/matedive-cli.rs`:
+  - Added `matedive-cli doctor [--json]` printing pretty JSON or multi-line text summary and exiting non-zero iff `!report.ok`.
+- `apps/desktop/src-tauri/src/lib.rs`:
+  - Added `"main"`-restricted async `run_diagnostics` command offloading blocking TCC (`MacPermissions` `screen_recording`, `accessibility`, `listen_events`, `post_events`), `is_screen_locked()`, `storage_dir` (symlink, `!is_dir()`, and `0o700` checks), and `runtime_state` (`state.session.keep_local()`) checks to `spawn_blocking`.
+
+### Test Evidence (R30)
+- `cargo fmt --all -- --check`: **PASS**.
+- `cargo run -p xtask -- check`: **PASS** (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `Info.plist` byte parity).
+- `cargo run -p xtask -- verify-schemas`: **PASS** (`schema_spec` 4/4, `governance_spi` 3/3).
+- `cargo test --workspace`: **119/119 passed, 0 failed, 0 ignored** (incl. `diagnostics` 2/2, `matedive-e2e` 5/5 in 2.05s).
+- `cargo build -p matedive-desktop`: **PASS**.
+- `cargo run -p xtask -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- `cargo run -p dive-runtime --bin matedive-cli -- doctor`: **PASS** (5/5 `[PASS]`, zero secret echoes, clean `openai_key:unset` format).
+- Read-only reference repo: `git -C /Users/mate/Codes/Open-Source/ai/freefall status --short` returned empty.
+
+### Adversarial Review Summary (R30)
+Independent reviewer subagent (`R30 Adversarial Reviewer`) returned **NO-GO** (2 P0, 5 P1, 5 P2). Fixed **both P0** (`MacPermissions` fields `listen_events`/`post_events` and `state.session.keep_local()`), **all 5 P1** (P1-1 strict `ProviderKind::parse` + safe model allowlist preventing env echo/spoofing; P1-2 `error_text` + runtime `env_secrets` + bidi/invisible strip + 512-char cap in `sanitize_detail`; P1-3 non-UTF-8 `MATEDIVE_MCP_TOKEN` check reusing `dive_mcp::is_valid_token_format`; P1-4 `async fn run_diagnostics` + `spawn_blocking`; P1-5 `!meta.is_dir()` check in `storage_dir`), and key **P2s** (`MATEDIVE_API_KEY`/`MATEDIVE_BASE_URL` parity, whitespace-only key handling, exact parser/redaction/governance assertions, `env_provider_check_validates_strictly_and_never_echoes_secrets` test). Post-fix full verification passed 119/119 tests cleanly.
+
+### Next Round (R31)
+Bounded redacted Run History (`RunHistoryStore`, atomic `0o600` non-symlink `O_NOFOLLOW`, 32 entries) + desktop commands (`get_run_history`, `clear_run_history`) + HUD History & AppNotes drawer section with 1-click re-run and 100% 5-language i18n parity.

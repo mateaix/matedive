@@ -3,7 +3,10 @@ use dive_action::fake_backends;
 use dive_governance::{AuditSink, LocalGovernance};
 use dive_mcp::{McpServerConfig, handle_jsonrpc_line, spawn_mcp_http};
 use dive_model::{FakeProvider, LocalDecider, ProviderConfig, build_provider};
-use dive_runtime::{Brain, RunStatus, Session, SessionMcpHandler, safe_command_summary};
+use dive_runtime::{
+    Brain, RunStatus, Session, SessionMcpHandler, format_diagnostic_text, run_core_diagnostics,
+    safe_command_summary,
+};
 use std::io::BufRead;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -19,6 +22,11 @@ struct Cli {
 enum Commands {
     /// Run an offline end-to-end closed-loop smoke verification on fake backends.
     Smoke,
+    /// Run built-in offline self-tests and print a redacted diagnostic health report.
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
     /// Run a single planning request using MATEDIVE_* env vars or --fake offline mode.
     Plan {
         #[arg(long)]
@@ -42,6 +50,7 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Commands::Smoke => run_smoke().await,
+        Commands::Doctor { json } => run_doctor(json),
         Commands::Plan { prompt, fake, max_turns } => run_plan(&prompt, fake, max_turns).await,
         Commands::Mcp { stdio, http } => run_mcp(stdio, http).await,
     }
@@ -174,6 +183,19 @@ async fn run_plan(prompt: &str, fake: bool, max_turns: u32) -> anyhow::Result<()
             rec.verdict,
             rec.executed
         );
+    }
+    Ok(())
+}
+
+fn run_doctor(json: bool) -> anyhow::Result<()> {
+    let report = run_core_diagnostics(Vec::new());
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", format_diagnostic_text(&report));
+    }
+    if !report.ok {
+        anyhow::bail!("one or more diagnostic checks failed");
     }
     Ok(())
 }
