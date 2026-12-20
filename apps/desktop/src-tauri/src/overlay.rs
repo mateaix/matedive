@@ -187,6 +187,9 @@ impl OverlayController {
     pub fn set_state(&self, state: BuddyVisualState, bubble: Option<String>) -> OverlaySnapshot {
         {
             let mut s = self.inner.lock();
+            if state != BuddyVisualState::Listening {
+                s.buddy.reset_mic_level();
+            }
             s.buddy.set_state(state);
             if let Some(msg) = bubble {
                 s.buddy.show_bubble(&msg);
@@ -200,11 +203,29 @@ impl OverlayController {
     pub fn end_listening(&self) {
         {
             let mut s = self.inner.lock();
+            s.buddy.reset_mic_level();
             if s.buddy.state() == BuddyVisualState::Listening {
                 s.buddy.set_state(BuddyVisualState::Idle);
             }
         }
         self.wake_loop();
+    }
+
+    /// Feeds live microphone RMS level (`0.0..=1.0`) to the floating cursor visualizer.
+    /// Ignores updates outside `Listening` and skips waking the loop when level is unchanged.
+    pub fn set_mic_level(&self, raw: f64, dt: f64) {
+        let should_wake = {
+            let mut s = self.inner.lock();
+            if s.buddy.state() != BuddyVisualState::Listening {
+                return;
+            }
+            let prev = s.buddy.mic_level();
+            s.buddy.set_mic_level(raw, dt);
+            s.visible && (s.buddy.mic_level() - prev).abs() > 1e-4
+        };
+        if should_wake {
+            self.wake_loop();
+        }
     }
 
     pub fn add_annotation(

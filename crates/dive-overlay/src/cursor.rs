@@ -292,6 +292,14 @@ impl BuddyAnimator {
         self.mic_level += (clamped - self.mic_level) * alpha;
     }
 
+    pub fn mic_level(&self) -> f64 {
+        self.mic_level
+    }
+
+    pub fn reset_mic_level(&mut self) {
+        self.mic_level = 0.0;
+    }
+
     pub fn show_bubble(&mut self, raw_text: &str) {
         let safe = crate::board::strip_links(raw_text);
         let trimmed: String = safe.trim().chars().take(280).collect();

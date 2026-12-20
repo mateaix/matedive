@@ -104,6 +104,7 @@ export interface TranscriptResult {
   raw_ms?: number;
   sent_ms?: number;
   vad_end_reason?: string | null;
+  speculative_hit?: boolean;
 }
 
 export type LiveKind = 'openai-realtime' | 'gemini-live';

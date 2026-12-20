@@ -1,12 +1,13 @@
 use dive_voice::{
-    DEFAULT_CAPTURE_RATE, MAX_UTTERANCE_BYTES, MicCapture, NativeTts, OpenAISttConfig,
-    OpenAISttProvider, SttProvider, SttSecret, clean_transcript, has_default_mic, heard_speech,
-    is_stop, trim_silence_with_vad,
+    DEFAULT_CAPTURE_RATE, EarlyTranscriber, MAX_UTTERANCE_BYTES, MicCapture, NativeTts,
+    OpenAISttConfig, OpenAISttProvider, SttProvider, SttSecret, clean_transcript, has_default_mic,
+    heard_speech, is_stop, normalized_mic_level, trim_silence_with_vad,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct VoiceStatus {
@@ -35,6 +36,7 @@ pub struct TranscriptResult {
     pub raw_ms: u32,
     pub sent_ms: u32,
     pub vad_end_reason: Option<String>,
+    pub speculative_hit: bool,
 }
 
 struct SttHolder {
@@ -47,12 +49,14 @@ struct SttHolder {
 /// Uses an atomic generation counter so concurrent `stop_all()` / kill-switch events
 /// always supersede in-flight capture open or STT requests cleanly.
 pub struct VoiceController {
-    generation: AtomicU64,
+    generation: Arc<AtomicU64>,
     mic: Mutex<Option<MicCapture>>,
     drain_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    spec_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    early: Arc<Mutex<EarlyTranscriber>>,
     pcm_buf: Arc<Mutex<Vec<u8>>>,
     tts: NativeTts,
-    stt: Mutex<Option<SttHolder>>,
+    stt: Arc<Mutex<Option<SttHolder>>>,
 }
 
 impl Default for VoiceController {
@@ -74,12 +78,14 @@ impl VoiceController {
             Some(SttHolder { cfg, provider: Arc::new(p) })
         });
         Self {
-            generation: AtomicU64::new(0),
+            generation: Arc::new(AtomicU64::new(0)),
             mic: Mutex::new(None),
             drain_task: Mutex::new(None),
+            spec_task: Arc::new(Mutex::new(None)),
+            early: Arc::new(Mutex::new(EarlyTranscriber::new(DEFAULT_CAPTURE_RATE))),
             pcm_buf: Arc::new(Mutex::new(Vec::new())),
             tts: NativeTts::new(),
-            stt: Mutex::new(init_stt),
+            stt: Arc::new(Mutex::new(init_stt)),
         }
     }
 
@@ -168,27 +174,146 @@ impl VoiceController {
         Ok(self.status())
     }
 
-    /// Immediately stops TTS (barge-in) and starts real channel-0 microphone capture.
-    /// Rejects storing the opened stream if `stop_all()` ran concurrently while opening audio.
-    pub fn start_listening(&self) -> Result<(), String> {
+    /// Immediately stops TTS (barge-in) and starts real channel-0 microphone capture
+    /// with throttled (~15 Hz) RMS mic-level metering and speculative pause pre-transcription.
+    pub fn start_listening_with_hooks(
+        &self,
+        session: Arc<dive_runtime::Session>,
+        overlay: Arc<crate::overlay::OverlayController>,
+    ) -> Result<(), String> {
         self.stop_all();
         let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.pcm_buf.lock().clear();
+        self.early.lock().reset();
         let (mut cap, mut rx) = MicCapture::start(DEFAULT_CAPTURE_RATE)?;
         if self.generation.load(Ordering::SeqCst) != my_gen {
             cap.stop();
             return Err("listening cancelled".to_string());
         }
         let buf = self.pcm_buf.clone();
+        let early = self.early.clone();
+        let stt_ref = self.stt.clone();
+        let spec_slot = self.spec_task.clone();
+        let gen_ref = self.generation.clone();
         let task = tokio::spawn(async move {
+            let mut last_meter = Instant::now();
             while let Some(chunk) = rx.recv().await {
-                let mut g = buf.lock();
-                let remain = MAX_UTTERANCE_BYTES.saturating_sub(g.len());
-                if remain == 0 {
+                if gen_ref.load(Ordering::SeqCst) != my_gen {
                     break;
                 }
-                let take = chunk.len().min(remain) & !1;
-                g.extend_from_slice(&chunk[..take]);
+                let (take_len, should_spec) = {
+                    let mut g = buf.lock();
+                    let remain = MAX_UTTERANCE_BYTES.saturating_sub(g.len());
+                    if remain == 0 {
+                        break;
+                    }
+                    let take = chunk.len().min(remain) & !1;
+                    if take == 0 {
+                        continue;
+                    }
+                    let slice = &chunk[..take];
+                    g.extend_from_slice(slice);
+                    let fire = early.lock().feed(slice);
+                    (take, fire)
+                };
+                let now = Instant::now();
+                if now.saturating_duration_since(last_meter) >= Duration::from_millis(66) {
+                    let dt = now.saturating_duration_since(last_meter).as_secs_f64();
+                    last_meter = now;
+                    if gen_ref.load(Ordering::SeqCst) == my_gen {
+                        overlay.set_mic_level(normalized_mic_level(&chunk[..take_len]), dt);
+                    }
+                }
+                if should_spec {
+                    if gen_ref.load(Ordering::SeqCst) != my_gen
+                        || session.kill_switch.is_killed()
+                        || session.is_interrupted()
+                    {
+                        continue;
+                    }
+                    let stt_info = stt_ref.lock().as_ref().map(|h| {
+                        (
+                            h.provider.clone(),
+                            format!("openai-stt:{}", h.cfg.model),
+                            h.cfg.effective_base_url().to_string(),
+                        )
+                    });
+                    let Some((provider, provider_name, endpoint)) = stt_info else {
+                        continue;
+                    };
+                    if session
+                        .check_egress_with_offline(
+                            &provider_name,
+                            Some(&endpoint),
+                            provider.is_local(),
+                        )
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    let (spec_id, snap_audio) = {
+                        let g = buf.lock();
+                        if gen_ref.load(Ordering::SeqCst) != my_gen {
+                            break;
+                        }
+                        let id = early.lock().mark_speculated();
+                        (id, g.clone())
+                    };
+                    let s_clone = session.clone();
+                    let e_clone = early.clone();
+                    let g_clone = gen_ref.clone();
+                    let jh = tokio::spawn(async move {
+                        let policy =
+                            dive_governance::PolicyEngine::effective_policy(&*s_clone.governance)
+                                .await;
+                        if let Some(allowed) = &policy.allowed_providers
+                            && !allowed.iter().any(|p| {
+                                dive_safety::EgressPolicy::provider_matches(p, &provider_name)
+                            })
+                        {
+                            if g_clone.load(Ordering::SeqCst) == my_gen {
+                                e_clone.lock().clear_speculation(spec_id);
+                            }
+                            return;
+                        }
+                        // Re-check egress & safety immediately before firing speculative HTTP request.
+                        if g_clone.load(Ordering::SeqCst) != my_gen
+                            || s_clone.kill_switch.is_killed()
+                            || s_clone.is_interrupted()
+                            || s_clone
+                                .check_egress_with_offline(
+                                    &provider_name,
+                                    Some(&endpoint),
+                                    provider.is_local(),
+                                )
+                                .is_err()
+                        {
+                            if g_clone.load(Ordering::SeqCst) == my_gen {
+                                e_clone.lock().clear_speculation(spec_id);
+                            }
+                            return;
+                        }
+                        let (trimmed, _) = trim_silence_with_vad(&snap_audio, DEFAULT_CAPTURE_RATE);
+                        match provider.transcribe(&trimmed, DEFAULT_CAPTURE_RATE).await {
+                            Ok(raw) if g_clone.load(Ordering::SeqCst) == my_gen => {
+                                e_clone.lock().store_result(spec_id, clean_transcript(&raw));
+                            }
+                            _ => {
+                                if g_clone.load(Ordering::SeqCst) == my_gen {
+                                    e_clone.lock().clear_speculation(spec_id);
+                                }
+                            }
+                        }
+                    });
+                    if gen_ref.load(Ordering::SeqCst) == my_gen {
+                        if let Some(prev) = spec_slot.lock().replace(jh) {
+                            prev.abort();
+                        }
+                    } else {
+                        jh.abort();
+                        break;
+                    }
+                }
             }
         });
         let mut mic_slot = self.mic.lock();
@@ -210,15 +335,39 @@ impl VoiceController {
         session: &dive_runtime::Session,
     ) -> Result<TranscriptResult, String> {
         let my_gen = self.generation.load(Ordering::SeqCst);
-        if let Some(mut cap) = self.mic.lock().take() {
-            cap.stop();
-        }
-        if let Some(task) = self.drain_task.lock().take() {
-            task.abort();
-        }
-        let audio = std::mem::take(&mut *self.pcm_buf.lock());
+        let cancelled = |raw_ms: u32, sent_ms: u32, vad_end_reason: Option<&'static str>| {
+            Ok(TranscriptResult {
+                transcript: String::new(),
+                stopped: false,
+                silence: false,
+                cancelled: true,
+                raw_ms,
+                sent_ms,
+                vad_end_reason: vad_end_reason.map(str::to_string),
+                speculative_hit: false,
+            })
+        };
+        let audio = {
+            let mut mic_slot = self.mic.lock();
+            if self.generation.load(Ordering::SeqCst) != my_gen {
+                return cancelled(0, 0, None);
+            }
+            if let Some(mut cap) = mic_slot.take() {
+                cap.stop();
+            }
+            if let Some(task) = self.drain_task.lock().take() {
+                task.abort();
+            }
+            std::mem::take(&mut *self.pcm_buf.lock())
+        };
         let raw_ms = ((audio.len() / 2) as u64 * 1000 / DEFAULT_CAPTURE_RATE as u64) as u32;
         if !heard_speech(&audio, DEFAULT_CAPTURE_RATE) {
+            if self.generation.load(Ordering::SeqCst) == my_gen {
+                if let Some(st) = self.spec_task.lock().take() {
+                    st.abort();
+                }
+                self.early.lock().reset();
+            }
             return Ok(TranscriptResult {
                 transcript: String::new(),
                 stopped: false,
@@ -227,54 +376,123 @@ impl VoiceController {
                 raw_ms,
                 sent_ms: 0,
                 vad_end_reason: None,
+                speculative_hit: false,
             });
         }
         let (trimmed_audio, vad_end_reason) = trim_silence_with_vad(&audio, DEFAULT_CAPTURE_RATE);
         let sent_ms =
             ((trimmed_audio.len() / 2) as u64 * 1000 / DEFAULT_CAPTURE_RATE as u64) as u32;
-        let (provider, provider_name, endpoint) = self
-            .stt
-            .lock()
-            .as_ref()
-            .map(|h| {
-                (
-                    h.provider.clone(),
-                    format!("openai-stt:{}", h.cfg.model),
-                    h.cfg.effective_base_url().to_string(),
-                )
-            })
-            .ok_or_else(|| {
-                "STT provider not configured (configure it in Voice panel)".to_string()
-            })?;
+        let stt_opt = self.stt.lock().as_ref().map(|h| {
+            (
+                h.provider.clone(),
+                format!("openai-stt:{}", h.cfg.model),
+                h.cfg.effective_base_url().to_string(),
+            )
+        });
+        let Some((provider, provider_name, endpoint)) = stt_opt else {
+            if self.generation.load(Ordering::SeqCst) == my_gen {
+                if let Some(st) = self.spec_task.lock().take() {
+                    st.abort();
+                }
+                self.early.lock().reset();
+            }
+            return Err("STT provider not configured (configure it in Voice panel)".to_string());
+        };
+        if let Err(reason) =
+            session.check_egress_with_offline(&provider_name, Some(&endpoint), provider.is_local())
+        {
+            if self.generation.load(Ordering::SeqCst) == my_gen {
+                if let Some(st) = self.spec_task.lock().take() {
+                    st.abort();
+                }
+                self.early.lock().reset();
+            }
+            session.record_egress_blocked(&provider_name, &reason).await;
+            return Err(format!("STT blocked by privacy policy: {reason}"));
+        }
+        let policy = dive_governance::PolicyEngine::effective_policy(&*session.governance).await;
+        if self.generation.load(Ordering::SeqCst) != my_gen {
+            return cancelled(raw_ms, sent_ms, vad_end_reason);
+        }
+        if let Some(allowed) = &policy.allowed_providers
+            && !allowed
+                .iter()
+                .any(|p| dive_safety::EgressPolicy::provider_matches(p, &provider_name))
+        {
+            if let Some(st) = self.spec_task.lock().take() {
+                st.abort();
+            }
+            self.early.lock().reset();
+            session.record_egress_blocked(&provider_name, "disallowed by allowed_providers").await;
+            return Err("STT provider disallowed by governance policy".to_string());
+        }
+        // Check for a valid speculative pre-transcription hit (brief 250ms join; abort on timeout).
+        let pending_spec = {
+            if self.generation.load(Ordering::SeqCst) != my_gen {
+                return cancelled(raw_ms, sent_ms, vad_end_reason);
+            }
+            self.spec_task.lock().take()
+        };
+        let cached = if self.early.lock().has_active_speculation() {
+            if let Some(jh) = pending_spec {
+                let abort = jh.abort_handle();
+                if tokio::time::timeout(Duration::from_millis(250), jh).await.is_err() {
+                    abort.abort();
+                }
+            }
+            if self.generation.load(Ordering::SeqCst) != my_gen {
+                return cancelled(raw_ms, sent_ms, vad_end_reason);
+            }
+            self.early.lock().take_valid_result()
+        } else {
+            if let Some(jh) = pending_spec {
+                jh.abort();
+            }
+            None
+        };
+        if self.generation.load(Ordering::SeqCst) != my_gen {
+            return cancelled(raw_ms, sent_ms, vad_end_reason);
+        }
+        if let Some(cleaned) = cached {
+            self.early.lock().reset();
+            if cleaned.is_empty() {
+                return Ok(TranscriptResult {
+                    transcript: String::new(),
+                    stopped: false,
+                    silence: true,
+                    cancelled: false,
+                    raw_ms,
+                    sent_ms,
+                    vad_end_reason: vad_end_reason.map(str::to_string),
+                    speculative_hit: true,
+                });
+            }
+            let stopped = is_stop(&cleaned);
+            return Ok(TranscriptResult {
+                transcript: cleaned,
+                stopped,
+                silence: false,
+                cancelled: false,
+                raw_ms,
+                sent_ms,
+                vad_end_reason: vad_end_reason.map(str::to_string),
+                speculative_hit: true,
+            });
+        }
+        self.early.lock().reset();
+        // Re-check egress immediately before sending the fallback full transcription.
         if let Err(reason) =
             session.check_egress_with_offline(&provider_name, Some(&endpoint), provider.is_local())
         {
             session.record_egress_blocked(&provider_name, &reason).await;
             return Err(format!("STT blocked by privacy policy: {reason}"));
         }
-        let policy = dive_governance::PolicyEngine::effective_policy(&*session.governance).await;
-        if let Some(allowed) = &policy.allowed_providers
-            && !allowed
-                .iter()
-                .any(|p| dive_safety::EgressPolicy::provider_matches(p, &provider_name))
-        {
-            session.record_egress_blocked(&provider_name, "disallowed by allowed_providers").await;
-            return Err("STT provider disallowed by governance policy".to_string());
-        }
         let raw = provider
             .transcribe(&trimmed_audio, DEFAULT_CAPTURE_RATE)
             .await
             .map_err(|e| e.to_string())?;
         if self.generation.load(Ordering::SeqCst) != my_gen {
-            return Ok(TranscriptResult {
-                transcript: String::new(),
-                stopped: false,
-                silence: false,
-                cancelled: true,
-                raw_ms,
-                sent_ms,
-                vad_end_reason: vad_end_reason.map(str::to_string),
-            });
+            return cancelled(raw_ms, sent_ms, vad_end_reason);
         }
         let cleaned = clean_transcript(&raw);
         if cleaned.is_empty() {
@@ -286,6 +504,7 @@ impl VoiceController {
                 raw_ms,
                 sent_ms,
                 vad_end_reason: vad_end_reason.map(str::to_string),
+                speculative_hit: false,
             });
         }
         let stopped = is_stop(&cleaned);
@@ -297,6 +516,7 @@ impl VoiceController {
             raw_ms,
             sent_ms,
             vad_end_reason: vad_end_reason.map(str::to_string),
+            speculative_hit: false,
         })
     }
 
@@ -318,6 +538,10 @@ impl VoiceController {
         if let Some(task) = self.drain_task.lock().take() {
             task.abort();
         }
+        if let Some(st) = self.spec_task.lock().take() {
+            st.abort();
+        }
+        self.early.lock().reset();
         self.pcm_buf.lock().clear();
         self.tts.stop();
     }

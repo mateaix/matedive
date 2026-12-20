@@ -1201,7 +1201,9 @@ fn voice_start_listening(window: WebviewWindow, state: State<'_, AppState>) -> R
     let Some(token) = state.talk.try_acquire(TALK_UI) else {
         return Err("microphone is already active".to_string());
     };
-    if let Err(err) = state.voice.start_listening() {
+    if let Err(err) =
+        state.voice.start_listening_with_hooks(state.session.clone(), state.overlay.clone())
+    {
         if state.talk.is_current(token) {
             state.talk.release(TALK_UI);
         }
@@ -1235,6 +1237,7 @@ async fn voice_stop_and_transcribe(
             raw_ms: 0,
             sent_ms: 0,
             vad_end_reason: None,
+            speculative_hit: false,
         });
     };
     let expected_epoch = token >> 2;

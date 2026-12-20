@@ -54,27 +54,37 @@ pub fn register_hotkeys(app: &AppHandle) -> HotkeyStatus {
                 };
                 let app_handle = app.clone();
                 let voice = state.voice.clone();
+                let session = state.session.clone();
                 let overlay = state.overlay.clone();
                 let talk = state.talk.clone();
-                tauri::async_runtime::spawn_blocking(move || match voice.start_listening() {
-                    Ok(()) => {
-                        let killed = app_handle.state::<AppState>().session.kill_switch.is_killed();
-                        if !talk.is_current(token) || killed {
-                            // Never stop a newer UI mic session that started after release.
-                            if talk.is_idle() || killed {
-                                voice.stop_all();
-                                overlay.end_listening();
-                            }
-                            return;
-                        }
-                        overlay.set_state(BuddyVisualState::Listening, Some("Listening...".into()));
+                tauri::async_runtime::spawn_blocking(move || {
+                    if !talk.is_current(token) || session.kill_switch.is_killed() {
+                        return;
                     }
-                    Err(err) => {
-                        if talk.is_current(token) {
-                            talk.release(TALK_HOTKEY);
+                    match voice.start_listening_with_hooks(session, overlay.clone()) {
+                        Ok(()) => {
+                            let killed =
+                                app_handle.state::<AppState>().session.kill_switch.is_killed();
+                            if !talk.is_current(token) || killed {
+                                // Never stop a newer UI mic session that started after release.
+                                if talk.is_idle() || killed {
+                                    voice.stop_all();
+                                    overlay.end_listening();
+                                }
+                                return;
+                            }
+                            overlay.set_state(
+                                BuddyVisualState::Listening,
+                                Some("Listening...".into()),
+                            );
                         }
-                        overlay.set_state(BuddyVisualState::Error, Some("Mic error".into()));
-                        let _ = app_handle.emit_to("main", "voice://error", err);
+                        Err(err) => {
+                            if talk.is_current(token) {
+                                talk.release(TALK_HOTKEY);
+                            }
+                            overlay.set_state(BuddyVisualState::Error, Some("Mic error".into()));
+                            let _ = app_handle.emit_to("main", "voice://error", err);
+                        }
                     }
                 });
             }

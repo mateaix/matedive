@@ -26,8 +26,8 @@
 | **R18** | In-situ tutoring annotations (`Step` badges, `Answer` cards, TTL fade, dismiss) & full 9-tool Live synergy | Completed | `08057f7` |
 | **R19** | Native execution reliability, takeover pause/resume UX & VAD silence-trimming voice pipeline | Completed | `07e2267` |
 | **R20** | Expanded closed-loop E2E, Criterion benchmarks, whole-repo audit & `.app`/`.dmg` release | Completed | `55e04a0` |
-| **R21** | Bbox-tagged delta-box Live video & Live `click @tN` coordinate-verb grounding parity | Completed | Pending push |
-| **R22** | Speculative voice pre-transcription (`EarlyTranscriber`) & live mic level feedback | Planned | — |
+| **R21** | Bbox-tagged delta-box Live video & Live `click @tN` coordinate-verb grounding parity | Completed | `89c8f98` |
+| **R22** | Speculative voice pre-transcription (`EarlyTranscriber`) & live mic level feedback | Completed | Pending push |
 | **R23** | Benchmark expansion, 5-language docs parity sync, final audit & release refresh | Planned | — |
 
 ## Architectural Decision Log (ADR)
@@ -778,3 +778,35 @@ Independent reviewer subagent (`R21 Adversarial Reviewer`) audited `dive-live/sr
 
 ### Next Round (R22)
 Add `EarlyTranscriber` in `crates/dive-voice` for speculative push-to-talk pre-transcription (0ms post-release wait on clean pause, automatic invalidation on continued speech) and live RMS mic-level metering feeding `OverlayController` / `BuddyAnimator`.
+
+## R22 Execution Log
+
+### Dual-Benchmark Gap Addressed
+- **Freefall / Skydive gap**: Push-to-talk previously waited until button release before sending any STT request, and `BuddyAnimator::set_mic_level` existed without a live microphone RMS feed.
+
+### Completed Capabilities
+- `crates/dive-voice/src/early.rs` & `lib.rs`:
+  - Added `normalized_mic_level` (maps `[SILENCE_DBFS, -10 dBFS]` → `[0.0, 1.0]`, finite/clamped) and `EarlyTranscriber` (clamped `8_000..=192_000 Hz`, monotonic `spec_id`, triggers strictly on `VadEvent::End { reason: "hangover" }` after `>= 300ms` of genuinely voiced audio per utterance, resets `voiced_bytes` on `End`, and immediately invalidates speculation on ANY subsequent voiced 30ms chunk).
+  - Added 3 unit tests (`mic_level_maps_silence_mid_and_loud_cleanly`, `early_transcriber_speculates_on_hangover_and_invalidates_on_short_burst`, `early_transcriber_ignores_noise_escape`).
+- `crates/dive-overlay/src/cursor.rs` & `apps/desktop/src-tauri/src/overlay.rs`:
+  - Added `BuddyAnimator::{mic_level, reset_mic_level}` so leaving `Listening` or `emergency_stop` zeroes `mic_level` immediately (fixing `safe_dt` 0.05s clamp freezing ~75% amplitude).
+  - Added `OverlayController::set_mic_level` ignoring updates outside `Listening` and waking the loop only on meaningful changes (`> 1e-4`).
+- `apps/desktop/src-tauri/src/{voice,hotkeys,lib}.rs` & `apps/desktop/src/lib/types.ts`:
+  - Wired `start_listening_with_hooks` with ~15 Hz RMS metering and egress/governance-gated speculative STT (`speculative_hit: bool` on `TranscriptResult`).
+  - Guarded all `mic`/`drain_task`/`pcm_buf`/`spec_task`/`early` mutations and `provider.transcribe` calls with `generation == my_gen`, aborted timed-out `spec_task` handles on 250ms join timeout, re-checked `check_egress_with_offline` + `allowed_providers` inside `spec_task` and before returning cached hits, cleaned up on `stt == None`, and added top-of-`spawn_blocking` `talk.is_current(token)` guard in `hotkeys.rs`.
+
+### Test Evidence (R22)
+- `cd apps/desktop && npm test`: **8/8 passed** (Vitest 5.1.2: 5-language 119-key parity + HUD math).
+- `cd apps/desktop && npm run build`: **PASS** (`tsc --noEmit && vite build`, 139 ms; `dist/assets/index-B2LKxLyd.js` 304.87 kB).
+- `cargo run -p xtask -- check`: **PASS** (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `Info.plist` byte parity).
+- `cargo run -p xtask -- verify-schemas`: **PASS** (`schema_spec` 4/4, `governance_spi` 3/3).
+- `cargo test --workspace`: **107/107 passed, 0 failed, 0 ignored** (incl. `dive-voice` 9/9, `matedive-desktop-lib` 5/5, `matedive-e2e` 5/5 in 0.73s).
+- `cargo build -p matedive-desktop`: **PASS**.
+- `cargo run -p xtask -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- Read-only reference repo: `git -C /Users/mate/Codes/Open-Source/ai/freefall status --short` returned empty.
+
+### Adversarial Review Summary (R22)
+Independent reviewer subagent (`R22 Adversarial Reviewer`) audited `dive-voice/src/early.rs`, `src-tauri/src/{voice,overlay,hotkeys,lib}.rs`, and `types.ts`. Reported **2 P0 / 4 P1 / 4 P2**. Fixed **all 10 findings** (hangover silence excluded from `voiced_bytes` + reset per utterance; `hangover`-only speculation + immediate 30ms voiced-chunk invalidation; abort timed-out `spec_task` + monotonic `spec_id`; `generation == my_gen` guards across press-release-press races; `keep_local`/egress re-check inside `spec_task`; `BuddyAnimator::reset_mic_level()`; silence wake suppression; `stt == None` cleanup; `hotkeys.rs` top-of-`spawn_blocking` guard; `sample_rate.clamp`, `slice` metering, and avoiding 640KB clone when blocked). Re-ran full verification suite with 107/107 Cargo + 8/8 Vitest passing.
+
+### Next Round (R23)
+Expand Criterion benchmarks to 11 hot paths (`voice_vad_trim_3s_pcm`, `overlay_board_ttl_step_24items`), sync `docs/architecture/freefall-parity-matrix.md` and all 5 root READMEs with verified R15–R23 capabilities and measured latencies, run independent `R23 Final Adversarial Reviewer`, and refresh macOS `.app`/`.dmg` release bundle.
