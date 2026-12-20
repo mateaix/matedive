@@ -9,8 +9,8 @@
 | **R1** | Source analysis, parity matrix, Edition 2024 / Resolver 3 workspace, 5-language i18n, core protocols, safety, governance SPI, runtime smoke loop, React 19 + Tauri 2 shell | Completed | `3f021e2` |
 | **R2** | Desktop prototype & interactive overlay: system tray, global hotkeys, floating assistant, independent AI cursor, target highlight, screen annotations, state animations | Completed | `1416381` |
 | **R3** | Native macOS perception & execution: ScreenCaptureKit + watchdog, ChangeGate, `AXUIElement` tree, window detection, `CGEvent` / `CGEventPostToPid` (fields 91/92), `CGEventTap` | Completed | `55bad3a` |
-| **R4** | Rust Agent Harness: real cloud/local model HTTP/SSE adapters (OpenAI, Anthropic, Gemini, Ollama/OpenAI-compat), `Decider`, streaming planning, execution, verification, recovery | Completed | Pending push |
-| **R5** | Real-time multimodal interaction: `cpal` mic capture, streaming STT/TTS, barge-in, OpenAI Realtime / Gemini Live | Pending | — |
+| **R4** | Rust Agent Harness: real cloud/local model HTTP/SSE adapters (OpenAI, Anthropic, Gemini, Ollama/OpenAI-compat), `Decider`, streaming planning, execution, verification, recovery | Completed | `76a9113` |
+| **R5** | Real-time multimodal interaction: `cpal` mic capture, streaming STT/TTS, barge-in, OpenAI Realtime / Gemini Live | Completed | Pending push |
 | **R6** | Security & operating modes: full Dry-run/Guide/Background/Drive enforcement, permission flows, approval UI, privacy guard, emergency stop | Pending | — |
 | **R7** | Governance interfaces & extensions: local governance endpoints, `rmcp` MCP server (9 tools), versioned protocol hardening | Pending | — |
 | **R8** | Comprehensive acceptance & release: real desktop E2E (FixtureApp), benchmarks, independent adversarial review, regression, macOS packaging | Pending | — |
@@ -168,3 +168,40 @@ Independent reviewer subagent (`R4 Adversarial Reviewer`) audited `dive-model`, 
 - `harness.rs`: A-B-A-B oscillation cycle detection, mid-turn `done` short-circuit, `tokio::select!` kill-switch cancellation during sleeps/streams, and extending `needs_decider_check` to risky clicks.
 - `session.rs`: secondary audit event when `backends.input.execute` fails; handle `governance.record` write errors explicitly.
 - `apps/desktop`: concurrency guard preventing overlapping `Brain::run` sessions and explicit "clear key" button.
+
+## R5 Execution Log
+
+### Completed Capabilities
+- `dive-voice` (added `cpal 0.18.2`):
+  - `audio.rs`: `list_input_devices`, `has_default_mic`, `resample_pcm16_mono` (capped output buffer), `encode_wav_pcm16`, `MicCapture` (discrete channel-0 mono, `f32::is_finite()` guard, non-blocking `try_send` bounded `mpsc`), and `AudioPlayer` (bounded 5s ring buffer, non-blocking `try_lock()` output callback, pre-resample cap, instant `interrupt()`).
+  - `stt.rs`: `SttSecret`, `OpenAISttConfig` (`from_env`), hardened HTTP URL validation (HTTPS remote, loopback-only HTTP, blocks metadata/`0.0.0.0/8`/IPv6-IMDS/NAT64/compat/userinfo/query/fragment, `Policy::none()` redirects), UTF-8-safe `scrub_secret` (`bearer ` before `authorization:`), and `OpenAISttProvider` (RFC-7578 multipart `/audio/transcriptions`, 60s cap, bounded 256 KiB JSON read, scrub-before-truncate errors).
+  - `tts.rs`: `TtsProvider`, `sanitize_tts_text` (strips control chars, bidi/zero-width chars, and macOS `say(1)` `[[...]]` inline directives), `NativeTts` (`/usr/bin/say --` with mutex-serialized spawn-vs-stop safety), and `OpenAITtsProvider` (8 MiB bounded PCM read).
+  - `pipeline.rs`: `VoiceSession` supporting continuous VAD (with `EnergyVad::take_pre_roll()`) and push-to-talk, 30s `MAX_UTTERANCE_BYTES` cap, `heard_speech` gate, transcript cleaning, and 12-language whole-utterance `is_stop` barge-in.
+- `dive-live` (added `tokio-tungstenite 0.30.0` with `rustls-tls-webpki-roots`, zero OpenSSL):
+  - `config.rs`: `LiveSecret`, `LiveKind`, `LiveConfig`, strict WS URL validation (`wss://` remote, `ws://` loopback-only, rejects query strings & fragments, metadata/link-local/`0.0.0.0/8`/NAT64/compat), model-name validation, UTF-8-safe `scrub_live_secret`.
+  - `openai_realtime.rs`: `OpenAIRealtimeBackend` (`Authorization: Bearer` + `OpenAI-Beta: realtime=v1` headers, 15s connect timeout, 4 MiB WS frame cap, non-dropping `ev_tx.send().await`, `interrupt()` / `commit_audio()`, graceful close).
+  - `gemini_live.rs`: `GeminiLiveBackend` (`x-goog-api-key` header never in URL, 15s connect timeout, 16kHz audio + JPEG `send_image`, server `error` frame parsing with secret scrubbing, non-dropping `ev_tx.send().await`, graceful close).
+- `apps/desktop`:
+  - `src-tauri/src/voice.rs`: `VoiceController` (atomic generation epoch superseding concurrent open/STT on `stop_all()`, `Drop` cleanup, key preservation strictly on matching `effective_base_url`, barge-in kills TTS before listening).
+  - Wired `voice.stop_all()` into ALL 4 emergency stop paths (`trigger_kill_switch`, `MacInputTap` `Esc ×2`, `hotkeys.rs` `Alt+Shift+Esc`, `tray.rs` menu), added `kill_switch` checks on `voice_start_listening`/`voice_speak`, and added 6 `"main"`-window-restricted voice IPC commands.
+  - `FloatingAssistant.tsx`: `useRef`-guarded push-to-talk with `setPointerCapture` + keyboard Space/Enter support (fixes fast-tap stuck mic & duplicate stop calls), collapsible Voice & STT config panel (clears API key on save/failure/collapse), Stop Speech button, and 11 new `voice.*` keys across all 5 locales (`en`, `zh-CN`, `ja`, `es`, `ko`, now 81 keys with 100% parity).
+
+### Test Evidence (R5)
+- `cd apps/desktop && npm test`: **6/6 passed** (Vitest 5.1.2: 5-language 81-key parity + overlay math).
+- `cd apps/desktop && npm run build`: **PASS** (`tsc --noEmit && vite build`, 322 ms; `dist/assets/index-BRYLhWSM.js` 271.77 kB).
+- `cargo fmt --all -- --check`: **PASS**.
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings).
+- `cargo test --workspace`: **66/66 passed, 0 failed** (incl. `dive-voice` 5/5 with loopback multipart STT & redirect-blocking TTS, `dive-live` 4/4 with real loopback `accept_hdr_async` WebSocket tests for both OpenAI Realtime and Gemini Live, `dive-model` 9/9, `dive-runtime` 4/4, `dive-safety` 12/12, `dive-macos` 6/6).
+- `cargo build -p matedive-desktop`: **PASS**.
+- `cargo run -p dive-runtime --bin matedive-cli -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- `cargo run -p dive-runtime --bin matedive-cli -- plan --fake --prompt "inspect screen and summarize"`: **PASS** (`status=Completed instant=false turns=1 cmds=2`).
+
+### Adversarial Review Summary (R5)
+Independent reviewer subagent (`R5 Adversarial Reviewer`) audited `dive-voice`, `dive-live`, `src-tauri/{voice,lib,hotkeys,tray}.rs`, `FloatingAssistant.tsx`, and all 5 locale JSONs. Fixed all 2 P0 + 7 P1 findings (`voice.stop_all()` wired into hotkey & tray Emergency Stop, UTF-8 char-boundary panic + `"bearer "` ordering in `scrub_secret`/`scrub_live_secret`, WS query-string rejection, `VoiceController` atomic generation epoch + `kill_switch` guards + `Drop`, `FloatingAssistant.tsx` `useRef` + `setPointerCapture` + keyboard PTT, `AudioPlayer` `try_lock()` + `f32::is_finite()` + pre-resample cap, hardened IPv4/IPv6 SSRF checks, non-dropping `ev_tx.send().await` + Gemini `error` frames + WS handshake timeout & graceful close, `NativeTts::speak` spawn-vs-stop lock + bidi/`[[...]]` sanitization, dead `Arc` cleanup).
+
+### Deferred P2 Follow-ups (R6–R8)
+- Restrict `unsafe impl Send` on `MicCapture`/`AudioPlayer` to macOS CoreAudio or move stream ownership to a dedicated audio thread for Windows/Linux.
+- Wire `Ctrl+Shift+M` global hotkey directly to `VoiceController` capture/transcribe (currently toggles overlay listening state).
+- Live-poll/emit `voiceStatus.speaking` event so the `Stop Speech` button tracks `/usr/bin/say` exit in real time.
+- Add DNS-level IP pinning (`reqwest::dns::Resolve` / custom WS connector) against DNS rebinding for non-loopback endpoints.
+- Move `has_default_mic()` off the synchronous command thread; add `ZeroizeOnDrop` on secret wrappers.

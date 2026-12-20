@@ -1,5 +1,14 @@
-//! Live bidirectional multimodal session abstractions, modality usage accounting,
-//! and PCM16 resampler (24kHz wire <-> 16kHz Gemini/Qwen backends).
+//! Live bidirectional multimodal WebSocket backends (`OpenAIRealtimeBackend`,
+//! `GeminiLiveBackend`), modality usage accounting, and PCM16 resampler
+//! (24kHz wire <-> 16kHz Gemini/Qwen backends).
+
+pub mod config;
+pub mod gemini_live;
+pub mod openai_realtime;
+
+pub use config::{LiveConfig, LiveKind, LiveSecret, MAX_LIVE_MSG_BYTES, scrub_live_secret};
+pub use gemini_live::GeminiLiveBackend;
+pub use openai_realtime::OpenAIRealtimeBackend;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -81,5 +90,162 @@ mod tests {
         let pcm_24k = vec![0u8; 2400 * 2];
         let pcm_16k = resample_pcm16(&pcm_24k, 24_000, 16_000);
         assert_eq!(pcm_16k.len(), 1600 * 2);
+    }
+
+    #[test]
+    fn live_ws_url_validation_and_secret_redaction() {
+        let mut cfg = LiveConfig::new(LiveKind::OpenaiRealtime, "gpt-realtime");
+        cfg.url = Some("ws://evil.example.com/v1/realtime".into());
+        assert!(cfg.validate_ws_url().is_err());
+
+        cfg.url = Some("wss://user:pass@api.openai.com/v1/realtime".into());
+        assert!(cfg.validate_ws_url().is_err());
+
+        cfg.url = Some("wss://169.254.169.254/ws".into());
+        assert!(cfg.validate_ws_url().is_err());
+
+        cfg.url = Some("wss://api.openai.com/v1/realtime?model=../evil".into());
+        assert!(cfg.validate_ws_url().is_err());
+
+        cfg.url = Some("ws://127.0.0.1:8080/realtime".into());
+        assert!(cfg.validate_ws_url().is_ok());
+
+        let mut bad_model = LiveConfig::new(LiveKind::GeminiLive, "../evil");
+        bad_model.url = Some("ws://127.0.0.1:8080/ws".into());
+        assert!(bad_model.validate_model_name().is_err());
+
+        let sec = LiveSecret::new("live-secret-9999");
+        assert_eq!(format!("{sec:?}"), "[REDACTED]");
+        let scrubbed = scrub_live_secret(
+            "err Bearer \u{00a0}Bearer live-secret-9999 token=tok_abc",
+            Some(sec.expose()),
+        );
+        assert!(!scrubbed.contains("live-secret-9999"));
+        assert!(!scrubbed.contains("tok_abc"));
+    }
+
+    #[tokio::test]
+    async fn openai_realtime_loopback_ws_protocol_and_interrupt() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_hdr_async;
+        use tokio_tungstenite::tungstenite::Message;
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut seen_auth = String::new();
+            let mut seen_beta = String::new();
+            let ws = accept_hdr_async(stream, |req: &Request, resp: Response| {
+                if let Some(v) = req.headers().get("authorization") {
+                    seen_auth = v.to_str().unwrap_or("").to_string();
+                }
+                if let Some(v) = req.headers().get("openai-beta") {
+                    seen_beta = v.to_str().unwrap_or("").to_string();
+                }
+                Ok(resp)
+            })
+            .await
+            .unwrap();
+            let (mut tx, mut rx) = ws.split();
+            // Receive session.update, audio, cancel
+            let mut received = Vec::new();
+            for _ in 0..3 {
+                if let Some(Ok(Message::Text(t))) = rx.next().await {
+                    received.push(t.to_string());
+                }
+            }
+            tx.send(Message::Text("{\"type\":\"response.cancelled\"}".into())).await.unwrap();
+            tx.send(Message::Text("{\"type\":\"response.audio.delta\",\"delta\":\"AAAA\"}".into()))
+                .await
+                .unwrap();
+            tx.send(Message::Text("{\"type\":\"response.done\"}".into())).await.unwrap();
+            (seen_auth, seen_beta, received)
+        });
+
+        let mut cfg = LiveConfig::new(LiveKind::OpenaiRealtime, "gpt-realtime");
+        cfg.url = Some(format!("ws://{addr}/v1/realtime"));
+        cfg.api_key = Some(LiveSecret::new("sk-rt-test-1111"));
+        let backend = OpenAIRealtimeBackend::connect(cfg).await.unwrap();
+        let mut events = backend.take_events().unwrap();
+        backend.send_audio(&vec![0u8; 320], 16_000).await.unwrap();
+        backend.interrupt().await.unwrap();
+
+        assert_eq!(events.recv().await.unwrap(), LiveEvent::Interrupted);
+        assert!(matches!(events.recv().await.unwrap(), LiveEvent::AudioOut { .. }));
+        assert_eq!(events.recv().await.unwrap(), LiveEvent::TurnComplete);
+        backend.close().await.unwrap();
+
+        let (auth, beta, received) = srv.await.unwrap();
+        assert_eq!(auth, "Bearer sk-rt-test-1111");
+        assert_eq!(beta, "realtime=v1");
+        assert!(received[0].contains("session.update"));
+        assert!(received[1].contains("input_audio_buffer.append"));
+        assert!(received[2].contains("response.cancel"));
+    }
+
+    #[tokio::test]
+    async fn gemini_live_loopback_ws_header_image_and_tool_cancel() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_hdr_async;
+        use tokio_tungstenite::tungstenite::Message;
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut seen_key = String::new();
+            let mut uri_str = String::new();
+            let ws = accept_hdr_async(stream, |req: &Request, resp: Response| {
+                uri_str = req.uri().to_string();
+                if let Some(v) = req.headers().get("x-goog-api-key") {
+                    seen_key = v.to_str().unwrap_or("").to_string();
+                }
+                Ok(resp)
+            })
+            .await
+            .unwrap();
+            let (mut tx, mut rx) = ws.split();
+            let mut received = Vec::new();
+            for _ in 0..3 {
+                if let Some(Ok(Message::Text(t))) = rx.next().await {
+                    received.push(t.to_string());
+                }
+            }
+            tx.send(Message::Text(
+                "{\"serverContent\":{\"interrupted\":true,\"modelTurn\":{\"parts\":[{\"text\":\"ok\"}]},\"turnComplete\":true}}".into(),
+            ))
+            .await
+            .unwrap();
+            tx.send(Message::Text("{\"toolCallCancellation\":{\"ids\":[\"c1\"]}}".into()))
+                .await
+                .unwrap();
+            (seen_key, uri_str, received)
+        });
+
+        let mut cfg = LiveConfig::new(LiveKind::GeminiLive, "gemini-2.5-flash");
+        cfg.url = Some(format!("ws://{addr}/ws"));
+        cfg.api_key = Some(LiveSecret::new("goog-live-7777"));
+        let backend = GeminiLiveBackend::connect(cfg).await.unwrap();
+        let mut events = backend.take_events().unwrap();
+        backend.send_image(&[0xff, 0xd8, 0xff, 0xd9]).await.unwrap();
+        backend.send_text("hello").await.unwrap();
+
+        assert_eq!(events.recv().await.unwrap(), LiveEvent::Interrupted);
+        assert_eq!(events.recv().await.unwrap(), LiveEvent::TranscriptOut { text: "ok".into() });
+        assert_eq!(events.recv().await.unwrap(), LiveEvent::TurnComplete);
+        assert_eq!(events.recv().await.unwrap(), LiveEvent::ToolCancel { ids: vec!["c1".into()] });
+        backend.close().await.unwrap();
+
+        let (key, uri, received) = srv.await.unwrap();
+        assert_eq!(key, "goog-live-7777");
+        assert!(!uri.contains("goog-live-7777"));
+        assert!(received[0].contains("\"setup\""));
+        assert!(received[1].contains("image/jpeg"));
+        assert!(received[2].contains("clientContent"));
     }
 }

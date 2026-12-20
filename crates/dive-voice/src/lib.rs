@@ -1,6 +1,20 @@
-//! Voice pipeline primitives: sample-counted `EnergyVAD` with steady-fan
-//! noise-escape endpointing, `heard_speech`, `clean_transcript`, 12-language
-//! whole-utterance `is_stop`, and `SttProvider` trait.
+//! Voice pipeline primitives: real `cpal` mic capture (channel 0 discrete mono) &
+//! interruptible playback, sample-counted `EnergyVAD` with steady-fan noise-escape
+//! and pre-roll, OpenAI-compatible STT/TTS adapters, native instant-stop TTS,
+//! 12-language whole-utterance `is_stop`, and `VoiceSession`.
+
+pub mod audio;
+pub mod pipeline;
+pub mod stt;
+pub mod tts;
+
+pub use audio::{
+    AudioDeviceInfo, AudioPlayer, DEFAULT_CAPTURE_RATE, MicCapture, encode_wav_pcm16,
+    has_default_mic, list_input_devices, resample_pcm16_mono,
+};
+pub use pipeline::{MAX_UTTERANCE_BYTES, VoiceEvent, VoiceSession};
+pub use stt::{MAX_STT_SECS, OpenAISttConfig, OpenAISttProvider, SttSecret};
+pub use tts::{NativeTts, OpenAITtsProvider, TtsError, TtsProvider, sanitize_tts_text};
 
 use async_trait::async_trait;
 use std::collections::VecDeque;
@@ -169,6 +183,15 @@ impl EnergyVad {
         None
     }
 
+    pub fn take_pre_roll(&mut self) -> Vec<u8> {
+        let total: usize = self.pre_roll.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(total);
+        while let Some(chunk) = self.pre_roll.pop_front() {
+            out.extend_from_slice(&chunk);
+        }
+        out
+    }
+
     fn reset_active(&mut self) {
         self.active = false;
         self.voiced_samples = 0;
@@ -298,5 +321,164 @@ mod tests {
         assert!(is_stop("취소"));
         assert!(!is_stop("stop the timer in 5 minutes"));
         assert_eq!(clean_transcript("[BLANK_AUDIO]  "), "");
+    }
+
+    struct MockStt(String);
+
+    #[async_trait]
+    impl SttProvider for MockStt {
+        fn name(&self) -> &str {
+            "mock"
+        }
+        fn is_local(&self) -> bool {
+            true
+        }
+        async fn transcribe(
+            &self,
+            _pcm16_le: &[u8],
+            _sample_rate: u32,
+        ) -> Result<String, SttError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn wav_header_and_preroll_work() {
+        let pcm = vec![1u8, 0, 2, 0, 3]; // odd byte dropped cleanly
+        let wav = encode_wav_pcm16(&pcm, 16_000);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[36..40], b"data");
+        assert_eq!(wav.len(), 44 + 4);
+
+        let mut vad = EnergyVad::new(16_000);
+        let quiet = vec![0u8; 320];
+        assert_eq!(vad.feed(&quiet), None);
+        let pre = vad.take_pre_roll();
+        assert_eq!(pre.len(), 320);
+        assert!(vad.take_pre_roll().is_empty());
+    }
+
+    #[tokio::test]
+    async fn voice_session_ptt_stop_and_max_cap() {
+        let mut sess = VoiceSession::new(16_000, std::sync::Arc::new(MockStt("停止".into())));
+        sess.begin_ptt();
+        let speech = tone_pcm(0.4, 150, 16_000);
+        sess.push_ptt_pcm(&speech);
+        assert_eq!(sess.finish_ptt().await, VoiceEvent::StopDetected { transcript: "停止".into() });
+
+        // Silent buffer never calls STT
+        sess.begin_ptt();
+        sess.push_ptt_pcm(&vec![0u8; 3200]);
+        assert_eq!(sess.finish_ptt().await, VoiceEvent::Silence);
+
+        // Sanitizer strips control chars, bidi overrides, and macOS say(1) inline directives
+        assert_eq!(
+            sanitize_tts_text("hello\n\x07\u{202e}[[slnc 900]]world"),
+            "hello slnc 900 world"
+        );
+        // UTF-8 multibyte whitespace after auth prefix must never panic in scrub_secret
+        let s = stt::scrub_secret("Bearer \u{00a0}Authorization: Bearer tok-xyz", None);
+        assert!(!s.contains("tok-xyz"));
+    }
+
+    #[tokio::test]
+    async fn openai_stt_and_tts_loopback_and_ssrf_guards() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Remote plaintext http:// must be rejected
+        let bad_cfg = OpenAISttConfig {
+            base_url: Some("http://evil.example.com/v1".into()),
+            model: "whisper-1".into(),
+            api_key: None,
+            language: None,
+            timeout_secs: 10,
+        };
+        assert!(OpenAISttProvider::new(bad_cfg).is_err());
+
+        // Loopback multipart STT server
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut need = 0usize;
+            let mut hend = None;
+            loop {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+                if hend.is_none()
+                    && let Some(p) = req.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    hend = Some(p + 4);
+                    let hdr = String::from_utf8_lossy(&req[..p]);
+                    for l in hdr.lines() {
+                        if let Some(v) = l
+                            .to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|s| s.trim().parse::<usize>().ok())
+                        {
+                            need = v;
+                        }
+                    }
+                }
+                if let Some(h) = hend
+                    && req.len() >= h + need
+                {
+                    break;
+                }
+            }
+            let body = "{\"text\":\"open safari [BLANK_AUDIO]\"}";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&req).to_string()
+        });
+
+        let stt = OpenAISttProvider::new(OpenAISttConfig {
+            base_url: Some(format!("http://{addr}/v1")),
+            model: "whisper-1".into(),
+            api_key: Some(SttSecret::new("sk-stt-test-1234")),
+            language: Some("en".into()),
+            timeout_secs: 15,
+        })
+        .unwrap();
+        let text = stt.transcribe(&tone_pcm(0.3, 100, 16_000), 16_000).await.unwrap();
+        assert_eq!(text, "open safari");
+        let raw_req = srv.await.unwrap();
+        assert!(raw_req.starts_with("POST /v1/audio/transcriptions HTTP/1.1"));
+        assert!(raw_req.to_ascii_lowercase().contains("multipart/form-data"));
+        assert!(raw_req.to_ascii_lowercase().contains("authorization: bearer sk-stt-test-1234"));
+
+        // TTS redirect block + secret scrubbing
+        let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a2 = l2.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = l2.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://169.254.169.254/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        });
+        let tts = OpenAITtsProvider::new(
+            Some(&format!("http://{a2}/v1")),
+            "tts-1",
+            "alloy",
+            Some(SttSecret::new("sk-tts-secret")),
+            10,
+        )
+        .unwrap();
+        let err = tts.synthesize("hi", dive_protocol::Locale::En).await.unwrap_err();
+        assert!(err.to_string().contains("redirect blocked"));
     }
 }

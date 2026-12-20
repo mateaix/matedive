@@ -68,5 +68,16 @@
   "provider.baseUrl": "Base URL (optional)",
   "provider.apiKey": "API key (stored in memory only)",
   "provider.save": "Save Provider",
-  "provider.keySet": "Key configured"
+  "provider.keySet": "Key configured",
+  "voice.title": "Voice & STT",
+  "voice.micReady": "Mic ready",
+  "voice.micMissing": "No microphone",
+  "voice.sttNone": "STT not set",
+  "voice.sttModel": "STT model (e.g. whisper-1)",
+  "voice.sttBaseUrl": "STT base URL (optional)",
+  "voice.sttApiKey": "STT API key (memory only)",
+  "voice.sttSave": "Save STT",
+  "voice.stopSpeaking": "Stop Speech",
+  "voice.silence": "No speech detected.",
+  "voice.stopped": "Stopped by voice command."
 }

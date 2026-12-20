@@ -1,6 +1,7 @@
 mod hotkeys;
 mod overlay;
 mod tray;
+mod voice;
 
 use dive_capture::{CaptureScope, TargetBinding};
 use dive_governance::{AuditEvent, AuditSink, LocalGovernance};
@@ -17,6 +18,7 @@ use serde::Serialize;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 use tauri_plugin_opener::OpenerExt;
+use voice::{SttConfigInput, TranscriptResult, VoiceController, VoiceStatus};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ObserveSummary {
@@ -85,6 +87,7 @@ pub struct AppState {
     pub target_scope: Mutex<CaptureScope>,
     pub provider_cfg: Mutex<Option<ProviderConfig>>,
     pub provider: Mutex<Option<Arc<dyn Provider>>>,
+    pub voice: Arc<VoiceController>,
     #[cfg(target_os = "macos")]
     pub _event_tap: Mutex<Option<dive_macos::MacInputTap>>,
 }
@@ -291,6 +294,7 @@ fn trigger_kill_switch(
 ) -> Result<(), String> {
     require_window(&window, "main")?;
     state.session.kill_switch.trigger("user emergency stop");
+    state.voice.stop_all();
     state.overlay.cancel_confirm("Emergency stop");
     state.overlay.clear_annotations();
     state.overlay.set_state(BuddyVisualState::Error, Some("Emergency stop".into()));
@@ -730,6 +734,84 @@ fn overlay_reply_confirm(
 }
 
 #[tauri::command]
+fn get_voice_status(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<VoiceStatus, String> {
+    require_window(&window, "main")?;
+    Ok(state.voice.status())
+}
+
+#[tauri::command]
+fn set_stt_config(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    input: SttConfigInput,
+) -> Result<VoiceStatus, String> {
+    require_window(&window, "main")?;
+    state.voice.set_stt_config(input)
+}
+
+#[tauri::command]
+fn voice_start_listening(window: WebviewWindow, state: State<'_, AppState>) -> Result<(), String> {
+    require_window(&window, "main")?;
+    if state.session.kill_switch.is_killed() {
+        return Err("kill switch active".to_string());
+    }
+    state.voice.start_listening()?;
+    state.overlay.set_state(BuddyVisualState::Listening, Some("Listening...".into()));
+    Ok(())
+}
+
+#[tauri::command]
+async fn voice_stop_and_transcribe(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<TranscriptResult, String> {
+    require_window(&window, "main")?;
+    let mut res = state.voice.stop_and_transcribe().await?;
+    if res.cancelled || state.session.kill_switch.is_killed() {
+        res.cancelled = true;
+        res.transcript.clear();
+        return Ok(res);
+    }
+    if res.stopped {
+        state.session.kill_switch.trigger("voice stop word");
+        state.voice.stop_all();
+        state.overlay.cancel_confirm("Stopped by voice");
+        state.overlay.clear_annotations();
+        state.overlay.set_state(BuddyVisualState::Error, Some("Stopped".into()));
+        reset_click_through(&app);
+    } else if res.silence {
+        state.overlay.set_state(BuddyVisualState::Idle, None);
+    } else {
+        state.overlay.set_state(BuddyVisualState::Working, None);
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+fn voice_speak(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    text: String,
+) -> Result<(), String> {
+    require_window(&window, "main")?;
+    if state.session.kill_switch.is_killed() {
+        return Err("kill switch active".to_string());
+    }
+    state.voice.speak(&text)
+}
+
+#[tauri::command]
+fn voice_stop_speaking(window: WebviewWindow, state: State<'_, AppState>) -> Result<(), String> {
+    require_window(&window, "main")?;
+    state.voice.stop_speaking();
+    Ok(())
+}
+
+#[tauri::command]
 fn toggle_assistant_window(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
     require_window(&window, "main")?;
     tray::toggle_assistant(&app);
@@ -746,6 +828,7 @@ pub fn run() {
 
     let session = Arc::new(Session::new(backends, governance));
     let overlay = Arc::new(OverlayController::new());
+    let voice = Arc::new(VoiceController::new());
     let init_cfg = ProviderConfig::from_env();
     let init_provider = init_cfg.clone().and_then(|c| build_provider(c).ok());
 
@@ -760,6 +843,7 @@ pub fn run() {
             target_scope: Mutex::new(CaptureScope::FullScreen),
             provider_cfg: Mutex::new(init_cfg),
             provider: Mutex::new(init_provider),
+            voice: voice.clone(),
             #[cfg(target_os = "macos")]
             _event_tap: Mutex::new(None),
         })
@@ -784,10 +868,12 @@ pub fn run() {
                 let agent_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let sess = session.clone();
                 let ov = overlay.clone();
+                let vc = voice.clone();
                 let h2 = handle.clone();
                 let cb: dive_macos::TapCallback = Arc::new(move |action| {
                     if action == dive_safety::InterruptAction::KillAll {
                         sess.kill_switch.trigger("Esc pressed twice");
+                        vc.stop_all();
                         let ov2 = ov.clone();
                         let h3 = h2.clone();
                         let _ = h2.run_on_main_thread(move || {
@@ -825,6 +911,12 @@ pub fn run() {
             set_provider_config,
             run_agent_prompt,
             run_instant_command,
+            get_voice_status,
+            set_stt_config,
+            voice_start_listening,
+            voice_stop_and_transcribe,
+            voice_speak,
+            voice_stop_speaking,
             get_overlay_snapshot,
             overlay_set_reduced_motion,
             overlay_fly_to,

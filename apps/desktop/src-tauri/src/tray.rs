@@ -106,6 +106,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 }
                 "kill_switch" => {
                     state.session.kill_switch.trigger("tray emergency stop");
+                    state.voice.stop_all();
                     state.overlay.cancel_confirm("Emergency stop");
                     state.overlay.clear_annotations();
                     state.overlay.set_state(BuddyVisualState::Error, Some("Emergency stop".into()));

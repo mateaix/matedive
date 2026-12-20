@@ -68,5 +68,16 @@
   "provider.baseUrl": "기본 URL (선택)",
   "provider.apiKey": "API 키 (메모리에만 저장)",
   "provider.save": "설정 저장",
-  "provider.keySet": "키 설정됨"
+  "provider.keySet": "키 설정됨",
+  "voice.title": "음성 및 STT",
+  "voice.micReady": "마이크 준비됨",
+  "voice.micMissing": "마이크 없음",
+  "voice.sttNone": "STT 미설정",
+  "voice.sttModel": "STT 모델 (예: whisper-1)",
+  "voice.sttBaseUrl": "STT 기본 URL (선택)",
+  "voice.sttApiKey": "STT API 키 (메모리 전용)",
+  "voice.sttSave": "STT 저장",
+  "voice.stopSpeaking": "음성 중지",
+  "voice.silence": "음성이 감지되지 않았습니다.",
+  "voice.stopped": "음성 명령으로 중지되었습니다."
 }

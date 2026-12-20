@@ -60,6 +60,7 @@ pub fn register_hotkeys(app: &AppHandle) -> HotkeyStatus {
         if ev.state == ShortcutState::Pressed {
             let state = app.state::<AppState>();
             state.session.kill_switch.trigger("global emergency stop hotkey");
+            state.voice.stop_all();
             state.overlay.cancel_confirm("Emergency stop");
             state.overlay.clear_annotations();
             state.overlay.set_state(BuddyVisualState::Error, Some("Emergency stop".into()));

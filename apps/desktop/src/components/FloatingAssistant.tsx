@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
@@ -86,6 +86,23 @@ interface AgentRunResult {
   summary_lines: string[];
 }
 
+interface VoiceStatus {
+  mic_available: boolean;
+  listening: boolean;
+  speaking: boolean;
+  stt_configured: boolean;
+  stt_model: string | null;
+  stt_base_url: string | null;
+  has_api_key: boolean;
+}
+
+interface TranscriptResult {
+  transcript: string;
+  stopped: boolean;
+  silence: boolean;
+  cancelled: boolean;
+}
+
 const MODES: Array<{ id: string; labelKey: string }> = [
   { id: 'dry-run', labelKey: 'mode.dryRun' },
   { id: 'guide', labelKey: 'mode.guide' },
@@ -113,17 +130,25 @@ export function FloatingAssistant() {
   const [providerModel, setProviderModel] = useState('qwen2.5-vl');
   const [providerBaseUrl, setProviderBaseUrl] = useState('');
   const [providerApiKey, setProviderApiKey] = useState('');
+  const [voiceOpen, setVoiceOpen] = useState(false);
+  const [voiceStatus, setVoiceStatus] = useState<VoiceStatus | null>(null);
+  const [sttModel, setSttModel] = useState('whisper-1');
+  const [sttBaseUrl, setSttBaseUrl] = useState('');
+  const [sttApiKey, setSttApiKey] = useState('');
+  const talkHeldRef = useRef(false);
+  const talkStoppingRef = useRef(false);
 
   const refresh = useCallback(async () => {
     if (!isTauriHost()) return;
     try {
-      const [s, hk, a, p, w, pv] = await Promise.all([
+      const [s, hk, a, p, w, pv, vs] = await Promise.all([
         invoke<RuntimeStatus>('get_runtime_status'),
         invoke<HotkeyStatus>('get_hotkey_status'),
         invoke<AuditEvent[]>('get_recent_audits', { limit: 6 }),
         invoke<MacPermissions>('get_macos_permissions'),
         invoke<WindowInfo[]>('list_target_windows'),
         invoke<ProviderStatus | null>('get_provider_config'),
+        invoke<VoiceStatus>('get_voice_status'),
       ]);
       setStatus(s);
       setHotkeys(hk);
@@ -131,6 +156,9 @@ export function FloatingAssistant() {
       setPerms(p);
       setWindows(w);
       setProviderStatus(pv);
+      setVoiceStatus(vs);
+      if (vs.stt_model) setSttModel(vs.stt_model);
+      if (vs.stt_base_url) setSttBaseUrl(vs.stt_base_url);
       if (pv) {
         setProviderKind(pv.kind);
         setProviderModel(pv.model);
@@ -225,15 +253,89 @@ export function FloatingAssistant() {
     }
   };
 
-  const handleTalk = (active: boolean) => {
-    setListening(active);
-    const next: BuddyVisualState = active ? 'listening' : 'idle';
-    setVisualState(next);
-    if (isTauriHost()) {
-      void invoke('overlay_set_state', {
-        visualState: next,
-        bubble: active ? t('command.listening') : null,
-      }).catch(() => undefined);
+  const handleTalk = async (active: boolean) => {
+    if (!isTauriHost()) {
+      setListening(active);
+      setVisualState(active ? 'listening' : 'idle');
+      return;
+    }
+    if (active) {
+      if (talkHeldRef.current) return;
+      talkHeldRef.current = true;
+      talkStoppingRef.current = false;
+      try {
+        await invoke('voice_start_listening');
+        if (!talkHeldRef.current) {
+          // Released while mic hardware was opening: stop cleanly right away.
+          talkStoppingRef.current = true;
+          await invoke<TranscriptResult>('voice_stop_and_transcribe').catch(() => undefined);
+          talkStoppingRef.current = false;
+          setListening(false);
+          setVisualState('idle');
+          return;
+        }
+        setListening(true);
+        setVisualState('listening');
+      } catch (err) {
+        talkHeldRef.current = false;
+        setListening(false);
+        setVisualState('error');
+        setOutput(t('command.error', { error: String(err) }));
+      }
+    } else {
+      if (!talkHeldRef.current || talkStoppingRef.current) return;
+      talkHeldRef.current = false;
+      talkStoppingRef.current = true;
+      setListening(false);
+      try {
+        const res = await invoke<TranscriptResult>('voice_stop_and_transcribe');
+        if (res.cancelled) return;
+        if (res.stopped) {
+          setOutput(t('voice.stopped'));
+          setVisualState('error');
+          await refresh();
+        } else if (res.silence || !res.transcript.trim()) {
+          setOutput(t('voice.silence'));
+          setVisualState('idle');
+        } else {
+          setPrompt(res.transcript);
+          await handleRun(res.transcript);
+        }
+      } catch (err) {
+        setOutput(t('command.error', { error: String(err) }));
+        setVisualState('error');
+      } finally {
+        talkStoppingRef.current = false;
+      }
+    }
+  };
+
+  const handleSaveStt = async () => {
+    if (!isTauriHost()) return;
+    try {
+      const saved = await invoke<VoiceStatus>('set_stt_config', {
+        input: {
+          model: sttModel,
+          base_url: sttBaseUrl.trim() || null,
+          api_key: sttApiKey.trim() || null,
+        },
+      });
+      setVoiceStatus(saved);
+      setSttApiKey('');
+      setVoiceOpen(false);
+    } catch (err) {
+      setSttApiKey('');
+      setOutput(t('command.error', { error: String(err) }));
+    }
+  };
+
+  const handleStopSpeaking = async () => {
+    if (!isTauriHost()) return;
+    try {
+      await invoke('voice_stop_speaking');
+      await refresh();
+    } catch (err) {
+      setOutput(t('command.error', { error: String(err) }));
     }
   };
 
@@ -473,11 +575,25 @@ export function FloatingAssistant() {
             <button
               type="button"
               title={t('command.talk')}
-              onPointerDown={() => handleTalk(true)}
-              onPointerUp={() => handleTalk(false)}
-              onPointerCancel={() => listening && handleTalk(false)}
-              onPointerLeave={() => listening && handleTalk(false)}
-              onBlur={() => listening && handleTalk(false)}
+              onPointerDown={(e) => {
+                e.currentTarget.setPointerCapture(e.pointerId);
+                void handleTalk(true);
+              }}
+              onPointerUp={() => void handleTalk(false)}
+              onPointerCancel={() => void handleTalk(false)}
+              onBlur={() => void handleTalk(false)}
+              onKeyDown={(e) => {
+                if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) {
+                  e.preventDefault();
+                  void handleTalk(true);
+                }
+              }}
+              onKeyUp={(e) => {
+                if (e.key === ' ' || e.key === 'Enter') {
+                  e.preventDefault();
+                  void handleTalk(false);
+                }
+              }}
               className={`rounded-md border px-2 py-1.5 ${
                 listening
                   ? 'border-emerald-400 bg-emerald-500/20 text-emerald-300'
@@ -628,6 +744,73 @@ export function FloatingAssistant() {
                   className="shrink-0 rounded-md border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-[10px] font-medium text-sky-200 hover:bg-sky-500/25"
                 >
                   {t('provider.save')}
+                </button>
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* Voice & Live STT/TTS */}
+        <section className="rounded-xl border border-slate-800/80 bg-slate-900/70 p-3 text-[11px]">
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                setVoiceOpen((v) => {
+                  if (v) setSttApiKey('');
+                  return !v;
+                })
+              }
+              className="flex min-w-0 flex-1 items-center justify-between text-left"
+            >
+              <h2 className="font-medium text-slate-200">{t('voice.title')}</h2>
+              <span className="truncate pl-2 font-mono text-[10px] text-emerald-300">
+                {voiceStatus?.mic_available ? t('voice.micReady') : t('voice.micMissing')}
+                {' · '}
+                {voiceStatus?.stt_configured ? voiceStatus.stt_model : t('voice.sttNone')}
+              </span>
+            </button>
+            {voiceStatus?.speaking && (
+              <button
+                type="button"
+                onClick={() => void handleStopSpeaking()}
+                className="shrink-0 rounded border border-rose-500/40 bg-rose-500/15 px-1.5 py-0.5 text-[10px] text-rose-200 hover:bg-rose-500/25"
+              >
+                {t('voice.stopSpeaking')}
+              </button>
+            )}
+          </div>
+          {voiceOpen && (
+            <div className="mt-2.5 flex flex-col gap-1.5">
+              <input
+                type="text"
+                value={sttModel}
+                onChange={(e) => setSttModel(e.target.value)}
+                placeholder={t('voice.sttModel')}
+                className="rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-[10px] text-slate-100 placeholder:text-slate-500"
+              />
+              <input
+                type="text"
+                value={sttBaseUrl}
+                onChange={(e) => setSttBaseUrl(e.target.value)}
+                placeholder={t('voice.sttBaseUrl')}
+                className="rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-[10px] text-slate-100 placeholder:text-slate-500"
+              />
+              <div className="flex gap-1.5">
+                <input
+                  type="password"
+                  value={sttApiKey}
+                  onChange={(e) => setSttApiKey(e.target.value)}
+                  placeholder={voiceStatus?.has_api_key ? t('provider.keySet') : t('voice.sttApiKey')}
+                  autoComplete="off"
+                  className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-[10px] text-slate-100 placeholder:text-slate-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleSaveStt()}
+                  className="shrink-0 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[10px] font-medium text-emerald-200 hover:bg-emerald-500/25"
+                >
+                  {t('voice.sttSave')}
                 </button>
               </div>
             </div>

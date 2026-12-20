@@ -68,5 +68,16 @@
   "provider.baseUrl": "接口地址（可选）",
   "provider.apiKey": "API 密钥（仅驻留内存）",
   "provider.save": "保存配置",
-  "provider.keySet": "已配置密钥"
+  "provider.keySet": "已配置密钥",
+  "voice.title": "语音与识别",
+  "voice.micReady": "麦克风就绪",
+  "voice.micMissing": "未检测到麦克风",
+  "voice.sttNone": "未配置识别",
+  "voice.sttModel": "识别模型（如 whisper-1）",
+  "voice.sttBaseUrl": "识别接口地址（可选）",
+  "voice.sttApiKey": "识别密钥（仅驻留内存）",
+  "voice.sttSave": "保存语音配置",
+  "voice.stopSpeaking": "停止播报",
+  "voice.silence": "未检测到语音。",
+  "voice.stopped": "已通过语音指令停止。"
 }

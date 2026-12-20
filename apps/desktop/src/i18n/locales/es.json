@@ -68,5 +68,16 @@
   "provider.baseUrl": "URL base (opcional)",
   "provider.apiKey": "Clave API (solo en memoria)",
   "provider.save": "Guardar proveedor",
-  "provider.keySet": "Clave configurada"
+  "provider.keySet": "Clave configurada",
+  "voice.title": "Voz y STT",
+  "voice.micReady": "Micrófono listo",
+  "voice.micMissing": "Sin micrófono",
+  "voice.sttNone": "STT sin configurar",
+  "voice.sttModel": "Modelo STT (p. ej. whisper-1)",
+  "voice.sttBaseUrl": "URL base STT (opcional)",
+  "voice.sttApiKey": "Clave API STT (solo memoria)",
+  "voice.sttSave": "Guardar STT",
+  "voice.stopSpeaking": "Detener voz",
+  "voice.silence": "No se detectó voz.",
+  "voice.stopped": "Detenido por comando de voz."
 }

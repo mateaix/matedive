@@ -68,5 +68,16 @@
   "provider.baseUrl": "ベース URL（任意）",
   "provider.apiKey": "API キー（メモリ内のみ）",
   "provider.save": "設定を保存",
-  "provider.keySet": "キー設定済み"
+  "provider.keySet": "キー設定済み",
+  "voice.title": "音声・文字起こし",
+  "voice.micReady": "マイク準備完了",
+  "voice.micMissing": "マイク未検出",
+  "voice.sttNone": "STT 未設定",
+  "voice.sttModel": "STT モデル（例: whisper-1）",
+  "voice.sttBaseUrl": "STT ベース URL（任意）",
+  "voice.sttApiKey": "STT API キー（メモリ内のみ）",
+  "voice.sttSave": "STT を保存",
+  "voice.stopSpeaking": "読み上げ停止",
+  "voice.silence": "音声が検出されませんでした。",
+  "voice.stopped": "音声コマンドで停止しました。"
 }
