@@ -117,5 +117,15 @@
   "takeover.subtitle": "操作を検出したためタスクを即時一時停止しました。",
   "takeover.resume": "再開",
   "takeover.dismiss": "破棄",
-  "takeover.resumed": "一時停止したタスクを再開しました。"
+  "takeover.resumed": "一時停止したタスクを再開しました。",
+  "history.title": "実行履歴",
+  "history.empty": "最近の実行履歴はありません。",
+  "history.rerun": "再実行",
+  "history.clear": "消去",
+  "notes.title": "アプリメモ",
+  "notes.empty": "保存されたアプリメモはありません。",
+  "notes.clearApp": "このアプリを消去",
+  "notes.clearAll": "すべて消去",
+  "notes.appsCount": "{count} アプリ",
+  "notes.refresh": "更新"
 }

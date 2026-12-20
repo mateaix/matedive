@@ -117,5 +117,15 @@
   "takeover.subtitle": "检测到你的操作，任务已立即暂停。",
   "takeover.resume": "继续执行",
   "takeover.dismiss": "放弃",
-  "takeover.resumed": "已恢复暂停的任务。"
+  "takeover.resumed": "已恢复暂停的任务。",
+  "history.title": "执行历史",
+  "history.empty": "暂无最近执行记录。",
+  "history.rerun": "重跑",
+  "history.clear": "清空",
+  "notes.title": "应用笔记",
+  "notes.empty": "暂无保存的应用笔记。",
+  "notes.clearApp": "清空此应用",
+  "notes.clearAll": "全部清空",
+  "notes.appsCount": "{count} 个应用",
+  "notes.refresh": "刷新"
 }

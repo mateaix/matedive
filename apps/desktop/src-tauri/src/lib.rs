@@ -670,6 +670,7 @@ async fn run_agent_prompt(
         }
         let summary = safe_command_summary(&cmd);
         let target = cmd.target_point();
+        let hist_mode = state.session.mode();
         let rec = state.session.dispatch(cmd, Some("desktop-instant".to_string())).await;
         if let Some(pt) = target {
             state.overlay.fly_to(pt, false);
@@ -688,11 +689,27 @@ async fn run_agent_prompt(
                 "Denied"
             }
         };
+        let summary_line = format!("{summary} [{:?}] executed={}", rec.verdict, rec.executed);
+        let hist_session = state.session.clone();
+        let hist_prompt = trimmed.to_string();
+        let hist_status = status.to_string();
+        let hist_summary = summary_line.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let _ = hist_session.history.record(
+                &hist_prompt,
+                hist_mode,
+                &hist_status,
+                &hist_summary,
+                0,
+                true,
+            );
+        })
+        .await;
         return Ok(AgentRunResult {
             status: status.to_string(),
             used_instant_channel: true,
             turns: 0,
-            summary_lines: vec![format!("{summary} [{:?}] executed={}", rec.verdict, rec.executed)],
+            summary_lines: vec![summary_line],
         });
     };
 
@@ -838,7 +855,7 @@ async fn run_agent_prompt(
     if let Some((cmd, reason)) = rep.pending_confirm {
         queue_overlay_confirm(&state, cmd, reason);
     }
-    let summary_lines = rep
+    let summary_lines: Vec<String> = rep
         .records
         .iter()
         .map(|r| {
@@ -850,8 +867,27 @@ async fn run_agent_prompt(
             )
         })
         .collect();
+    let summary_str = summary_lines.join(" | ");
+    let status_str = format!("{:?}", rep.status);
+    let hist_session = state.session.clone();
+    let hist_prompt = trimmed.to_string();
+    let hist_mode = state.session.mode();
+    let hist_turns = rep.turns;
+    let hist_instant = rep.used_instant_channel;
+    let hist_status = status_str.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let _ = hist_session.history.record(
+            &hist_prompt,
+            hist_mode,
+            &hist_status,
+            &summary_str,
+            hist_turns,
+            hist_instant,
+        );
+    })
+    .await;
     Ok(AgentRunResult {
-        status: format!("{:?}", rep.status),
+        status: status_str,
         used_instant_channel: rep.used_instant_channel,
         turns: rep.turns,
         summary_lines,
@@ -878,12 +914,15 @@ fn get_session_tasks(
 }
 
 #[tauri::command]
-fn get_app_notes(
+async fn get_app_notes(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<std::collections::BTreeMap<String, Vec<dive_runtime::AppNote>>, String> {
     require_window(&window, "main")?;
-    Ok(state.session.notes.list_all())
+    let session = state.session.clone();
+    tauri::async_runtime::spawn_blocking(move || session.notes.list_all())
+        .await
+        .map_err(|e| format!("list notes task failed: {e}"))
 }
 
 #[tauri::command]
@@ -1010,16 +1049,45 @@ async fn run_diagnostics(
 }
 
 #[tauri::command]
-fn clear_app_notes(
+async fn get_run_history(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Vec<dive_runtime::RunHistoryEntry>, String> {
+    require_window(&window, "main")?;
+    let session = state.session.clone();
+    tauri::async_runtime::spawn_blocking(move || session.history.list())
+        .await
+        .map_err(|e| format!("list history task failed: {e}"))
+}
+
+#[tauri::command]
+async fn clear_run_history(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    require_window(&window, "main")?;
+    let session = state.session.clone();
+    tauri::async_runtime::spawn_blocking(move || session.history.clear())
+        .await
+        .map_err(|e| format!("clear history task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn clear_app_notes(
     window: WebviewWindow,
     state: State<'_, AppState>,
     app_key: Option<String>,
 ) -> Result<(), String> {
     require_window(&window, "main")?;
-    match app_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(key) => state.session.notes.clear_app(key),
-        None => state.session.notes.clear_all(),
-    }
+    let session = state.session.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        match app_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(key) => session.notes.clear_app(key),
+            None => session.notes.clear_all(),
+        }
+    })
+    .await
+    .map_err(|e| format!("clear notes task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1712,6 +1780,9 @@ pub fn run() {
     if let Some(notes_path) = storage::app_notes_path() {
         session.notes.attach_file(notes_path);
     }
+    if let Some(hist_path) = storage::run_history_path() {
+        session.history.attach_file(hist_path);
+    }
     if let Some(loc) = persisted.locale {
         session.set_locale(loc);
     }
@@ -1870,6 +1941,8 @@ pub fn run() {
             get_session_tasks,
             get_app_notes,
             clear_app_notes,
+            get_run_history,
+            clear_run_history,
             run_diagnostics,
             run_instant_command,
             get_voice_status,

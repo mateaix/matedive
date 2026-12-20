@@ -4,6 +4,7 @@
 pub mod approval;
 pub mod diagnostics;
 pub mod harness;
+pub mod history;
 pub mod instant;
 pub mod mcp;
 pub mod notes;
@@ -20,6 +21,7 @@ pub use harness::{
     Brain, BusyGuard, HarnessEvent, HarnessObserver, RunReport, RunStatus, TaskDelegator,
     safe_command_summary,
 };
+pub use history::{RunHistoryEntry, RunHistoryStore};
 pub use instant::match_instant;
 pub use mcp::{McpTaskRecord, SessionMcpHandler};
 pub use notes::{AppNote, AppNotesStore, normalize_app_key};

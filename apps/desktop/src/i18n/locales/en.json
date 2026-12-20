@@ -117,5 +117,15 @@
   "takeover.subtitle": "Paused immediately when you moved or typed.",
   "takeover.resume": "Resume",
   "takeover.dismiss": "Discard",
-  "takeover.resumed": "Resumed paused task."
+  "takeover.resumed": "Resumed paused task.",
+  "history.title": "Run History",
+  "history.empty": "No recent runs yet.",
+  "history.rerun": "Re-run",
+  "history.clear": "Clear",
+  "notes.title": "App Notes",
+  "notes.empty": "No saved app notes yet.",
+  "notes.clearApp": "Clear app",
+  "notes.clearAll": "Clear all",
+  "notes.appsCount": "{count} apps",
+  "notes.refresh": "Refresh"
 }

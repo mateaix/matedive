@@ -1079,3 +1079,36 @@ Independent reviewer subagent (`R30 Adversarial Reviewer`) returned **NO-GO** (2
 
 ### Next Round (R31)
 Bounded redacted Run History (`RunHistoryStore`, atomic `0o600` non-symlink `O_NOFOLLOW`, 32 entries) + desktop commands (`get_run_history`, `clear_run_history`) + HUD History & AppNotes drawer section with 1-click re-run and 100% 5-language i18n parity.
+
+## R31 Execution Log
+
+### Dual-Benchmark Gap Addressed
+- **Skydive / Freefall UX gap**: Users previously had no persisted run history in the HUD for 1-click re-run of recent commands and no UI view to inspect/clear R25's per-app working memory (`AppNotesStore`).
+
+### Completed Capabilities
+- `crates/dive-runtime/src/{history,session,lib}.rs`:
+  - Added bounded, secret-redacted `RunHistoryStore` (`MAX_HISTORY_ENTRIES = 32`, `MAX_HISTORY_PROMPT_CHARS = 240`, `MAX_HISTORY_SUMMARY_CHARS = 180`, `MAX_HISTORY_FILE_BYTES = 128 KiB`), atomic `0o600` non-symlink `O_NOFOLLOW` persistence (`0o700` dir, regular-file check, `sync_all` + `rename`, transactional rollback), `normalize_loaded` sanitization/bounding of all fields (`id`, `created_at`, `prompt`, `summary`, `status`), consistent `"unknown"` empty-status default, and comprehensive unit test (non-`sk-` bare `Bearer`, `#fragment`, empty prompt reject, eviction, `0o700`/`0o600`, tampered reload, oversized reload, symlink rollback on both `record()` and `clear()`).
+  - Wired `pub history: RunHistoryStore` into `Session`.
+- `crates/dive-safety/src/redact.rs`:
+  - Extended `SECRET_PATTERNS[2]` to redact bare `Bearer <token>` (without requiring `Authorization:` prefix) and extended `error_text`'s `URL_RE` to strip `#fragment` and cover `https?|wss?|ftp|ssh|postgres|redis` schemes.
+- `apps/desktop/src-tauri/src/{storage,lib}.rs`:
+  - Added `storage::run_history_path()`, startup `attach_file`, automatic run recording on both Channel 1 instant and Channel 3 planner paths (with pre-run `hist_mode` capture and `spawn_blocking` offloading), explicit `Vec<String>` annotation on `summary_lines`, and `"main"`-restricted async `spawn_blocking` commands (`get_run_history`, `clear_run_history`, `get_app_notes`, `clear_app_notes`).
+- `apps/desktop/src/`:
+  - Added `RunHistoryEntry` / `AppNote` types in `lib/types.ts` (zero `any`), created `components/panels/HistoryAndNotesPanel.tsx` (`aria-expanded`, 1-click Re-run, Clear history, per-app & global Clear notes), wired into `FloatingAssistant.tsx` with synchronous `runBusyRef` double-click guard and surfaced clear errors, and added **10 new keys** (`history.*`, `notes.*`) across all 5 locales (**129 keys × 5 languages** at 100% parity).
+
+### Test Evidence (R31)
+- `cd apps/desktop && npm test`: **10/10 passed** (Vitest 5.1.2: 5-language 129-key parity + overlay math, 666 ms).
+- `cd apps/desktop && npm run build`: **PASS** (`tsc --noEmit && vite build`, 1.08 s; `dist/assets/index-BDE9HtP1.js` 311.46 kB).
+- `cargo fmt --all -- --check`: **PASS**.
+- `cargo run -p xtask -- check`: **PASS** (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `Info.plist` byte parity).
+- `cargo run -p xtask -- verify-schemas`: **PASS** (`schema_spec` 4/4, `governance_spi` 3/3).
+- `cargo test --workspace`: **120/120 passed, 0 failed, 0 ignored** (incl. `history` 1/1, `matedive-e2e` 5/5 in 1.44s).
+- `cargo build -p matedive-desktop`: **PASS**.
+- `cargo run -p xtask -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- Read-only reference repo: `git -C /Users/mate/Codes/Open-Source/ai/freefall status --short` returned empty.
+
+### Adversarial Review Summary (R31)
+Independent reviewer subagent (`R31 Adversarial Reviewer`) reported **0 P0 / 4 P1 / 6 P2**. Fixed **all 4 P1** findings (P1-1 sanitized/bounded `id` & `created_at` in `normalize_loaded`; P1-2 synchronous `runBusyRef` double-click Re-run guard; P1-3 surfaced errors on `clear_run_history` / `clear_app_notes`; P1-4 bare `Bearer` + `#fragment` + multi-scheme `URL_RE` redaction + non-`sk-` test token) and key **P2s** (pre-run `hist_mode` capture, empty-status `"unknown"` parity, `aria-expanded`, `!status` disable guard, redundant `setPrompt` removal, expanded unit test coverage). Post-fix full verification passed 120/120 Cargo + 10/10 Vitest cleanly.
+
+### Next Round (R32)
+Customizable Global Hotkeys — validated shortcut parser + conflict check (no duplicate chords, requires modifier + key, never allows bare printable keys), `PersistedSettings.hotkeys` storage, live re-registration in `hotkeys.rs` (`update_hotkeys` Tauri command), and `ShortcutRecorder` UI in `FloatingAssistant.tsx` with 5-language i18n parity.

@@ -1,4 +1,5 @@
 use crate::approval::{ApprovalError, ApprovalStore, PendingApprovalView};
+use crate::history::RunHistoryStore;
 use crate::notes::AppNotesStore;
 use crate::tasks::{SteeringQueue, TaskManager};
 use chrono::Utc;
@@ -58,6 +59,7 @@ pub struct Session {
     pub steering: SteeringQueue,
     pub tasks: TaskManager,
     pub notes: AppNotesStore,
+    pub history: RunHistoryStore,
     pub egress: Mutex<EgressPolicy>,
     pub agent_busy: Arc<AtomicBool>,
     user_interrupted: AtomicBool,
@@ -87,6 +89,7 @@ impl Session {
             steering: SteeringQueue::new(),
             tasks: TaskManager::new(),
             notes: AppNotesStore::new(),
+            history: RunHistoryStore::new(),
             egress: Mutex::new(EgressPolicy::default()),
             agent_busy: Arc::new(AtomicBool::new(false)),
             user_interrupted: AtomicBool::new(false),

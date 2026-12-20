@@ -132,6 +132,10 @@ pub fn app_notes_path() -> Option<PathBuf> {
     data_dir().map(|d| d.join("app_notes.json"))
 }
 
+pub fn run_history_path() -> Option<PathBuf> {
+    data_dir().map(|d| d.join("run_history.json"))
+}
+
 pub fn load_settings() -> PersistedSettings {
     settings_path().map(|p| load_settings_from(&p)).unwrap_or_default()
 }

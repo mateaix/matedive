@@ -172,4 +172,21 @@ export interface TaskSummary {
   created_at: string;
 }
 
+export interface RunHistoryEntry {
+  id: string;
+  prompt: string;
+  status: string;
+  summary: string;
+  mode: string;
+  turns: number;
+  used_instant_channel: boolean;
+  created_at: string;
+}
+
+export interface AppNote {
+  id: string;
+  text: string;
+  created_at: string;
+}
+
 export type TranslateFn = (key: string, params?: Record<string, string | number>) => string;

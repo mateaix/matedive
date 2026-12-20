@@ -9,8 +9,8 @@ static SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         Regex::new(r"\b(sk-[A-Za-z0-9_\-]{12,}|AIza[0-9A-Za-z_\-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9\-]{10,}|vck_[A-Za-z0-9_\-]{12,}|gh[pousr]_[A-Za-z0-9]{20,})\b").unwrap(),
         // JWTs
         Regex::new(r"\beyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b").unwrap(),
-        // Authorization / X-API-Key / X-Goog-API-Key / Cookie headers (supports quotes)
-        Regex::new(r#"(?i)((?:authorization\s*:\s*(?:bearer|basic)\s+)|(?:x-(?:goog-)?api-key\s*:\s*)|(?:cookie\s*:\s*))(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)"#).unwrap(),
+        // Authorization / Bearer / X-API-Key / X-Goog-API-Key / Cookie headers (supports quotes)
+        Regex::new(r#"(?i)((?:authorization\s*:\s*(?:bearer|basic)\s+)|(?:\bbearer\s+)|(?:x-(?:goog-)?api-key\s*:\s*)|(?:cookie\s*:\s*))(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)"#).unwrap(),
         // URL user:pass@ across schemes (http, https, ws, wss, ssh, postgres, redis, ftp)
         Regex::new(r"([a-z][a-z0-9+.\-]*://)[^/@\s:]+:[^/@\s]+@").unwrap(),
         // Query secrets
@@ -48,8 +48,9 @@ pub fn redact(raw: &str, extra_secrets: &[String]) -> String {
 
 /// Redacts secrets and truncates URLs to `scheme://host[:port]/...` for safe logging/UI.
 pub fn error_text(raw: &str, extra_secrets: &[String]) -> String {
-    static URL_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(https?://[^/\s?]+)[^\s]*").unwrap());
+    static URL_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"((?:https?|wss?|ftp|ssh|postgres|redis)://[^/\s?#]+)[^\s]*").unwrap()
+    });
     let redacted = redact(raw, extra_secrets);
     URL_RE.replace_all(&redacted, "${1}/...").into_owned()
 }

@@ -21,6 +21,7 @@ import {
 } from '../lib/overlayMath';
 import type {
   AgentRunResult,
+  AppNote,
   AuditEvent,
   ControlPlaneStatus,
   GovStartInfo,
@@ -33,6 +34,7 @@ import type {
   ObserveSummary,
   ProviderKind,
   ProviderStatus,
+  RunHistoryEntry,
   RuntimeStatus,
   TaskSummary,
   TranscriptResult,
@@ -42,6 +44,7 @@ import type {
 import { HudPill } from './HudPill';
 import { ApprovalBanner } from './panels/ApprovalBanner';
 import { ControlPlanePanel } from './panels/ControlPlanePanel';
+import { HistoryAndNotesPanel } from './panels/HistoryAndNotesPanel';
 import { LivePanel } from './panels/LivePanel';
 import { PermissionsAndTargetPanel } from './panels/PermissionsAndTargetPanel';
 import { ProviderPanel } from './panels/ProviderPanel';
@@ -96,6 +99,8 @@ export function FloatingAssistant() {
   const [takeoverBusy, setTakeoverBusy] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
+  const [history, setHistory] = useState<RunHistoryEntry[]>([]);
+  const [appNotes, setAppNotes] = useState<Record<string, AppNote[]>>({});
 
   const talkHeldRef = useRef(false);
   const talkStoppingRef = useRef(false);
@@ -103,6 +108,7 @@ export function FloatingAssistant() {
   const statusRef = useRef<RuntimeStatus | null>(null);
   const lastLayoutModeRef = useRef<HudLayoutMode>('pill');
   const replyingApprovalRef = useRef(false);
+  const runBusyRef = useRef(false);
   const takeoverBusyRef = useRef(false);
   const liveBusyRef = useRef(false);
   const saveLiveBusyRef = useRef(false);
@@ -148,7 +154,7 @@ export function FloatingAssistant() {
   const refresh = useCallback(async () => {
     if (!isTauriHost()) return;
     try {
-      const [s, hk, a, p, w, pv, vs, lv, cp, tk] = await Promise.all([
+      const [s, hk, a, p, w, pv, vs, lv, cp, tk, rh, an] = await Promise.all([
         invoke<RuntimeStatus>('get_runtime_status'),
         invoke<HotkeyStatus>('get_hotkey_status'),
         invoke<AuditEvent[]>('get_recent_audits', { limit: 6 }),
@@ -159,6 +165,8 @@ export function FloatingAssistant() {
         invoke<LiveUiStatus>('get_live_status'),
         invoke<ControlPlaneStatus>('get_control_plane_status'),
         invoke<TaskSummary[]>('get_session_tasks'),
+        invoke<RunHistoryEntry[]>('get_run_history'),
+        invoke<Record<string, AppNote[]>>('get_app_notes'),
       ]);
       statusRef.current = s;
       setStatus(s);
@@ -171,6 +179,8 @@ export function FloatingAssistant() {
       setLiveStatus(lv);
       setControlStatus(cp);
       setTasks(tk.slice().reverse());
+      setHistory(rh);
+      setAppNotes(an);
       // Do not clobber open unsaved config forms on background status refreshes.
       if (!liveOpenRef.current) {
         setLiveKind(lv.kind);
@@ -450,6 +460,8 @@ export function FloatingAssistant() {
       }
       return;
     }
+    if (runBusyRef.current) return;
+    runBusyRef.current = true;
     setPrompt('');
     setVisualState('working');
     try {
@@ -475,6 +487,8 @@ export function FloatingAssistant() {
         setVisualState('error');
       }
       await refresh();
+    } finally {
+      runBusyRef.current = false;
     }
   };
 
@@ -1066,6 +1080,27 @@ export function FloatingAssistant() {
           onDismissGovToken={() => setGovOnceToken(null)}
           onToggleMcp={() => void handleToggleMcp()}
           onToggleGov={() => void handleToggleGov()}
+          t={t}
+        />
+
+        <HistoryAndNotesPanel
+          history={history}
+          notes={appNotes}
+          disabled={!status || status.agent_busy || status.killed}
+          onRerun={(text) => void handleRun(text)}
+          onClearHistory={() => {
+            if (!isTauriHost()) return;
+            void invoke('clear_run_history')
+              .then(() => refresh())
+              .catch((err) => setOutput(t('command.error', { error: String(err) })));
+          }}
+          onClearNotes={(appKey) => {
+            if (!isTauriHost()) return;
+            void invoke('clear_app_notes', { appKey: appKey ?? null })
+              .then(() => refresh())
+              .catch((err) => setOutput(t('command.error', { error: String(err) })));
+          }}
+          onRefresh={() => void refresh()}
           t={t}
         />
 

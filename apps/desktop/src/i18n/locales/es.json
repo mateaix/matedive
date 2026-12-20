@@ -117,5 +117,15 @@
   "takeover.subtitle": "En pausa inmediata al mover o escribir.",
   "takeover.resume": "Reanudar",
   "takeover.dismiss": "Descartar",
-  "takeover.resumed": "Tarea en pausa reanudada."
+  "takeover.resumed": "Tarea en pausa reanudada.",
+  "history.title": "Historial",
+  "history.empty": "Aún no hay ejecuciones recientes.",
+  "history.rerun": "Reejecutar",
+  "history.clear": "Limpiar",
+  "notes.title": "Notas de apps",
+  "notes.empty": "Sin notas guardadas todavía.",
+  "notes.clearApp": "Limpiar app",
+  "notes.clearAll": "Limpiar todo",
+  "notes.appsCount": "{count} apps",
+  "notes.refresh": "Actualizar"
 }
