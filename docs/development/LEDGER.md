@@ -1144,8 +1144,65 @@ Customizable Global Hotkeys — validated shortcut parser + conflict check (no d
 ### Adversarial Review Summary (R32)
 Independent reviewer subagent (`R32 Adversarial Reviewer`) returned **NO-GO** (1 P0, 4 P1, 6 P2). Fixed **P0-1** (`storage.rs` test missing `hotkeys`), **all 4 P1** (P1-1 transactional `save_settings` rollback without mutating `state.settings` early; P1-2 startup `effective_hk` stored instead of invalid config; P1-3 checked rollback status + `active_hotkeys` serialization mutex; P1-4 `e.code` capture fixing macOS `Option+Shift+M`/`K`), and key **P2s** (`Shift`-only chord rejection, platform-aware default toggle, bare `Escape` cancel, disabled inputs while busy, `CmdOrCtrl`/`Key*`/`Digit*`/duplicate-mod display cleanup, early `raw.len() > 64` check, expanded unit tests). Post-fix full verification passed 121/121 Cargo + 10/10 Vitest cleanly.
 
-### Next Round (R39)
-Grand Final Whole-Repo Audit, Criterion hot-path benchmarks, sync `docs/architecture/freefall-parity-matrix.md` and all 5 root READMEs (`en`, `zh-CN`, `ja`, `es`, `ko`), full regression (Vitest, Vite, `xtask check`, `verify-schemas`, `cargo test --workspace`, `smoke`, `doctor`), and macOS `.app`/`.dmg` release bundle verification.
+## Round 39 — Grand Final Audit, Benchmarks, Docs/5-Language README Sync & Release Bundle (2026-12-20)
+
+### Scope & Completion
+Completes the 15-round adversarial cycle (**R25–R39**) following R1–R24 (`c2aac9b..HEAD`).
+
+### Completed Capabilities & Audit Fixes
+- **R39 Grand Final Adversarial Review** (independent `research` subagent auditing `c2aac9b..885178d`, 58 files, +8,557 / -396 lines):
+  - **Verdict: GO — 0 P0, 0 P1, 3 P2, 5 P3.**
+  - Verified crate DAG (`dive-protocol` leaf, `dive-runtime` zero platform imports), zero Vue/JVM/DB/direct OpenSSL deps, `unsafe_op_in_unsafe_fn = "deny"` (all 6 added `unsafe` lines sound), 150-key × 5-language key & `{placeholder}` parity, zero `#[ignore]`/`.skip()`/`todo!()`/`unimplemented!()`, and Freefall untouched (`67d3757`).
+  - **Fixed all 3 P2 + P3-5**:
+    - `crates/dive-macos/src/ax.rs`: added `CFRelease(out)` on non-null error pointers in `copy_attr`, and skipped querying `AXValue` when element metadata matches `dive_safety::is_sensitive_field`.
+    - `crates/dive-runtime/src/notes.rs`: stripped zero-width/bidi override chars, switched to `dive_safety::error_text`, sanitized `id`/`created_at` on load (`sanitize_note_id`, `sanitize_note_timestamp`), moved `set_permissions(0o600)` onto the open `File` before `rename`, and added regression assertions.
+    - `crates/dive-runtime/src/bin/matedive-cli.rs`: wrapped `build_provider` stderr error with `dive_safety::error_text`.
+- **Docs & 5-Language README Sync**:
+  - Updated `docs/architecture/freefall-parity-matrix.md` and all 5 root READMEs (`README.md`, `README.zh-CN.md`, `README.ja.md`, `README.es.md`, `README.ko.md`) with verified R25–R39 capabilities, 150-key × 5-language parity, `matedive-cli` (`smoke`, `doctor`, `plan`, `replay`, `mcp`), and measured Criterion `0.8.2` benchmarks.
+
+### Test, Benchmark & Release Evidence (R39)
+- `cd apps/desktop && npm test`: **16/16 passed** (Vitest 5.1.2, 97 ms: `readiness.test.ts` 4/4, `overlayMath.test.ts` 9/9, `translate.test.ts` 3/3 — **150 keys × 5 locales** with key + `{placeholder}` parity).
+- `cd apps/desktop && npm run build`: **PASS** (`tsc --noEmit && vite build`, 144 ms; `dist/assets/index-CDxL4-p2.js` 330.70 kB, `dist/assets/index-Dl35zKAP.css` 35.98 kB).
+- `cargo run -p xtask -- check`: **PASS** (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `Info.plist` byte parity).
+- `cargo run -p xtask -- verify-schemas`: **PASS** (`schema_spec` 4/4, `governance_spi` 3/3).
+- `cargo test --workspace`: **141/141 passed, 0 failed, 0 ignored** (incl. `matedive-e2e` **5/5** in 1.54s).
+- `cargo run -p xtask -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- `cargo run -p dive-runtime --bin matedive-cli -- doctor`: **PASS** (`MateDive 0.1.0 diagnostics (macos/aarch64) - OK`, all 5 checks `[PASS]`).
+- `cargo run -p xtask -- bench` (Criterion `0.8.2`, `--quick`, arm64 release — **11 benchmarks**):
+  - `protocol_parse_line`: **647.62 ns** `[647.54 ns .. 647.91 ns]`
+  - `safety_gate_evaluate_and_deny`: **12.428 µs** `[11.984 µs .. 12.539 µs]`
+  - `capture_change_gate_and_mask_1280x800`: **101.16 µs** `[100.70 µs .. 101.27 µs]`
+  - `overlay_buddy_tick_and_hit_test`: **43.262 ns** `[41.144 ns .. 43.791 ns]`
+  - `crypto_mcp_token_and_gov_hmac`: **389.31 ns** `[388.67 ns .. 389.47 ns]`
+  - `steering_queue_push_drain`: **108.06 ns** `[106.98 ns .. 112.36 ns]`
+  - `semantic_grounding_resolve_20ax`: **5.8644 µs** `[5.8080 µs .. 6.0899 µs]`
+  - `task_manager_add_list_64cap`: **8.4754 µs** `[8.4551 µs .. 8.4805 µs]`
+  - `vision_diff_box_crop_1280x800`: **2.3083 ms** `[2.2880 ms .. 2.3133 ms]`
+  - `voice_vad_trim_3s_pcm`: **36.352 µs** `[35.832 µs .. 36.483 µs]`
+  - `overlay_board_ttl_step_24items`: **180.56 ns** `[179.76 ns .. 183.79 ns]`
+- `cd apps/desktop && cargo tauri build --bundles app,dmg`: **PASS** (9m 50s):
+  - `target/release/bundle/macos/MateDive.app` (`Mach-O 64-bit executable arm64`, `LSUIElement = true`, `LSMinimumSystemVersion = 14.0`, all 5 TCC usage descriptions verified via `plutil -p`).
+  - `target/release/bundle/dmg/MateDive_0.1.0_aarch64.dmg` (**6.1M**, `hdiutil verify`: **checksum is VALID**, CRC32 `$1BFF7D30`).
+- Read-only reference repo: `git -C /Users/mate/Codes/Open-Source/ai/freefall status -s` returned empty (`67d3757`).
+
+### R25–R39 Adversarial Round Summary
+| Round | Commit | Summary |
+| :--- | :--- | :--- |
+| R25 | `008009c` | Per-app `AppNotesStore` (`0o600`, `O_NOFOLLOW`, `<UNTRUSTED_APP_NOTES>`) & `Command::Note` guard |
+| R26 | `fcdbcee` | `OpenAIRealtimeBackend` live vision (`max_fps = 0.5`, dynamic `accepts_delta_crop()`, rebase eviction) |
+| R27 | `c1c3e82` | Cross-app alias resolver (`resolve_app_alias`) & sanitized AX `ancestor`/`dialog` context |
+| R28 | `b2b8742` | Bounded 1-retry `AXSetValue` empty-readback recovery (`Mode::Drive`) & `ElementFocus` safety guard |
+| R29 | `211a2dc` | Shell de-obfuscation (27-payload + 8-benign matrix) & key-value secret redaction |
+| R30 | `0b15c74` | Redacted `diagnostics.rs`, `matedive-cli doctor [--json]`, & desktop `run_diagnostics` |
+| R31 | `a62444f` | Redacted `RunHistoryStore` & HUD `HistoryAndNotesPanel` |
+| R32 | `2394e24` | Customizable global hotkeys (`e.code` capture, transactional rollback) |
+| R33 | `375a07f` | `dive-governance` `5 MiB` rotating audit log, task TTL expiry, & policy rollback rejection |
+| R34 | `2ef15a5` | Approval-gated bounded macOS `NSPasteboard` readback, UTI blocking, & PEM redaction |
+| R35 | `9d11011` | Loopback `axum` `VoiceController` STT tests & `capture_gen`/`cancel_notify` hardening |
+| R36 | `a5e709c` | Skydive `ChordToast` key-chord pill, step pop animation, & `prefers-reduced-motion` parity |
+| R37 | `6c4df00` | First-run `ReadinessPanel` (all 4 macOS TCC perms + diagnostics) & 150-key × 5-language parity |
+| R38 | `885178d` | Offline `matedive-cli replay` auditor, `merge_held_modifiers`, & Win/Linux test coverage |
+| R39 | *(this commit)* | Grand final audit (**GO**: 0 P0 / 0 P1; 3 P2 fixed), 11 benchmarks, docs/5-README sync, `.app`/`.dmg` verified |
 
 ## Round 38 — `matedive-cli replay` Offline Safety Auditor & Deeper Windows/Linux Tests (2026-12-20)
 

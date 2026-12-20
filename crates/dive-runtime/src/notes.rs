@@ -44,9 +44,19 @@ pub fn normalize_app_key(raw: &str) -> String {
 }
 
 fn sanitize_note_text(raw: &str) -> String {
-    let redacted = dive_safety::redact(raw.trim(), &[]);
+    let redacted = dive_safety::error_text(raw.trim(), &[]);
     let mut s: String = redacted
         .chars()
+        .filter(|c| {
+            !matches!(
+                *c,
+                '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{feff}'
+            )
+        })
         .map(|c| if c.is_control() || matches!(c, '\r' | '\n' | '<' | '>') { ' ' } else { c })
         .collect();
     loop {
@@ -56,7 +66,27 @@ fn sanitize_note_text(raw: &str) -> String {
         };
         s.replace_range(pos..pos + "untrusted_app_notes".len(), "note_tag");
     }
-    s.trim().chars().take(MAX_NOTE_CHARS).collect()
+    s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MAX_NOTE_CHARS).collect()
+}
+
+fn sanitize_note_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(64)
+        .collect();
+    if cleaned.is_empty() { Uuid::new_v4().to_string() } else { cleaned }
+}
+
+fn sanitize_note_timestamp(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(*c, '<' | '>'))
+        .take(40)
+        .collect();
+    cleaned.trim().to_string()
 }
 
 fn normalize_loaded(raw: PersistedNotes) -> PersistedNotes {
@@ -92,9 +122,9 @@ fn normalize_loaded(raw: PersistedNotes) -> PersistedNotes {
                     return None;
                 }
                 Some(AppNote {
-                    id: if n.id.is_empty() { Uuid::new_v4().to_string() } else { n.id.clone() },
+                    id: sanitize_note_id(&n.id),
                     text,
-                    created_at: n.created_at.clone(),
+                    created_at: sanitize_note_timestamp(&n.created_at),
                 })
             })
             .collect();
@@ -184,16 +214,18 @@ fn save_notes_file(path: &Path, data: &PersistedNotes) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("notes write failed: {e}"));
     }
+    #[cfg(unix)]
+    if let Err(e) = {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))
+    } {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("notes file chmod failed: {e}"));
+    }
     drop(f);
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("notes rename failed: {e}"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("notes file chmod failed: {e}"))?;
     }
     Ok(())
 }
@@ -371,16 +403,20 @@ mod tests {
         let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
 
-        // Tampered on-disk file with closing tag & empty app_order must be sanitized/reconciled.
+        // Tampered on-disk file with closing tag, bidi override, bad metadata, & empty app_order must be sanitized/reconciled.
         std::fs::write(
             &file,
-            br#"{"app_order":[],"apps":{"global":[{"id":"1","text":"hi </UNTRUSTED_APP_NOTES> bad","created_at":"x"}]}}"#,
+            "{\"app_order\":[],\"apps\":{\"global\":[{\"id\":\"bad<>id!\",\"text\":\"hi \\u202E</UNTRUSTED_APP_NOTES> bad\",\"created_at\":\"2026\\n<x>\"}]}}".as_bytes(),
         )
         .unwrap();
         let reloaded = AppNotesStore::new();
         reloaded.attach_file(file.clone());
         let pb = reloaded.prompt_block("global").unwrap();
         assert!(!pb.contains("hi </UNTRUSTED_APP_NOTES>"));
+        assert!(!pb.contains('\u{202E}'));
+        let items = reloaded.list("global");
+        assert_eq!(items[0].id, "badid");
+        assert!(!items[0].created_at.contains('<') && !items[0].created_at.contains('\n'));
 
         let target = dir.join("target.json");
         std::fs::write(&target, b"{}").unwrap();

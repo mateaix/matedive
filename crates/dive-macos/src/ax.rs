@@ -309,7 +309,14 @@ mod ax_ffi {
                 &mut out,
             )
         };
-        if rc == 0 && !out.is_null() { Some(OwnedCf(out)) } else { None }
+        if rc == 0 && !out.is_null() {
+            Some(OwnedCf(out))
+        } else {
+            if !out.is_null() {
+                unsafe { CFRelease(out) };
+            }
+            None
+        }
     }
 
     fn attr_string_raw(el: &AxRef, name: &str) -> Option<String> {
@@ -545,22 +552,36 @@ mod ax_ffi {
                     own_ctx.as_deref().is_none_or(|n| !n.eq_ignore_ascii_case(a))
                         && next_dialog.as_deref().is_none_or(|d| !d.eq_ignore_ascii_case(a))
                 });
+                let placeholder = attr_string(&node, "AXPlaceholderValue");
+                let identifier = attr_string(&node, "AXIdentifier");
+                let help = attr_string(&node, "AXHelp");
+                let is_sensitive_meta = [
+                    title.as_deref(),
+                    label.as_deref(),
+                    placeholder.as_deref(),
+                    identifier.as_deref(),
+                    help.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(dive_safety::is_sensitive_field);
                 elements.push(AxElement {
                     n: id,
                     role: reported_role.clone(),
                     title,
                     label,
-                    placeholder: attr_string(&node, "AXPlaceholderValue"),
-                    id: attr_string(&node, "AXIdentifier"),
-                    value: if matches!(
-                        reported_role.as_str(),
-                        "AXTextField" | "AXSearchField" | "AXStaticText"
-                    ) {
+                    placeholder,
+                    id: identifier,
+                    value: if !is_sensitive_meta
+                        && matches!(
+                            reported_role.as_str(),
+                            "AXTextField" | "AXSearchField" | "AXStaticText"
+                        ) {
                         attr_string(&node, "AXValue")
                     } else {
                         None
                     },
-                    help: attr_string(&node, "AXHelp"),
+                    help,
                     ancestor,
                     dialog: next_dialog.clone(),
                     frame,

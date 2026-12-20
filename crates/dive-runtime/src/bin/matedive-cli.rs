@@ -92,7 +92,10 @@ async fn run_mcp(stdio: bool, http: Option<String>) -> anyhow::Result<()> {
                 mcp_handler = mcp_handler.with_provider(provider);
             }
             Err(err) => {
-                eprintln!("matedive-cli mcp provider disabled: {err}");
+                eprintln!(
+                    "matedive-cli mcp provider disabled: {}",
+                    dive_safety::error_text(&err.to_string(), &[])
+                );
             }
         }
     }
