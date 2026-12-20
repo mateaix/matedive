@@ -55,5 +55,18 @@
   "perms.targetWindow": "Ventana objetivo",
   "perms.fullScreen": "Pantalla completa",
   "perms.observe": "Observar pantalla",
-  "perms.summary": "{w}×{h} · {elements} AX · {secure} ocultos"
+  "perms.summary": "{w}×{h} · {elements} AX · {secure} ocultos",
+  "provider.title": "Proveedor de modelo",
+  "provider.notConfigured": "Solo instantáneos",
+  "provider.active": "{kind} · {model}",
+  "provider.kind": "Proveedor",
+  "provider.kindOpenai": "OpenAI",
+  "provider.kindCompat": "Ollama / Local",
+  "provider.kindAnthropic": "Anthropic",
+  "provider.kindGemini": "Gemini",
+  "provider.model": "Nombre del modelo",
+  "provider.baseUrl": "URL base (opcional)",
+  "provider.apiKey": "Clave API (solo en memoria)",
+  "provider.save": "Guardar proveedor",
+  "provider.keySet": "Clave configurada"
 }

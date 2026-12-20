@@ -52,7 +52,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2.0.21"
 anyhow = "1.0.105"
-tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "sync", "time", "io-util", "fs", "signal"] }
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "sync", "time", "io-util", "fs", "signal", "net"] }
 futures-util = "0.3.34"
 bytes = "1.12.2"
 async-trait = "0.1.92"
@@ -71,6 +71,7 @@ sha2 = "0.11.3"
 hmac = "0.13.0"
 hex = "0.4.3"
 base64 = "0.23.1"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls"] }
 jsonschema = "0.66.1"
 
 # macOS native bindings (latest stable versions)

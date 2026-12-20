@@ -55,5 +55,18 @@
   "perms.targetWindow": "対象ウィンドウ",
   "perms.fullScreen": "全画面",
   "perms.observe": "画面を観察",
-  "perms.summary": "{w}×{h} · {elements} 要素 · {secure} 件マスク"
+  "perms.summary": "{w}×{h} · {elements} 要素 · {secure} 件マスク",
+  "provider.title": "モデルプロバイダー",
+  "provider.notConfigured": "即時コマンドのみ",
+  "provider.active": "{kind} · {model}",
+  "provider.kind": "プロバイダー",
+  "provider.kindOpenai": "OpenAI",
+  "provider.kindCompat": "Ollama / ローカル",
+  "provider.kindAnthropic": "Anthropic",
+  "provider.kindGemini": "Gemini",
+  "provider.model": "モデル名",
+  "provider.baseUrl": "ベース URL（任意）",
+  "provider.apiKey": "API キー（メモリ内のみ）",
+  "provider.save": "設定を保存",
+  "provider.keySet": "キー設定済み"
 }

@@ -27,5 +27,8 @@ uuid.workspace = true
 name = "matedive-cli"
 path = "src/bin/matedive-cli.rs"
 
+[dev-dependencies]
+async-trait.workspace = true
+
 [lints]
 workspace = true

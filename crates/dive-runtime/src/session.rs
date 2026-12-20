@@ -176,6 +176,28 @@ impl Session {
     /// Evaluates a single typed `Command` through `SafetyGate` + monotonic `Governance`
     /// policy (mode, rate limit, deny rules), records an audit event, and dispatches.
     pub async fn dispatch(&self, cmd: Command, correlation_id: Option<String>) -> DispatchRecord {
+        self.dispatch_with_escalation(
+            cmd,
+            correlation_id,
+            None::<fn(&Command) -> std::future::Ready<Option<Verdict>>>,
+        )
+        .await
+    }
+
+    /// Evaluates `SafetyGate` + `Governance` **before** running an optional secondary
+    /// async escalation hook (`Decider`), guaranteeing `Decider` can only tighten
+    /// `Verdict::Allow -> Verdict::Confirm` (never weaken `Deny`/`Confirm`) and that
+    /// every evaluated command is recorded in the governance audit log.
+    pub async fn dispatch_with_escalation<F, Fut>(
+        &self,
+        cmd: Command,
+        correlation_id: Option<String>,
+        escalate: Option<F>,
+    ) -> DispatchRecord
+    where
+        F: FnOnce(&Command) -> Fut,
+        Fut: std::future::Future<Output = Option<Verdict>>,
+    {
         let mode = self.mode();
         if self.kill_switch.is_killed() {
             let verdict = Verdict::Deny { reason: "kill switch active".to_string() };
@@ -198,7 +220,7 @@ impl Session {
         let drive_consent = *self.drive_consent.lock();
 
         let private_capture = matches!(*self.scope.lock(), CaptureScope::Private(_));
-        let verdict = self.gate.evaluate(
+        let mut verdict = self.gate.evaluate(
             &cmd,
             &GateContext {
                 mode,
@@ -209,6 +231,15 @@ impl Session {
             },
             &effective_cfg,
         );
+
+        // Secondary Decider check runs ONLY on `Verdict::Allow` and may only tighten.
+        if matches!(verdict, Verdict::Allow)
+            && let Some(hook) = escalate
+            && let Some(tightened) = hook(&cmd).await
+            && !matches!(tightened, Verdict::Allow)
+        {
+            verdict = tightened;
+        }
 
         let verdict = if matches!(verdict, Verdict::Allow)
             && cmd.is_mutating()
@@ -265,13 +296,37 @@ impl Session {
             Verdict::Confirm { .. } => AuditVerdict::Confirm,
             Verdict::Deny { .. } => AuditVerdict::Deny,
         };
-        // Never log raw typed text for privacy.
+        // Never log raw typed text, secrets, or query strings in audit logs.
         let summary = match cmd {
             Command::Type { text } => format!("type({} chars)", text.chars().count()),
             Command::ElementType { n, text } => {
                 format!("el_type(#{n}, {} chars)", text.chars().count())
             }
-            other => format!("{other:?}"),
+            Command::Open { target } => {
+                let sanitized = target.split(['?', '#']).next().unwrap_or("");
+                format!("open({})", dive_safety::redact(sanitized, &[]))
+            }
+            Command::Move { x, y } => format!("move({x:.0},{y:.0})"),
+            Command::Click { x, y, button, count } => {
+                format!("click({x:.0},{y:.0},{button:?},x{count})")
+            }
+            Command::DoubleClick { x, y } => format!("double({x:.0},{y:.0})"),
+            Command::Drag { x1, y1, x2, y2 } => format!("drag({x1:.0},{y1:.0}->{x2:.0},{y2:.0})"),
+            Command::Scroll { x, y, dx, dy } => format!("scroll({x:.0},{y:.0},{dx:.0},{dy:.0})"),
+            Command::Press { combo } => format!("press({combo:?})"),
+            Command::ElementPress { n } => format!("el_press(#{n})"),
+            Command::ElementFocus { n } => format!("el_focus(#{n})"),
+            Command::Wait { ms } => format!("wait({ms}ms)"),
+            Command::Say { text } => format!("say({} chars)", text.chars().count()),
+            Command::Done { summary } => format!("done({} chars)", summary.chars().count()),
+            Command::Note { text } => format!("note({} chars)", text.chars().count()),
+            Command::Task { op, text } => format!("task({op:?}, {} chars)", text.chars().count()),
+            Command::Draw(d) => format!("draw({:?})", d.shape),
+            Command::Hold { .. } => "hold".to_string(),
+            Command::Release { .. } => "release".to_string(),
+            Command::Copy { .. } => "copy".to_string(),
+            Command::Inspect { .. } => "inspect".to_string(),
+            Command::Point { x, y, .. } => format!("point({x:.0},{y:.0})"),
         };
         let ev = AuditEvent {
             event_id: Uuid::new_v4().to_string(),

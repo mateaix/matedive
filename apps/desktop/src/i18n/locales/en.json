@@ -55,5 +55,18 @@
   "perms.targetWindow": "Target window",
   "perms.fullScreen": "Full display",
   "perms.observe": "Observe Screen",
-  "perms.summary": "{w}×{h} · {elements} AX · {secure} masked"
+  "perms.summary": "{w}×{h} · {elements} AX · {secure} masked",
+  "provider.title": "Model Provider",
+  "provider.notConfigured": "Instant only",
+  "provider.active": "{kind} · {model}",
+  "provider.kind": "Provider",
+  "provider.kindOpenai": "OpenAI",
+  "provider.kindCompat": "Ollama / Local",
+  "provider.kindAnthropic": "Anthropic",
+  "provider.kindGemini": "Gemini",
+  "provider.model": "Model name",
+  "provider.baseUrl": "Base URL (optional)",
+  "provider.apiKey": "API key (stored in memory only)",
+  "provider.save": "Save Provider",
+  "provider.keySet": "Key configured"
 }

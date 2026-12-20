@@ -4,9 +4,12 @@ mod tray;
 
 use dive_capture::{CaptureScope, TargetBinding};
 use dive_governance::{AuditEvent, AuditSink, LocalGovernance};
+use dive_model::{Provider, ProviderConfig, ProviderKind, RedactedSecret, build_provider};
 use dive_overlay::{BuddyVisualState, ConfirmSnapshot};
-use dive_protocol::{DrawCommand, DrawShape, Locale, Mode, Point, Rect};
-use dive_runtime::{RuntimeStatus, Session, match_instant};
+use dive_protocol::{CoordinateSpace, DrawCommand, DrawShape, Locale, Mode, Point, Rect};
+use dive_runtime::{
+    Brain, HarnessEvent, RunStatus, RuntimeStatus, Session, match_instant, safe_command_summary,
+};
 use hotkeys::HotkeyStatus;
 use overlay::{OverlayController, OverlaySnapshot, reset_click_through};
 use parking_lot::Mutex;
@@ -49,12 +52,39 @@ pub struct NativeWindowInfo {
     pub layer: i32,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ProviderStatus {
+    pub kind: ProviderKind,
+    pub model: String,
+    pub base_url: String,
+    pub has_api_key: bool,
+    pub coordinate_space: CoordinateSpace,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ProviderConfigInput {
+    kind: ProviderKind,
+    model: String,
+    base_url: Option<String>,
+    api_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentRunResult {
+    pub status: String,
+    pub used_instant_channel: bool,
+    pub turns: u32,
+    pub summary_lines: Vec<String>,
+}
+
 pub struct AppState {
     pub session: Arc<Session>,
     pub overlay: Arc<OverlayController>,
     pub hotkeys: Mutex<HotkeyStatus>,
     pub secure_rects: Arc<Mutex<Vec<Rect>>>,
     pub target_scope: Mutex<CaptureScope>,
+    pub provider_cfg: Mutex<Option<ProviderConfig>>,
+    pub provider: Mutex<Option<Arc<dyn Provider>>>,
     #[cfg(target_os = "macos")]
     pub _event_tap: Mutex<Option<dive_macos::MacInputTap>>,
 }
@@ -287,15 +317,211 @@ async fn get_recent_audits(
 }
 
 #[tauri::command]
+fn get_provider_config(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Option<ProviderStatus>, String> {
+    require_window(&window, "main")?;
+    Ok(state.provider_cfg.lock().as_ref().map(|cfg| ProviderStatus {
+        kind: cfg.kind,
+        model: cfg.model.clone(),
+        base_url: cfg.effective_base_url().to_string(),
+        has_api_key: cfg.api_key.as_ref().is_some_and(|k| !k.is_empty()),
+        coordinate_space: cfg.effective_coordinate_space(),
+    }))
+}
+
+#[tauri::command]
+fn set_provider_config(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    input: ProviderConfigInput,
+) -> Result<ProviderStatus, String> {
+    require_window(&window, "main")?;
+    let trimmed_model = input.model.trim().to_string();
+    if trimmed_model.is_empty() {
+        return Err("model name must not be empty".to_string());
+    }
+    let new_base_opt = input.base_url.filter(|s| !s.trim().is_empty());
+    let new_effective_base = new_base_opt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| input.kind.default_base_url());
+    // Preserve an existing API key ONLY when both provider kind AND effective base URL match,
+    // preventing accidental cross-host credential reuse.
+    let existing_key = state.provider_cfg.lock().as_ref().and_then(|prev| {
+        if prev.kind == input.kind && prev.effective_base_url() == new_effective_base {
+            prev.api_key.clone()
+        } else {
+            None
+        }
+    });
+    let api_key = match input.api_key {
+        Some(k) if !k.trim().is_empty() => Some(RedactedSecret::new(k.trim().to_string())),
+        _ => existing_key,
+    };
+    let cfg = ProviderConfig {
+        kind: input.kind,
+        model: trimmed_model,
+        base_url: new_base_opt,
+        api_key,
+        timeout_secs: 90,
+        coordinate_space: None,
+    };
+    let provider = build_provider(cfg.clone()).map_err(|e| e.to_string())?;
+    let status = ProviderStatus {
+        kind: cfg.kind,
+        model: cfg.model.clone(),
+        base_url: cfg.effective_base_url().to_string(),
+        has_api_key: cfg.api_key.as_ref().is_some_and(|k| !k.is_empty()),
+        coordinate_space: cfg.effective_coordinate_space(),
+    };
+    *state.provider_cfg.lock() = Some(cfg);
+    *state.provider.lock() = Some(provider);
+    Ok(status)
+}
+
+#[tauri::command]
+async fn run_agent_prompt(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    text: String,
+) -> Result<AgentRunResult, String> {
+    require_window(&window, "main")?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("prompt must not be empty".to_string());
+    }
+    let provider_opt = state.provider.lock().clone();
+    let Some(provider) = provider_opt else {
+        // No provider configured: execute Channel 1 instant commands directly through Session
+        // (never instantiate FakeProvider in production desktop runs).
+        let (cx, cy) = state
+            .session
+            .backends
+            .capture
+            .displays()
+            .into_iter()
+            .next()
+            .map(|d| (d.width_pt / 2.0, d.height_pt / 2.0))
+            .unwrap_or((640.0, 400.0));
+        let cmd = match_instant(trimmed, state.session.platform, cx, cy).ok_or_else(|| {
+            "no model provider configured (configure one above or use an instant command)"
+                .to_string()
+        })?;
+        let summary = safe_command_summary(&cmd);
+        let target = cmd.target_point();
+        let rec = state.session.dispatch(cmd, Some("desktop-instant".to_string())).await;
+        if let Some(pt) = target {
+            state.overlay.fly_to(pt, false);
+        }
+        let status = match &rec.verdict {
+            dive_safety::Verdict::Allow => {
+                state.overlay.set_state(BuddyVisualState::Done, Some(summary.clone()));
+                "Completed"
+            }
+            dive_safety::Verdict::Confirm { reason } => {
+                let _ = state.overlay.request_confirm(reason.clone(), 60);
+                "NeedsConfirm"
+            }
+            dive_safety::Verdict::Deny { reason } => {
+                state.overlay.set_state(BuddyVisualState::Error, Some(reason.clone()));
+                "Denied"
+            }
+        };
+        return Ok(AgentRunResult {
+            status: status.to_string(),
+            used_instant_channel: true,
+            turns: 0,
+            summary_lines: vec![format!("{summary} [{:?}] executed={}", rec.verdict, rec.executed)],
+        });
+    };
+
+    let overlay = state.overlay.clone();
+    let observer: dive_runtime::HarnessObserver = Arc::new(move |ev| match ev {
+        HarnessEvent::Status { status, .. } => {
+            overlay.set_state(BuddyVisualState::Working, Some(status.to_string()));
+        }
+        HarnessEvent::CommandEvaluated { summary, verdict, target, .. } => {
+            if let Some(pt) = target {
+                overlay.fly_to(pt, false);
+            }
+            match verdict {
+                dive_safety::Verdict::Allow => {
+                    overlay.set_state(BuddyVisualState::Working, Some(summary));
+                }
+                dive_safety::Verdict::Confirm { reason } => {
+                    let _ = overlay.request_confirm(reason, 60);
+                }
+                dive_safety::Verdict::Deny { reason } => {
+                    overlay.set_state(BuddyVisualState::Error, Some(reason));
+                }
+            }
+        }
+        HarnessEvent::TurnObserved { turn, changed, .. } => {
+            overlay.set_state(
+                BuddyVisualState::Working,
+                Some(format!("turn {turn} changed={changed}")),
+            );
+        }
+        HarnessEvent::Finished { status, .. } => {
+            let visual = match status {
+                RunStatus::Completed => BuddyVisualState::Done,
+                RunStatus::NeedsConfirm => BuddyVisualState::WaitingForUser,
+                RunStatus::Denied | RunStatus::Stopped | RunStatus::Stuck => {
+                    BuddyVisualState::Error
+                }
+            };
+            overlay.set_state(visual, Some(format!("{status:?}")));
+        }
+    });
+
+    let brain = Brain::new(state.session.clone(), provider, 6)
+        .with_decider(Arc::new(dive_model::LocalDecider))
+        .with_observer(observer);
+    let rep = brain.run(trimmed).await?;
+    let summary_lines = rep
+        .records
+        .iter()
+        .map(|r| {
+            format!(
+                "{} [{:?}] executed={}",
+                safe_command_summary(&r.command),
+                r.verdict,
+                r.executed
+            )
+        })
+        .collect();
+    Ok(AgentRunResult {
+        status: format!("{:?}", rep.status),
+        used_instant_channel: rep.used_instant_channel,
+        turns: rep.turns,
+        summary_lines,
+    })
+}
+
+#[tauri::command]
 async fn run_instant_command(
     window: WebviewWindow,
     state: State<'_, AppState>,
     text: String,
 ) -> Result<String, String> {
     require_window(&window, "main")?;
-    let cmd = match_instant(&text, state.session.platform, 640.0, 400.0).ok_or_else(|| {
-        "not a recognized local instant command (LLM planner wires in R4)".to_string()
+    let (cx, cy) = state
+        .session
+        .backends
+        .capture
+        .displays()
+        .into_iter()
+        .next()
+        .map(|d| (d.width_pt / 2.0, d.height_pt / 2.0))
+        .unwrap_or((640.0, 400.0));
+    let cmd = match_instant(&text, state.session.platform, cx, cy).ok_or_else(|| {
+        "not a recognized local instant command; configure a model provider to plan complex tasks"
+            .to_string()
     })?;
+    let summary = safe_command_summary(&cmd);
     if let Some(pt) = cmd.target_point() {
         state.overlay.fly_to(pt, false);
     } else {
@@ -304,7 +530,7 @@ async fn run_instant_command(
     let rec = state.session.dispatch(cmd, Some("desktop-instant".to_string())).await;
     match &rec.verdict {
         dive_safety::Verdict::Allow => {
-            state.overlay.set_state(BuddyVisualState::Done, Some(text));
+            state.overlay.set_state(BuddyVisualState::Done, Some(summary));
         }
         dive_safety::Verdict::Confirm { reason } => {
             let _ = state.overlay.request_confirm(reason.clone(), 60);
@@ -520,6 +746,8 @@ pub fn run() {
 
     let session = Arc::new(Session::new(backends, governance));
     let overlay = Arc::new(OverlayController::new());
+    let init_cfg = ProviderConfig::from_env();
+    let init_provider = init_cfg.clone().and_then(|c| build_provider(c).ok());
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -530,6 +758,8 @@ pub fn run() {
             hotkeys: Mutex::new(HotkeyStatus::default()),
             secure_rects,
             target_scope: Mutex::new(CaptureScope::FullScreen),
+            provider_cfg: Mutex::new(init_cfg),
+            provider: Mutex::new(init_provider),
             #[cfg(target_os = "macos")]
             _event_tap: Mutex::new(None),
         })
@@ -591,6 +821,9 @@ pub fn run() {
             trigger_kill_switch,
             reset_kill_switch,
             get_recent_audits,
+            get_provider_config,
+            set_provider_config,
+            run_agent_prompt,
             run_instant_command,
             get_overlay_snapshot,
             overlay_set_reduced_motion,

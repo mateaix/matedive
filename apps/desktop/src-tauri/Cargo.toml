@@ -16,6 +16,7 @@ tauri-build.workspace = true
 dive-action.workspace = true
 dive-capture.workspace = true
 dive-governance.workspace = true
+dive-model.workspace = true
 dive-overlay.workspace = true
 dive-protocol.workspace = true
 dive-runtime.workspace = true

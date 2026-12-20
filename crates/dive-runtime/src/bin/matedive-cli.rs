@@ -1,8 +1,8 @@
 use clap::{Parser, Subcommand};
 use dive_action::fake_backends;
 use dive_governance::{AuditSink, LocalGovernance};
-use dive_model::FakeProvider;
-use dive_runtime::{Brain, RunStatus, Session};
+use dive_model::{FakeProvider, ProviderConfig, build_provider};
+use dive_runtime::{Brain, RunStatus, Session, safe_command_summary};
 use std::sync::Arc;
 
 #[derive(Parser)]
@@ -16,6 +16,15 @@ struct Cli {
 enum Commands {
     /// Run an offline end-to-end closed-loop smoke verification on fake backends.
     Smoke,
+    /// Run a single planning request using MATEDIVE_* env vars or --fake offline mode.
+    Plan {
+        #[arg(long)]
+        prompt: String,
+        #[arg(long)]
+        fake: bool,
+        #[arg(long, default_value_t = 4)]
+        max_turns: u32,
+    },
 }
 
 #[tokio::main]
@@ -23,7 +32,44 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Commands::Smoke => run_smoke().await,
+        Commands::Plan { prompt, fake, max_turns } => run_plan(&prompt, fake, max_turns).await,
     }
+}
+
+async fn run_plan(prompt: &str, fake: bool, max_turns: u32) -> anyhow::Result<()> {
+    let gov = Arc::new(LocalGovernance::new(None));
+    let session = Arc::new(Session::new(fake_backends(), gov));
+    let provider: Arc<dyn dive_model::Provider> = if fake {
+        Arc::new(FakeProvider::scripted(vec![
+            "say \"Planning task\"\ndone \"offline fake plan complete\"\n".to_string(),
+        ]))
+    } else {
+        let cfg = ProviderConfig::from_env().ok_or_else(|| {
+            anyhow::anyhow!(
+                "set MATEDIVE_PROVIDER and MATEDIVE_MODEL (or pass --fake for offline mode)"
+            )
+        })?;
+        build_provider(cfg).map_err(anyhow::Error::msg)?
+    };
+    let brain =
+        Brain::new(session, provider, max_turns).with_decider(Arc::new(dive_model::LocalDecider));
+    let rep = brain.run(prompt).await.map_err(anyhow::Error::msg)?;
+    println!(
+        "matedive-cli plan status={:?} instant={} turns={} cmds={}",
+        rep.status,
+        rep.used_instant_channel,
+        rep.turns,
+        rep.records.len()
+    );
+    for rec in &rep.records {
+        println!(
+            "  - {} verdict={:?} executed={}",
+            safe_command_summary(&rec.command),
+            rec.verdict,
+            rec.executed
+        );
+    }
+    Ok(())
 }
 
 async fn run_smoke() -> anyhow::Result<()> {

@@ -69,6 +69,23 @@ interface ObserveSummary {
   secure_field_count: number;
 }
 
+type ProviderKind = 'openai' | 'openai-compat' | 'anthropic' | 'gemini';
+
+interface ProviderStatus {
+  kind: ProviderKind;
+  model: string;
+  base_url: string;
+  has_api_key: boolean;
+  coordinate_space: string;
+}
+
+interface AgentRunResult {
+  status: string;
+  used_instant_channel: boolean;
+  turns: number;
+  summary_lines: string[];
+}
+
 const MODES: Array<{ id: string; labelKey: string }> = [
   { id: 'dry-run', labelKey: 'mode.dryRun' },
   { id: 'guide', labelKey: 'mode.guide' },
@@ -90,22 +107,35 @@ export function FloatingAssistant() {
   const [windows, setWindows] = useState<WindowInfo[]>([]);
   const [targetPid, setTargetPid] = useState<string>('');
   const [observeInfo, setObserveInfo] = useState<ObserveSummary | null>(null);
+  const [providerOpen, setProviderOpen] = useState(false);
+  const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null);
+  const [providerKind, setProviderKind] = useState<ProviderKind>('openai-compat');
+  const [providerModel, setProviderModel] = useState('qwen2.5-vl');
+  const [providerBaseUrl, setProviderBaseUrl] = useState('');
+  const [providerApiKey, setProviderApiKey] = useState('');
 
   const refresh = useCallback(async () => {
     if (!isTauriHost()) return;
     try {
-      const [s, hk, a, p, w] = await Promise.all([
+      const [s, hk, a, p, w, pv] = await Promise.all([
         invoke<RuntimeStatus>('get_runtime_status'),
         invoke<HotkeyStatus>('get_hotkey_status'),
         invoke<AuditEvent[]>('get_recent_audits', { limit: 6 }),
         invoke<MacPermissions>('get_macos_permissions'),
         invoke<WindowInfo[]>('list_target_windows'),
+        invoke<ProviderStatus | null>('get_provider_config'),
       ]);
       setStatus(s);
       setHotkeys(hk);
       setAudits(a.slice().reverse());
       setPerms(p);
       setWindows(w);
+      setProviderStatus(pv);
+      if (pv) {
+        setProviderKind(pv.kind);
+        setProviderModel(pv.model);
+        setProviderBaseUrl(pv.base_url);
+      }
       setAttached(true);
     } catch {
       setAttached(false);
@@ -157,15 +187,41 @@ export function FloatingAssistant() {
         setOutput(`preview: ${textToRun}`);
         return;
       }
-      const res = await invoke<string>('run_instant_command', { text: textToRun });
-      setOutput(res);
-      if (res.includes('Deny')) setVisualState('error');
-      else if (res.includes('Confirm')) setVisualState('waiting-for-user');
-      else setVisualState('done');
+      const res = await invoke<AgentRunResult>('run_agent_prompt', { text: textToRun });
+      const head = `${res.status} (${res.used_instant_channel ? 'instant' : `turns=${res.turns}`})`;
+      const tail = res.summary_lines.length > 0 ? ` · ${res.summary_lines.join('; ')}` : '';
+      setOutput(`${head}${tail}`);
+      if (res.status === 'Denied' || res.status === 'Stopped' || res.status === 'Stuck') {
+        setVisualState('error');
+      } else if (res.status === 'NeedsConfirm') {
+        setVisualState('waiting-for-user');
+      } else {
+        setVisualState('done');
+      }
       await refresh();
     } catch (err) {
       setOutput(t('command.error', { error: String(err) }));
       setVisualState('error');
+    }
+  };
+
+  const handleSaveProvider = async () => {
+    if (!isTauriHost()) return;
+    try {
+      const saved = await invoke<ProviderStatus>('set_provider_config', {
+        input: {
+          kind: providerKind,
+          model: providerModel,
+          base_url: providerBaseUrl.trim() || null,
+          api_key: providerApiKey.trim() || null,
+        },
+      });
+      setProviderStatus(saved);
+      setProviderApiKey('');
+      setProviderOpen(false);
+    } catch (err) {
+      setProviderApiKey('');
+      setOutput(t('command.error', { error: String(err) }));
     }
   };
 
@@ -505,6 +561,77 @@ export function FloatingAssistant() {
               {t('overlay.clear')}
             </button>
           </div>
+        </section>
+
+        {/* Model Provider Configuration */}
+        <section className="rounded-xl border border-slate-800/80 bg-slate-900/70 p-3 text-[11px]">
+          <button
+            type="button"
+            onClick={() =>
+              setProviderOpen((v) => {
+                if (v) setProviderApiKey('');
+                return !v;
+              })
+            }
+            className="flex w-full items-center justify-between text-left"
+          >
+            <h2 className="font-medium text-slate-200">{t('provider.title')}</h2>
+            <span className="truncate pl-2 font-mono text-[10px] text-sky-300">
+              {providerStatus
+                ? t('provider.active', { kind: providerStatus.kind, model: providerStatus.model })
+                : t('provider.notConfigured')}
+            </span>
+          </button>
+          {providerOpen && (
+            <div className="mt-2.5 flex flex-col gap-1.5">
+              <div className="flex gap-1.5">
+                <select
+                  aria-label={t('provider.kind')}
+                  value={providerKind}
+                  onChange={(e) => setProviderKind(e.target.value as ProviderKind)}
+                  className="rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-[10px] text-slate-200"
+                >
+                  <option value="openai-compat">{t('provider.kindCompat')}</option>
+                  <option value="openai">{t('provider.kindOpenai')}</option>
+                  <option value="anthropic">{t('provider.kindAnthropic')}</option>
+                  <option value="gemini">{t('provider.kindGemini')}</option>
+                </select>
+                <input
+                  type="text"
+                  value={providerModel}
+                  onChange={(e) => setProviderModel(e.target.value)}
+                  placeholder={t('provider.model')}
+                  className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-[10px] text-slate-100 placeholder:text-slate-500"
+                />
+              </div>
+              <input
+                type="text"
+                value={providerBaseUrl}
+                onChange={(e) => setProviderBaseUrl(e.target.value)}
+                placeholder={t('provider.baseUrl')}
+                className="rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-[10px] text-slate-100 placeholder:text-slate-500"
+              />
+              <div className="flex gap-1.5">
+                <input
+                  type="password"
+                  value={providerApiKey}
+                  onChange={(e) => setProviderApiKey(e.target.value)}
+                  placeholder={
+                    providerStatus?.has_api_key ? t('provider.keySet') : t('provider.apiKey')
+                  }
+                  autoComplete="off"
+                  className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-[10px] text-slate-100 placeholder:text-slate-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleSaveProvider()}
+                  className="shrink-0 rounded-md border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-[10px] font-medium text-sky-200 hover:bg-sky-500/25"
+                >
+                  {t('provider.save')}
+                </button>
+              </div>
+            </div>
+          )}
         </section>
 
         {/* macOS Permissions & Perception */}

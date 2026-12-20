@@ -8,8 +8,8 @@
 | :--- | :--- | :--- | :--- |
 | **R1** | Source analysis, parity matrix, Edition 2024 / Resolver 3 workspace, 5-language i18n, core protocols, safety, governance SPI, runtime smoke loop, React 19 + Tauri 2 shell | Completed | `3f021e2` |
 | **R2** | Desktop prototype & interactive overlay: system tray, global hotkeys, floating assistant, independent AI cursor, target highlight, screen annotations, state animations | Completed | `1416381` |
-| **R3** | Native macOS perception & execution: ScreenCaptureKit + watchdog, ChangeGate, `AXUIElement` tree, window detection, `CGEvent` / `CGEventPostToPid` (fields 91/92), `CGEventTap` | Completed | Pending push |
-| **R4** | Rust Agent Harness: real cloud/local model HTTP/SSE adapters (OpenAI, Anthropic, Gemini, Ollama/OpenAI-compat), `Decider`, streaming planning, execution, verification, recovery | Pending | — |
+| **R3** | Native macOS perception & execution: ScreenCaptureKit + watchdog, ChangeGate, `AXUIElement` tree, window detection, `CGEvent` / `CGEventPostToPid` (fields 91/92), `CGEventTap` | Completed | `55bad3a` |
+| **R4** | Rust Agent Harness: real cloud/local model HTTP/SSE adapters (OpenAI, Anthropic, Gemini, Ollama/OpenAI-compat), `Decider`, streaming planning, execution, verification, recovery | Completed | Pending push |
 | **R5** | Real-time multimodal interaction: `cpal` mic capture, streaming STT/TTS, barge-in, OpenAI Realtime / Gemini Live | Pending | — |
 | **R6** | Security & operating modes: full Dry-run/Guide/Background/Drive enforcement, permission flows, approval UI, privacy guard, emergency stop | Pending | — |
 | **R7** | Governance interfaces & extensions: local governance endpoints, `rmcp` MCP server (9 tools), versioned protocol hardening | Pending | — |
@@ -130,3 +130,41 @@ Independent reviewer subagent (`R3 Adversarial Reviewer`) audited `dive-macos`, 
 - `dive-action`: add `ZeroizeOnDrop` on `RedactedText` and redacted `Debug` on `DispatchRecord`.
 - `apps/desktop/src-tauri`: replace hardcoded `(640, 400)` and raw `text` echo in `run_instant_command` (handled in R4).
 - `dive-macos`: replace `msg_send!` for `processIdentifier`/`processID` with typed bindings when available; upgrade `NSWindow` to true `NonactivatingPanel` subclass in R6/R8.
+
+## R4 Execution Log
+
+### Completed Capabilities
+- `dive-model`:
+  - `config.rs`: `RedactedSecret` (opaque `Debug`/`Display`, non-serializable), `ProviderKind` (`Openai`, `OpenaiCompat`, `Anthropic`, `Gemini`), `ProviderConfig` (`from_env`), strict SSRF/URL validation (HTTPS remote, loopback-only HTTP, blocks metadata/link-local/unspecified/IPv6 IMDS/trailing-dot/userinfo/query/fragment), `build_http_client` (`Policy::none()` redirects + `.no_proxy()` on loopback), `read_bounded_bytes` & `read_error_snippet`, hardened case-insensitive `scrub_secret` (literal + URL-encoded + cursor-advancing).
+  - `sse.rs`: linear-time cursor-based UTF-8-safe `SseParser` with 1 MiB caps on both line buffer and cumulative `data_lines`.
+  - `openai.rs`, `anthropic.rs`, `gemini.rs`: true incremental `stream::unfold` SSE adapters (OpenAI Cloud + Ollama/LM Studio/vLLM compat, Anthropic `/v1/messages`, Gemini `streamGenerateContent?alt=sse` with `x-goog-api-key` header, `Norm1000`, model-name traversal guard), premature-EOF -> `truncated: true`, non-`STOP` Gemini finish reasons fail closed, non-retryable Anthropic SSE errors mapped to `Fatal`.
+  - `decider.rs`: `StructuredDecider` (bounded 512 KiB JSON read, delimiter-wrapped untrusted text, `max_tokens: 256`, exact-key schema checks, HTTP 4xx -> non-fallback `Malformed`) and `FallbackDecider` (falls back to `LocalDecider` strictly on `Unavailable`).
+  - Added `reqwest 0.13.5` (rustls, zero OpenSSL) and `tokio` `"net"` feature; verified all 9 unit/loopback-HTTP tests in `dive-model`.
+- `dive-runtime`:
+  - `prompt.rs`: `build_system_prompt` matching exact `LineParser` grammar, locale, mode, coordinate space, and `<UNTRUSTED_UI_ELEMENTS>` boundary omitting `is_secure_field()`.
+  - `session.rs`: `dispatch_with_escalation` enforces `SafetyGate` + `Governance` **before** optional `Decider` hook (monotonic `Allow -> Confirm` only) and audits every verdict with privacy-safe summaries (no raw typed text, query strings, or message payloads).
+  - `harness.rs`: multi-turn bounded history (`MAX_HISTORY_MESSAGES = 17`, paired eviction preserving alternation), `HarnessEvent` observer, transient retry, full-turn validation before execution, settle + re-observe using `self.session.scope()`, stall detection.
+  - `matedive-cli.rs`: added `plan --prompt "..." [--fake]` with `LocalDecider` wired.
+- `apps/desktop`:
+  - Added `ProviderStatus`, `AgentRunResult`, `get_provider_config`, `set_provider_config` (preserves key strictly when `kind` and `effective_base_url` match), `run_agent_prompt` (single-lock no-TOCTOU, dispatches Channel 1 directly without `FakeProvider`, wires `LocalDecider` + overlay observer), and fixed `run_instant_command` summaries/display center.
+  - Added collapsible Model Provider UI in `FloatingAssistant.tsx` (clears API key on save/failure/collapse, hydrates config from `providerStatus`) and 12 new `provider.*` keys across all 5 locales (`en`, `zh-CN`, `ja`, `es`, `ko`, now 70 keys with 100% parity).
+
+### Test Evidence (R4)
+- `cd apps/desktop && npm test`: **6/6 passed** (Vitest 5.1.2: 5-language 70-key parity + overlay math).
+- `cd apps/desktop && npm run build`: **PASS** (`tsc --noEmit && vite build`, 256 ms; `dist/assets/index-Co-jnNm5.js` 266.14 kB).
+- `cargo fmt --all -- --check`: **PASS**.
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings).
+- `cargo test --workspace`: **60/60 passed, 0 failed** (incl. `dive-model` 9/9 with real loopback `TcpListener` HTTP/SSE tests, `dive-runtime` 4/4, `dive-safety` 12/12, `dive-macos` 6/6).
+- `cargo build -p matedive-desktop`: **PASS**.
+- `cargo run -p dive-runtime --bin matedive-cli -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- `cargo run -p dive-runtime --bin matedive-cli -- plan --fake --prompt "inspect screen and summarize"`: **PASS** (`status=Completed instant=false turns=1 cmds=2`, redacted `say(13 chars)` / `done(26 chars)`).
+
+### Adversarial Review Summary (R4)
+Independent reviewer subagent (`R4 Adversarial Reviewer`) audited `dive-model`, `dive-runtime`, `apps/desktop/src-tauri/src/lib.rs`, `FloatingAssistant.tsx`, and all 5 locale JSONs. Fixed all 1 P0 + 10 P1 findings (`Policy::none()` redirect blocking against SSRF/`x-api-key`/`x-goog-api-key` exfiltration, hardened `scrub_secret`, trailing-dot/IPv6-IMDS/query/fragment SSRF blocks, cumulative SSE `data_lines` cap + bounded HTTP body/error readers, premature-EOF truncation + Gemini `finishReason`/`..` guard + Anthropic fatal SSE errors, `StructuredDecider` 4xx fail-closed & delimiter/key strictness, `LocalDecider` wired into desktop & CLI, privacy-safe audit/summaries, paired history eviction, full-turn validation before dispatch, TOCTOU double-lock fix in `run_agent_prompt`, and clearing API key on save failure/collapse + hydrating provider UI).
+
+### Deferred P2 Follow-ups (R5–R8)
+- DNS-level `reqwest::dns::Resolve` filter against DNS rebinding for non-loopback hosts.
+- Store provider keys in OS Keychain (`keyring`) optionally instead of memory-only; add `ZeroizeOnDrop` on `RedactedSecret`.
+- `harness.rs`: A-B-A-B oscillation cycle detection, mid-turn `done` short-circuit, `tokio::select!` kill-switch cancellation during sleeps/streams, and extending `needs_decider_check` to risky clicks.
+- `session.rs`: secondary audit event when `backends.input.execute` fails; handle `governance.record` write errors explicitly.
+- `apps/desktop`: concurrency guard preventing overlapping `Brain::run` sessions and explicit "clear key" button.

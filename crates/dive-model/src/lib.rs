@@ -1,5 +1,20 @@
-//! Model-agnostic `Provider` and `Decider` async traits, `StreamGuard` chunk
-//! deduplication/divergence guard, `LocalDecider`, and offline fakes.
+//! Model-agnostic `Provider` and `Decider` async traits, real streaming HTTP/SSE
+//! adapters (`OpenAIProvider`, `AnthropicProvider`, `GeminiProvider`), `StructuredDecider`,
+//! `FallbackDecider`, `StreamGuard` chunk deduplication, `LocalDecider`, and offline fakes.
+
+pub mod anthropic;
+pub mod config;
+pub mod decider;
+pub mod gemini;
+pub mod openai;
+pub mod sse;
+
+pub use anthropic::AnthropicProvider;
+pub use config::{ProviderConfig, ProviderKind, RedactedSecret, build_provider, scrub_secret};
+pub use decider::{FallbackDecider, StructuredDecider};
+pub use gemini::GeminiProvider;
+pub use openai::OpenAIProvider;
+pub use sse::{SseEvent, SseParser};
 
 use async_trait::async_trait;
 use dive_capture::Frame;
@@ -261,6 +276,82 @@ impl Provider for FakeProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::StreamExt;
+    use std::sync::Arc;
+    use std::time::Instant;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn sample_frame() -> Frame {
+        Frame {
+            seq: 1,
+            width: 100,
+            height: 80,
+            captured_at: Instant::now(),
+            display: None,
+            changed: true,
+            changed_rect: None,
+            jpeg: bytes::Bytes::from_static(&[0xff, 0xd8, 0xff, 0xd9]),
+        }
+    }
+
+    async fn spawn_mock_http(
+        status: &'static str,
+        content_type: &'static str,
+        chunks: Vec<Vec<u8>>,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut expected_len = 0usize;
+            let mut header_end = None;
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let hdr = String::from_utf8_lossy(&req_buf[..pos]);
+                    for line in hdr.lines() {
+                        if let Some(v) = line
+                            .to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|s| s.trim().parse::<usize>().ok())
+                        {
+                            expected_len = v;
+                        }
+                    }
+                }
+                if let Some(hend) = header_end
+                    && req_buf.len() >= hend + expected_len
+                {
+                    break;
+                }
+            }
+            let header = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            );
+            sock.write_all(header.as_bytes()).await.unwrap();
+            for chunk in chunks {
+                let prefix = format!("{:x}\r\n", chunk.len());
+                sock.write_all(prefix.as_bytes()).await.unwrap();
+                sock.write_all(&chunk).await.unwrap();
+                sock.write_all(b"\r\n").await.unwrap();
+                sock.flush().await.unwrap();
+            }
+            sock.write_all(b"0\r\n\r\n").await.unwrap();
+            sock.flush().await.unwrap();
+            String::from_utf8_lossy(&req_buf).to_string()
+        });
+        (format!("http://{addr}"), handle)
+    }
 
     #[test]
     fn stream_guard_reorders_and_halts_on_divergence() {
@@ -285,5 +376,327 @@ mod tests {
         let _ =
             g2.push(StreamChunk::Positioned { text: "say \"你a".into(), offset: 0, attempt: 1 });
         assert!(g2.diverged);
+    }
+
+    #[test]
+    fn url_validation_and_secret_redaction_work() {
+        let mut cfg = ProviderConfig::new(ProviderKind::Openai, "gpt-5");
+        cfg.base_url = Some("http://evil.example.com/v1".into());
+        assert!(cfg.validate_url().is_err());
+
+        cfg.base_url = Some("http://169.254.169.254/latest".into());
+        assert!(cfg.validate_url().is_err());
+
+        cfg.base_url = Some("https://user:pass@api.openai.com/v1".into());
+        assert!(cfg.validate_url().is_err());
+
+        cfg.base_url = Some("file:///etc/passwd".into());
+        assert!(cfg.validate_url().is_err());
+
+        cfg.base_url = Some("http://127.0.0.1:11434/v1".into());
+        assert!(cfg.validate_url().is_ok());
+
+        cfg.base_url = Some("http://localhost:1234/v1".into());
+        assert!(cfg.validate_url().is_ok());
+
+        let sec = RedactedSecret::new("sk-super-secret-12345");
+        assert_eq!(format!("{sec:?}"), "[REDACTED]");
+        assert_eq!(format!("{sec}"), "[REDACTED]");
+        let scrubbed = scrub_secret(
+            "auth failed for sk-super-secret-12345 Bearer tok-xyz",
+            Some(sec.expose()),
+        );
+        assert!(!scrubbed.contains("sk-super-secret-12345"));
+        assert!(!scrubbed.contains("tok-xyz"));
+    }
+
+    #[test]
+    fn sse_parser_handles_split_utf8_and_overflow() {
+        let mut p = SseParser::new();
+        let raw = ": keepalive\r\ndata: 你\r\ndata: 好\r\n\r\n".as_bytes();
+        let mid = 19; // split mid-UTF-8 char
+        assert!(p.feed(&raw[..mid]).unwrap().is_empty());
+        let evs = p.feed(&raw[mid..]).unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].data, "你\n好");
+
+        let mut p2 = SseParser::new();
+        let big = vec![b'a'; sse::MAX_SSE_BUFFER + 1];
+        assert!(p2.feed(&big).is_err());
+    }
+
+    #[tokio::test]
+    async fn openai_provider_streams_fragmented_sse_and_sends_image() {
+        let s1 =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"click \"}}]}\n\n".as_bytes().to_vec();
+        let s2 = "data: {\"choices\":[{\"delta\":{\"content\":\"10 20\\n\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n"
+            .as_bytes()
+            .to_vec();
+        let (url, srv) = spawn_mock_http("200 OK", "text/event-stream", vec![s1, s2]).await;
+        let mut cfg = ProviderConfig::new(ProviderKind::OpenaiCompat, "qwen2.5-vl");
+        cfg.base_url = Some(format!("{url}/v1"));
+        cfg.api_key = Some(RedactedSecret::new("sk-local-test-9999"));
+        let provider = build_provider(cfg).unwrap();
+        assert_eq!(provider.name(), "openai-compat:qwen2.5-vl");
+        assert_eq!(provider.coordinate_space(), CoordinateSpace::Pixel);
+
+        let mut stream = provider
+            .stream(StreamRequest {
+                messages: vec![
+                    Message { role: Role::System, content: "sys".into() },
+                    Message { role: Role::User, content: "go".into() },
+                ],
+                images: vec![sample_frame()],
+                max_tokens: 128,
+            })
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        while let Some(item) = stream.next().await {
+            got.push(item.unwrap());
+        }
+        assert_eq!(
+            got,
+            vec![
+                StreamChunk::Plain("click ".into()),
+                StreamChunk::Plain("10 20\n".into()),
+                StreamChunk::Done { truncated: true },
+            ]
+        );
+        let raw_req = srv.await.unwrap();
+        assert!(raw_req.starts_with("POST /v1/chat/completions HTTP/1.1"));
+        assert!(raw_req.to_ascii_lowercase().contains("authorization: bearer sk-local-test-9999"));
+        assert!(raw_req.contains("data:image/jpeg;base64,"));
+    }
+
+    #[tokio::test]
+    async fn anthropic_provider_streams_and_scrubs_401() {
+        let chunks = vec![
+            b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"done \\\"ok\\\"\\n\"}}\n\n".to_vec(),
+            b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n".to_vec(),
+            b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_vec(),
+        ];
+        let (url, srv) = spawn_mock_http("200 OK", "text/event-stream", chunks).await;
+        let mut cfg = ProviderConfig::new(ProviderKind::Anthropic, "claude-sonnet-4");
+        cfg.base_url = Some(url);
+        cfg.api_key = Some(RedactedSecret::new("ant-secret-key-xyz"));
+        let provider = build_provider(cfg).unwrap();
+        let mut stream = provider
+            .stream(StreamRequest {
+                messages: vec![
+                    Message { role: Role::System, content: "rules".into() },
+                    Message { role: Role::User, content: "run".into() },
+                ],
+                images: vec![sample_frame()],
+                max_tokens: 256,
+            })
+            .await
+            .unwrap();
+        let mut text = String::new();
+        let mut done = false;
+        while let Some(item) = stream.next().await {
+            match item.unwrap() {
+                StreamChunk::Plain(t) => text.push_str(&t),
+                StreamChunk::Done { truncated } => {
+                    assert!(!truncated);
+                    done = true;
+                }
+                StreamChunk::Positioned { .. } => {}
+            }
+        }
+        assert!(done);
+        assert_eq!(text, "done \"ok\"\n");
+        let raw_req = srv.await.unwrap();
+        assert!(raw_req.starts_with("POST /v1/messages HTTP/1.1"));
+        assert!(raw_req.to_ascii_lowercase().contains("x-api-key: ant-secret-key-xyz"));
+        assert!(raw_req.contains("\"system\":\"rules\""));
+
+        // 401 scrubs secret from ProviderError::Fatal
+        let (url2, _srv2) = spawn_mock_http(
+            "401 Unauthorized",
+            "application/json",
+            vec![b"{\"error\":\"bad key ant-secret-key-xyz\"}".to_vec()],
+        )
+        .await;
+        let mut cfg2 = ProviderConfig::new(ProviderKind::Anthropic, "claude-sonnet-4");
+        cfg2.base_url = Some(url2);
+        cfg2.api_key = Some(RedactedSecret::new("ant-secret-key-xyz"));
+        let p2 = build_provider(cfg2).unwrap();
+        let err = match p2
+            .stream(StreamRequest {
+                messages: vec![Message { role: Role::User, content: "hi".into() }],
+                images: vec![],
+                max_tokens: 16,
+            })
+            .await
+        {
+            Ok(_) => panic!("expected 401 fatal error"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, ProviderError::Fatal(_)));
+        assert!(!err.to_string().contains("ant-secret-key-xyz"));
+    }
+
+    #[tokio::test]
+    async fn gemini_provider_uses_header_norm1000_and_blocks_traversal() {
+        let mut bad = ProviderConfig::new(ProviderKind::Gemini, "../evil");
+        bad.base_url = Some("https://generativelanguage.googleapis.com".into());
+        assert!(build_provider(bad).is_err());
+
+        let chunks = vec![
+            b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"click 500 500\\n\"}]},\"finishReason\":\"STOP\"}]}\n\n".to_vec(),
+        ];
+        let (url, srv) = spawn_mock_http("200 OK", "text/event-stream", chunks).await;
+        let mut cfg = ProviderConfig::new(ProviderKind::Gemini, "gemini-2.5-flash");
+        cfg.base_url = Some(url);
+        cfg.api_key = Some(RedactedSecret::new("goog-secret-8888"));
+        let provider = build_provider(cfg).unwrap();
+        assert_eq!(provider.coordinate_space(), CoordinateSpace::Norm1000);
+        let mut stream = provider
+            .stream(StreamRequest {
+                messages: vec![Message { role: Role::User, content: "tap center".into() }],
+                images: vec![sample_frame()],
+                max_tokens: 64,
+            })
+            .await
+            .unwrap();
+        let first = stream.next().await.unwrap().unwrap();
+        assert_eq!(first, StreamChunk::Plain("click 500 500\n".into()));
+        let raw_req = srv.await.unwrap();
+        assert!(raw_req.starts_with(
+            "POST /v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse HTTP/1.1"
+        ));
+        assert!(raw_req.to_ascii_lowercase().contains("x-goog-api-key: goog-secret-8888"));
+        assert!(!raw_req.split("\r\n").next().unwrap().contains("goog-secret-8888"));
+    }
+
+    #[tokio::test]
+    async fn structured_and_fallback_decider_fail_closed_on_malformed() {
+        let q = vec![Question {
+            name: "risk".into(),
+            kind: QuestionKind::Score { levels: 5 },
+            instructions: "score action risk 0..1".into(),
+        }];
+        let bad_body = serde_json::json!({
+            "choices": [{ "message": { "content": "{\"answers\":{\"risk\": 9.5}}" } }]
+        });
+        let (url, _) =
+            spawn_mock_http("200 OK", "application/json", vec![bad_body.to_string().into_bytes()])
+                .await;
+        let mut cfg = ProviderConfig::new(ProviderKind::OpenaiCompat, "judge");
+        cfg.base_url = Some(url);
+        let primary = Arc::new(StructuredDecider::new(cfg).unwrap());
+        let fallback = FallbackDecider::new(primary);
+        let err = fallback.decide(&q, "rm -rf /", &[]).await.unwrap_err();
+        assert!(matches!(err, DeciderError::Malformed(_)));
+
+        // 503 Unavailable falls back to LocalDecider
+        let (url2, _) = spawn_mock_http("503 Service Unavailable", "text/plain", vec![]).await;
+        let mut cfg2 = ProviderConfig::new(ProviderKind::OpenaiCompat, "judge");
+        cfg2.base_url = Some(url2);
+        let primary2 = Arc::new(StructuredDecider::new(cfg2).unwrap());
+        let fallback2 = FallbackDecider::new(primary2);
+        let ans = fallback2.decide(&q, "click button", &[]).await.unwrap();
+        assert_eq!(ans[0].backend, "local");
+
+        // 401 auth error must NOT silently fall back to LocalDecider (fails closed via Malformed)
+        let (url3, _) = spawn_mock_http("401 Unauthorized", "text/plain", vec![]).await;
+        let mut cfg3 = ProviderConfig::new(ProviderKind::OpenaiCompat, "judge");
+        cfg3.base_url = Some(url3);
+        let primary3 = Arc::new(StructuredDecider::new(cfg3).unwrap());
+        let fallback3 = FallbackDecider::new(primary3);
+        let err3 = fallback3.decide(&q, "click button", &[]).await.unwrap_err();
+        assert!(matches!(err3, DeciderError::Malformed(_)));
+    }
+
+    #[test]
+    fn hardens_ssrf_scrub_and_sse_data_cap() {
+        let mut cfg = ProviderConfig::new(ProviderKind::Openai, "gpt-5");
+        for bad in [
+            "https://metadata.google.internal./v1",
+            "https://[fd00:ec2::254]/v1",
+            "http://100.100.100.200/v1",
+            "https://api.openai.com/v1?foo=bar",
+            "https://api.openai.com/v1#frag",
+            "http://0.0.0.0:11434/v1",
+        ] {
+            cfg.base_url = Some(bad.into());
+            assert!(cfg.validate_url().is_err(), "expected SSRF rejection for {bad}");
+        }
+        let mut gem = ProviderConfig::new(ProviderKind::Gemini, "..");
+        gem.base_url = Some("https://generativelanguage.googleapis.com".into());
+        assert!(build_provider(gem).is_err());
+
+        // scrub_secret must continue past earlier [REDACTED] and match headers case-insensitively
+        let s = scrub_secret(
+            "Bearer [REDACTED] retry AUTHORIZATION: Bearer real-tok-123 X-Api-Key:ak-999 access_token=tok_abc",
+            Some("a/b+c"),
+        );
+        assert!(!s.contains("real-tok-123"));
+        assert!(!s.contains("ak-999"));
+        assert!(!s.contains("tok_abc"));
+
+        // SSE data_lines cumulative cap
+        let mut p = SseParser::new();
+        let line = format!("data: {}\n", "x".repeat(4096));
+        let mut overflowed = false;
+        for _ in 0..300 {
+            if p.feed(line.as_bytes()).is_err() {
+                overflowed = true;
+                break;
+            }
+        }
+        assert!(overflowed);
+    }
+
+    #[tokio::test]
+    async fn blocks_redirects_and_marks_premature_eof_truncated() {
+        // 307 redirect must be blocked (never follow to another host / leak headers)
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut tmp = [0u8; 2048];
+            let _ = sock.read(&mut tmp).await;
+            let resp = "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://169.254.169.254/latest\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let mut cfg = ProviderConfig::new(ProviderKind::Anthropic, "claude-sonnet-4");
+        cfg.base_url = Some(format!("http://{addr}"));
+        cfg.api_key = Some(RedactedSecret::new("ant-redir-key"));
+        let p = build_provider(cfg).unwrap();
+        let err = match p
+            .stream(StreamRequest {
+                messages: vec![Message { role: Role::User, content: "hi".into() }],
+                images: vec![],
+                max_tokens: 16,
+            })
+            .await
+        {
+            Ok(_) => panic!("expected redirect block"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, ProviderError::Fatal(_)));
+        assert!(err.to_string().contains("redirect blocked"));
+
+        // Stream ending without [DONE] / finish_reason must emit Done { truncated: true }
+        let s1 = b"data: {\"choices\":[{\"delta\":{\"content\":\"click 10\"}}]}\n\n".to_vec();
+        let (url, _) = spawn_mock_http("200 OK", "text/event-stream", vec![s1]).await;
+        let mut cfg2 = ProviderConfig::new(ProviderKind::OpenaiCompat, "local");
+        cfg2.base_url = Some(format!("{url}/v1"));
+        let p2 = build_provider(cfg2).unwrap();
+        let mut st = p2
+            .stream(StreamRequest {
+                messages: vec![Message { role: Role::User, content: "hi".into() }],
+                images: vec![],
+                max_tokens: 32,
+            })
+            .await
+            .unwrap();
+        let mut last = None;
+        while let Some(item) = st.next().await {
+            last = Some(item.unwrap());
+        }
+        assert_eq!(last, Some(StreamChunk::Done { truncated: true }));
     }
 }

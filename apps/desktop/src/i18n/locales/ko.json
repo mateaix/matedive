@@ -55,5 +55,18 @@
   "perms.targetWindow": "대상 창",
   "perms.fullScreen": "전체 화면",
   "perms.observe": "화면 관찰",
-  "perms.summary": "{w}×{h} · {elements}개 요소 · {secure}개 마스킹"
+  "perms.summary": "{w}×{h} · {elements}개 요소 · {secure}개 마스킹",
+  "provider.title": "모델 제공자",
+  "provider.notConfigured": "즉시 명령 전용",
+  "provider.active": "{kind} · {model}",
+  "provider.kind": "제공자",
+  "provider.kindOpenai": "OpenAI",
+  "provider.kindCompat": "Ollama / 로컬",
+  "provider.kindAnthropic": "Anthropic",
+  "provider.kindGemini": "Gemini",
+  "provider.model": "모델 이름",
+  "provider.baseUrl": "기본 URL (선택)",
+  "provider.apiKey": "API 키 (메모리에만 저장)",
+  "provider.save": "설정 저장",
+  "provider.keySet": "키 설정됨"
 }
