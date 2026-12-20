@@ -1,7 +1,29 @@
-//! Windows platform adapter: pure cross-tested Win32 virtual key table
-//! (adapted from MIT-licensed Voice-control-agent via Freefall) and capability descriptor.
+//! Windows platform adapter: complete cross-tested Win32 virtual-key table,
+//! pure UIPI integrity gate, Effective DPI enumeration classifier, WGC/GDI capture
+//! budget planner, UIA role/security helpers, and fail-closed `WindowsBackends`.
+
+pub mod capture;
+pub mod display;
+pub mod elevation;
+pub mod keys;
+pub mod uia;
 
 use dive_protocol::Platform;
+
+pub use capture::{CaptureRoute, LEGACY_DEADLINE_FLOOR_MS, plan_capture_budget};
+pub use display::{
+    EnumerationOutcome, classify_enumeration, effective_dpi_scale, sort_displays_primary_first,
+};
+pub use elevation::{
+    IntegrityDecision, SECURITY_MANDATORY_HIGH_RID, SECURITY_MANDATORY_LOW_RID,
+    SECURITY_MANDATORY_MEDIUM_RID, SECURITY_MANDATORY_SYSTEM_RID, evaluate_integrity_gate,
+    integrity_permits_input,
+};
+pub use keys::{is_modifier_vk, virtual_key};
+pub use uia::{
+    WindowsAccessibility, WindowsCapture, WindowsInput, WindowsProcessProbe, is_uia_element_secure,
+    normalize_uia_role, windows_backends,
+};
 
 pub const WINDOWS_DRIVE_TYPE_CHAR_LIMIT: usize = 1000;
 
@@ -9,40 +31,8 @@ pub fn platform() -> Platform {
     Platform::Windows
 }
 
-/// Maps canonical MateDive key names to Win32 Virtual-Key codes (`VK_*`).
-pub fn virtual_key(canonical: &str) -> Option<u16> {
-    if canonical.len() == 1 {
-        let b = canonical.as_bytes()[0];
-        if b.is_ascii_lowercase() {
-            return Some((b - b'a' + 0x41) as u16);
-        }
-        if b.is_ascii_digit() {
-            return Some(b as u16);
-        }
-    }
-    Some(match canonical {
-        "delete" => 0x08,        // VK_BACK
-        "tab" => 0x09,           // VK_TAB
-        "return" => 0x0D,        // VK_RETURN
-        "shift" => 0x10,         // VK_SHIFT
-        "control" => 0x11,       // VK_CONTROL
-        "option" => 0x12,        // VK_MENU
-        "escape" => 0x1B,        // VK_ESCAPE
-        "space" => 0x20,         // VK_SPACE
-        "pageup" => 0x21,        // VK_PRIOR
-        "pagedown" => 0x22,      // VK_NEXT
-        "end" => 0x23,           // VK_END
-        "home" => 0x24,          // VK_HOME
-        "left" => 0x25,          // VK_LEFT
-        "up" => 0x26,            // VK_UP
-        "right" => 0x27,         // VK_RIGHT
-        "down" => 0x28,          // VK_DOWN
-        "forwarddelete" => 0x2E, // VK_DELETE
-        "command" => 0x5B,       // VK_LWIN
-        _ => return None,
-    })
-}
-
+/// Lists planned Windows UIA adapter capabilities (live OS hooks are not enabled in v0.1.0;
+/// check `windows_backends().input.capabilities()` for runtime v0.1.0 support).
 pub fn capabilities() -> &'static [&'static str] {
     &["ax.elements", "ax.query"]
 }
@@ -52,41 +42,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn maps_windows_vk_codes() {
+    fn exposes_platform_constants_and_capabilities() {
         assert_eq!(platform(), Platform::Windows);
         assert_eq!(WINDOWS_DRIVE_TYPE_CHAR_LIMIT, 1000);
         assert_eq!(capabilities(), &["ax.elements", "ax.query"]);
-
-        for (i, ch) in ('a'..='z').enumerate() {
-            assert_eq!(virtual_key(&ch.to_string()), Some(0x41 + i as u16));
-        }
-        for (i, ch) in ('0'..='9').enumerate() {
-            assert_eq!(virtual_key(&ch.to_string()), Some(0x30 + i as u16));
-        }
-        for (name, expected) in [
-            ("delete", 0x08),
-            ("tab", 0x09),
-            ("return", 0x0D),
-            ("shift", 0x10),
-            ("control", 0x11),
-            ("option", 0x12),
-            ("escape", 0x1B),
-            ("space", 0x20),
-            ("pageup", 0x21),
-            ("pagedown", 0x22),
-            ("end", 0x23),
-            ("home", 0x24),
-            ("left", 0x25),
-            ("up", 0x26),
-            ("right", 0x27),
-            ("down", 0x28),
-            ("forwarddelete", 0x2E),
-            ("command", 0x5B),
-        ] {
-            assert_eq!(virtual_key(name), Some(expected), "key={name}");
-        }
-        for unknown in ["", "A", "unknown", "f99", "ctrl"] {
-            assert_eq!(virtual_key(unknown), None, "expected None for {unknown:?}");
-        }
     }
 }

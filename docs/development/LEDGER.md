@@ -1144,6 +1144,29 @@ Customizable Global Hotkeys — validated shortcut parser + conflict check (no d
 ### Adversarial Review Summary (R32)
 Independent reviewer subagent (`R32 Adversarial Reviewer`) returned **NO-GO** (1 P0, 4 P1, 6 P2). Fixed **P0-1** (`storage.rs` test missing `hotkeys`), **all 4 P1** (P1-1 transactional `save_settings` rollback without mutating `state.settings` early; P1-2 startup `effective_hk` stored instead of invalid config; P1-3 checked rollback status + `active_hotkeys` serialization mutex; P1-4 `e.code` capture fixing macOS `Option+Shift+M`/`K`), and key **P2s** (`Shift`-only chord rejection, platform-aware default toggle, bare `Escape` cancel, disabled inputs while busy, `CmdOrCtrl`/`Key*`/`Digit*`/duplicate-mod display cleanup, early `raw.len() > 64` check, expanded unit tests). Post-fix full verification passed 121/121 Cargo + 10/10 Vitest cleanly.
 
+## Round 43 — `dive-windows` Deep Cross-Platform Readiness (2026-12-20)
+
+### Benchmark Gap & Target
+Clean-room MIT Windows adapter foundation informed by `agent-desktop`'s architectural lessons (UIPI integrity boundary, Effective DPI, WGC/GDI fallback budget, UIA role/security normalization), fully cross-host testable on macOS with zero Windows-only dependencies and truthful fail-closed `WindowsBackends`.
+
+### Completed Capabilities
+- `crates/dive-windows/Cargo.toml`: aligned DAG with `dive-macos` (`dive-protocol`, `dive-capture`, `dive-action`, `dive-safety`, `serde`; zero Windows-only crates, zero unused deps).
+- `crates/dive-windows/src/keys.rs`: complete Win32 `VK_*` map (`a..z`, `0..9`, `f1..f20`, US OEM punctuation, `capslock`, `insert`, `printscreen`, `help`, navigation, modifiers) + `is_modifier_vk`.
+- `crates/dive-windows/src/elevation.rs`: pure UIPI mandatory-label RID gate (`LOW`/`MEDIUM`/`HIGH`/`SYSTEM`), `integrity_permits_input`, `evaluate_integrity_gate` (returns `Err` when `target_rid > caller_rid`, `UnknownBestEffort` when unreadable).
+- `crates/dive-windows/src/display.rs`: `effective_dpi_scale(hresult, dpi_x)` (`1..=960` DPI), `EnumerationOutcome`, `classify_enumeration`, and `sort_displays_primary_first`.
+- `crates/dive-windows/src/capture.rs`: `LEGACY_DEADLINE_FLOOR_MS = 200`, `CaptureRoute`, `plan_capture_budget(total_ms, modern_supported)`.
+- `crates/dive-windows/src/uia.rs` & `lib.rs`: `normalize_uia_role`, `is_uia_element_secure` (checking `IsPassword` and `dive_safety::is_sensitive_field` across all control types incl. `ComboBox`/`Document`/custom), and honest fail-closed `WindowsBackends` (`windows_backends()`).
+
+### Test Evidence (R43)
+- `cargo fmt -p dive-windows -- --check`: **PASS**.
+- `cargo clippy -p dive-windows --all-targets -- -D warnings`: **PASS**.
+- `cargo test -p dive-windows`: **6/6 passed, 0 failed, 0 ignored**.
+- `cargo run -p dive-runtime --bin matedive-cli -- smoke`: **PASS**.
+- Read-only reference repos: `freefall` and `agent-desktop` both clean.
+
+### Adversarial Review Summary (R43)
+Independent reviewer subagent (`R43 Adversarial Reviewer`) initially returned **NO-GO** (0 P0, 1 P1, 3 P2, 3 P3). Fixed **P1-1** (`is_uia_element_secure` now checks `dive_safety::is_sensitive_field` across all control types, tested with `ComboBox`/`Document`/custom), **all 3 P2** (removed unused `parking_lot`; removed dead `IntegrityDecision::BlockedUipi` variant; clarified `capabilities()` doc comment), and **key P3s** (`help` -> `VK_HELP`, restored `Voice-control-agent` attribution note, boundary assertions for `0`/`199`/`201`/`u64::MAX`/`960`/`961`). Post-fix checks passed cleanly.
+
 ## Round 42 — Crash-Safe Persistent `HeldJournal` + macOS Chromium/Electron AX Activation (2026-12-20)
 
 ### Benchmark Gap & Target

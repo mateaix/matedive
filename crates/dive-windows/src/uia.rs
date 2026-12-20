@@ -1,0 +1,191 @@
+//! Pure UI Automation (UIA) role normalization, secure-field classification, and
+//! truthful fail-closed `WindowsBackends` adapter stubs.
+
+use dive_action::{
+    AccessibilityBackend, Backends, HeldState, InputBackend, PlannedEvent, PlatformCapabilities,
+    ProcessProbe,
+};
+use dive_capture::{CaptureBackend, CaptureScope, Frame};
+use dive_protocol::{AxElement, DisplayGeometry, Mode, ObservedVia, Platform};
+
+/// Common Win32 UIA `ControlTypeId` constants.
+pub const UIA_BUTTON_CONTROL_TYPE: i32 = 50000;
+pub const UIA_CHECKBOX_CONTROL_TYPE: i32 = 50002;
+pub const UIA_COMBOBOX_CONTROL_TYPE: i32 = 50003;
+pub const UIA_EDIT_CONTROL_TYPE: i32 = 50004;
+pub const UIA_HYPERLINK_CONTROL_TYPE: i32 = 50005;
+pub const UIA_LISTITEM_CONTROL_TYPE: i32 = 50007;
+pub const UIA_MENUITEM_CONTROL_TYPE: i32 = 50011;
+pub const UIA_RADIOBUTTON_CONTROL_TYPE: i32 = 50013;
+pub const UIA_TEXT_CONTROL_TYPE: i32 = 50020;
+pub const UIA_TABITEM_CONTROL_TYPE: i32 = 50019;
+pub const UIA_DOCUMENT_CONTROL_TYPE: i32 = 50030;
+pub const UIA_WINDOW_CONTROL_TYPE: i32 = 50032;
+
+/// Maps a UIA `ControlTypeId` (with optional ARIA role override) into a canonical role label.
+pub fn normalize_uia_role(control_type: i32, aria_role: Option<&str>) -> &'static str {
+    if let Some(aria) = aria_role.map(|s| s.trim().to_ascii_lowercase()) {
+        match aria.as_str() {
+            "button" => return "button",
+            "textbox" | "searchbox" => return "textfield",
+            "checkbox" => return "checkbox",
+            "radio" => return "radiobutton",
+            "combobox" => return "combobox",
+            "menuitem" => return "menuitem",
+            "link" => return "link",
+            "tab" => return "tab",
+            "dialog" | "alertdialog" => return "dialog",
+            _ => {}
+        }
+    }
+    match control_type {
+        UIA_BUTTON_CONTROL_TYPE => "button",
+        UIA_CHECKBOX_CONTROL_TYPE => "checkbox",
+        UIA_COMBOBOX_CONTROL_TYPE => "combobox",
+        UIA_EDIT_CONTROL_TYPE => "textfield",
+        UIA_HYPERLINK_CONTROL_TYPE => "link",
+        UIA_LISTITEM_CONTROL_TYPE => "listitem",
+        UIA_MENUITEM_CONTROL_TYPE => "menuitem",
+        UIA_RADIOBUTTON_CONTROL_TYPE => "radiobutton",
+        UIA_TABITEM_CONTROL_TYPE => "tab",
+        UIA_TEXT_CONTROL_TYPE => "text",
+        UIA_DOCUMENT_CONTROL_TYPE => "document",
+        UIA_WINDOW_CONTROL_TYPE => "window",
+        _ => "other",
+    }
+}
+
+/// Fail-closed UIA password/sensitive field detector combining `IsPassword` and
+/// `dive_safety::is_sensitive_field` across element metadata on any control type
+/// (covering `Edit`, `ComboBox`, `Document`, WebView2, and custom controls).
+pub fn is_uia_element_secure(
+    is_password: bool,
+    _control_type: i32,
+    name: Option<&str>,
+    automation_id: Option<&str>,
+) -> bool {
+    if is_password {
+        return true;
+    }
+    [name, automation_id].into_iter().flatten().any(dive_safety::is_sensitive_field)
+}
+
+/// Honest Windows capture adapter (live WGC/GDI backend not yet bound).
+#[derive(Default)]
+pub struct WindowsCapture;
+
+impl CaptureBackend for WindowsCapture {
+    fn displays(&self) -> Vec<DisplayGeometry> {
+        Vec::new()
+    }
+
+    fn grab(&self, _scope: CaptureScope) -> Result<Frame, String> {
+        Err("windows live capture (WGC/GDI) is not implemented in v0.1.0".to_string())
+    }
+}
+
+/// Honest Windows UIA accessibility adapter (fails closed on all mutating/focus checks).
+#[derive(Default)]
+pub struct WindowsAccessibility;
+
+impl AccessibilityBackend for WindowsAccessibility {
+    fn elements(&self, _scope: CaptureScope) -> Vec<AxElement> {
+        Vec::new()
+    }
+
+    fn is_focused_secure(&self) -> Result<bool, String> {
+        Err("windows UIA focused secure check is not implemented in v0.1.0".to_string())
+    }
+}
+
+/// Honest Windows input adapter reporting conservative fail-closed `PlatformCapabilities`.
+#[derive(Default)]
+pub struct WindowsInput;
+
+impl InputBackend for WindowsInput {
+    fn capabilities(&self) -> PlatformCapabilities {
+        PlatformCapabilities {
+            platform: Platform::Windows,
+            supports_background_click: false,
+            supports_window_activation: false,
+            supports_physical_pointer: false,
+            supports_clipboard_readback: false,
+            supports_global_input_tap: false,
+            supports_window_capture: false,
+            display_server: if cfg!(target_os = "windows") {
+                Some("win32".to_string())
+            } else {
+                None
+            },
+        }
+    }
+
+    fn physical_pointer_refusal(&self) -> Option<String> {
+        Some("windows SendInput backend is not implemented in v0.1.0".to_string())
+    }
+
+    fn execute(&self, mode: Mode, _events: &[PlannedEvent]) -> Result<ObservedVia, String> {
+        match mode {
+            Mode::DryRun => Ok(ObservedVia::DryRun),
+            Mode::Guide => Ok(ObservedVia::Overlay),
+            Mode::Background | Mode::Drive => {
+                Err("windows live input (SendInput/UIA) is not implemented in v0.1.0".to_string())
+            }
+        }
+    }
+
+    fn release_all(&self, held: &mut HeldState) {
+        let _ = held.let_go_events();
+    }
+}
+
+/// Honest Windows process probe (returns `None` until Win32 `GetProcessTimes` is bound).
+#[derive(Default)]
+pub struct WindowsProcessProbe;
+
+impl ProcessProbe for WindowsProcessProbe {
+    fn start_time_us(&self, _pid: u32) -> Option<i64> {
+        None
+    }
+}
+
+/// Constructs truthful fail-closed `Backends` for Windows hosts.
+pub fn windows_backends() -> Backends {
+    Backends {
+        capture: Box::new(WindowsCapture),
+        ax: Box::new(WindowsAccessibility),
+        input: Box::new(WindowsInput),
+        probe: Box::new(WindowsProcessProbe),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uia_roles_security_and_windows_backends_fail_closed() {
+        assert_eq!(normalize_uia_role(UIA_BUTTON_CONTROL_TYPE, None), "button");
+        assert_eq!(normalize_uia_role(UIA_TEXT_CONTROL_TYPE, Some("searchbox")), "textfield");
+        assert_eq!(normalize_uia_role(99999, Some("dialog")), "dialog");
+        assert_eq!(normalize_uia_role(99999, None), "other");
+
+        assert!(is_uia_element_secure(true, UIA_BUTTON_CONTROL_TYPE, Some("Submit"), None));
+        assert!(is_uia_element_secure(false, UIA_EDIT_CONTROL_TYPE, Some("API Key"), None));
+        assert!(is_uia_element_secure(false, UIA_COMBOBOX_CONTROL_TYPE, Some("Password"), None));
+        assert!(is_uia_element_secure(false, UIA_DOCUMENT_CONTROL_TYPE, Some("Secret Key"), None));
+        assert!(is_uia_element_secure(false, 50025, Some("Verification Code"), None));
+        assert!(is_uia_element_secure(false, UIA_EDIT_CONTROL_TYPE, None, Some("passwordInput")));
+        assert!(!is_uia_element_secure(false, UIA_EDIT_CONTROL_TYPE, Some("Search"), None));
+
+        let b = windows_backends();
+        let caps = b.input.capabilities();
+        assert_eq!(caps.platform, Platform::Windows);
+        assert!(!caps.supports_physical_pointer);
+        assert!(b.input.physical_pointer_refusal().is_some());
+        assert!(b.ax.is_focused_secure().is_err());
+        assert!(b.capture.grab(CaptureScope::FullScreen).is_err());
+        assert_eq!(b.input.execute(Mode::DryRun, &[]).unwrap(), ObservedVia::DryRun);
+        assert!(b.input.execute(Mode::Drive, &[]).is_err());
+    }
+}
