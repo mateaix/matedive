@@ -463,6 +463,7 @@ impl Session {
             frame_seq: frame.seq,
             width: frame.width,
             height: frame.height,
+            display: frame.display.clone(),
             elements: els,
         });
         self.frames.push(frame);

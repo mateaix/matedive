@@ -2,7 +2,7 @@ use dive_overlay::{
     AnnotationItem, BuddyAnimator, BuddySnapshot, BuddyVisualState, ConfirmGuard, ConfirmSnapshot,
     DrawBoard, DrawBoardError, asks_for_secret, strip_links,
 };
-use dive_protocol::{DrawCommand, Point, Rect};
+use dive_protocol::{DisplayGeometry, DrawCommand, Mapping, Point, Rect};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -23,10 +23,21 @@ pub struct OverlaySnapshot {
 
 struct OverlayInner {
     visible: bool,
+    active_display: DisplayGeometry,
     buddy: BuddyAnimator,
     board: DrawBoard,
     confirm: Option<ConfirmGuard>,
     confirm_result: Option<(String, bool)>,
+}
+
+fn default_display() -> DisplayGeometry {
+    DisplayGeometry {
+        id: 0,
+        width_pt: 1280.0,
+        height_pt: 800.0,
+        scale: 1.0,
+        origin: Point::new(0.0, 0.0),
+    }
 }
 
 /// Manages the independent AI cursor, annotation board, confirmation pill guard,
@@ -47,6 +58,7 @@ impl OverlayController {
         Self {
             inner: Mutex::new(OverlayInner {
                 visible: true,
+                active_display: default_display(),
                 buddy: BuddyAnimator::new(Point::new(280.0, 220.0)),
                 board: DrawBoard::new(),
                 confirm: None,
@@ -58,6 +70,35 @@ impl OverlayController {
 
     pub fn wake_loop(&self) {
         self.wake.notify_one();
+    }
+
+    pub fn active_display(&self) -> DisplayGeometry {
+        self.inner.lock().active_display.clone()
+    }
+
+    /// Updates the display hosting the overlay window. Returns `true` when geometry
+    /// changed and clears stale annotations from the previous monitor so they never ghost.
+    pub fn set_active_display(&self, display: DisplayGeometry) -> bool {
+        let changed = {
+            let mut s = self.inner.lock();
+            let diff = s.active_display.id != display.id
+                || (s.active_display.origin.x - display.origin.x).abs() > 0.5
+                || (s.active_display.origin.y - display.origin.y).abs() > 0.5
+                || (s.active_display.width_pt - display.width_pt).abs() > 0.5
+                || (s.active_display.height_pt - display.height_pt).abs() > 0.5;
+            if diff {
+                s.active_display = display;
+                // Clear annotations on ANY geometry change (id, origin, or size) so stale
+                // coordinates never ghost onto the resized/relocated overlay.
+                s.board.clear();
+                s.board.new_turn();
+            }
+            diff
+        };
+        if changed {
+            self.wake_loop();
+        }
+        changed
     }
 
     pub fn snapshot(&self) -> OverlaySnapshot {
@@ -274,7 +315,7 @@ pub fn reset_click_through(app: &AppHandle) {
 
 /// Configures the transparent overlay window (click-through, all spaces), sizes it to the
 /// primary display, and shows it only after configuration finishes (no startup click flash).
-pub fn configure_overlay_window(app: &AppHandle) {
+pub fn configure_overlay_window(app: &AppHandle, controller: &OverlayController) {
     let Some(win) = app.get_webview_window("overlay") else {
         return;
     };
@@ -292,16 +333,120 @@ pub fn configure_overlay_window(app: &AppHandle) {
             };
         }
         if let Some(geom) = dive_macos::window::primary_screen_frame() {
+            controller.set_active_display(geom.clone());
             let _ = win.set_position(LogicalPosition::new(geom.origin.x, geom.origin.y));
             let _ = win.set_size(LogicalSize::new(geom.width_pt, geom.height_pt));
         }
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let geom = default_display();
+        controller.set_active_display(geom);
         let _ = win.set_position(LogicalPosition::new(0.0, 0.0));
         let _ = win.set_size(LogicalSize::new(1280.0, 800.0));
     }
     let _ = win.show();
+}
+
+/// Repositions and resizes the overlay window when the active display changes.
+pub fn sync_overlay_display(
+    app: &AppHandle,
+    controller: &OverlayController,
+    display: DisplayGeometry,
+) {
+    if !display.width_pt.is_finite()
+        || !display.height_pt.is_finite()
+        || display.width_pt <= 0.0
+        || display.height_pt <= 0.0
+        || !display.origin.x.is_finite()
+        || !display.origin.y.is_finite()
+    {
+        return;
+    }
+    if controller.set_active_display(display.clone()) {
+        let app_clone = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(win) = app_clone.get_webview_window("overlay") {
+                let _ = win.set_position(LogicalPosition::new(display.origin.x, display.origin.y));
+                let _ = win.set_size(LogicalSize::new(display.width_pt, display.height_pt));
+            }
+        });
+    }
+}
+
+fn global_to_local_pt(display: &DisplayGeometry, pt: Point) -> Point {
+    #[cfg(target_os = "macos")]
+    {
+        dive_macos::window::global_to_display_local_point(display, pt)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Point::new(pt.x - display.origin.x, pt.y - display.origin.y)
+    }
+}
+
+fn global_to_local_rect(display: &DisplayGeometry, rect: Rect) -> Rect {
+    #[cfg(target_os = "macos")]
+    {
+        dive_macos::window::global_to_display_local_rect(display, rect)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Rect::new(rect.x - display.origin.x, rect.y - display.origin.y, rect.w, rect.h)
+    }
+}
+
+/// Maps screenshot pixel coordinates from `Brain` to display-local overlay logical points,
+/// moving the overlay window onto the frame's display when needed.
+pub fn project_shot_point_for_overlay(
+    app: &AppHandle,
+    controller: &OverlayController,
+    frame_display: Option<&DisplayGeometry>,
+    frame_w: u32,
+    frame_h: u32,
+    shot_pt: Point,
+) -> Point {
+    let Some(disp) = frame_display else {
+        return shot_pt;
+    };
+    let Some(mapping) = Mapping::new(disp.clone(), frame_w, frame_h) else {
+        return shot_pt;
+    };
+    let global_pt = mapping.to_global(shot_pt.x, shot_pt.y);
+    sync_overlay_display(app, controller, disp.clone());
+    global_to_local_pt(disp, global_pt)
+}
+
+/// Maps a screenshot-space `DrawCommand` into display-local overlay logical coordinates,
+/// syncing the overlay window to the frame's display when provided.
+pub fn project_shot_draw_for_overlay(
+    app: &AppHandle,
+    controller: &OverlayController,
+    frame_display: Option<&DisplayGeometry>,
+    frame_w: u32,
+    frame_h: u32,
+    mut cmd: DrawCommand,
+) -> DrawCommand {
+    let Some(disp) = frame_display else {
+        return cmd;
+    };
+    let Some(mapping) = Mapping::new(disp.clone(), frame_w, frame_h) else {
+        return cmd;
+    };
+    sync_overlay_display(app, controller, disp.clone());
+    if let Some(r) = cmd.target_rect {
+        let p1 = mapping.to_global(r.x, r.y);
+        let p2 = mapping.to_global(r.x + r.w, r.y + r.h);
+        let g = Rect::new(p1.x, p1.y, (p2.x - p1.x).max(0.0), (p2.y - p1.y).max(0.0));
+        cmd.target_rect = Some(global_to_local_rect(disp, g));
+    }
+    if let Some(p) = cmd.from {
+        cmd.from = Some(global_to_local_pt(disp, mapping.to_global(p.x, p.y)));
+    }
+    if let Some(p) = cmd.to {
+        cmd.to = Some(global_to_local_pt(disp, mapping.to_global(p.x, p.y)));
+    }
+    cmd
 }
 
 /// Spawns an on-demand 60 Hz event emitter that sleeps completely when idle or hidden.
@@ -349,5 +494,23 @@ mod tests {
             keep: false,
         };
         assert_eq!(ctrl.add_annotation(phishing, &[]), Err(DrawBoardError::PhishingCopyRejected));
+
+        // Same-display geometry change (resolution/origin) clears stale annotations.
+        let ok_box = DrawCommand {
+            shape: DrawShape::Box,
+            target_rect: Some(Rect::new(10.0, 10.0, 80.0, 40.0)),
+            from: None,
+            to: None,
+            element: None,
+            text: None,
+            color: None,
+            keep: true,
+        };
+        assert!(ctrl.add_annotation(ok_box, &[]).is_ok());
+        assert_eq!(ctrl.snapshot().annotations.len(), 1);
+        let mut resized = ctrl.active_display();
+        resized.width_pt = 1920.0;
+        assert!(ctrl.set_active_display(resized));
+        assert!(ctrl.snapshot().annotations.is_empty());
     }
 }

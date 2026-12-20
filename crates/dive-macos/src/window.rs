@@ -98,10 +98,114 @@ pub unsafe fn configure_overlay_nswindow(
     Ok(())
 }
 
-/// Queries the primary macOS display geometry via `NSScreen::screens().firstObject()`.
-/// Returns `None` if called off the main thread or if no screen is attached.
+/// Returns the display whose Quartz point bounds contain `pt`, ignoring non-finite coordinates.
+pub fn display_containing_point(
+    displays: &[DisplayGeometry],
+    pt: Point,
+) -> Option<&DisplayGeometry> {
+    if !pt.x.is_finite() || !pt.y.is_finite() {
+        return None;
+    }
+    displays.iter().find(|d| {
+        pt.x >= d.origin.x
+            && pt.x < d.origin.x + d.width_pt
+            && pt.y >= d.origin.y
+            && pt.y < d.origin.y + d.height_pt
+    })
+}
+
+/// Returns the display with the largest positive intersection area against `rect`,
+/// falling back to the first display if no overlap exists or bounds are non-finite.
+pub fn display_for_rect(displays: &[DisplayGeometry], rect: Rect) -> Option<&DisplayGeometry> {
+    if displays.is_empty() {
+        return None;
+    }
+    let finite = rect.x.is_finite()
+        && rect.y.is_finite()
+        && rect.w.is_finite()
+        && rect.h.is_finite()
+        && rect.w > 0.0
+        && rect.h > 0.0;
+    if !finite {
+        return displays.first();
+    }
+    let mut best: Option<(f64, &DisplayGeometry)> = None;
+    for d in displays {
+        let ix0 = rect.x.max(d.origin.x);
+        let iy0 = rect.y.max(d.origin.y);
+        let ix1 = (rect.x + rect.w).min(d.origin.x + d.width_pt);
+        let iy1 = (rect.y + rect.h).min(d.origin.y + d.height_pt);
+        let area = (ix1 - ix0).max(0.0) * (iy1 - iy0).max(0.0);
+        if area > 0.0 && best.is_none_or(|(a, _)| area > a) {
+            best = Some((area, d));
+        }
+    }
+    best.map(|(_, d)| d).or_else(|| displays.first())
+}
+
+/// Projects a Quartz global point into logical coordinates local to `display`.
+pub fn global_to_display_local_point(display: &DisplayGeometry, pt: Point) -> Point {
+    Point::new(pt.x - display.origin.x, pt.y - display.origin.y)
+}
+
+/// Projects a Quartz global rect into logical coordinates local to `display`.
+pub fn global_to_display_local_rect(display: &DisplayGeometry, rect: Rect) -> Rect {
+    Rect::new(rect.x - display.origin.x, rect.y - display.origin.y, rect.w, rect.h)
+}
+
+/// Queries all active macOS displays in Quartz top-left global points (main display first).
+#[cfg(target_os = "macos")]
+pub fn all_screen_frames() -> Vec<DisplayGeometry> {
+    use objc2_core_graphics::{CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode};
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGGetActiveDisplayList(
+            max_displays: u32,
+            active_displays: *mut u32,
+            display_count: *mut u32,
+        ) -> i32;
+        fn CGMainDisplayID() -> u32;
+    }
+
+    let mut ids = [0u32; 16];
+    let mut count = 0u32;
+    let err = unsafe { CGGetActiveDisplayList(16, ids.as_mut_ptr(), &mut count) };
+    if err != 0 {
+        return Vec::new();
+    }
+    let main_id = unsafe { CGMainDisplayID() };
+    let mut active = ids[..count.min(16) as usize].to_vec();
+    active.sort_by_key(|&id| if id == main_id { 0 } else { 1 });
+
+    let mut out = Vec::with_capacity(active.len());
+    for id in active {
+        let b = CGDisplayBounds(id);
+        let scale = CGDisplayCopyDisplayMode(id)
+            .map(|mode| {
+                let pw = CGDisplayMode::pixel_width(Some(&mode)) as f64;
+                let lw = CGDisplayMode::width(Some(&mode)) as f64;
+                if lw > 0.0 { pw / lw } else { 1.0 }
+            })
+            .unwrap_or(1.0);
+        out.push(DisplayGeometry {
+            id,
+            width_pt: b.size.width,
+            height_pt: b.size.height,
+            scale,
+            origin: Point::new(b.origin.x, b.origin.y),
+        });
+    }
+    out
+}
+
+/// Queries the primary macOS display geometry in Quartz top-left global points,
+/// falling back to `NSScreen::screens().firstObject()` on main thread if needed.
 #[cfg(target_os = "macos")]
 pub fn primary_screen_frame() -> Option<DisplayGeometry> {
+    if let Some(first) = all_screen_frames().into_iter().next() {
+        return Some(first);
+    }
     use objc2::MainThreadMarker;
     use objc2_app_kit::NSScreen;
 
@@ -133,5 +237,50 @@ mod tests {
         assert!((centered.y - 50.0).abs() < 0.1);
         let nan_safe = notch_safe_panel_origin(screen, visible, Some(f64::NAN), 400.0, 560.0);
         assert!(nan_safe.x.is_finite());
+    }
+
+    #[test]
+    fn resolves_multi_display_negative_and_stacked_origins() {
+        let displays = vec![
+            DisplayGeometry {
+                id: 1,
+                width_pt: 1512.0,
+                height_pt: 982.0,
+                scale: 2.0,
+                origin: Point::new(0.0, 0.0),
+            },
+            DisplayGeometry {
+                id: 2,
+                width_pt: 1920.0,
+                height_pt: 1080.0,
+                scale: 1.0,
+                origin: Point::new(-1920.0, 0.0),
+            },
+            DisplayGeometry {
+                id: 3,
+                width_pt: 1440.0,
+                height_pt: 900.0,
+                scale: 2.0,
+                origin: Point::new(0.0, -900.0),
+            },
+        ];
+        assert_eq!(
+            display_containing_point(&displays, Point::new(-500.0, 200.0)).map(|d| d.id),
+            Some(2)
+        );
+        assert_eq!(
+            display_containing_point(&displays, Point::new(200.0, -300.0)).map(|d| d.id),
+            Some(3)
+        );
+        assert!(display_containing_point(&displays, Point::new(f64::NAN, 0.0)).is_none());
+
+        let r = Rect::new(-1000.0, 100.0, 1100.0, 400.0);
+        let chosen = display_for_rect(&displays, r).unwrap();
+        assert_eq!(chosen.id, 2);
+        let local_pt = global_to_display_local_point(chosen, Point::new(-900.0, 250.0));
+        assert_eq!(local_pt, Point::new(1020.0, 250.0));
+        let local_rect =
+            global_to_display_local_rect(chosen, Rect::new(-1000.0, 100.0, 200.0, 100.0));
+        assert_eq!(local_rect, Rect::new(920.0, 100.0, 200.0, 100.0));
     }
 }

@@ -16,8 +16,8 @@
 | **R8** | Comprehensive acceptance & release: real E2E suite (`tests/e2e`), Criterion benchmarks (`benchmarks/`), macOS `.app` packaging & CSP hardening, independent final adversarial review, regression | Completed | `71e561f` |
 | **R9** | Desktop main-loop full wiring: `Brain` ↔ `OverlayController`/TTS/`4x` `Inspect` crop, global `Ctrl+Shift+M` real voice capture, async background `matedive_run_task` | Completed | `50d6b6f` |
 | **R10** | Channel 2 Live Multimodal integration: wire `OpenAIRealtimeBackend` & `GeminiLiveBackend` into desktop & `Session` with barge-in and safety-gated tools | Completed | `e227d2a` |
-| **R11** | Persistence, Keychain & control-plane hosting: OS Keychain secret storage, atomic settings/audit JSONL, desktop-hosted loopback MCP/Governance + `RemoteTaskIngress` consumer | Completed | Pending push |
-| **R12** | macOS capture & multi-display depth: persistent `SCStream` + quiet-stream watchdog, multi-display overlays, `dive-grounding::Resolver` wired into `Brain` | Pending | — |
+| **R11** | Persistence, Keychain & control-plane hosting: OS Keychain secret storage, atomic settings/audit JSONL, desktop-hosted loopback MCP/Governance + `RemoteTaskIngress` consumer | Completed | `06af3ad` |
+| **R12** | macOS capture & multi-display depth: persistent `SCStream` + quiet-stream watchdog, multi-display overlays, `dive-grounding::Resolver` wired into `Brain` | Completed | Pending push |
 | **R13** | Real macOS `FixtureApp` GUI E2E & UI modularization: real window/AX/background-input/password-mask/takeover E2E, split `FloatingAssistant.tsx` | Pending | — |
 | **R14** | Final hardening, full adversarial review, regression & distributable macOS `.app`/`.dmg` release | Pending | — |
 
@@ -401,3 +401,31 @@ Independent reviewer subagent (`R10 Adversarial Reviewer`) audited `dive-live`, 
 
 ### Adversarial Review Summary (R11)
 Independent reviewer subagent (`R11 Adversarial Reviewer`) audited `storage.rs`, `servers.rs`, `local.rs`, `mcp.rs`, `lib.rs`, `voice.rs`, `live.rs`, `FloatingAssistant.tsx`, and the 5 locale JSONs. Reported **0 P0 / 4 P1 / 7 P2**. Fixed all **4 P1** findings plus P2-1 (`O_NOFOLLOW`, `0o700` parent dir, regular-file check, pre-existing `0o600` enforcement in `local.rs`), P2-2, P2-4, P2-5, P2-6 (Keychain copy parity in all 5 locales), and P2-7. All post-review regression checks passed cleanly.
+
+## R12 Execution Log
+
+### Completed Capabilities
+- `dive-macos`:
+  - `src/capture.rs`: added persistent `SCStream` capture (Objective-C `define_class!` `StreamDelegate` implementing `SCStreamOutput`/`SCStreamDelegate`, already-locked `dispatch2 0.3.1` + direct `CoreMedia`/`CoreVideo` C FFI with RAII `PixelBufferLock`), quiet-stream `SCScreenshotManager` watchdog (`should_use_watchdog`, `last_consumed_stream_id` post-action freshness wait, `STREAM_RETRY_BACKOFF` 30s backoff on startup failure), `ActiveStream` pop-outside-mutex drop with `removeStreamOutput_type_error`, `stream_start_lock` preventing concurrent start races, live `DisplayGeometry` invalidation, PID-reuse `start_time_us` re-check before `SCContentFilter` and before returning frames, `stop_stream()` on PID mismatch, `MAX_CAPTURE_DIM = 16_384`, exact last-row `src_len`, `setQueueDepth: 3isize`, and `best_layer0_window_bounds` + `window::all_screen_frames()` reuse.
+  - `src/window.rs`: added `display_containing_point`, `display_for_rect`, `global_to_display_local_point`, `global_to_display_local_rect`, `all_screen_frames()` (Quartz top-left global points, main display first), and multi-display negative/stacked-origin unit tests.
+- `apps/desktop/src-tauri`:
+  - `src/overlay.rs`: added `active_display` state on `OverlayController` (clearing stale annotations on any geometry change, not only ID change), `configure_overlay_window(app, controller)`, main-thread `sync_overlay_display`, and `project_shot_point_for_overlay` / `project_shot_draw_for_overlay`.
+  - `src/lib.rs`: updated `projected_secure_rects` to subtract `overlay.active_display().origin`, wired multi-display sync into `set_target_window` (largest positive-area layer-0 window), `probe_observe_once`, and `run_agent_prompt` observer (`TurnObserved`, `CommandEvaluated`, and single-snapshot `DrawRequested` projection).
+- `dive-grounding` (`src/lib.rs`): added `ElementTable.display`, hardened `match_ax` (skips disabled & secure fields, exact/substring/CJK matching), and added 3-tier fail-closed `Resolver::{resolve_element, resolve_semantic, resolve_stale_recovery, resolve_point}` with Retina/negative-origin `prompt_lines`, bounds checks, exact-`id` role verification in stale recovery, and thorough unit tests.
+- `dive-runtime`:
+  - `src/session.rs`: populates `ElementTable.display` from `frame.display`.
+  - `src/prompt.rs`: added `build_system_prompt_with_frame` projecting AX element bounds into screenshot pixel / `Norm1000` space and documented `@"label"` semantic commands.
+  - `src/harness.rs`: wired `resolve_line_with_grounding` (strips bullets/numbering/backticks/smart quotes, returns `ResolvedLine { line, grounded_element }` avoiding `Norm1000` rounding loss, never leaks typed text in errors), `resolve_point` secure-field hard-deny + Background-mode left-click upgrade to `ElementPress`, and one-shot stale-element recovery through full `dispatch_with_escalation`.
+- `dive-governance` (`src/local.rs`): added `f.flush().await` to `LocalGovernance::record` to fix an async buffered write race caught under load.
+
+### Test Evidence (R12)
+- `cd apps/desktop && npm test`: **6/6 passed** (Vitest 5.1.2: 5-language 106-key parity + overlay math).
+- `cd apps/desktop && npm run build`: **PASS** (`tsc --noEmit && vite build`, 742 ms; `dist/assets/index-BM8zcnrM.js` 289.05 kB).
+- `cargo fmt --all -- --check`: **PASS**.
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings).
+- `cargo test --workspace`: **86/86 passed, 0 failed** (incl. `dive-macos` 9/9, `dive-grounding` 2/2, `dive-runtime` 10/10, `dive-governance` 1/1 unit + 3/3 SPI, `matedive-desktop-lib` 2/2, `matedive-e2e` 3/3).
+- `cargo build -p matedive-desktop`: **PASS**.
+- `cargo run -p dive-runtime --bin matedive-cli -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+
+### Adversarial Review Summary (R12)
+Independent reviewer subagent (`R12 Adversarial Reviewer`) audited `dive-macos/{capture,window}.rs`, `dive-grounding/src/lib.rs`, `dive-runtime/{harness,prompt,session}.rs`, `dive-governance/src/local.rs`, `src-tauri/{overlay,lib}.rs`, and `Cargo.toml`. Reported **0 P0 / 8 P1 / 9 P2**. Fixed all **8 P1** findings (post-action stream freshness via `last_consumed_stream_id` + live `DisplayGeometry` invalidation; `prompt_lines` & `build_system_prompt_with_frame` Retina/negative-origin projection; exact-`id` role verification in `resolve_stale_recovery`; PID-reuse re-check + `stop_stream()` on mismatch; clear annotations on any display geometry change; pop-outside-mutex drop + `removeStreamOutput` + `stream_start_lock`; `best_layer0_window_bounds` + `all_screen_frames()` sorting; `ResolvedLine.grounded_element` avoiding `Norm1000` rounding loss + `resolve_element` bounds check) plus key P2s (`STREAM_RETRY_BACKOFF`, `MAX_CAPTURE_DIM`, exact last-row `src_len`, `setQueueDepth: 3isize`, `resolve_point` bounds check, decorated/smart-quoted line stripping, main-thread `sync_overlay_display`, single-snapshot `DrawRequested` origin). All post-review regression checks passed cleanly.

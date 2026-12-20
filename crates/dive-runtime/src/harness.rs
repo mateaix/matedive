@@ -1,12 +1,15 @@
 use crate::instant::match_instant;
-use crate::prompt::build_system_prompt;
+use crate::prompt::build_system_prompt_with_frame;
 use crate::session::{DispatchRecord, Session};
 use dive_governance::PolicyEngine;
+use dive_grounding::{ElementTable, GroundingError, Resolver};
 use dive_model::{
     AnswerValue, Decider, DeciderError, Message, Provider, ProviderError, Question, QuestionKind,
     Role, StreamGuard, StreamRequest,
 };
-use dive_protocol::{Command, LineParser, command::ParseContext};
+use dive_protocol::{
+    Command, CoordinateSpace, LineParser, Mode, MouseButton, Point, command::ParseContext,
+};
 use dive_safety::{Verdict, risk_score};
 use futures_util::StreamExt;
 use std::collections::VecDeque;
@@ -144,6 +147,228 @@ pub(crate) fn decider_prompt_text(cmd: &Command) -> String {
         Command::Press { combo } => format!("press {combo:?}"),
         other => safe_command_summary(other),
     }
+}
+
+fn parse_leading_quoted(s: &str) -> Result<(String, &str), String> {
+    let after_open =
+        s.strip_prefix('"').ok_or_else(|| "expected quoted semantic label".to_string())?;
+    let mut out = String::new();
+    let mut chars = after_open.char_indices();
+    while let Some((idx, c)) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some((_, 'n')) => out.push('\n'),
+                Some((_, 't')) => out.push('\t'),
+                Some((_, 'r')) => out.push('\r'),
+                Some((_, '"')) => out.push('"'),
+                Some((_, '\\')) => out.push('\\'),
+                Some((_, other)) => out.push(other),
+                None => return Err("unterminated semantic label quote".to_string()),
+            }
+        } else if c == '"' {
+            return Ok((out, &after_open[idx + 1..]));
+        } else {
+            out.push(c);
+        }
+    }
+    Err("unterminated semantic label quote".to_string())
+}
+
+fn space_to_shot(pt: Point, ctx: &ParseContext<'_>) -> Point {
+    match ctx.space {
+        CoordinateSpace::Pixel => pt,
+        CoordinateSpace::Norm1000 => Point::new(
+            pt.x * (ctx.frame_width.saturating_sub(1)) as f64 / 1000.0,
+            pt.y * (ctx.frame_height.saturating_sub(1)) as f64 / 1000.0,
+        ),
+    }
+}
+
+fn shot_to_space(pt: Point, ctx: &ParseContext<'_>) -> (i64, i64) {
+    match ctx.space {
+        CoordinateSpace::Pixel => {
+            let max_x = ctx.frame_width.saturating_sub(1) as f64;
+            let max_y = ctx.frame_height.saturating_sub(1) as f64;
+            (pt.x.clamp(0.0, max_x).round() as i64, pt.y.clamp(0.0, max_y).round() as i64)
+        }
+        CoordinateSpace::Norm1000 => {
+            let max_x = ctx.frame_width.saturating_sub(1).max(1) as f64;
+            let max_y = ctx.frame_height.saturating_sub(1).max(1) as f64;
+            (
+                (pt.x * 1000.0 / max_x).clamp(0.0, 1000.0).round() as i64,
+                (pt.y * 1000.0 / max_y).clamp(0.0, 1000.0).round() as i64,
+            )
+        }
+    }
+}
+
+fn grounding_err_msg(err: GroundingError, verb: &str) -> String {
+    match err {
+        GroundingError::SecureField => {
+            format!("refusing `{verb}` targeting secure password field")
+        }
+        GroundingError::Disabled => format!("target for `{verb}` is disabled"),
+        GroundingError::NotFound => format!("no matching AX target found for `{verb}`"),
+        GroundingError::Stale => format!("target for `{verb}` is stale"),
+        GroundingError::OutOfBounds => format!("target coordinates for `{verb}` out of bounds"),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedLine {
+    pub line: String,
+    pub grounded_element: Option<u32>,
+}
+
+fn strip_line_decorations(raw: &str) -> String {
+    let mut s = raw.trim();
+    for prefix in ["- ", "* ", "• "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+            break;
+        }
+    }
+    if let Some(dot) = s.find(". ")
+        && dot > 0
+        && s[..dot].bytes().all(|b| b.is_ascii_digit())
+    {
+        s = s[dot + 2..].trim();
+    }
+    if s.len() >= 2 && s.starts_with('`') && s.ends_with('`') {
+        s = s[1..s.len() - 1].trim();
+    }
+    s.replace(['\u{201c}', '\u{201d}'], "\"").replace(['\u{2018}', '\u{2019}'], "'")
+}
+
+/// Resolves semantic `@"label"` and pointer `#N` references through `dive_grounding::Resolver`
+/// BEFORE `LineParser::parse_line`. Fails closed on secure fields or unresolved targets and
+/// never includes typed payload text in returned errors.
+pub(crate) fn resolve_line_with_grounding(
+    raw_line: &str,
+    table: Option<&ElementTable>,
+    ctx: &ParseContext<'_>,
+) -> Result<ResolvedLine, String> {
+    let trimmed = strip_line_decorations(raw_line);
+    if trimmed.is_empty() || trimmed.starts_with("```") {
+        return Ok(ResolvedLine { line: trimmed, grounded_element: None });
+    }
+    let Some((raw_verb, rest)) = trimmed.split_once(char::is_whitespace) else {
+        return Ok(ResolvedLine { line: trimmed, grounded_element: None });
+    };
+    let verb = raw_verb.to_ascii_lowercase();
+    let rest = rest.trim();
+
+    if let Some(after_at) = rest.strip_prefix('@') {
+        let Some(table) = table else {
+            return Err(format!(
+                "cannot resolve semantic target for `{verb}` without element table"
+            ));
+        };
+        let (query, tail) = parse_leading_quoted(after_at)?;
+        let tail = tail.trim();
+        match verb.as_str() {
+            "press" | "focus" => {
+                if !tail.is_empty() {
+                    return Err(format!("unexpected trailing args for `{verb}`"));
+                }
+                let gt = Resolver::resolve_semantic(table, &query, None)
+                    .map_err(|e| grounding_err_msg(e, &verb))?;
+                let n = gt
+                    .element_n
+                    .ok_or_else(|| grounding_err_msg(GroundingError::NotFound, &verb))?;
+                return Ok(ResolvedLine {
+                    line: format!("{verb} #{n}"),
+                    grounded_element: Some(n),
+                });
+            }
+            "type" => {
+                if tail.is_empty() {
+                    return Err("missing text payload for semantic `type`".to_string());
+                }
+                let gt = Resolver::resolve_semantic(table, &query, None)
+                    .map_err(|e| grounding_err_msg(e, &verb))?;
+                let n = gt
+                    .element_n
+                    .ok_or_else(|| grounding_err_msg(GroundingError::NotFound, &verb))?;
+                return Ok(ResolvedLine {
+                    line: format!("type #{n} {tail}"),
+                    grounded_element: Some(n),
+                });
+            }
+            "click" | "left_click" | "tap" | "double" | "dblclick" | "double_click" | "move"
+            | "point" => {
+                let toks: Vec<&str> = tail.split_whitespace().collect();
+                let (fallback, extra_start) = if toks.len() >= 2
+                    && let (Ok(fx), Ok(fy)) = (toks[0].parse::<f64>(), toks[1].parse::<f64>())
+                {
+                    (Some(space_to_shot(Point::new(fx, fy), ctx)), 2usize)
+                } else {
+                    (None, 0usize)
+                };
+                let gt = Resolver::resolve_semantic(table, &query, fallback)
+                    .map_err(|e| grounding_err_msg(e, &verb))?;
+                let (x, y) = shot_to_space(gt.point, ctx);
+                let extra = if extra_start < toks.len() {
+                    format!(" {}", toks[extra_start..].join(" "))
+                } else {
+                    String::new()
+                };
+                return Ok(ResolvedLine {
+                    line: format!("{verb} {x} {y}{extra}"),
+                    grounded_element: gt.element_n,
+                });
+            }
+            _ => return Ok(ResolvedLine { line: trimmed, grounded_element: None }),
+        }
+    }
+
+    if let Some(after_hash) = rest.strip_prefix('#')
+        && matches!(
+            verb.as_str(),
+            "click"
+                | "left_click"
+                | "tap"
+                | "double"
+                | "dblclick"
+                | "double_click"
+                | "move"
+                | "point"
+        )
+    {
+        let Some(table) = table else {
+            return Err(format!("cannot resolve element ref for `{verb}` without element table"));
+        };
+        let mut parts = after_hash.split_whitespace();
+        let num_tok = parts.next().ok_or_else(|| format!("missing element id for `{verb}`"))?;
+        let n = num_tok.parse::<u32>().map_err(|_| format!("invalid element id for `{verb}`"))?;
+        let gt =
+            Resolver::resolve_element(table, n, None).map_err(|e| grounding_err_msg(e, &verb))?;
+        let (x, y) = shot_to_space(gt.point, ctx);
+        let rest_args: Vec<&str> = parts.collect();
+        let extra =
+            if rest_args.is_empty() { String::new() } else { format!(" {}", rest_args.join(" ")) };
+        return Ok(ResolvedLine {
+            line: format!("{verb} {x} {y}{extra}"),
+            grounded_element: Some(n),
+        });
+    }
+
+    Ok(ResolvedLine { line: trimmed, grounded_element: None })
+}
+
+fn is_pressable_ax_role(role: &str) -> bool {
+    matches!(role, "AXButton" | "AXMenuItem" | "AXCheckBox" | "AXRadioButton" | "AXLink" | "AXTab")
+}
+
+fn is_stale_backend_error(verdict: &Verdict) -> bool {
+    let Verdict::Deny { reason } = verdict else {
+        return false;
+    };
+    if !reason.starts_with("backend error:") {
+        return false;
+    }
+    let lower = reason.to_ascii_lowercase();
+    lower.contains("stale") || lower.contains("unknown element") || lower.contains("drifted")
 }
 
 /// Rust Agent Harness orchestrating Channel 1 (instant commands), Channel 3 (streaming
@@ -449,13 +674,18 @@ impl Brain {
                     pending_confirm: None,
                 });
             }
-            let els = self.session.elements.latest().map(|t| t.elements).unwrap_or_default();
-            let sys_prompt = build_system_prompt(
+            let latest_table = self.session.elements.latest();
+            let els = latest_table.as_ref().map(|t| t.elements.clone()).unwrap_or_default();
+            let frame_map = latest_table
+                .as_ref()
+                .and_then(|t| t.display.as_ref().map(|d| (d, t.width, t.height)));
+            let sys_prompt = build_system_prompt_with_frame(
                 self.session.mode(),
                 self.session.platform,
                 self.provider.coordinate_space(),
                 self.session.locale(),
                 &els,
+                frame_map,
             );
             let mut messages = Vec::with_capacity(history.len() + 1);
             messages.push(Message { role: Role::System, content: sys_prompt });
@@ -492,7 +722,10 @@ impl Brain {
                 elements: &els,
             };
 
-            let mut parsed = Vec::new();
+            let mut parsed: Vec<(Result<Command, dive_protocol::LineError>, Option<u32>)> =
+                Vec::new();
+            let mut raw_buf = String::new();
+            let mut grounding_err: Option<String> = None;
             while let Some(item) = stream.next().await {
                 if self.session.kill_switch.is_killed() || self.session.is_interrupted() {
                     self.session.release_all_inputs();
@@ -507,14 +740,53 @@ impl Brain {
                 }
                 let chunk = item.map_err(|e| e.to_string())?;
                 if let Some(text) = guard.push(chunk) {
-                    parsed.extend(parser.feed(&text, &ctx));
+                    raw_buf.push_str(&text);
+                    while let Some(nl) = raw_buf.find('\n') {
+                        let line = raw_buf[..nl].to_string();
+                        raw_buf.drain(..=nl);
+                        match resolve_line_with_grounding(&line, latest_table.as_ref(), &ctx) {
+                            Ok(resolved) => {
+                                let gn = resolved.grounded_element;
+                                for entry in parser.feed(&format!("{}\n", resolved.line), &ctx) {
+                                    parsed.push((entry, gn));
+                                }
+                            }
+                            Err(err) => {
+                                grounding_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                    if grounding_err.is_some() {
+                        break;
+                    }
                 }
                 if guard.diverged {
                     break;
                 }
             }
+            if let Some(err) = grounding_err {
+                self.emit(HarnessEvent::Finished { status: RunStatus::Denied, turns });
+                return Err(format!("grounding failed: {err}"));
+            }
             if !guard.diverged {
-                parsed.extend(parser.finish(guard.truncated, &ctx));
+                if !raw_buf.trim().is_empty() {
+                    match resolve_line_with_grounding(&raw_buf, latest_table.as_ref(), &ctx) {
+                        Ok(resolved) => {
+                            let gn = resolved.grounded_element;
+                            for entry in parser.feed(&resolved.line, &ctx) {
+                                parsed.push((entry, gn));
+                            }
+                        }
+                        Err(err) => {
+                            self.emit(HarnessEvent::Finished { status: RunStatus::Denied, turns });
+                            return Err(format!("grounding failed: {err}"));
+                        }
+                    }
+                }
+                for entry in parser.finish(guard.truncated, &ctx) {
+                    parsed.push((entry, None));
+                }
             } else {
                 self.emit(HarnessEvent::Finished { status: RunStatus::Stuck, turns });
                 return Ok(RunReport {
@@ -528,9 +800,9 @@ impl Brain {
 
             // Validate the entire turn BEFORE executing any command (no partial side effects).
             let mut validated_cmds = Vec::with_capacity(parsed.len());
-            for entry in parsed {
+            for (entry, gn) in parsed {
                 match entry {
-                    Ok(c) => validated_cmds.push(c),
+                    Ok(c) => validated_cmds.push((c, gn)),
                     Err(err) => {
                         self.emit(HarnessEvent::Finished { status: RunStatus::Stuck, turns });
                         return Err(format!("invalid model command: {err}"));
@@ -544,7 +816,7 @@ impl Brain {
             let mut turn_summaries = Vec::new();
             let mut inspect_note: Option<String> = None;
 
-            for cmd in validated_cmds {
+            for (mut cmd, grounded_el) in validated_cmds {
                 if self.session.kill_switch.is_killed() || self.session.is_interrupted() {
                     self.session.release_all_inputs();
                     self.emit(HarnessEvent::Finished { status: RunStatus::Stopped, turns });
@@ -559,14 +831,88 @@ impl Brain {
                 if matches!(cmd, Command::Done { .. }) {
                     done = true;
                 }
-                let summary = safe_command_summary(&cmd);
-                let target = cmd.target_point();
+
+                // Point-grounding check: fail closed if a raw click/double hits a secure field,
+                // and in Background mode upgrade single left-click on a pressable AX element
+                // (preferring exact `grounded_el` from Tier 1/2 to avoid Norm1000 rounding loss).
+                if let Some(table) = latest_table.as_ref() {
+                    let pt_opt = match &cmd {
+                        Command::Click { x, y, .. } | Command::DoubleClick { x, y } => {
+                            Some(Point::new(*x, *y))
+                        }
+                        _ => None,
+                    };
+                    if let Some(pt) = pt_opt {
+                        match Resolver::resolve_point(table, pt) {
+                            Err(GroundingError::SecureField) => {
+                                let deny = Verdict::Deny {
+                                    reason: "refusing click targeting secure password field"
+                                        .to_string(),
+                                };
+                                let summary = safe_command_summary(&cmd);
+                                self.emit(HarnessEvent::CommandEvaluated {
+                                    summary,
+                                    verdict: deny.clone(),
+                                    executed: false,
+                                    target: cmd.target_point(),
+                                });
+                                records.push(DispatchRecord {
+                                    command: cmd,
+                                    verdict: deny,
+                                    executed: false,
+                                    via: None,
+                                });
+                                self.emit(HarnessEvent::Finished {
+                                    status: RunStatus::Denied,
+                                    turns,
+                                });
+                                return Ok(RunReport {
+                                    status: RunStatus::Denied,
+                                    used_instant_channel: false,
+                                    turns,
+                                    records,
+                                    pending_confirm: None,
+                                });
+                            }
+                            Ok(gt)
+                                if self.session.mode() == Mode::Background
+                                    && matches!(
+                                        cmd,
+                                        Command::Click { button: MouseButton::Left, count: 1, .. }
+                                    ) =>
+                            {
+                                let candidate_n = grounded_el.or(gt.element_n);
+                                if let Some(el_n) = candidate_n
+                                    && table
+                                        .elements
+                                        .iter()
+                                        .find(|e| e.n == el_n && e.enabled && !e.is_secure_field())
+                                        .is_some_and(|e| is_pressable_ax_role(&e.role))
+                                {
+                                    cmd = Command::ElementPress { n: el_n };
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                let mut summary = safe_command_summary(&cmd);
+                let mut target = cmd.target_point();
+                let stale_snapshot = match &cmd {
+                    Command::ElementPress { n }
+                    | Command::ElementFocus { n }
+                    | Command::ElementType { n, .. } => latest_table
+                        .as_ref()
+                        .and_then(|t| t.elements.iter().find(|e| e.n == *n).cloned()),
+                    _ => None,
+                };
 
                 // SafetyGate + Governance run FIRST; Decider may only monotonically tighten
                 // Allow -> Confirm, and every verdict is audited.
                 let mutating = cmd.is_mutating();
                 let frame_for_decider = frame.clone();
-                let rec = self
+                let mut rec = self
                     .session
                     .dispatch_with_escalation(
                         cmd,
@@ -578,6 +924,43 @@ impl Brain {
                         }),
                     )
                     .await;
+
+                // One-shot stale-element recovery through Tier 2 AX matching and full re-gating.
+                if !rec.executed
+                    && is_stale_backend_error(&rec.verdict)
+                    && let Some(snap) = stale_snapshot
+                    && self.session.observe_once(scope).is_ok()
+                    && let Some(refreshed) = self.session.elements.latest()
+                    && let Ok(gt) = Resolver::resolve_stale_recovery(&snap, &refreshed)
+                    && let Some(new_n) = gt.element_n
+                {
+                    let retry_cmd = match &rec.command {
+                        Command::ElementPress { .. } => Some(Command::ElementPress { n: new_n }),
+                        Command::ElementFocus { .. } => Some(Command::ElementFocus { n: new_n }),
+                        Command::ElementType { text, .. } => {
+                            Some(Command::ElementType { n: new_n, text: text.clone() })
+                        }
+                        _ => None,
+                    };
+                    if let Some(rcmd) = retry_cmd {
+                        summary = safe_command_summary(&rcmd);
+                        target = rcmd.target_point();
+                        let retry_frame = self.session.frames.latest().unwrap_or(frame.clone());
+                        rec = self
+                            .session
+                            .dispatch_with_escalation(
+                                rcmd,
+                                Some(format!("turn-{turns}-retry")),
+                                Some(|c: &Command| {
+                                    let c = c.clone();
+                                    let f = retry_frame.clone();
+                                    async move { self.check_decider(&c, Some(&f)).await }
+                                }),
+                            )
+                            .await;
+                    }
+                }
+
                 self.emit(HarnessEvent::CommandEvaluated {
                     summary: summary.clone(),
                     verdict: rec.verdict.clone(),
@@ -826,7 +1209,7 @@ mod tests {
                 layer: None,
             },
         ];
-        let p = build_system_prompt(
+        let p = crate::prompt::build_system_prompt(
             Mode::Drive,
             dive_protocol::Platform::Macos,
             dive_protocol::CoordinateSpace::Pixel,
@@ -1162,5 +1545,219 @@ mod tests {
             })
             .expect("expected SpeakRequested event");
         assert!(!spoken.contains("sk-1234567890"));
+    }
+
+    #[tokio::test]
+    async fn brain_wires_semantic_grounding_fallback_secure_reject_background_upgrade_and_stale_recovery()
+     {
+        use dive_action::AccessibilityBackend;
+        use dive_protocol::{AxElement, ObservedVia, Rect};
+
+        struct GroundingAx {
+            phase: Arc<AtomicU32>,
+            pressed: Arc<parking_lot::Mutex<Vec<u32>>>,
+        }
+        impl dive_action::AccessibilityBackend for GroundingAx {
+            fn elements(&self, _scope: CaptureScope) -> Vec<AxElement> {
+                let p = self.phase.load(Ordering::SeqCst);
+                if p == 0 {
+                    vec![
+                        AxElement {
+                            n: 1,
+                            role: "AXButton".into(),
+                            title: Some("Save".into()),
+                            label: None,
+                            placeholder: None,
+                            id: Some("btn-save".into()),
+                            value: None,
+                            help: None,
+                            ancestor: None,
+                            dialog: None,
+                            frame: Rect::new(100.0, 100.0, 80.0, 32.0),
+                            enabled: true,
+                            layer: None,
+                        },
+                        AxElement {
+                            n: 2,
+                            role: "AXSecureTextField".into(),
+                            title: Some("Password".into()),
+                            label: None,
+                            placeholder: None,
+                            id: Some("pw".into()),
+                            value: None,
+                            help: None,
+                            ancestor: None,
+                            dialog: None,
+                            frame: Rect::new(100.0, 200.0, 200.0, 30.0),
+                            enabled: true,
+                            layer: None,
+                        },
+                    ]
+                } else {
+                    vec![AxElement {
+                        n: 5,
+                        role: "AXButton".into(),
+                        title: Some("Save".into()),
+                        label: None,
+                        placeholder: None,
+                        id: Some("btn-save".into()),
+                        value: None,
+                        help: None,
+                        ancestor: None,
+                        dialog: None,
+                        frame: Rect::new(120.0, 100.0, 80.0, 32.0),
+                        enabled: true,
+                        layer: None,
+                    }]
+                }
+            }
+            fn perform_press(&self, n: u32) -> Result<(), String> {
+                let p = self.phase.load(Ordering::SeqCst);
+                if p == 0 && n == 1 {
+                    self.phase.store(1, Ordering::SeqCst);
+                    return Err("stale element handle".to_string());
+                }
+                self.pressed.lock().push(n);
+                Ok(())
+            }
+            fn perform_focus(&self, _n: u32) -> Result<(), String> {
+                Ok(())
+            }
+            fn perform_type(&self, _n: u32, _text: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        struct PassThroughInput {
+            ax: Arc<GroundingAx>,
+        }
+        impl dive_action::InputBackend for PassThroughInput {
+            fn execute(
+                &self,
+                mode: Mode,
+                events: &[dive_action::PlannedEvent],
+            ) -> Result<ObservedVia, String> {
+                for ev in events {
+                    if let dive_action::PlannedEvent::ElementPress { n } = ev {
+                        self.ax.perform_press(*n)?;
+                    }
+                }
+                Ok(if mode == Mode::Background {
+                    ObservedVia::AxPress
+                } else {
+                    ObservedVia::HidEvents
+                })
+            }
+            fn release_all(&self, _held: &mut dive_action::HeldState) {}
+            fn set_target(&self, _scope: CaptureScope) {}
+        }
+        struct ScriptProvider {
+            script: &'static str,
+        }
+        #[async_trait::async_trait]
+        impl Provider for ScriptProvider {
+            fn name(&self) -> &str {
+                "fake:grounding"
+            }
+            fn is_offline(&self) -> bool {
+                true
+            }
+            async fn stream(&self, _req: StreamRequest) -> Result<ProviderStream, ProviderError> {
+                Ok(Box::pin(futures_util::stream::iter(vec![
+                    Ok(StreamChunk::Plain(self.script.into())),
+                    Ok(StreamChunk::Done { truncated: false }),
+                ])))
+            }
+        }
+
+        // 1. Semantic @"Save" + stale recovery (1 -> stale -> refresh -> 5) in Background mode.
+        let phase = Arc::new(AtomicU32::new(0));
+        let pressed = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let ax_arc = Arc::new(GroundingAx { phase: phase.clone(), pressed: pressed.clone() });
+        struct AxFwd(Arc<GroundingAx>);
+        impl dive_action::AccessibilityBackend for AxFwd {
+            fn elements(&self, s: CaptureScope) -> Vec<AxElement> {
+                self.0.elements(s)
+            }
+            fn perform_press(&self, n: u32) -> Result<(), String> {
+                self.0.perform_press(n)
+            }
+            fn perform_focus(&self, n: u32) -> Result<(), String> {
+                self.0.perform_focus(n)
+            }
+            fn perform_type(&self, n: u32, text: &str) -> Result<(), String> {
+                self.0.perform_type(n, text)
+            }
+        }
+        let mut backends = fake_backends();
+        backends.ax = Box::new(AxFwd(ax_arc.clone()));
+        backends.input = Box::new(PassThroughInput { ax: ax_arc.clone() });
+        let session = Arc::new(Session::new(backends, Arc::new(LocalGovernance::new(None))));
+        session.set_mode(Mode::Background).await.unwrap();
+        let brain = Brain::new(
+            session.clone(),
+            Arc::new(ScriptProvider { script: "press @\"Save\"\ndone \"saved\"\n" }),
+            2,
+        )
+        .with_settle_delay(Duration::from_millis(0));
+        let rep = brain.run("save").await.unwrap();
+        assert_eq!(rep.status, RunStatus::Completed);
+        assert_eq!(*pressed.lock(), vec![5]);
+
+        // 2. Background mode raw left-click inside AXButton upgrades to ElementPress.
+        pressed.lock().clear();
+        phase.store(1, Ordering::SeqCst);
+        let brain_bg = Brain::new(
+            session.clone(),
+            Arc::new(ScriptProvider { script: "click 140 115\ndone \"ok\"\n" }),
+            2,
+        )
+        .with_settle_delay(Duration::from_millis(0));
+        let rep_bg = brain_bg.run("click save").await.unwrap();
+        assert_eq!(rep_bg.status, RunStatus::Completed);
+        assert_eq!(*pressed.lock(), vec![5]);
+
+        // 3. Tier 3 visual fallback when AX misses and point is safe.
+        let brain_fb = Brain::new(
+            session.clone(),
+            Arc::new(ScriptProvider { script: "move @\"CanvasKnob\" 320 240\ndone \"moved\"\n" }),
+            2,
+        )
+        .with_settle_delay(Duration::from_millis(0));
+        let rep_fb = brain_fb.run("move knob").await.unwrap();
+        assert_eq!(rep_fb.status, RunStatus::Completed);
+
+        // 4. Semantic @"Password" fails closed immediately.
+        phase.store(0, Ordering::SeqCst);
+        let brain_pw = Brain::new(
+            session.clone(),
+            Arc::new(ScriptProvider { script: "click @\"Password\"\n" }),
+            2,
+        )
+        .with_settle_delay(Duration::from_millis(0));
+        assert!(brain_pw.run("click pw").await.is_err());
+
+        // 5. Raw click inside secure field rect fails closed (Denied).
+        let brain_pw_pt =
+            Brain::new(session.clone(), Arc::new(ScriptProvider { script: "click 150 215\n" }), 2)
+                .with_settle_delay(Duration::from_millis(0));
+        let rep_pw = brain_pw_pt.run("click pw coords").await.unwrap();
+        assert_eq!(rep_pw.status, RunStatus::Denied);
+
+        // 6. Decorated / smart-quoted lines resolve cleanly & preserve grounded_element in Norm1000.
+        let table = session.elements.latest().unwrap();
+        let ctx_norm = ParseContext {
+            frame_width: 1280,
+            frame_height: 800,
+            space: CoordinateSpace::Norm1000,
+            platform: dive_protocol::Platform::Macos,
+            elements: &table.elements,
+        };
+        let r1 =
+            resolve_line_with_grounding("- press @\u{201c}Save\u{201d}", Some(&table), &ctx_norm)
+                .unwrap();
+        assert_eq!(r1.line, "press #1");
+        assert_eq!(r1.grounded_element, Some(1));
+        let r2 = resolve_line_with_grounding("`click @\"Save\"`", Some(&table), &ctx_norm).unwrap();
+        assert_eq!(r2.grounded_element, Some(1));
     }
 }

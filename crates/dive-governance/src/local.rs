@@ -387,6 +387,7 @@ impl AuditSink for LocalGovernance {
             f.write_all(line.as_bytes())
                 .await
                 .map_err(|e| GovernanceError::AuditError(e.to_string()))?;
+            f.flush().await.map_err(|e| GovernanceError::AuditError(e.to_string()))?;
         }
         Ok(())
     }

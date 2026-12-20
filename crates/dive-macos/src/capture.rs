@@ -5,12 +5,91 @@ use dive_capture::{
     CaptureBackend, CaptureScope, ChangeGate, Frame, encode_rgb_jpeg, mask_rects_bgra,
 };
 use dive_protocol::{DisplayGeometry, Point, Rect};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_MAX_EDGE: u32 = 1280;
 pub const DEFAULT_JPEG_QUALITY: u8 = 70;
+pub const QUIET_STREAM_THRESHOLD: Duration = Duration::from_millis(1200);
+#[cfg(target_os = "macos")]
+const FIRST_FRAME_WAIT: Duration = Duration::from_millis(350);
+#[cfg(target_os = "macos")]
+const STREAM_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+#[cfg(target_os = "macos")]
+const MAX_CAPTURE_DIM: u32 = 16_384;
+
+/// Pure watchdog decision: returns `true` when the caller must fall back to a fresh
+/// `SCScreenshotManager` snapshot because the persistent `SCStream` errored, has never
+/// delivered a frame, or went quiet for at least `threshold`.
+pub fn should_use_watchdog(
+    last_callback: Option<Instant>,
+    latest_frame_at: Option<Instant>,
+    stream_errored: bool,
+    now: Instant,
+    threshold: Duration,
+) -> bool {
+    if stream_errored {
+        return true;
+    }
+    let Some(frame_at) = latest_frame_at else {
+        return true;
+    };
+    if now.saturating_duration_since(frame_at) >= threshold {
+        return true;
+    }
+    last_callback.is_none_or(|t| now.saturating_duration_since(t) >= threshold)
+}
+
+/// Selects the display with the largest positive intersection area against `bounds`,
+/// falling back to the first display if no overlap exists or bounds are non-finite.
+pub fn select_display_for_bounds(
+    displays: &[DisplayGeometry],
+    bounds: Rect,
+) -> Option<DisplayGeometry> {
+    crate::window::display_for_rect(displays, bounds).cloned()
+}
+
+#[cfg(target_os = "macos")]
+fn best_layer0_window_bounds(pid: u32) -> Option<Rect> {
+    crate::windows::list_onscreen_windows()
+        .into_iter()
+        .filter(|w| {
+            w.layer == 0
+                && w.pid == pid
+                && w.bounds.x.is_finite()
+                && w.bounds.y.is_finite()
+                && w.bounds.w.is_finite()
+                && w.bounds.h.is_finite()
+                && w.bounds.w > 0.0
+                && w.bounds.h > 0.0
+        })
+        .max_by(|a, b| {
+            a.bounds.area().partial_cmp(&b.bounds.area()).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|w| w.bounds)
+}
+
+#[cfg(target_os = "macos")]
+fn same_geom(a: &DisplayGeometry, b: &DisplayGeometry) -> bool {
+    a.id == b.id
+        && (a.origin.x - b.origin.x).abs() <= 0.5
+        && (a.origin.y - b.origin.y).abs() <= 0.5
+        && (a.width_pt - b.width_pt).abs() <= 0.5
+        && (a.height_pt - b.height_pt).abs() <= 0.5
+}
+
+#[cfg(target_os = "macos")]
+fn same_scope(a: CaptureScope, b: CaptureScope) -> bool {
+    match (a, b) {
+        (CaptureScope::FullScreen, CaptureScope::FullScreen) => true,
+        (CaptureScope::Private(x), CaptureScope::Private(y)) => {
+            x.pid == y.pid && x.start_time_us == y.start_time_us
+        }
+        _ => false,
+    }
+}
 
 /// Nearest-neighbor BGRA downscaler capping the long edge at `max_edge` with checked arithmetic.
 pub fn downscale_bgra(src: &[u8], src_w: u32, src_h: u32, max_edge: u32) -> (Vec<u8>, u32, u32) {
@@ -63,8 +142,9 @@ pub fn bgra_to_rgb(bgra: &[u8]) -> Vec<u8> {
     rgb
 }
 
-/// Native macOS ScreenCaptureKit capture backend with Retina mapping, change gate,
-/// PID-reuse binding check, explicit 32-bit BGRA config, and in-place password masking.
+/// Native macOS ScreenCaptureKit capture backend with persistent `SCStream`, quiet-stream
+/// `SCScreenshotManager` watchdog, Retina mapping, change gate, PID-reuse binding check,
+/// explicit 32-bit BGRA config, and in-place password masking.
 pub struct MacCapture {
     seq: Mutex<u64>,
     gate: Mutex<ChangeGate>,
@@ -72,6 +152,15 @@ pub struct MacCapture {
     secure_rects: Arc<Mutex<Vec<Rect>>>,
     max_edge: u32,
     quality: u8,
+    watchdog_hits: AtomicU64,
+    #[cfg(target_os = "macos")]
+    active_stream: Mutex<Option<stream::ActiveStream>>,
+    #[cfg(target_os = "macos")]
+    stream_start_lock: Mutex<()>,
+    #[cfg(target_os = "macos")]
+    stream_retry_after: Mutex<Option<Instant>>,
+    #[cfg(target_os = "macos")]
+    last_consumed_stream_id: AtomicU64,
 }
 
 impl MacCapture {
@@ -83,15 +172,170 @@ impl MacCapture {
             secure_rects,
             max_edge: DEFAULT_MAX_EDGE,
             quality: DEFAULT_JPEG_QUALITY,
+            watchdog_hits: AtomicU64::new(0),
+            #[cfg(target_os = "macos")]
+            active_stream: Mutex::new(None),
+            #[cfg(target_os = "macos")]
+            stream_start_lock: Mutex::new(()),
+            #[cfg(target_os = "macos")]
+            stream_retry_after: Mutex::new(None),
+            #[cfg(target_os = "macos")]
+            last_consumed_stream_id: AtomicU64::new(0),
+        }
+    }
+
+    pub fn watchdog_hits(&self) -> u64 {
+        self.watchdog_hits.load(Ordering::Relaxed)
+    }
+
+    pub fn stop_stream(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            // Pop outside the mutex so stopCaptureWithCompletionHandler never runs under lock.
+            let old = self.active_stream.lock().take();
+            drop(old);
+            *self.stream_retry_after.lock() = None;
+            self.last_consumed_stream_id.store(0, Ordering::SeqCst);
         }
     }
 
     pub fn reset_frame_guard(&self) {
+        self.stop_stream();
         *self.frame_guard.lock() = dive_vision::FrameGuard::default();
     }
 
     pub fn set_secure_rects(&self, rects: Vec<Rect>) {
         *self.secure_rects.lock() = rects;
+    }
+
+    #[cfg(target_os = "macos")]
+    fn grab_via_stream_or_watchdog(
+        &self,
+        scope: CaptureScope,
+    ) -> Result<(Vec<u8>, u32, u32, Option<DisplayGeometry>), String> {
+        let displays = self.displays();
+        let desired_display = match scope {
+            CaptureScope::FullScreen => displays.first().cloned(),
+            CaptureScope::Private(binding) => best_layer0_window_bounds(binding.pid)
+                .and_then(|bounds| select_display_for_bounds(&displays, bounds))
+                .or_else(|| displays.first().cloned()),
+        };
+
+        let mut reuse_shared: Option<Arc<stream::StreamShared>> = None;
+        let mut stale_to_drop: Option<stream::ActiveStream> = None;
+        {
+            let mut guard = self.active_stream.lock();
+            if let Some(active) = guard.as_ref() {
+                let geom_ok =
+                    desired_display.as_ref().is_none_or(|d| same_geom(&active.display_geom, d));
+                let matches = same_scope(active.scope, scope) && geom_ok;
+                if matches && !active.shared.stopped.load(Ordering::SeqCst) {
+                    reuse_shared = Some(active.shared.clone());
+                } else {
+                    stale_to_drop = guard.take();
+                }
+            }
+        }
+        if stale_to_drop.is_some() {
+            drop(stale_to_drop);
+            self.last_consumed_stream_id.store(0, Ordering::SeqCst);
+        }
+
+        let mut newly_started = false;
+        let shared_opt = if let Some(s) = reuse_shared {
+            Some(s)
+        } else {
+            let in_backoff =
+                self.stream_retry_after.lock().is_some_and(|until| Instant::now() < until);
+            if in_backoff {
+                None
+            } else {
+                let _start_guard = self.stream_start_lock.lock();
+                // Re-check under start lock in case another caller just started a matching stream.
+                let existing = {
+                    let guard = self.active_stream.lock();
+                    guard.as_ref().and_then(|active| {
+                        let geom_ok = desired_display
+                            .as_ref()
+                            .is_none_or(|d| same_geom(&active.display_geom, d));
+                        if same_scope(active.scope, scope)
+                            && geom_ok
+                            && !active.shared.stopped.load(Ordering::SeqCst)
+                        {
+                            Some(active.shared.clone())
+                        } else {
+                            None
+                        }
+                    })
+                };
+                if let Some(s) = existing {
+                    Some(s)
+                } else {
+                    match stream::start_stream(scope, desired_display.as_ref().map(|d| d.id)) {
+                        Ok(active) => {
+                            let s = active.shared.clone();
+                            let prev = self.active_stream.lock().replace(active);
+                            drop(prev);
+                            *self.stream_retry_after.lock() = None;
+                            self.last_consumed_stream_id.store(0, Ordering::SeqCst);
+                            newly_started = true;
+                            Some(s)
+                        }
+                        Err(_) => {
+                            *self.stream_retry_after.lock() =
+                                Some(Instant::now() + STREAM_RETRY_BACKOFF);
+                            None
+                        }
+                    }
+                }
+            }
+        };
+
+        if let Some(shared) = shared_opt {
+            let last_seen = self.last_consumed_stream_id.load(Ordering::SeqCst);
+            let wait_for_fresh = newly_started || last_seen > 0;
+            if wait_for_fresh {
+                let deadline = Instant::now() + FIRST_FRAME_WAIT;
+                let mut latest = shared.latest.lock();
+                while latest.as_ref().is_none_or(|f| f.frame_id <= last_seen)
+                    && !shared.stopped.load(Ordering::SeqCst)
+                {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let _ = shared.cond.wait_for(&mut latest, deadline - now);
+                }
+            }
+            let now = Instant::now();
+            let errored = shared.stopped.load(Ordering::SeqCst);
+            let last_cb = *shared.last_callback.lock();
+            let latest_frame = shared.latest.lock().clone();
+            let latest_at = latest_frame.as_ref().map(|f| f.received_at);
+            let is_new_frame = latest_frame.as_ref().is_some_and(|f| f.frame_id > last_seen);
+            if is_new_frame
+                && !should_use_watchdog(last_cb, latest_at, errored, now, QUIET_STREAM_THRESHOLD)
+                && let Some(frame) = latest_frame
+            {
+                if let CaptureScope::Private(binding) = scope
+                    && MacProcessProbe.start_time_us(binding.pid) != Some(binding.start_time_us)
+                {
+                    self.stop_stream();
+                    return Err("target process exited or PID was reused".to_string());
+                }
+                self.last_consumed_stream_id.store(frame.frame_id, Ordering::SeqCst);
+                return Ok((frame.bgra, frame.width, frame.height, Some(frame.display)));
+            }
+            if errored {
+                let old = self.active_stream.lock().take();
+                drop(old);
+            }
+        }
+
+        // Quiet stream, unchanged/stale pre-action frame, startup timeout, or stream error:
+        // fall back to a fresh SCScreenshotManager snapshot (never reuse stale pixels).
+        self.watchdog_hits.fetch_add(1, Ordering::Relaxed);
+        capture_sck_bgra(scope)
     }
 }
 
@@ -99,43 +343,7 @@ impl CaptureBackend for MacCapture {
     fn displays(&self) -> Vec<DisplayGeometry> {
         #[cfg(target_os = "macos")]
         {
-            use objc2_core_graphics::{CGDisplayBounds, CGDisplayCopyDisplayMode};
-
-            #[link(name = "CoreGraphics", kind = "framework")]
-            unsafe extern "C" {
-                fn CGGetActiveDisplayList(
-                    max_displays: u32,
-                    active_displays: *mut u32,
-                    display_count: *mut u32,
-                ) -> i32;
-            }
-
-            let mut ids = [0u32; 16];
-            let mut count = 0u32;
-            let err = unsafe { CGGetActiveDisplayList(16, ids.as_mut_ptr(), &mut count) };
-            if err != 0 {
-                return Vec::new();
-            }
-            let mut out = Vec::with_capacity(count as usize);
-            for &id in &ids[..count.min(16) as usize] {
-                let b = CGDisplayBounds(id);
-                let scale = CGDisplayCopyDisplayMode(id)
-                    .map(|mode| {
-                        let pw =
-                            objc2_core_graphics::CGDisplayMode::pixel_width(Some(&mode)) as f64;
-                        let lw = objc2_core_graphics::CGDisplayMode::width(Some(&mode)) as f64;
-                        if lw > 0.0 { pw / lw } else { 1.0 }
-                    })
-                    .unwrap_or(1.0);
-                out.push(DisplayGeometry {
-                    id,
-                    width_pt: b.size.width,
-                    height_pt: b.size.height,
-                    scale,
-                    origin: Point::new(b.origin.x, b.origin.y),
-                });
-            }
-            out
+            crate::window::all_screen_frames()
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -154,13 +362,14 @@ impl CaptureBackend for MacCapture {
         if let CaptureScope::Private(binding) = scope {
             let live = MacProcessProbe.start_time_us(binding.pid);
             if live != Some(binding.start_time_us) {
+                self.stop_stream();
                 return Err("target process exited or PID was reused".to_string());
             }
         }
 
         #[cfg(target_os = "macos")]
         {
-            let (raw_bgra, raw_w, raw_h, display) = capture_sck_bgra(scope)?;
+            let (raw_bgra, raw_w, raw_h, display) = self.grab_via_stream_or_watchdog(scope)?;
             let (mut bgra, w, h) = downscale_bgra(&raw_bgra, raw_w, raw_h, self.max_edge);
             if w == 0 || h == 0 || w > u16::MAX as u32 || h > u16::MAX as u32 {
                 return Err("captured frame dimensions invalid".to_string());
@@ -235,6 +444,406 @@ impl CaptureBackend for MacCapture {
 }
 
 #[cfg(target_os = "macos")]
+mod stream {
+    use super::*;
+    use block2::RcBlock;
+    use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
+    use objc2::rc::Retained;
+    use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
+    use objc2::{AnyThread, DefinedClass, define_class, msg_send};
+    use objc2_core_graphics::CGDisplayBounds;
+    use objc2_foundation::{NSArray, NSError};
+    use objc2_screen_capture_kit::{
+        SCContentFilter, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamDelegate,
+        SCStreamOutput, SCStreamOutputType,
+    };
+    use std::ffi::c_void;
+    use std::ptr::NonNull;
+    use std::sync::mpsc;
+
+    const BGRA_FOURCC: u32 = 0x4247_5241;
+    const CV_LOCK_READ_ONLY: u64 = 1;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CmTime {
+        value: i64,
+        timescale: i32,
+        flags: u32,
+        epoch: i64,
+    }
+
+    unsafe impl objc2::encode::Encode for CmTime {
+        const ENCODING: objc2::encode::Encoding = objc2::encode::Encoding::Struct(
+            "CMTime",
+            &[i64::ENCODING, i32::ENCODING, u32::ENCODING, i64::ENCODING],
+        );
+    }
+
+    #[link(name = "CoreMedia", kind = "framework")]
+    unsafe extern "C" {
+        fn CMSampleBufferIsValid(sbuf: *const c_void) -> bool;
+        fn CMSampleBufferGetImageBuffer(sbuf: *const c_void) -> *mut c_void;
+    }
+
+    #[link(name = "CoreVideo", kind = "framework")]
+    unsafe extern "C" {
+        fn CVPixelBufferGetPixelFormatType(pixel_buffer: *mut c_void) -> u32;
+        fn CVPixelBufferLockBaseAddress(pixel_buffer: *mut c_void, lock_flags: u64) -> i32;
+        fn CVPixelBufferUnlockBaseAddress(pixel_buffer: *mut c_void, unlock_flags: u64) -> i32;
+        fn CVPixelBufferGetWidth(pixel_buffer: *mut c_void) -> usize;
+        fn CVPixelBufferGetHeight(pixel_buffer: *mut c_void) -> usize;
+        fn CVPixelBufferGetBytesPerRow(pixel_buffer: *mut c_void) -> usize;
+        fn CVPixelBufferGetBaseAddress(pixel_buffer: *mut c_void) -> *mut c_void;
+    }
+
+    struct PixelBufferLock(*mut c_void);
+    impl PixelBufferLock {
+        fn acquire(pb: *mut c_void) -> Option<Self> {
+            let status = unsafe { CVPixelBufferLockBaseAddress(pb, CV_LOCK_READ_ONLY) };
+            if status == 0 { Some(Self(pb)) } else { None }
+        }
+    }
+    impl Drop for PixelBufferLock {
+        fn drop(&mut self) {
+            let _ = unsafe { CVPixelBufferUnlockBaseAddress(self.0, CV_LOCK_READ_ONLY) };
+        }
+    }
+
+    #[derive(Clone)]
+    pub(super) struct RawStreamFrame {
+        pub frame_id: u64,
+        pub bgra: Vec<u8>,
+        pub width: u32,
+        pub height: u32,
+        pub display: DisplayGeometry,
+        pub received_at: Instant,
+    }
+
+    pub(super) struct StreamShared {
+        pub latest: Mutex<Option<RawStreamFrame>>,
+        pub last_callback: Mutex<Option<Instant>>,
+        pub stopped: AtomicBool,
+        pub last_error: Mutex<Option<String>>,
+        pub cond: Condvar,
+        next_frame_id: AtomicU64,
+        display_geom: Mutex<DisplayGeometry>,
+    }
+
+    pub(super) struct StreamDelegateIvars {
+        shared: Arc<StreamShared>,
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[name = "MateDiveStreamDelegate"]
+        #[ivars = StreamDelegateIvars]
+        pub(super) struct StreamDelegate;
+
+        unsafe impl NSObjectProtocol for StreamDelegate {}
+        unsafe impl SCStreamOutput for StreamDelegate {}
+        unsafe impl SCStreamDelegate for StreamDelegate {}
+
+        impl StreamDelegate {
+            #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
+            unsafe fn did_output_sample_buffer(
+                &self,
+                _stream: &SCStream,
+                sample_buffer: *const c_void,
+                output_type: SCStreamOutputType,
+            ) {
+                let shared = &self.ivars().shared;
+                if output_type != SCStreamOutputType::Screen
+                    || shared.stopped.load(Ordering::SeqCst)
+                {
+                    return;
+                }
+                let now = Instant::now();
+                *shared.last_callback.lock() = Some(now);
+                if sample_buffer.is_null() {
+                    return;
+                }
+                let valid = unsafe { CMSampleBufferIsValid(sample_buffer) };
+                if !valid {
+                    return;
+                }
+                let pb = unsafe { CMSampleBufferGetImageBuffer(sample_buffer) };
+                if pb.is_null() {
+                    return;
+                }
+                if unsafe { CVPixelBufferGetPixelFormatType(pb) } != BGRA_FOURCC {
+                    return;
+                }
+                let Some(_lock) = PixelBufferLock::acquire(pb) else {
+                    return;
+                };
+                let w_usize = unsafe { CVPixelBufferGetWidth(pb) };
+                let h_usize = unsafe { CVPixelBufferGetHeight(pb) };
+                let (Ok(w), Ok(h)) = (u32::try_from(w_usize), u32::try_from(h_usize)) else {
+                    return;
+                };
+                if w == 0 || h == 0 || w > MAX_CAPTURE_DIM || h > MAX_CAPTURE_DIM {
+                    return;
+                }
+                let bpr = unsafe { CVPixelBufferGetBytesPerRow(pb) };
+                let Some(row_bytes) = w_usize.checked_mul(4) else {
+                    return;
+                };
+                if bpr < row_bytes {
+                    return;
+                }
+                let Some(total_bytes) = row_bytes.checked_mul(h_usize) else {
+                    return;
+                };
+                let base = unsafe { CVPixelBufferGetBaseAddress(pb) } as *const u8;
+                if base.is_null() {
+                    return;
+                }
+                // Compute exact readable extent ending at the last row's pixels (no trailing pad read).
+                let Some(src_len) =
+                    (h_usize - 1).checked_mul(bpr).and_then(|v| v.checked_add(row_bytes))
+                else {
+                    return;
+                };
+                let slice = unsafe { std::slice::from_raw_parts(base, src_len) };
+                let mut bgra = vec![0u8; total_bytes];
+                for y in 0..h_usize {
+                    let s0 = y * bpr;
+                    let d0 = y * row_bytes;
+                    bgra[d0..d0 + row_bytes].copy_from_slice(&slice[s0..s0 + row_bytes]);
+                }
+                drop(_lock);
+
+                let mut geom = shared.display_geom.lock().clone();
+                if geom.width_pt > 0.0 {
+                    geom.scale = w as f64 / geom.width_pt;
+                }
+                let frame_id = shared.next_frame_id.fetch_add(1, Ordering::SeqCst) + 1;
+                *shared.latest.lock() = Some(RawStreamFrame {
+                    frame_id,
+                    bgra,
+                    width: w,
+                    height: h,
+                    display: geom,
+                    received_at: now,
+                });
+                shared.cond.notify_all();
+            }
+
+            #[unsafe(method(stream:didStopWithError:))]
+            unsafe fn did_stop_with_error(&self, _stream: &SCStream, error: *const NSError) {
+                let shared = &self.ivars().shared;
+                if !error.is_null() {
+                    let msg = unsafe { &*error }.localizedDescription().to_string();
+                    *shared.last_error.lock() = Some(msg);
+                }
+                shared.stopped.store(true, Ordering::SeqCst);
+                shared.cond.notify_all();
+            }
+        }
+    );
+
+    impl StreamDelegate {
+        fn new(shared: Arc<StreamShared>) -> Retained<Self> {
+            let this = Self::alloc().set_ivars(StreamDelegateIvars { shared });
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    pub(super) struct ActiveStream {
+        pub scope: CaptureScope,
+        pub display_geom: DisplayGeometry,
+        pub shared: Arc<StreamShared>,
+        stream: Retained<SCStream>,
+        _delegate: Retained<StreamDelegate>,
+        _queue: DispatchRetained<DispatchQueue>,
+    }
+
+    // SAFETY: `SCStream`, `StreamDelegate` (Arc<StreamShared>), and `DispatchQueue` are only
+    // mutated behind `MacCapture::active_stream` and dropped via ObjC stopCapture.
+    unsafe impl Send for ActiveStream {}
+
+    impl Drop for ActiveStream {
+        fn drop(&mut self) {
+            self.shared.stopped.store(true, Ordering::SeqCst);
+            self.shared.cond.notify_all();
+            let proto_output = ProtocolObject::from_ref(&*self._delegate);
+            unsafe {
+                let _ = self
+                    .stream
+                    .removeStreamOutput_type_error(proto_output, SCStreamOutputType::Screen);
+                self.stream.stopCaptureWithCompletionHandler(None);
+            }
+        }
+    }
+
+    pub(super) fn start_stream(
+        scope: CaptureScope,
+        preferred_display_id: Option<u32>,
+    ) -> Result<ActiveStream, String> {
+        let (tx_content, rx_content) =
+            mpsc::channel::<Result<Retained<SCShareableContent>, String>>();
+        let content_cb =
+            RcBlock::new(move |content: *mut SCShareableContent, err: *mut NSError| {
+                let res = if !err.is_null() {
+                    let msg = unsafe { &*err }.localizedDescription().to_string();
+                    Err(format!("SCShareableContent failed: {msg}"))
+                } else if let Some(ptr) = NonNull::new(content) {
+                    unsafe { Retained::retain(ptr.as_ptr()) }
+                        .ok_or_else(|| "failed to retain SCShareableContent".to_string())
+                } else {
+                    Err("SCShareableContent returned null".to_string())
+                };
+                let _ = tx_content.send(res);
+            });
+        unsafe {
+            SCShareableContent::getShareableContentWithCompletionHandler(&content_cb);
+        }
+        let content = rx_content
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(|_| "SCShareableContent timed out".to_string())??;
+
+        let displays = unsafe { content.displays() };
+        let mut selected = None;
+        if let Some(target_id) = preferred_display_id {
+            for i in 0..displays.count() {
+                let d = displays.objectAtIndex(i);
+                if unsafe { d.displayID() } == target_id {
+                    selected = Some(d);
+                    break;
+                }
+            }
+        }
+        let display =
+            selected.or_else(|| displays.firstObject()).ok_or("no shareable display found")?;
+        let disp_id = unsafe { display.displayID() };
+        let disp_frame = CGDisplayBounds(disp_id);
+        let disp_geom = DisplayGeometry {
+            id: disp_id,
+            width_pt: disp_frame.size.width,
+            height_pt: disp_frame.size.height,
+            scale: 1.0,
+            origin: Point::new(disp_frame.origin.x, disp_frame.origin.y),
+        };
+
+        let filter = match scope {
+            CaptureScope::FullScreen => {
+                let empty_windows = NSArray::new();
+                unsafe {
+                    SCContentFilter::initWithDisplay_excludingWindows(
+                        SCContentFilter::alloc(),
+                        &display,
+                        &empty_windows,
+                    )
+                }
+            }
+            CaptureScope::Private(binding) => {
+                // Re-verify process start_time_us after async SCShareableContent wait.
+                if MacProcessProbe.start_time_us(binding.pid) != Some(binding.start_time_us) {
+                    return Err("target process exited or PID was reused".to_string());
+                }
+                let pid_i32 = i32::try_from(binding.pid).map_err(|_| "invalid target pid")?;
+                let apps = unsafe { content.applications() };
+                let mut target_app = None;
+                for i in 0..apps.count() {
+                    let candidate = apps.objectAtIndex(i);
+                    let cpid: i32 = unsafe { objc2::msg_send![&candidate, processID] };
+                    if cpid == pid_i32 {
+                        target_app = Some(candidate);
+                        break;
+                    }
+                }
+                let target_app = target_app.ok_or("target app not found in shareable content")?;
+                let include_apps = NSArray::from_retained_slice(&[target_app]);
+                let empty_windows = NSArray::new();
+                unsafe {
+                    SCContentFilter::initWithDisplay_includingApplications_exceptingWindows(
+                        SCContentFilter::alloc(),
+                        &display,
+                        &include_apps,
+                        &empty_windows,
+                    )
+                }
+            }
+        };
+
+        let cfg = unsafe { SCStreamConfiguration::new() };
+        let interval = CmTime { value: 1, timescale: 4, flags: 1, epoch: 0 };
+        unsafe {
+            cfg.setWidth((disp_frame.size.width as usize).max(1));
+            cfg.setHeight((disp_frame.size.height as usize).max(1));
+            cfg.setShowsCursor(true);
+            cfg.setPixelFormat(BGRA_FOURCC);
+            let _: () = msg_send![&cfg, setMinimumFrameInterval: interval];
+            let _: () = msg_send![&cfg, setQueueDepth: 3isize];
+        }
+
+        let shared = Arc::new(StreamShared {
+            latest: Mutex::new(None),
+            last_callback: Mutex::new(None),
+            stopped: AtomicBool::new(false),
+            last_error: Mutex::new(None),
+            cond: Condvar::new(),
+            next_frame_id: AtomicU64::new(0),
+            display_geom: Mutex::new(disp_geom.clone()),
+        });
+        let delegate = StreamDelegate::new(shared.clone());
+        let proto_delegate = ProtocolObject::from_ref(&*delegate);
+        let proto_output = ProtocolObject::from_ref(&*delegate);
+        let stream = unsafe {
+            SCStream::initWithFilter_configuration_delegate(
+                SCStream::alloc(),
+                &filter,
+                &cfg,
+                Some(proto_delegate),
+            )
+        };
+        let queue = DispatchQueue::new("dev.matedive.capture", DispatchQueueAttr::SERIAL);
+        unsafe {
+            stream
+                .addStreamOutput_type_sampleHandlerQueue_error(
+                    proto_output,
+                    SCStreamOutputType::Screen,
+                    Some(&queue),
+                )
+                .map_err(|e| format!("addStreamOutput failed: {}", e.localizedDescription()))?;
+        }
+
+        let (tx_start, rx_start) = mpsc::channel::<Result<(), String>>();
+        let start_cb = RcBlock::new(move |err: *mut NSError| {
+            let res = if !err.is_null() {
+                let msg = unsafe { &*err }.localizedDescription().to_string();
+                Err(format!("SCStream startCapture failed: {msg}"))
+            } else {
+                Ok(())
+            };
+            let _ = tx_start.send(res);
+        });
+        unsafe {
+            stream.startCaptureWithCompletionHandler(Some(&start_cb));
+        }
+        rx_start
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(|_| "SCStream startCapture timed out".to_string())??;
+
+        if let CaptureScope::Private(binding) = scope
+            && MacProcessProbe.start_time_us(binding.pid) != Some(binding.start_time_us)
+        {
+            return Err("target process exited or PID was reused".to_string());
+        }
+
+        Ok(ActiveStream {
+            scope,
+            display_geom: disp_geom,
+            shared,
+            stream,
+            _delegate: delegate,
+            _queue: queue,
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn capture_sck_bgra(
     scope: CaptureScope,
 ) -> Result<(Vec<u8>, u32, u32, Option<DisplayGeometry>), String> {
@@ -272,22 +881,29 @@ fn capture_sck_bgra(
     let selected_display = match scope {
         CaptureScope::FullScreen => displays.firstObject(),
         CaptureScope::Private(binding) => {
-            let wins = crate::windows::list_onscreen_windows();
-            let target_win = wins.iter().find(|w| w.layer == 0 && w.pid == binding.pid);
-            let mut matched = None;
-            if let Some(tw) = target_win {
-                let mut best_area = 0.0_f64;
+            let preferred_id = best_layer0_window_bounds(binding.pid).and_then(|bounds| {
+                let mut geoms = Vec::with_capacity(displays.count());
                 for i in 0..displays.count() {
                     let cand = displays.objectAtIndex(i);
-                    let df = CGDisplayBounds(unsafe { cand.displayID() });
-                    let ix0 = tw.bounds.x.max(df.origin.x);
-                    let iy0 = tw.bounds.y.max(df.origin.y);
-                    let ix1 = (tw.bounds.x + tw.bounds.w).min(df.origin.x + df.size.width);
-                    let iy1 = (tw.bounds.y + tw.bounds.h).min(df.origin.y + df.size.height);
-                    let area = (ix1 - ix0).max(0.0) * (iy1 - iy0).max(0.0);
-                    if area > best_area {
-                        best_area = area;
+                    let id = unsafe { cand.displayID() };
+                    let df = CGDisplayBounds(id);
+                    geoms.push(DisplayGeometry {
+                        id,
+                        width_pt: df.size.width,
+                        height_pt: df.size.height,
+                        scale: 1.0,
+                        origin: Point::new(df.origin.x, df.origin.y),
+                    });
+                }
+                select_display_for_bounds(&geoms, bounds).map(|g| g.id)
+            });
+            let mut matched = None;
+            if let Some(pid_id) = preferred_id {
+                for i in 0..displays.count() {
+                    let cand = displays.objectAtIndex(i);
+                    if unsafe { cand.displayID() } == pid_id {
                         matched = Some(cand);
+                        break;
                     }
                 }
             }
@@ -317,6 +933,10 @@ fn capture_sck_bgra(
             }
         }
         CaptureScope::Private(binding) => {
+            // Re-verify process start_time_us after async SCShareableContent wait.
+            if MacProcessProbe.start_time_us(binding.pid) != Some(binding.start_time_us) {
+                return Err("target process exited or PID was reused".to_string());
+            }
             let pid_i32 = i32::try_from(binding.pid).map_err(|_| "invalid target pid")?;
             let apps = unsafe { content.applications() };
             let mut target_app = None;
@@ -380,7 +1000,7 @@ fn capture_sck_bgra(
     let (Ok(w), Ok(h)) = (u32::try_from(w_usize), u32::try_from(h_usize)) else {
         return Err("captured image exceeds u32 dimensions".to_string());
     };
-    if w == 0 || h == 0 || w > u16::MAX as u32 || h > u16::MAX as u32 {
+    if w == 0 || h == 0 || w > MAX_CAPTURE_DIM || h > MAX_CAPTURE_DIM {
         return Err("captured image dimensions invalid for JPEG encoding".to_string());
     }
     let bpr = CGImage::bytes_per_row(Some(&cg_image));
@@ -407,6 +1027,11 @@ fn capture_sck_bgra(
         let dst_start = y * row_bytes;
         bgra[dst_start..dst_start + row_bytes].copy_from_slice(&slice[src_start..src_end]);
     }
+    if let CaptureScope::Private(binding) = scope
+        && MacProcessProbe.start_time_us(binding.pid) != Some(binding.start_time_us)
+    {
+        return Err("target process exited or PID was reused".to_string());
+    }
     let scale = if disp_frame.size.width > 0.0 { w as f64 / disp_frame.size.width } else { 1.0 };
     let mut geom = disp_geom;
     geom.scale = scale;
@@ -424,5 +1049,44 @@ mod tests {
         assert_eq!((w, h), (200, 100));
         let rgb = bgra_to_rgb(&out);
         assert_eq!(&rgb[0..3], &[30, 20, 10]);
+    }
+
+    #[test]
+    fn watchdog_triggers_on_quiet_error_or_missing_frame() {
+        let now = Instant::now();
+        let fresh = now - Duration::from_millis(200);
+        let stale = now - Duration::from_millis(1500);
+        assert!(!should_use_watchdog(Some(fresh), Some(fresh), false, now, QUIET_STREAM_THRESHOLD));
+        assert!(should_use_watchdog(Some(stale), Some(fresh), false, now, QUIET_STREAM_THRESHOLD));
+        assert!(should_use_watchdog(Some(fresh), Some(stale), false, now, QUIET_STREAM_THRESHOLD));
+        assert!(should_use_watchdog(Some(fresh), Some(fresh), true, now, QUIET_STREAM_THRESHOLD));
+        assert!(should_use_watchdog(Some(fresh), None, false, now, QUIET_STREAM_THRESHOLD));
+        assert!(should_use_watchdog(None, Some(fresh), false, now, QUIET_STREAM_THRESHOLD));
+    }
+
+    #[test]
+    fn selects_display_by_largest_overlap_or_fallback() {
+        let displays = vec![
+            DisplayGeometry {
+                id: 1,
+                width_pt: 1512.0,
+                height_pt: 982.0,
+                scale: 2.0,
+                origin: Point::new(0.0, 0.0),
+            },
+            DisplayGeometry {
+                id: 2,
+                width_pt: 1920.0,
+                height_pt: 1080.0,
+                scale: 1.0,
+                origin: Point::new(-1920.0, 0.0),
+            },
+        ];
+        // Straddling window mostly on display 2.
+        let win = Rect::new(-1000.0, 100.0, 1200.0, 600.0);
+        assert_eq!(select_display_for_bounds(&displays, win).map(|d| d.id), Some(2));
+        // Offscreen bounds fall back to primary.
+        let off = Rect::new(5000.0, 5000.0, 400.0, 300.0);
+        assert_eq!(select_display_for_bounds(&displays, off).map(|d| d.id), Some(1));
     }
 }

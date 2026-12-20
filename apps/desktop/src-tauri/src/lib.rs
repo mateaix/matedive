@@ -103,17 +103,10 @@ pub struct AppState {
 }
 
 pub(crate) fn projected_secure_rects(
-    session: &Session,
+    overlay: &OverlayController,
     secure_rects: &Mutex<Vec<Rect>>,
 ) -> Vec<Rect> {
-    let disp_origin = session
-        .backends
-        .capture
-        .displays()
-        .into_iter()
-        .next()
-        .map(|d| d.origin)
-        .unwrap_or(Point::new(0.0, 0.0));
+    let disp_origin = overlay.active_display().origin;
     secure_rects
         .lock()
         .iter()
@@ -245,6 +238,31 @@ fn set_target_window(
     state.overlay.cancel_confirm("Target window changed");
     *state.target_scope.lock() = scope;
     state.session.set_scope(scope);
+    #[cfg(target_os = "macos")]
+    if let CaptureScope::Private(binding) = scope {
+        let displays = dive_macos::window::all_screen_frames();
+        let best_bounds = dive_macos::windows::list_onscreen_windows()
+            .into_iter()
+            .filter(|w| {
+                w.layer == 0
+                    && w.pid == binding.pid
+                    && w.bounds.x.is_finite()
+                    && w.bounds.y.is_finite()
+                    && w.bounds.w.is_finite()
+                    && w.bounds.h.is_finite()
+                    && w.bounds.w > 0.0
+                    && w.bounds.h > 0.0
+            })
+            .max_by(|a, b| {
+                a.bounds.area().partial_cmp(&b.bounds.area()).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|w| w.bounds);
+        if let Some(bounds) = best_bounds
+            && let Some(disp) = dive_macos::window::display_for_rect(&displays, bounds)
+        {
+            overlay::sync_overlay_display(window.app_handle(), &state.overlay, disp.clone());
+        }
+    }
     Ok(())
 }
 
@@ -257,9 +275,14 @@ async fn probe_observe_once(
     let scope = *state.target_scope.lock();
     let session = state.session.clone();
     let sec_store = state.secure_rects.clone();
+    let overlay = state.overlay.clone();
+    let app = window.app_handle().clone();
     tokio::task::spawn_blocking(move || {
         session.observe_once(scope)?;
         let frame = session.frames.latest().ok_or("no frame captured")?;
+        if let Some(disp) = &frame.display {
+            overlay::sync_overlay_display(&app, &overlay, disp.clone());
+        }
         let el_count = session.elements.latest().map(|t| t.elements.len()).unwrap_or(0);
         let sec = session.backends.ax.secure_rects(scope);
         let sec_count = sec.len();
@@ -567,6 +590,7 @@ async fn run_agent_prompt(
     };
 
     let overlay = state.overlay.clone();
+    let obs_app = window.app_handle().clone();
     let obs_voice = state.voice.clone();
     let obs_session = state.session.clone();
     let obs_secure = state.secure_rects.clone();
@@ -576,7 +600,19 @@ async fn run_agent_prompt(
         }
         HarnessEvent::CommandEvaluated { summary, verdict, target, .. } => {
             if let Some(pt) = target {
-                overlay.fly_to(pt, false);
+                let mapped = if let Some(frame) = obs_session.frames.latest() {
+                    overlay::project_shot_point_for_overlay(
+                        &obs_app,
+                        &overlay,
+                        frame.display.as_ref(),
+                        frame.width,
+                        frame.height,
+                        pt,
+                    )
+                } else {
+                    pt
+                };
+                overlay.fly_to(mapped, false);
             }
             match verdict {
                 dive_safety::Verdict::Allow => {
@@ -591,6 +627,11 @@ async fn run_agent_prompt(
             }
         }
         HarnessEvent::TurnObserved { turn, changed, .. } => {
+            if let Some(frame) = obs_session.frames.latest()
+                && let Some(disp) = &frame.display
+            {
+                overlay::sync_overlay_display(&obs_app, &overlay, disp.clone());
+            }
             overlay.set_state(
                 BuddyVisualState::Working,
                 Some(format!("turn {turn} changed={changed}")),
@@ -603,8 +644,31 @@ async fn run_agent_prompt(
             if cmd.shape == DrawShape::Clear {
                 overlay.clear_annotations();
             } else {
-                let sec = projected_secure_rects(&obs_session, &obs_secure);
-                let _ = overlay.add_annotation(cmd, &sec);
+                let (mapped_cmd, disp_origin) = if let Some(frame) = obs_session.frames.latest() {
+                    let origin = frame
+                        .display
+                        .as_ref()
+                        .map(|d| d.origin)
+                        .unwrap_or_else(|| overlay.active_display().origin);
+                    let projected = overlay::project_shot_draw_for_overlay(
+                        &obs_app,
+                        &overlay,
+                        frame.display.as_ref(),
+                        frame.width,
+                        frame.height,
+                        cmd,
+                    );
+                    (projected, origin)
+                } else {
+                    (cmd, overlay.active_display().origin)
+                };
+                // Use the exact same display origin snapshot for secure-rect overlap checks.
+                let sec: Vec<Rect> = obs_secure
+                    .lock()
+                    .iter()
+                    .map(|r| Rect::new(r.x - disp_origin.x, r.y - disp_origin.y, r.w, r.h))
+                    .collect();
+                let _ = overlay.add_annotation(mapped_cmd, &sec);
             }
         }
         HarnessEvent::SpeakRequested { text } => {
@@ -797,7 +861,7 @@ fn overlay_add_annotation(
         color: validate_color(input.color),
         keep: input.keep.unwrap_or(false),
     };
-    let secure_rects = projected_secure_rects(&state.session, &state.secure_rects);
+    let secure_rects = projected_secure_rects(&state.overlay, &state.secure_rects);
     state.overlay.add_annotation(cmd, &secure_rects).map_err(|e| format!("{e:?}"))
 }
 
@@ -1198,7 +1262,7 @@ pub fn run() {
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
             let handle = app.handle().clone();
-            overlay::configure_overlay_window(&handle);
+            overlay::configure_overlay_window(&handle, &overlay);
             overlay::spawn_overlay_loop(handle.clone(), overlay.clone());
             if let Err(err) = tray::setup_tray(&handle) {
                 eprintln!("MateDive tray setup warning: {err}");
