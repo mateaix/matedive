@@ -104,5 +104,13 @@
   "control.stopped": "Stopped",
   "control.tokenOnce": "Shown once — copy now:",
   "control.dismissToken": "Dismiss",
-  "control.auditFile": "Audit JSONL persisted locally"
+  "control.auditFile": "Audit JSONL persisted locally",
+  "hud.expand": "Expand controls",
+  "hud.collapse": "Collapse to pill",
+  "hud.steerPlaceholder": "Steer active task...",
+  "hud.steer": "Steer",
+  "hud.steered": "Redirected active run ({count} queued)",
+  "hud.stopPill": "Stop",
+  "hud.tasksTitle": "Session Tasks",
+  "hud.tasksEmpty": "No active or recent tasks."
 }

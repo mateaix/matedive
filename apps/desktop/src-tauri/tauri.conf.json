@@ -16,14 +16,15 @@
         "label": "main",
         "title": "MateDive",
         "url": "index.html?view=assistant",
-        "width": 410,
-        "height": 640,
-        "minWidth": 360,
-        "minHeight": 460,
+        "width": 480,
+        "height": 76,
+        "minWidth": 380,
+        "minHeight": 72,
         "decorations": false,
         "transparent": true,
         "alwaysOnTop": true,
-        "resizable": true
+        "shadow": false,
+        "resizable": false
       },
       {
         "label": "overlay",

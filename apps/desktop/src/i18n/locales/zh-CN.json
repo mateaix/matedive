@@ -104,5 +104,13 @@
   "control.stopped": "已停止",
   "control.tokenOnce": "仅展示一次，请立即复制：",
   "control.dismissToken": "关闭",
-  "control.auditFile": "审计 JSONL 已本地持久化"
+  "control.auditFile": "审计 JSONL 已本地持久化",
+  "hud.expand": "展开控制面板",
+  "hud.collapse": "收起为悬浮胶囊",
+  "hud.steerPlaceholder": "动态调整当前任务...",
+  "hud.steer": "调整",
+  "hud.steered": "已向运行中任务注入新指令（待处理 {count} 条）",
+  "hud.stopPill": "停止",
+  "hud.tasksTitle": "会话任务",
+  "hud.tasksEmpty": "暂无进行中或近期任务。"
 }

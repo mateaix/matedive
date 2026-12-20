@@ -147,6 +147,43 @@ export function stateColor(state: BuddyVisualState): string {
   }
 }
 
+export type HudLayoutMode = 'pill' | 'pill-alert' | 'drawer';
+
+export function computeHudLayoutMode(
+  expanded: boolean,
+  hasPendingApproval: boolean,
+): HudLayoutMode {
+  if (expanded) return 'drawer';
+  return hasPendingApproval ? 'pill-alert' : 'pill';
+}
+
+export function clampOverlayPill(
+  anchorX: number,
+  anchorY: number,
+  pillW: number,
+  pillH: number,
+  viewportW: number,
+  viewportH: number,
+  offsetX = 26,
+  offsetY = 26,
+): Point {
+  const margin = 12;
+  const safeW = Number.isFinite(viewportW) && viewportW > 0 ? viewportW : 1280;
+  const safeH = Number.isFinite(viewportH) && viewportH > 0 ? viewportH : 800;
+  const safePW = Number.isFinite(pillW) && pillW >= 0 ? pillW : 0;
+  const safePH = Number.isFinite(pillH) && pillH >= 0 ? pillH : 0;
+  const safeAX = Number.isFinite(anchorX) ? anchorX : margin;
+  const safeAY = Number.isFinite(anchorY) ? anchorY : margin;
+  const safeOX = Number.isFinite(offsetX) ? offsetX : 0;
+  const safeOY = Number.isFinite(offsetY) ? offsetY : 0;
+  const maxX = Math.max(margin, safeW - safePW - margin);
+  const maxY = Math.max(margin, safeH - safePH - margin);
+  return {
+    x: Math.max(margin, Math.min(maxX, safeAX + safeOX)),
+    y: Math.max(margin, Math.min(maxY, safeAY + safeOY)),
+  };
+}
+
 export function isTauriHost(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }

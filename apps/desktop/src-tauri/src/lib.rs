@@ -1343,6 +1343,133 @@ fn stop_governance_server(
     Ok(state.servers.stop_governance())
 }
 
+pub(crate) fn hud_size_for_mode(mode: &str) -> Result<(f64, f64), String> {
+    match mode {
+        "pill" => Ok((480.0, 76.0)),
+        "pill-alert" => Ok((480.0, 232.0)),
+        "drawer" => Ok((480.0, 640.0)),
+        _ => Err("invalid hud layout mode".to_string()),
+    }
+}
+
+fn position_hud_top_center(app: &AppHandle, width: f64, height: f64) {
+    let Some(win) = app.get_webview_window("main") else {
+        return;
+    };
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(primary) = dive_macos::window::all_screen_frames().into_iter().next()
+            && primary.origin.x.is_finite()
+            && primary.origin.y.is_finite()
+            && primary.width_pt.is_finite()
+            && primary.height_pt.is_finite()
+            && primary.width_pt > 0.0
+            && primary.height_pt > 0.0
+        {
+            let screen =
+                Rect::new(primary.origin.x, primary.origin.y, primary.width_pt, primary.height_pt);
+            let menu_bar_inset = 38.0;
+            let visible = Rect::new(
+                primary.origin.x,
+                primary.origin.y + menu_bar_inset,
+                primary.width_pt,
+                (primary.height_pt - menu_bar_inset).max(height),
+            );
+            let origin =
+                dive_macos::window::notch_safe_panel_origin(screen, visible, None, width, height);
+            if origin.x.is_finite() && origin.y.is_finite() {
+                let _ = win.set_position(tauri::LogicalPosition::new(origin.x, origin.y));
+            }
+            return;
+        }
+    }
+    if let Ok(Some(mon)) = win.primary_monitor() {
+        let raw_scale = mon.scale_factor();
+        let scale = if raw_scale.is_finite() && raw_scale >= 1.0 { raw_scale } else { 1.0 };
+        let mon_pos = mon.position().to_logical::<f64>(scale);
+        let mon_size = mon.size().to_logical::<f64>(scale);
+        if mon_pos.x.is_finite()
+            && mon_pos.y.is_finite()
+            && mon_size.width.is_finite()
+            && mon_size.height.is_finite()
+            && mon_size.width > 0.0
+            && mon_size.height > 0.0
+        {
+            let x = mon_pos.x + ((mon_size.width - width) / 2.0).max(0.0);
+            let y = mon_pos.y + 44.0;
+            let _ = win.set_position(tauri::LogicalPosition::new(x, y));
+        }
+    }
+}
+
+#[tauri::command]
+fn set_hud_layout(window: WebviewWindow, mode: String) -> Result<(), String> {
+    require_window(&window, "main")?;
+    let (target_w, target_h) = hud_size_for_mode(&mode)?;
+    let is_drawer = mode == "drawer";
+    let mon_opt = window.current_monitor().ok().flatten();
+    let scale = mon_opt
+        .as_ref()
+        .map(|m| m.scale_factor())
+        .or_else(|| window.scale_factor().ok())
+        .filter(|s| s.is_finite() && *s >= 1.0)
+        .unwrap_or(1.0);
+    let prev_center_x =
+        window.outer_position().ok().zip(window.outer_size().ok()).and_then(|(pos, size)| {
+            let lp = pos.to_logical::<f64>(scale);
+            let ls = size.to_logical::<f64>(scale);
+            if lp.x.is_finite() && lp.y.is_finite() && ls.width.is_finite() && ls.width > 0.0 {
+                Some((lp.x + ls.width / 2.0, lp.y))
+            } else {
+                None
+            }
+        });
+    if is_drawer {
+        let _ = window.set_min_size(Some(tauri::LogicalSize::new(420.0, 460.0)));
+        let _ = window.set_resizable(true);
+    } else {
+        let _ = window.set_resizable(false);
+        let _ = window.set_min_size(Some(tauri::LogicalSize::new(380.0, 72.0)));
+    }
+    window.set_size(tauri::LogicalSize::new(target_w, target_h)).map_err(|e| e.to_string())?;
+    if let Some((center_x, cur_y)) = prev_center_x {
+        let mut next_x = center_x - target_w / 2.0;
+        let mut next_y = cur_y;
+        if let Some(mon) = mon_opt {
+            let mp = mon.position().to_logical::<f64>(scale);
+            let ms = mon.size().to_logical::<f64>(scale);
+            if mp.x.is_finite()
+                && mp.y.is_finite()
+                && ms.width.is_finite()
+                && ms.height.is_finite()
+                && ms.width > 0.0
+                && ms.height > 0.0
+            {
+                let min_x = mp.x + 8.0;
+                let max_x = (mp.x + ms.width - target_w - 8.0).max(min_x);
+                let top_inset = if cfg!(target_os = "macos") { 38.0 } else { 28.0 };
+                let min_y = mp.y + top_inset;
+                let max_y = (mp.y + ms.height - target_h - 8.0).max(min_y);
+                next_x = next_x.clamp(min_x, max_x);
+                next_y = next_y.clamp(min_y, max_y);
+            }
+        }
+        if next_x.is_finite() && next_y.is_finite() {
+            let _ = window.set_position(tauri::LogicalPosition::new(next_x, next_y));
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn overlay_emergency_stop(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
+    if window.label() != "overlay" && window.label() != "main" {
+        return Err("unauthorized window".to_string());
+    }
+    emergency_stop(&app, "overlay stop pill");
+    Ok(())
+}
+
 #[tauri::command]
 fn toggle_assistant_window(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
     require_window(&window, "main")?;
@@ -1428,6 +1555,7 @@ pub fn run() {
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
             let handle = app.handle().clone();
+            position_hud_top_center(&handle, 480.0, 76.0);
             overlay::configure_overlay_window(&handle, &overlay);
             overlay::spawn_overlay_loop(handle.clone(), overlay.clone());
             if let Err(err) = tray::setup_tray(&handle) {
@@ -1543,8 +1671,24 @@ pub fn run() {
             overlay_request_confirm,
             overlay_set_confirm_hovered,
             overlay_reply_confirm,
+            overlay_emergency_stop,
+            set_hud_layout,
             toggle_assistant_window
         ])
         .run(tauri::generate_context!())
         .expect("error while running MateDive desktop");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hud_size_for_mode;
+
+    #[test]
+    fn hud_layout_modes_validate_strictly() {
+        assert_eq!(hud_size_for_mode("pill").unwrap(), (480.0, 76.0));
+        assert_eq!(hud_size_for_mode("pill-alert").unwrap(), (480.0, 232.0));
+        assert_eq!(hud_size_for_mode("drawer").unwrap(), (480.0, 640.0));
+        assert!(hud_size_for_mode("fullscreen").is_err());
+        assert!(hud_size_for_mode("").is_err());
+    }
 }

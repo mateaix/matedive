@@ -104,5 +104,13 @@
   "control.stopped": "중지됨",
   "control.tokenOnce": "1회만 표시 — 지금 복사하세요:",
   "control.dismissToken": "닫기",
-  "control.auditFile": "감사 JSONL 로컬 영구 저장됨"
+  "control.auditFile": "감사 JSONL 로컬 영구 저장됨",
+  "hud.expand": "컨트롤 펼치기",
+  "hud.collapse": "미니 바로 접기",
+  "hud.steerPlaceholder": "실행 중인 작업 방향 전환...",
+  "hud.steer": "지시",
+  "hud.steered": "실행 중인 작업에 지시 전달됨 (대기 {count}건)",
+  "hud.stopPill": "중지",
+  "hud.tasksTitle": "세션 작업",
+  "hud.tasksEmpty": "진행 중이거나 최근 작업이 없습니다."
 }

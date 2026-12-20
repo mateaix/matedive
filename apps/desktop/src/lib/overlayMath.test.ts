@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { cubicEaseOut, stateColor, upwardArcControl } from './overlayMath';
+import {
+  clampOverlayPill,
+  computeHudLayoutMode,
+  cubicEaseOut,
+  stateColor,
+  upwardArcControl,
+} from './overlayMath';
 
 describe('overlay math helpers', () => {
   it('computes cubic ease-out bounds accurately', () => {
@@ -19,5 +25,25 @@ describe('overlay math helpers', () => {
   it('assigns distinct colors for key visual states', () => {
     expect(stateColor('listening')).not.toBe(stateColor('error'));
     expect(stateColor('waiting-for-user')).not.toBe(stateColor('working'));
+  });
+
+  it('maps expanded and pending-approval states to HUD layout modes', () => {
+    expect(computeHudLayoutMode(false, false)).toBe('pill');
+    expect(computeHudLayoutMode(false, true)).toBe('pill-alert');
+    expect(computeHudLayoutMode(true, false)).toBe('drawer');
+    expect(computeHudLayoutMode(true, true)).toBe('drawer');
+  });
+
+  it('clamps overlay pills inside viewport margins and handles non-finite inputs', () => {
+    expect(clampOverlayPill(200, 150, 88, 30, 1280, 800, 26, 26)).toEqual({ x: 226, y: 176 });
+    expect(clampOverlayPill(1260, 790, 88, 30, 1280, 800, 26, 26)).toEqual({
+      x: 1180,
+      y: 758,
+    });
+    expect(clampOverlayPill(-100, -50, 88, 30, 1280, 800, 0, 0)).toEqual({ x: 12, y: 12 });
+    expect(clampOverlayPill(Number.NaN, Number.POSITIVE_INFINITY, 88, 30, 1280, 800)).toEqual({
+      x: 38,
+      y: 38,
+    });
   });
 });

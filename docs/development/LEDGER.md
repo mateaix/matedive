@@ -20,8 +20,8 @@
 | **R12** | macOS capture & multi-display depth: persistent `SCStream` + quiet-stream watchdog, multi-display overlays, `dive-grounding::Resolver` wired into `Brain` | Completed | `10bae26` |
 | **R13** | Real macOS `FixtureApp` GUI E2E & UI modularization: real window/AX/background-input/password-mask/takeover E2E, split `FloatingAssistant.tsx`, P2 hygiene | Completed | `4b45e10` |
 | **R14** | Final hardening, full adversarial review, regression & distributable macOS `.app`/`.dmg` release | Completed | `b3e2549` |
-| **R15** | Mid-flight dynamic steering, speculative streaming line execution, real `Command::Task` delegation & live macOS `SCStream`/`AXPress` fixes | Completed | Pending push |
-| **R16** | Skydive-grade minimalist top-center floating pill HUD & on-overlay clickable Stop/Takeover pill | Planned | — |
+| **R15** | Mid-flight dynamic steering, speculative streaming line execution, real `Command::Task` delegation & live macOS `SCStream`/`AXPress` fixes | Completed | `895c68e` |
+| **R16** | Skydive-grade minimalist top-center floating pill HUD & on-overlay clickable Stop/Takeover pill | Completed | Pending push |
 | **R17** | Real-time perception depth: own-window exclusion, target-app `sourceRect` cropping & delta-box Live video | Planned | — |
 | **R18** | In-situ tutoring annotations (`Step` badges, `Answer` cards, TTL fade, dismiss) & full Live tool synergy | Planned | — |
 | **R19** | Native execution reliability, takeover pause/resume UX & early-endpointing voice | Planned | — |
@@ -544,3 +544,42 @@ Independent reviewer subagent (`R15 Adversarial Reviewer`) audited `tasks.rs`, `
 
 ### Next Round (R16)
 Build the Skydive-grade minimalist top-center floating pill HUD (animated orb, inline command/mid-flight steer bar, persistent Stop button, expandable settings drawer) and on-overlay clickable Stop/Takeover pill beside the AI cursor, with full 5-language i18n parity.
+
+## R16 Execution Log
+
+### Dual-Benchmark Gap Addressed
+- **ChatGPT Skydive gap**: MateDive previously opened as an always-expanded 410×640 multi-card dashboard rather than a notch-safe top-center floating pill HUD with mid-flight steering UX and a persistent, stationary Stop control.
+- **Freefall gap**: R16 unifies the sleek pill bar, animated orb, hold-to-talk mic, one-click expandable drawer, and stationary bottom-center overlay Stop pill with full click-through pruning and 5-language i18n parity (**114 keys × 5 languages**).
+
+### Completed Capabilities
+- `apps/desktop/src-tauri/tauri.conf.json` & `src/lib.rs`:
+  - Default `"main"` window switched to compact pill (`480×76`, `shadow: false`, `resizable: false`).
+  - Added notch-safe top-center startup positioning (`position_hud_top_center`) reusing `dive_macos::window::all_screen_frames` + `notch_safe_panel_origin` with finiteness, positive-dimension, and scale validation.
+  - Added `"main"`-restricted `set_hud_layout(mode)` with strict allowlist (`"pill" => 480×76`, `"pill-alert" => 480×232`, `"drawer" => 480×640`), matching drawer width, mode-specific `set_resizable`/`set_min_size`, and macOS `38pt` notch inset clamping.
+  - Added `"overlay" | "main"`-restricted `overlay_emergency_stop` wired to `emergency_stop(&app, "overlay stop pill")`.
+  - Added unit test `hud_layout_modes_validate_strictly`.
+- `apps/desktop/src/lib/{types.ts, overlayMath.ts, overlayMath.test.ts}`:
+  - Added `TaskStatus`, `TaskSummary`, `HudLayoutMode`, `computeHudLayoutMode`, `clampOverlayPill` (non-finite safe), and 2 new Vitest test suites.
+- `apps/desktop/src/components/OverlayStage.tsx`:
+  - Added stationary bottom-center clickable **Stop** pill during `working`/`thinking` (hidden when `confirm` is active) with strict `hoveredRef` pruning (`'__overlay_stop__'`) so click-through can never trap.
+  - Clamped `bubblePos`, `stopPos`, `confirmPos`, and annotation label pills with `clampOverlayPill`.
+- `apps/desktop/src/components/HudPill.tsx` & `FloatingAssistant.tsx`:
+  - Built minimalist pill HUD with `data-tauri-drag-region` chrome (`pointer-events-none` on inner orb dots), pulsing state orb + Live dot, always-visible mode badge and `Run`/`Steer` button label, mid-flight steer input wired to R15 `steer_agent_task` (both text & voice), hold-to-talk mic, persistent Stop/Reset, expand/collapse drawer toggle, and hide-to-tray.
+  - Wired `statusRef` + `refresh()` sync on run start and `working` transitions so mid-flight steering engages immediately; deduplicated `set_hud_layout` via `lastLayoutModeRef`.
+  - Compact `pill-alert` wrapper renders `ApprovalBanner` cleanly inside `232px` with `overflow-y-auto`; expanded drawer preserves all panels and adds a redacted **Session Tasks** list (`get_session_tasks`).
+- `apps/desktop/src/i18n/locales/{en,zh-CN,ja,es,ko}.json`: added 8 `hud.*` keys across all 5 languages (**114 keys × 5 locales**, 100% parity enforced by Vitest).
+
+### Test Evidence (R16)
+- `cd apps/desktop && npm test`: **8/8 passed** (Vitest 5.1.2: 5-language 114-key parity + HUD layout & pill clamp tests).
+- `cd apps/desktop && npm run build`: **PASS** (`tsc --noEmit && vite build`, 234 ms; `dist/assets/index-Cj33CYY0.js` 298.61 kB).
+- `cargo run -p xtask -- check`: **PASS** (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `Info.plist` byte parity).
+- `cargo test --workspace`: **92/92 passed, 0 failed, 0 ignored** (incl. `matedive-desktop-lib` 3/3 with `hud_layout_modes_validate_strictly`, `dive-runtime` 14/14, `matedive-e2e` 4/4 incl. live macOS `FixtureApp` `AXPress -> SUBMITTED:` & JPEG mask).
+- `cargo build -p matedive-desktop`: **PASS**.
+- `cargo run -p xtask -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- Read-only reference repo: `git -C /Users/mate/Codes/Open-Source/ai/freefall status --short` returned empty.
+
+### Adversarial Review Summary (R16)
+Independent reviewer subagent (`R16 Adversarial Reviewer`) audited `tauri.conf.json`, `src-tauri/src/lib.rs`, `HudPill.tsx`, `FloatingAssistant.tsx`, `OverlayStage.tsx`, `types.ts`, `overlayMath.{ts,test.ts}`, and all 5 locale JSONs. Reported **0 P0 / 4 P1 / 4 P2**. Fixed **all 4 P1** (`agent_busy` live refresh so steering engages mid-flight; `pill-alert` height `232px` + `overflow-y-auto` eliminating `ApprovalBanner` clip; stationary bottom-center Stop pill avoiding cursor chasing & bubble overlap; removed dead Tailwind `sm:` breakpoints) and **all 4 P2** (finiteness/scale guards + `38pt` macOS notch inset; deduplicated `set_hud_layout`; `480px` drawer + mode-specific `set_resizable`/`set_min_size`; orb `pointer-events-none`, `onHide` catch, annotation clamping, `confirmPos` height, and `ja`/`ko` phrasing). Re-ran full verification suite with 92/92 Cargo + 8/8 Vitest passing.
+
+### Next Round (R17)
+Deepen real-time perception: own-window exclusion in `MacCapture` (`FullScreen`), target-app `sourceRect` cropping (`Private`), and `ChangeGate` + `dive_vision::diff_box` delta-box streaming in `live.rs` with measured `frames_sent`/`frames_skipped`/`crops_sent` telemetry.

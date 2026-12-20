@@ -6,18 +6,19 @@ import {
   ArrowUpRight,
   Eraser,
   Globe,
-  Mic,
-  Minimize2,
   MousePointerClick,
-  OctagonX,
-  RotateCcw,
   ShieldAlert,
   ShieldCheck,
   Square,
   Terminal,
 } from 'lucide-react';
 import { useI18n, type LocaleCode } from '../i18n';
-import { isTauriHost, stateColor, type BuddyVisualState } from '../lib/overlayMath';
+import {
+  computeHudLayoutMode,
+  isTauriHost,
+  type BuddyVisualState,
+  type HudLayoutMode,
+} from '../lib/overlayMath';
 import type {
   AgentRunResult,
   AuditEvent,
@@ -33,10 +34,12 @@ import type {
   ProviderKind,
   ProviderStatus,
   RuntimeStatus,
+  TaskSummary,
   TranscriptResult,
   VoiceStatus,
   WindowInfo,
 } from '../lib/types';
+import { HudPill } from './HudPill';
 import { ApprovalBanner } from './panels/ApprovalBanner';
 import { ControlPlanePanel } from './panels/ControlPlanePanel';
 import { LivePanel } from './panels/LivePanel';
@@ -89,10 +92,14 @@ export function FloatingAssistant() {
   const [mcpOnceToken, setMcpOnceToken] = useState<McpStartInfo | null>(null);
   const [govOnceToken, setGovOnceToken] = useState<GovStartInfo | null>(null);
   const [replyingApproval, setReplyingApproval] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [tasks, setTasks] = useState<TaskSummary[]>([]);
 
   const talkHeldRef = useRef(false);
   const talkStoppingRef = useRef(false);
   const prevVisualStateRef = useRef<BuddyVisualState>('idle');
+  const statusRef = useRef<RuntimeStatus | null>(null);
+  const lastLayoutModeRef = useRef<HudLayoutMode>('pill');
   const replyingApprovalRef = useRef(false);
   const liveBusyRef = useRef(false);
   const saveLiveBusyRef = useRef(false);
@@ -121,11 +128,21 @@ export function FloatingAssistant() {
   useEffect(() => {
     prevVisualStateRef.current = visualState;
   }, [visualState]);
+  useEffect(() => {
+    statusRef.current = status;
+  }, [status]);
+  const hudLayoutMode = computeHudLayoutMode(expanded, Boolean(status?.pending_approval));
+  useEffect(() => {
+    if (!isTauriHost()) return;
+    if (lastLayoutModeRef.current === hudLayoutMode) return;
+    lastLayoutModeRef.current = hudLayoutMode;
+    void invoke('set_hud_layout', { mode: hudLayoutMode }).catch(() => undefined);
+  }, [hudLayoutMode]);
 
   const refresh = useCallback(async () => {
     if (!isTauriHost()) return;
     try {
-      const [s, hk, a, p, w, pv, vs, lv, cp] = await Promise.all([
+      const [s, hk, a, p, w, pv, vs, lv, cp, tk] = await Promise.all([
         invoke<RuntimeStatus>('get_runtime_status'),
         invoke<HotkeyStatus>('get_hotkey_status'),
         invoke<AuditEvent[]>('get_recent_audits', { limit: 6 }),
@@ -135,7 +152,9 @@ export function FloatingAssistant() {
         invoke<VoiceStatus>('get_voice_status'),
         invoke<LiveUiStatus>('get_live_status'),
         invoke<ControlPlaneStatus>('get_control_plane_status'),
+        invoke<TaskSummary[]>('get_session_tasks'),
       ]);
+      statusRef.current = s;
       setStatus(s);
       setHotkeys(hk);
       setAudits(a.slice().reverse());
@@ -145,6 +164,7 @@ export function FloatingAssistant() {
       setVoiceStatus(vs);
       setLiveStatus(lv);
       setControlStatus(cp);
+      setTasks(tk.slice().reverse());
       // Do not clobber open unsaved config forms on background status refreshes.
       if (!liveOpenRef.current) {
         setLiveKind(lv.kind);
@@ -233,6 +253,7 @@ export function FloatingAssistant() {
       prevVisualStateRef.current = next;
       setVisualState(next);
       if (
+        (next === 'working' && prev !== 'working') ||
         ((prev === 'working' || prev === 'listening') &&
           (next === 'done' || next === 'error' || next === 'idle')) ||
         (next === 'waiting-for-user' && prev !== 'waiting-for-user') ||
@@ -389,14 +410,31 @@ export function FloatingAssistant() {
   };
 
   const handleRun = async (textToRun: string) => {
-    if (!textToRun.trim()) return;
+    const trimmed = textToRun.trim();
+    if (!trimmed) return;
+    if (!isTauriHost()) {
+      setVisualState('working');
+      setOutput(`preview: ${trimmed}`);
+      return;
+    }
+    if (statusRef.current?.agent_busy) {
+      try {
+        const count = await invoke<number>('steer_agent_task', { text: trimmed });
+        setPrompt('');
+        setOutput(t('hud.steered', { count }));
+      } catch (err) {
+        setOutput(t('command.error', { error: String(err) }));
+        await refresh();
+      }
+      return;
+    }
+    setPrompt('');
     setVisualState('working');
     try {
-      if (!isTauriHost()) {
-        setOutput(`preview: ${textToRun}`);
-        return;
-      }
-      const res = await invoke<AgentRunResult>('run_agent_prompt', { text: textToRun });
+      const runPromise = invoke<AgentRunResult>('run_agent_prompt', { text: trimmed });
+      // Sync live `agent_busy` promptly so subsequent submits/voice steer mid-flight.
+      void refresh();
+      const res = await runPromise;
       const head = `${res.status} (${res.used_instant_channel ? 'instant' : `turns=${res.turns}`})`;
       const tail = res.summary_lines.length > 0 ? ` · ${res.summary_lines.join('; ')}` : '';
       setOutput(`${head}${tail}`);
@@ -409,8 +447,12 @@ export function FloatingAssistant() {
       }
       await refresh();
     } catch (err) {
-      setOutput(t('command.error', { error: String(err) }));
-      setVisualState('error');
+      const msg = String(err);
+      setOutput(t('command.error', { error: msg }));
+      if (!msg.includes('already active')) {
+        setVisualState('error');
+      }
+      await refresh();
     }
   };
 
@@ -630,213 +672,175 @@ export function FloatingAssistant() {
     await refresh();
   };
 
+  const currentModeDef = MODES.find((m) => m.id === (status?.mode ?? 'dry-run')) ?? MODES[0];
+
   return (
-    <main className="flex h-screen flex-col gap-3 rounded-2xl border border-slate-700/70 bg-slate-950/92 p-4 text-slate-100 shadow-2xl backdrop-blur-xl">
-      <header
-        data-tauri-drag-region
-        className="flex items-center justify-between gap-2 border-b border-slate-800/80 pb-3"
-      >
-        <div className="flex items-center gap-2.5" data-tauri-drag-region>
-          <span
-            className="flex h-8 w-8 items-center justify-center rounded-xl shadow-md"
-            style={{
-              backgroundColor: `${stateColor(visualState)}26`,
-              border: `1px solid ${stateColor(visualState)}88`,
-            }}
-          >
-            <span
-              className="h-3.5 w-3.5 rounded-full"
-              style={{ backgroundColor: stateColor(visualState) }}
-            />
-          </span>
-          <div>
-            <h1 className="text-sm font-semibold tracking-tight text-white">{t('brand.name')}</h1>
-            <p className="text-[11px] text-slate-400">{t('brand.tagline')}</p>
-          </div>
-        </div>
-        <div className="flex items-center gap-1.5">
-          <label className="flex items-center gap-1 rounded-md border border-slate-800 bg-slate-900 px-1.5 py-1 text-[11px]">
-            <Globe className="h-3.5 w-3.5 text-sky-400" />
-            <span className="sr-only">{t('locale.label')}</span>
-            <select
-              value={locale}
-              onChange={(e) => setLocale(e.target.value as LocaleCode)}
-              className="bg-transparent text-slate-100 focus:outline-none"
-            >
-              {locales.map((l) => (
-                <option key={l.code} value={l.code} className="bg-slate-900">
-                  {l.displayName}
-                </option>
-              ))}
-            </select>
-          </label>
-          {attached && (
-            <button
-              type="button"
-              title={t('window.hide')}
-              onClick={() => void invoke('toggle_assistant_window')}
-              className="rounded-md p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
-            >
-              <Minimize2 className="h-3.5 w-3.5" />
-            </button>
-          )}
-        </div>
-      </header>
+    <main
+      className={`flex h-screen flex-col gap-2 text-slate-100 ${
+        expanded || status?.pending_approval ? 'p-2' : 'justify-center px-2 py-2'
+      }`}
+    >
+      <HudPill
+        visualState={visualState}
+        modeLabel={t(currentModeDef.labelKey)}
+        liveConnected={Boolean(liveStatus?.connected)}
+        agentBusy={Boolean(status?.agent_busy)}
+        killed={Boolean(status?.killed)}
+        listening={listening}
+        attached={attached}
+        expanded={expanded}
+        prompt={prompt}
+        setPrompt={setPrompt}
+        onSubmit={(text) => void handleRun(text)}
+        onTalk={(active) => void handleTalk(active)}
+        onToggleKill={() => void toggleKill()}
+        onToggleExpand={() => setExpanded((prev) => !prev)}
+        onHide={() => void invoke('toggle_assistant_window').catch(() => undefined)}
+        t={t}
+      />
 
-      <div className="flex flex-1 flex-col gap-3 overflow-y-auto pr-0.5">
-        <section className="rounded-xl border border-slate-800/80 bg-slate-900/70 p-3">
-          <div className="mb-2 flex items-center justify-between gap-2">
-            <span className="flex items-center gap-1.5 text-xs font-medium text-slate-200">
-              <Activity className="h-3.5 w-3.5 text-emerald-400" />
-              {attached ? t('status.connected') : t('status.browserPreview')}
-            </span>
-            <button
-              type="button"
-              onClick={() => void toggleKill()}
-              className={`flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium ${
-                status?.killed
-                  ? 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30'
-                  : 'bg-rose-500/20 text-rose-300 hover:bg-rose-500/30'
-              }`}
-            >
-              {status?.killed ? (
-                <>
-                  <RotateCcw className="h-3 w-3" /> {t('status.reset')}
-                </>
-              ) : (
-                <>
-                  <OctagonX className="h-3 w-3" /> {t('status.stop')}
-                </>
-              )}
-            </button>
-          </div>
-          <div className="grid grid-cols-4 gap-1.5">
-            {MODES.map((m) => {
-              const active = (status?.mode ?? 'dry-run') === m.id;
-              const locked = m.id === 'drive' && !status?.drive_consent;
-              return (
-                <button
-                  type="button"
-                  key={m.id}
-                  disabled={locked}
-                  title={locked ? t('mode.driveLocked') : undefined}
-                  onClick={() => void handleMode(m.id)}
-                  className={`rounded-md border px-1.5 py-1 text-[11px] transition ${
-                    active
-                      ? 'border-sky-400 bg-sky-500/20 text-sky-200'
-                      : 'border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700 hover:text-slate-200 disabled:opacity-45'
-                  }`}
-                >
-                  {t(m.labelKey)}
-                </button>
-              );
-            })}
-          </div>
-          <label className="mt-2 flex cursor-pointer items-center justify-between text-[11px] text-slate-400">
-            <span className="flex items-center gap-1.5">
-              <ShieldCheck className="h-3.5 w-3.5 text-sky-400" />
-              {t('mode.driveConsent')}
-            </span>
-            <input
-              type="checkbox"
-              checked={Boolean(status?.drive_consent)}
-              onChange={(e) => void handleConsent(e.target.checked)}
-              className="accent-sky-500"
-            />
-          </label>
-          <label className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-slate-300">
-            <span>{t('security.keepLocal')}</span>
-            <input
-              type="checkbox"
-              checked={Boolean(status?.keep_local)}
-              onChange={(e) => void handleKeepLocal(e.target.checked)}
-              className="accent-emerald-500"
-            />
-          </label>
-          {status?.agent_busy && (
-            <p className="mt-1.5 font-mono text-[10px] text-sky-300">{t('security.agentBusy')}</p>
-          )}
-          {status?.pending_approval && (
-            <ApprovalBanner
-              pending={status.pending_approval}
-              replying={replyingApproval}
-              t={t}
-              onReply={(id, ok) => void handleReplyApproval(id, ok)}
-            />
-          )}
-        </section>
+      {!expanded && status?.pending_approval && (
+        <div className="min-h-0 flex-1 overflow-y-auto rounded-2xl border border-amber-400/50 bg-slate-950/94 p-2 shadow-2xl backdrop-blur-xl [&>div]:mt-0">
+          <ApprovalBanner
+            pending={status.pending_approval}
+            replying={replyingApproval}
+            t={t}
+            onReply={(id, ok) => void handleReplyApproval(id, ok)}
+          />
+        </div>
+      )}
 
-        <section className="rounded-xl border border-slate-800/80 bg-slate-900/70 p-3">
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              void handleRun(prompt);
-            }}
-            className="flex gap-1.5"
-          >
-            <input
-              value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
-              placeholder={t('command.placeholder')}
-              className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
-            />
-            <button
-              type="button"
-              title={t('command.talk')}
-              onPointerDown={(e) => {
-                e.currentTarget.setPointerCapture(e.pointerId);
-                void handleTalk(true);
-              }}
-              onPointerUp={() => void handleTalk(false)}
-              onPointerCancel={() => void handleTalk(false)}
-              onBlur={() => void handleTalk(false)}
-              onKeyDown={(e) => {
-                if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) {
-                  e.preventDefault();
-                  void handleTalk(true);
-                }
-              }}
-              onKeyUp={(e) => {
-                if (e.key === ' ' || e.key === 'Enter') {
-                  e.preventDefault();
-                  void handleTalk(false);
-                }
-              }}
-              className={`rounded-md border px-2 py-1.5 ${
-                listening
-                  ? 'border-emerald-400 bg-emerald-500/20 text-emerald-300'
-                  : 'border-slate-700 bg-slate-950 text-slate-300 hover:text-white'
-              }`}
-            >
-              <Mic className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="submit"
-              className="rounded-md bg-sky-500 px-3 py-1.5 text-xs font-medium text-slate-950 hover:bg-sky-400"
-            >
-              {t('command.run')}
-            </button>
-          </form>
-          <div className="mt-2 flex flex-wrap gap-1">
-            {['scroll down', 'zoom in', 'undo'].map((chip) => (
-              <button
-                key={chip}
-                type="button"
-                onClick={() => {
-                  setPrompt(chip);
-                  void handleRun(chip);
-                }}
-                className="rounded border border-slate-800 bg-slate-950/70 px-2 py-0.5 font-mono text-[10px] text-slate-300 hover:border-slate-600"
+      {expanded && (
+        <div className="flex flex-1 flex-col gap-3 overflow-y-auto rounded-2xl border border-slate-700/70 bg-slate-950/92 p-3 shadow-2xl backdrop-blur-xl">
+          <div className="flex items-center justify-between gap-2 border-b border-slate-800/80 pb-2">
+            <div>
+              <h1 className="text-xs font-semibold tracking-tight text-white">{t('brand.name')}</h1>
+              <p className="text-[10px] text-slate-400">{t('brand.tagline')}</p>
+            </div>
+            <label className="flex items-center gap-1 rounded-md border border-slate-800 bg-slate-900 px-1.5 py-1 text-[11px]">
+              <Globe className="h-3.5 w-3.5 text-sky-400" />
+              <span className="sr-only">{t('locale.label')}</span>
+              <select
+                value={locale}
+                onChange={(e) => setLocale(e.target.value as LocaleCode)}
+                className="bg-transparent text-slate-100 focus:outline-none"
               >
-                {chip}
-              </button>
-            ))}
+                {locales.map((l) => (
+                  <option key={l.code} value={l.code} className="bg-slate-900">
+                    {l.displayName}
+                  </option>
+                ))}
+              </select>
+            </label>
           </div>
-          <p className="mt-2 flex items-center gap-1.5 truncate font-mono text-[11px] text-slate-400">
-            <Terminal className="h-3 w-3 shrink-0" />
-            <span className="truncate">{output || t('command.resultIdle')}</span>
-          </p>
-        </section>
+
+          <section className="rounded-xl border border-slate-800/80 bg-slate-900/70 p-3">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 text-xs font-medium text-slate-200">
+                <Activity className="h-3.5 w-3.5 text-emerald-400" />
+                {attached ? t('status.connected') : t('status.browserPreview')}
+              </span>
+              <span className="font-mono text-[10px] text-slate-400">
+                {status?.killed ? t('status.killed') : t('status.ok')}
+              </span>
+            </div>
+            <div className="grid grid-cols-4 gap-1.5">
+              {MODES.map((m) => {
+                const active = (status?.mode ?? 'dry-run') === m.id;
+                const locked = m.id === 'drive' && !status?.drive_consent;
+                return (
+                  <button
+                    type="button"
+                    key={m.id}
+                    disabled={locked}
+                    title={locked ? t('mode.driveLocked') : undefined}
+                    onClick={() => void handleMode(m.id)}
+                    className={`rounded-md border px-1.5 py-1 text-[11px] transition ${
+                      active
+                        ? 'border-sky-400 bg-sky-500/20 text-sky-200'
+                        : 'border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700 hover:text-slate-200 disabled:opacity-45'
+                    }`}
+                  >
+                    {t(m.labelKey)}
+                  </button>
+                );
+              })}
+            </div>
+            <label className="mt-2 flex cursor-pointer items-center justify-between text-[11px] text-slate-400">
+              <span className="flex items-center gap-1.5">
+                <ShieldCheck className="h-3.5 w-3.5 text-sky-400" />
+                {t('mode.driveConsent')}
+              </span>
+              <input
+                type="checkbox"
+                checked={Boolean(status?.drive_consent)}
+                onChange={(e) => void handleConsent(e.target.checked)}
+                className="accent-sky-500"
+              />
+            </label>
+            <label className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-slate-300">
+              <span>{t('security.keepLocal')}</span>
+              <input
+                type="checkbox"
+                checked={Boolean(status?.keep_local)}
+                onChange={(e) => void handleKeepLocal(e.target.checked)}
+                className="accent-emerald-500"
+              />
+            </label>
+            {status?.agent_busy && (
+              <p className="mt-1.5 font-mono text-[10px] text-sky-300">
+                {t('security.agentBusy')}
+              </p>
+            )}
+            {status?.pending_approval && (
+              <ApprovalBanner
+                pending={status.pending_approval}
+                replying={replyingApproval}
+                t={t}
+                onReply={(id, ok) => void handleReplyApproval(id, ok)}
+              />
+            )}
+          </section>
+
+          <section className="rounded-xl border border-slate-800/80 bg-slate-900/70 p-3">
+            <div className="flex flex-wrap gap-1">
+              {['scroll down', 'zoom in', 'undo'].map((chip) => (
+                <button
+                  key={chip}
+                  type="button"
+                  onClick={() => {
+                    setPrompt(chip);
+                    void handleRun(chip);
+                  }}
+                  className="rounded border border-slate-800 bg-slate-950/70 px-2 py-0.5 font-mono text-[10px] text-slate-300 hover:border-slate-600"
+                >
+                  {chip}
+                </button>
+              ))}
+            </div>
+            <p className="mt-2 flex items-center gap-1.5 truncate font-mono text-[11px] text-slate-400">
+              <Terminal className="h-3 w-3 shrink-0" />
+              <span className="truncate">{output || t('command.resultIdle')}</span>
+            </p>
+          </section>
+
+          <section className="rounded-xl border border-slate-800/80 bg-slate-900/70 p-3 text-[11px]">
+            <h2 className="mb-1.5 font-medium text-slate-200">
+              {t('hud.tasksTitle')} ({tasks.length})
+            </h2>
+            {tasks.length === 0 ? (
+              <p className="text-[10px] text-slate-500">{t('hud.tasksEmpty')}</p>
+            ) : (
+              <ul className="space-y-1 font-mono text-[10px] text-slate-300">
+                {tasks.slice(0, 6).map((task) => (
+                  <li key={task.id} className="flex items-center justify-between gap-2 truncate">
+                    <span className="truncate">{task.summary}</span>
+                    <span className="shrink-0 uppercase text-sky-400">{task.status}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
 
         <section className="rounded-xl border border-slate-800/80 bg-slate-900/70 p-3">
           <h2 className="mb-2 text-xs font-medium text-slate-200">{t('overlay.title')}</h2>
@@ -1012,7 +1016,8 @@ export function FloatingAssistant() {
             )}
           </div>
         </section>
-      </div>
+        </div>
+      )}
     </main>
   );
 }

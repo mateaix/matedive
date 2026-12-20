@@ -148,4 +148,14 @@ export interface GovStartInfo {
   hmac_secret: string;
 }
 
+export type TaskStatus = 'pending' | 'running' | 'completed' | 'stopped' | 'failed';
+
+export interface TaskSummary {
+  id: string;
+  summary: string;
+  status: TaskStatus;
+  delegated: boolean;
+  created_at: string;
+}
+
 export type TranslateFn = (key: string, params?: Record<string, string | number>) => string;

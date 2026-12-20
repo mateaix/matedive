@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { X } from 'lucide-react';
+import { OctagonX, X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import {
+  clampOverlayPill,
   cubicEaseOut,
   isTauriHost,
   stateColor,
@@ -276,6 +277,9 @@ export function OverlayStage() {
     if (snap.visible) {
       for (const a of snap.annotations) valid.add(a.id);
       if (snap.confirm) valid.add(snap.confirm.confirm_id);
+      if ((snap.buddy.state === 'working' || snap.buddy.state === 'thinking') && !snap.confirm) {
+        valid.add('__overlay_stop__');
+      }
     }
     let changed = false;
     for (const id of Array.from(hoveredRef.current)) {
@@ -357,14 +361,47 @@ export function OverlayStage() {
   if (!snap.visible) return null;
 
   const confirm = snap.confirm;
+  const showStopPill =
+    snap.visible &&
+    (snap.buddy.state === 'working' || snap.buddy.state === 'thinking') &&
+    !confirm;
   const ringPct =
     confirm && confirm.countdown_s > 0
       ? Math.max(0, Math.min(1, confirm.remaining_s / confirm.countdown_s))
       : 0;
   const circumference = 2 * Math.PI * 14;
-  const bubbleLeft = Math.max(12, Math.min(window.innerWidth - 260, snap.buddy.pos.x + 30));
-  const confirmLeft = Math.max(16, Math.min(window.innerWidth - 360, snap.buddy.pos.x + 28));
-  const confirmTop = Math.max(16, Math.min(window.innerHeight - 90, snap.buddy.pos.y + 34));
+  const bubblePos = clampOverlayPill(
+    snap.buddy.pos.x,
+    snap.buddy.pos.y,
+    248,
+    64,
+    window.innerWidth,
+    window.innerHeight,
+    30,
+    -6,
+  );
+  // Stationary bottom-center emergency Stop pill so users never chase a moving 60Hz cursor
+  // and it never overlaps multi-line speech bubbles.
+  const stopPos = clampOverlayPill(
+    window.innerWidth / 2 - 58,
+    window.innerHeight - 62,
+    116,
+    34,
+    window.innerWidth,
+    window.innerHeight,
+    0,
+    0,
+  );
+  const confirmPos = clampOverlayPill(
+    snap.buddy.pos.x,
+    snap.buddy.pos.y,
+    356,
+    120,
+    window.innerWidth,
+    window.innerHeight,
+    28,
+    34,
+  );
 
   return (
     <div className="pointer-events-none fixed inset-0 overflow-hidden select-none">
@@ -373,20 +410,50 @@ export function OverlayStage() {
       {snap.buddy.bubble && (
         <div
           className="fixed max-w-[240px] rounded-xl border border-slate-700/70 bg-slate-900/90 px-3 py-1.5 text-xs text-slate-100 shadow-lg backdrop-blur"
-          style={{ left: bubbleLeft, top: Math.max(12, snap.buddy.pos.y - 6) }}
+          style={{ left: bubblePos.x, top: bubblePos.y }}
         >
           {snap.buddy.bubble.text}
         </div>
       )}
 
-      {snap.annotations.map((ann) =>
-        ann.rect && ann.text ? (
+      {showStopPill && (
+        <button
+          type="button"
+          onMouseEnter={() => enterInteractive('__overlay_stop__')}
+          onMouseLeave={() => leaveInteractive('__overlay_stop__')}
+          onClick={() => {
+            if (isTauriHost()) {
+              void invoke('overlay_emergency_stop').catch(() => undefined);
+            }
+            leaveInteractive('__overlay_stop__');
+          }}
+          className="pointer-events-auto fixed flex h-[34px] min-w-[96px] items-center justify-center gap-1.5 rounded-full border border-rose-400/70 bg-slate-950/94 px-4 text-xs font-semibold text-rose-200 shadow-2xl backdrop-blur-md transition hover:bg-rose-600 hover:text-white"
+          style={{ left: stopPos.x, top: stopPos.y }}
+        >
+          <OctagonX className="h-3.5 w-3.5" />
+          <span>{t('hud.stopPill')}</span>
+        </button>
+      )}
+
+      {snap.annotations.map((ann) => {
+        if (!ann.rect || !ann.text) return null;
+        const annPos = clampOverlayPill(
+          ann.rect.x,
+          ann.rect.y - 24,
+          180,
+          22,
+          window.innerWidth,
+          window.innerHeight,
+          0,
+          0,
+        );
+        return (
           <div
             key={ann.id}
             onMouseEnter={() => enterInteractive(ann.id)}
             onMouseLeave={() => leaveInteractive(ann.id)}
             className="pointer-events-auto fixed flex items-center gap-1.5 rounded-md border border-slate-700/80 bg-slate-950/90 px-2 py-0.5 text-[11px] font-medium text-slate-100 shadow"
-            style={{ left: ann.rect.x, top: Math.max(6, ann.rect.y - 24) }}
+            style={{ left: annPos.x, top: annPos.y }}
           >
             <span className="flex h-3.5 w-3.5 items-center justify-center rounded-sm bg-sky-500 text-[9px] font-bold text-slate-950">
               M
@@ -406,8 +473,8 @@ export function OverlayStage() {
               <X className="h-3 w-3" />
             </button>
           </div>
-        ) : null,
-      )}
+        );
+      })}
 
       {confirm && (
         <div
@@ -424,7 +491,7 @@ export function OverlayStage() {
             }
           }}
           className="pointer-events-auto fixed flex items-center gap-3 rounded-2xl border border-amber-400/50 bg-slate-950/95 px-4 py-2.5 text-xs text-slate-100 shadow-2xl backdrop-blur"
-          style={{ left: confirmLeft, top: confirmTop }}
+          style={{ left: confirmPos.x, top: confirmPos.y }}
         >
           <svg className="h-9 w-9 shrink-0 -rotate-90" viewBox="0 0 36 36">
             <circle cx="18" cy="18" r="14" stroke="#334155" strokeWidth="3" fill="none" />

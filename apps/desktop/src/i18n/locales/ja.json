@@ -104,5 +104,13 @@
   "control.stopped": "停止済み",
   "control.tokenOnce": "1 回のみ表示（今すぐコピー）:",
   "control.dismissToken": "閉じる",
-  "control.auditFile": "監査 JSONL をローカル保存中"
+  "control.auditFile": "監査 JSONL をローカル保存中",
+  "hud.expand": "パネルを展開",
+  "hud.collapse": "ピルに折りたたむ",
+  "hud.steerPlaceholder": "実行中タスクに指示を追加...",
+  "hud.steer": "指示",
+  "hud.steered": "実行中タスクに指示を追加しました（待機 {count} 件）",
+  "hud.stopPill": "停止",
+  "hud.tasksTitle": "セッションタスク",
+  "hud.tasksEmpty": "進行中または最近のタスクはありません。"
 }

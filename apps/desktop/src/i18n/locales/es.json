@@ -104,5 +104,13 @@
   "control.stopped": "Detenido",
   "control.tokenOnce": "Mostrado una vez — copiar ahora:",
   "control.dismissToken": "Cerrar",
-  "control.auditFile": "Auditoría JSONL persistida localmente"
+  "control.auditFile": "Auditoría JSONL persistida localmente",
+  "hud.expand": "Expandir controles",
+  "hud.collapse": "Contraer a barra",
+  "hud.steerPlaceholder": "Redirigir tarea activa...",
+  "hud.steer": "Guiar",
+  "hud.steered": "Tarea activa redirigida ({count} en cola)",
+  "hud.stopPill": "Detener",
+  "hud.tasksTitle": "Tareas de sesión",
+  "hud.tasksEmpty": "Sin tareas activas ni recientes."
 }
