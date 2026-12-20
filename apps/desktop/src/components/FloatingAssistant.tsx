@@ -45,6 +45,7 @@ import { ControlPlanePanel } from './panels/ControlPlanePanel';
 import { LivePanel } from './panels/LivePanel';
 import { PermissionsAndTargetPanel } from './panels/PermissionsAndTargetPanel';
 import { ProviderPanel } from './panels/ProviderPanel';
+import { TakeoverBanner } from './panels/TakeoverBanner';
 import { VoicePanel } from './panels/VoicePanel';
 
 const MODES: Array<{ id: string; labelKey: string }> = [
@@ -92,6 +93,7 @@ export function FloatingAssistant() {
   const [mcpOnceToken, setMcpOnceToken] = useState<McpStartInfo | null>(null);
   const [govOnceToken, setGovOnceToken] = useState<GovStartInfo | null>(null);
   const [replyingApproval, setReplyingApproval] = useState(false);
+  const [takeoverBusy, setTakeoverBusy] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
 
@@ -101,6 +103,7 @@ export function FloatingAssistant() {
   const statusRef = useRef<RuntimeStatus | null>(null);
   const lastLayoutModeRef = useRef<HudLayoutMode>('pill');
   const replyingApprovalRef = useRef(false);
+  const takeoverBusyRef = useRef(false);
   const liveBusyRef = useRef(false);
   const saveLiveBusyRef = useRef(false);
   const saveProviderBusyRef = useRef(false);
@@ -131,7 +134,10 @@ export function FloatingAssistant() {
   useEffect(() => {
     statusRef.current = status;
   }, [status]);
-  const hudLayoutMode = computeHudLayoutMode(expanded, Boolean(status?.pending_approval));
+  const hudLayoutMode = computeHudLayoutMode(
+    expanded,
+    Boolean(status?.pending_approval || status?.user_interrupted),
+  );
   useEffect(() => {
     if (!isTauriHost()) return;
     if (lastLayoutModeRef.current === hudLayoutMode) return;
@@ -246,28 +252,44 @@ export function FloatingAssistant() {
     if (!isTauriHost()) return;
     let cancelled = false;
     let unlisten: (() => void) | undefined;
-    void listen<{ buddy: { state: BuddyVisualState } }>('overlay://snapshot', (ev) => {
-      if (cancelled) return;
-      const next = ev.payload.buddy.state;
-      const prev = prevVisualStateRef.current;
-      prevVisualStateRef.current = next;
-      setVisualState(next);
-      if (
-        (next === 'working' && prev !== 'working') ||
-        ((prev === 'working' || prev === 'listening') &&
-          (next === 'done' || next === 'error' || next === 'idle')) ||
-        (next === 'waiting-for-user' && prev !== 'waiting-for-user') ||
-        (next === 'error' && prev !== 'error')
-      ) {
-        void refresh();
-      }
-    }).then((fn) => {
+    let unlistenTakeover: (() => void) | undefined;
+    let prevHasConfirm = false;
+    void listen<{ buddy: { state: BuddyVisualState }; confirm: unknown }>(
+      'overlay://snapshot',
+      (ev) => {
+        if (cancelled) return;
+        const next = ev.payload.buddy.state;
+        const prev = prevVisualStateRef.current;
+        const hasConfirm = Boolean(ev.payload.confirm);
+        const confirmCleared = prevHasConfirm && !hasConfirm;
+        prevHasConfirm = hasConfirm;
+        prevVisualStateRef.current = next;
+        setVisualState(next);
+        if (
+          confirmCleared ||
+          (next === 'working' && prev !== 'working') ||
+          ((prev === 'working' || prev === 'listening') &&
+            (next === 'done' || next === 'error' || next === 'idle')) ||
+          (next === 'waiting-for-user' && prev !== 'waiting-for-user') ||
+          (next === 'error' && prev !== 'error')
+        ) {
+          void refresh();
+        }
+      },
+    ).then((fn) => {
       if (cancelled) fn();
       else unlisten = fn;
+    });
+    void listen<boolean>('session://takeover', () => {
+      if (!cancelled) void refresh();
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenTakeover = fn;
     });
     return () => {
       cancelled = true;
       unlisten?.();
+      unlistenTakeover?.();
     };
   }, [refresh]);
 
@@ -660,6 +682,44 @@ export function FloatingAssistant() {
     }
   };
 
+  const handleResumeTakeover = async () => {
+    if (!isTauriHost() || takeoverBusyRef.current) return;
+    takeoverBusyRef.current = true;
+    setTakeoverBusy(true);
+    try {
+      const res = await invoke<AgentRunResult>('resume_agent_task');
+      setOutput(
+        res.summary_lines.length > 0
+          ? `${t('takeover.resumed')} ${res.status}: ${res.summary_lines.join(' | ')}`
+          : t('takeover.resumed'),
+      );
+      await refresh();
+    } catch (err) {
+      setOutput(t('command.error', { error: String(err) }));
+      await refresh();
+    } finally {
+      takeoverBusyRef.current = false;
+      setTakeoverBusy(false);
+    }
+  };
+
+  const handleDismissTakeover = async () => {
+    if (!isTauriHost() || takeoverBusyRef.current) return;
+    takeoverBusyRef.current = true;
+    setTakeoverBusy(true);
+    try {
+      await invoke('dismiss_takeover');
+      setVisualState('idle');
+      await refresh();
+    } catch (err) {
+      setOutput(t('command.error', { error: String(err) }));
+      await refresh();
+    } finally {
+      takeoverBusyRef.current = false;
+      setTakeoverBusy(false);
+    }
+  };
+
   const toggleKill = async () => {
     if (!isTauriHost()) return;
     if (status?.killed) {
@@ -677,7 +737,9 @@ export function FloatingAssistant() {
   return (
     <main
       className={`flex h-screen flex-col gap-2 text-slate-100 ${
-        expanded || status?.pending_approval ? 'p-2' : 'justify-center px-2 py-2'
+        expanded || status?.pending_approval || status?.user_interrupted
+          ? 'p-2'
+          : 'justify-center px-2 py-2'
       }`}
     >
       <HudPill
@@ -699,14 +761,30 @@ export function FloatingAssistant() {
         t={t}
       />
 
-      {!expanded && status?.pending_approval && (
-        <div className="min-h-0 flex-1 overflow-y-auto rounded-2xl border border-amber-400/50 bg-slate-950/94 p-2 shadow-2xl backdrop-blur-xl [&>div]:mt-0">
-          <ApprovalBanner
-            pending={status.pending_approval}
-            replying={replyingApproval}
-            t={t}
-            onReply={(id, ok) => void handleReplyApproval(id, ok)}
-          />
+      {!expanded && (status?.pending_approval || status?.user_interrupted) && (
+        <div
+          className={`min-h-0 flex-1 overflow-y-auto rounded-2xl border bg-slate-950/94 p-2 shadow-2xl backdrop-blur-xl [&>div]:mt-0 ${
+            status?.pending_approval ? 'border-amber-400/50' : 'border-sky-400/50'
+          }`}
+        >
+          {status?.pending_approval ? (
+            <ApprovalBanner
+              pending={status.pending_approval}
+              replying={replyingApproval}
+              t={t}
+              onReply={(id, ok) => void handleReplyApproval(id, ok)}
+            />
+          ) : (
+            <TakeoverBanner
+              preview={status?.paused_prompt_preview ?? null}
+              hasPausedTask={Boolean(status?.has_paused_task)}
+              busy={takeoverBusy}
+              killed={Boolean(status?.killed)}
+              t={t}
+              onResume={() => void handleResumeTakeover()}
+              onDismiss={() => void handleDismissTakeover()}
+            />
+          )}
         </div>
       )}
 
@@ -791,6 +869,17 @@ export function FloatingAssistant() {
               <p className="mt-1.5 font-mono text-[10px] text-sky-300">
                 {t('security.agentBusy')}
               </p>
+            )}
+            {status?.user_interrupted && !status?.pending_approval && (
+              <TakeoverBanner
+                preview={status.paused_prompt_preview}
+                hasPausedTask={status.has_paused_task}
+                busy={takeoverBusy}
+                killed={status.killed}
+                t={t}
+                onResume={() => void handleResumeTakeover()}
+                onDismiss={() => void handleDismissTakeover()}
+              />
             )}
             {status?.pending_approval && (
               <ApprovalBanner

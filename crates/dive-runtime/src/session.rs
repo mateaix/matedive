@@ -27,6 +27,9 @@ pub struct RuntimeStatus {
     pub killed: bool,
     pub keep_local: bool,
     pub agent_busy: bool,
+    pub user_interrupted: bool,
+    pub has_paused_task: bool,
+    pub paused_prompt_preview: Option<String>,
     pub pending_approval: Option<PendingApprovalView>,
     pub device_id: String,
     pub audit_count: usize,
@@ -56,6 +59,7 @@ pub struct Session {
     pub egress: Mutex<EgressPolicy>,
     pub agent_busy: Arc<AtomicBool>,
     user_interrupted: AtomicBool,
+    paused_prompt: Mutex<Option<String>>,
     cancel_notify: tokio::sync::Notify,
     mode: Mutex<Mode>,
     locale: Mutex<Locale>,
@@ -83,6 +87,7 @@ impl Session {
             egress: Mutex::new(EgressPolicy::default()),
             agent_busy: Arc::new(AtomicBool::new(false)),
             user_interrupted: AtomicBool::new(false),
+            paused_prompt: Mutex::new(None),
             cancel_notify: tokio::sync::Notify::new(),
             mode: Mutex::new(Mode::DryRun),
             locale: Mutex::new(Locale::En),
@@ -151,6 +156,18 @@ impl Session {
         self.user_interrupted.store(false, Ordering::SeqCst);
     }
 
+    pub fn set_paused_prompt(&self, prompt: Option<String>) {
+        *self.paused_prompt.lock() = prompt.filter(|p| !p.trim().is_empty());
+    }
+
+    pub fn take_paused_prompt(&self) -> Option<String> {
+        self.paused_prompt.lock().take()
+    }
+
+    pub fn clear_paused_prompt(&self) {
+        *self.paused_prompt.lock() = None;
+    }
+
     pub fn release_all_inputs(&self) {
         let mut held = self.held.lock();
         self.backends.input.release_all(&mut held);
@@ -175,7 +192,9 @@ impl Session {
     /// tasks, releases held inputs, cancels any pending approval, and records audit event.
     pub fn emergency_stop_sync(&self, reason: &str) {
         self.kill_switch.trigger(reason);
+        self.user_interrupted.store(false, Ordering::SeqCst);
         self.steering.clear();
+        self.clear_paused_prompt();
         self.tasks.stop_all();
         self.approvals.cancel();
         self.release_all_inputs();
@@ -509,6 +528,16 @@ impl Session {
         let killed = self.kill_switch.is_killed();
         let keep_local = self.keep_local();
         let agent_busy = self.agent_busy.load(Ordering::SeqCst);
+        let user_interrupted = self.is_interrupted();
+        let paused_prompt_preview = if user_interrupted {
+            self.paused_prompt.lock().as_ref().map(|p| {
+                let redacted = dive_safety::redact(p, &[]);
+                redacted.chars().take(96).collect::<String>()
+            })
+        } else {
+            None
+        };
+        let has_paused_task = self.paused_prompt.lock().is_some();
         let pending_approval = self.approvals.peek_view(Instant::now());
         let device_id = self.governance.device_id();
         let audit_count = self.governance.recent(1000).await.len();
@@ -521,6 +550,9 @@ impl Session {
             killed,
             keep_local,
             agent_busy,
+            user_interrupted,
+            has_paused_task,
+            paused_prompt_preview,
             pending_approval,
             device_id,
             audit_count,
@@ -756,5 +788,37 @@ impl Drop for Session {
     fn drop(&mut self) {
         let mut held = self.held.lock();
         self.backends.input.release_all(&mut held);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn takeover_preserves_redacted_paused_prompt_and_kill_clears_it() {
+        let gov = Arc::new(LocalGovernance::new(None));
+        let session = Session::new(dive_action::fake_backends(), gov);
+        session.set_paused_prompt(Some("send token sk-1234567890abcdefghijklmnop".into()));
+        session.trigger_user_takeover();
+        let st = session.status().await;
+        assert!(st.user_interrupted);
+        assert!(st.has_paused_task);
+        let preview = st.paused_prompt_preview.unwrap();
+        assert!(!preview.contains("sk-1234567890abcdefghijklmnop"));
+
+        session.clear_interrupt();
+        assert_eq!(
+            session.take_paused_prompt().as_deref(),
+            Some("send token sk-1234567890abcdefghijklmnop")
+        );
+
+        session.set_paused_prompt(Some("open Settings".into()));
+        session.emergency_stop_sync("test kill");
+        let st2 = session.status().await;
+        assert!(st2.killed);
+        assert!(!st2.user_interrupted);
+        assert!(!st2.has_paused_task);
+        assert!(st2.paused_prompt_preview.is_none());
     }
 }

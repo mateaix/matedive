@@ -112,5 +112,10 @@
   "hud.steered": "已向运行中任务注入新指令（待处理 {count} 条）",
   "hud.stopPill": "停止",
   "hud.tasksTitle": "会话任务",
-  "hud.tasksEmpty": "暂无进行中或近期任务。"
+  "hud.tasksEmpty": "暂无进行中或近期任务。",
+  "takeover.title": "当前由你接管",
+  "takeover.subtitle": "检测到你的操作，任务已立即暂停。",
+  "takeover.resume": "继续执行",
+  "takeover.dismiss": "放弃",
+  "takeover.resumed": "已恢复暂停的任务。"
 }

@@ -112,5 +112,10 @@
   "hud.steered": "실행 중인 작업에 지시 전달됨 (대기 {count}건)",
   "hud.stopPill": "중지",
   "hud.tasksTitle": "세션 작업",
-  "hud.tasksEmpty": "진행 중이거나 최근 작업이 없습니다."
+  "hud.tasksEmpty": "진행 중이거나 최근 작업이 없습니다.",
+  "takeover.title": "사용자가 제어 중",
+  "takeover.subtitle": "입력이나 이동이 감지되어 작업을 즉시 일시 중지했습니다.",
+  "takeover.resume": "재개",
+  "takeover.dismiss": "버리기",
+  "takeover.resumed": "일시 중지된 작업을 재개했습니다."
 }

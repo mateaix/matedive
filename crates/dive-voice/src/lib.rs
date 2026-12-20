@@ -202,6 +202,54 @@ impl EnergyVad {
     }
 }
 
+/// Trims leading and trailing silence/steady-fan air using `EnergyVad` while keeping
+/// the ~300ms pre-roll + onset frames before the first `VadEvent::Start` and preserving
+/// ALL speech across mid-sentence pauses (>500ms).
+/// Falls back cleanly to the original PCM if speech was too brief to trip `EnergyVad`.
+pub fn trim_silence_with_vad(pcm16_le: &[u8], sample_rate: u32) -> (Vec<u8>, Option<&'static str>) {
+    let rate = sample_rate.max(8000);
+    let chunk_bytes = ((rate as usize * 30) / 1000) * 2;
+    let preroll_bytes = ((rate as usize * 420) / 1000) * 2; // 300ms pre-roll + 90ms onset + 30ms margin
+    if chunk_bytes == 0 || pcm16_le.len() < chunk_bytes {
+        return (pcm16_le.to_vec(), None);
+    }
+    let mut vad = EnergyVad::new(rate);
+    let mut first_start: Option<usize> = None;
+    let mut last_end: Option<usize> = None;
+    let mut last_reason: Option<&'static str> = None;
+    let mut active = false;
+    let mut offset = 0usize;
+    for chunk in pcm16_le.chunks(chunk_bytes) {
+        let even = chunk.len() & !1;
+        if even == 0 {
+            break;
+        }
+        let slice = &chunk[..even];
+        match vad.feed(slice) {
+            Some(VadEvent::Start) => {
+                active = true;
+                if first_start.is_none() {
+                    first_start = Some(offset.saturating_sub(preroll_bytes) & !1);
+                }
+            }
+            Some(VadEvent::End { reason }) => {
+                active = false;
+                last_end = Some((offset + even).min(pcm16_le.len()));
+                last_reason = Some(reason);
+            }
+            None => {}
+        }
+        offset += even;
+    }
+    let Some(start) = first_start else {
+        return (pcm16_le.to_vec(), None);
+    };
+    let end = if active { pcm16_le.len() & !1 } else { last_end.unwrap_or(pcm16_le.len() & !1) };
+    let end = end.max(start);
+    let reason = if end < (pcm16_le.len() & !1) { last_reason } else { None };
+    (pcm16_le[start..end].to_vec(), reason)
+}
+
 pub fn clean_transcript(raw: &str) -> String {
     let mut s = raw.trim().to_string();
     for tag in ["[BLANK_AUDIO]", "(silence)", "(coughing)", "*laughs*", "♪", "♫"] {
@@ -309,6 +357,33 @@ mod tests {
             }
         }
         assert_eq!(ended, Some(VadEvent::End { reason: "noise_escape" }));
+    }
+
+    #[test]
+    fn trim_silence_with_vad_keeps_preroll_and_cuts_trailing_air() {
+        let rate = 16_000;
+        let mut pcm = Vec::new();
+        // 1.5s leading silence + 300ms speech + 1.5s trailing silence
+        pcm.extend_from_slice(&vec![0u8; (rate * 3 / 2) * 2]);
+        pcm.extend_from_slice(&tone_pcm(0.5, 300, rate as u32));
+        pcm.extend_from_slice(&vec![0u8; (rate * 3 / 2) * 2]);
+        let (trimmed, reason) = trim_silence_with_vad(&pcm, rate as u32);
+        assert_eq!(reason, Some("hangover"));
+        assert!(trimmed.len() < pcm.len() / 2);
+        assert!(heard_speech(&trimmed, rate as u32));
+
+        // Mid-sentence 700ms pause must preserve BOTH clauses while trimming outer silence.
+        let mut two_clause = Vec::new();
+        two_clause.extend_from_slice(&vec![0u8; rate * 2]); // 1.0s leading silence
+        two_clause.extend_from_slice(&tone_pcm(0.5, 240, rate as u32));
+        two_clause.extend_from_slice(&vec![0u8; (rate * 7 / 10) * 2]); // 700ms pause
+        two_clause.extend_from_slice(&tone_pcm(0.5, 240, rate as u32));
+        two_clause.extend_from_slice(&vec![0u8; (rate * 3 / 2) * 2]); // 1.5s trailing silence
+        let (kept, r2) = trim_silence_with_vad(&two_clause, rate as u32);
+        assert_eq!(r2, Some("hangover"));
+        // Must still contain > 1.18s (240 + 700 + 240 ms) so clause 2 was NOT dropped.
+        assert!(kept.len() >= ((rate * 115 / 100) * 2));
+        assert!(kept.len() < two_clause.len());
     }
 
     #[test]

@@ -112,5 +112,10 @@
   "hud.steered": "Redirected active run ({count} queued)",
   "hud.stopPill": "Stop",
   "hud.tasksTitle": "Session Tasks",
-  "hud.tasksEmpty": "No active or recent tasks."
+  "hud.tasksEmpty": "No active or recent tasks.",
+  "takeover.title": "You're in control",
+  "takeover.subtitle": "Paused immediately when you moved or typed.",
+  "takeover.resume": "Resume",
+  "takeover.dismiss": "Discard",
+  "takeover.resumed": "Resumed paused task."
 }

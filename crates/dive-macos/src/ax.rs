@@ -100,7 +100,25 @@ impl AccessibilityBackend for MacAccessibility {
             let snap = self.snapshots.lock().get(&n).cloned().ok_or("unknown element")?;
             let handle = self.handles.lock().get(&n).cloned().ok_or("stale element handle")?;
             ax_ffi::verify_not_stale(&snap, &handle, false)?;
-            ax_ffi::perform_action(&handle, "AXPress")
+            match ax_ffi::perform_action(&handle, "AXPress") {
+                Ok(()) => Ok(()),
+                Err(press_err)
+                    if press_err.contains("-25206")
+                        && !matches!(
+                            snap.role.as_str(),
+                            "AXTextField"
+                                | "AXTextArea"
+                                | "AXSearchField"
+                                | "AXComboBox"
+                                | "AXSecureTextField"
+                        ) =>
+                {
+                    ax_ffi::verify_not_stale(&snap, &handle, false)?;
+                    ax_ffi::perform_action(&handle, "AXConfirm")
+                        .map_err(|confirm_err| format!("{press_err}; fallback: {confirm_err}"))
+                }
+                Err(err) => Err(err),
+            }
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -271,13 +289,16 @@ mod ax_ffi {
         if rc == 0 && !out.is_null() { Some(OwnedCf(out)) } else { None }
     }
 
-    fn attr_string(el: &AxRef, name: &str) -> Option<String> {
+    fn attr_string_raw(el: &AxRef, name: &str) -> Option<String> {
         let cf = copy_attr(el, name)?;
         if cf.type_id() != unsafe { CFStringGetTypeID() } {
             return None;
         }
-        let s = unsafe { &*(cf.as_ptr() as *const CFString) }.to_string();
-        if s.is_empty() { None } else { Some(s) }
+        Some(unsafe { &*(cf.as_ptr() as *const CFString) }.to_string())
+    }
+
+    fn attr_string(el: &AxRef, name: &str) -> Option<String> {
+        attr_string_raw(el, name).filter(|s| !s.is_empty())
     }
 
     fn attr_bool(el: &AxRef, name: &str) -> Option<bool> {
@@ -564,6 +585,7 @@ mod ax_ffi {
     }
 
     /// Sets `AXValue` and polls every 10ms up to 200ms so async Electron/Chromium DOMs commit.
+    /// Fails loudly (without logging raw text) if the readback still disagrees after settle.
     pub fn set_value_with_settle(el: &AxRef, text: &str) -> Result<(), String> {
         let _guard = ActionTimeoutGuard::new(el);
         let attr = CFString::from_str("AXValue");
@@ -579,12 +601,49 @@ mod ax_ffi {
             return Err(format!("AXSetValue failed: {rc}"));
         }
         let deadline = Instant::now() + Duration::from_millis(200);
+        let mut last_read = None;
         while Instant::now() < deadline {
-            if attr_string(el, "AXValue").as_deref() == Some(text) {
+            let cur = attr_string_raw(el, "AXValue");
+            if super::verify_value_settled(cur.as_deref(), text).is_ok() {
                 return Ok(());
             }
+            last_read = cur;
             std::thread::sleep(Duration::from_millis(10));
         }
-        Ok(())
+        super::verify_value_settled(last_read.as_deref(), text)
+    }
+}
+
+/// Verifies `AXValue` readback matched the expected string without leaking raw typed text.
+/// Normalizes `\r\n` to `\n` so native line-ending conversions do not trigger false failures.
+pub fn verify_value_settled(readback: Option<&str>, expected: &str) -> Result<(), String> {
+    let exp_norm = expected.replace("\r\n", "\n");
+    match readback {
+        Some(actual) if actual.replace("\r\n", "\n") == exp_norm => Ok(()),
+        Some(actual) => Err(format!(
+            "AXSetValue did not persist after 200ms settle (expected {} chars, got {} chars)",
+            expected.chars().count(),
+            actual.chars().count()
+        )),
+        None => Err("AXSetValue readback unavailable after 200ms settle".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use super::verify_value_settled;
+
+    #[test]
+    fn verify_value_settled_catches_uncommitted_writes_without_leaking_text() {
+        assert!(verify_value_settled(Some("hello"), "hello").is_ok());
+        // Clearing a field (`""`) must succeed when raw readback returns `Some("")`.
+        assert!(verify_value_settled(Some(""), "").is_ok());
+        // Native CRLF -> LF normalization must succeed.
+        assert!(verify_value_settled(Some("a\nb"), "a\r\nb").is_ok());
+        let mismatch = verify_value_settled(Some("secret-old"), "secret-new").unwrap_err();
+        assert!(!mismatch.contains("secret"));
+        assert!(mismatch.contains("expected 10 chars, got 10 chars"));
+        let missing = verify_value_settled(None, "secret-new").unwrap_err();
+        assert!(!missing.contains("secret"));
     }
 }

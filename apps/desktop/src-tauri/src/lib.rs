@@ -329,8 +329,9 @@ fn set_target_window(
             CaptureScope::Private(TargetBinding { pid: p, start_time_us })
         }
     };
-    // Clear stale secure_rects and cancel any pending overlay confirmation on scope switch.
+    // Clear stale secure_rects, paused prompt, and cancel any pending overlay confirmation on scope switch.
     state.secure_rects.lock().clear();
+    state.session.clear_paused_prompt();
     state.overlay.cancel_confirm("Target window changed");
     *state.target_scope.lock() = scope;
     state.session.set_scope(scope);
@@ -424,6 +425,7 @@ async fn set_mode(
 ) -> Result<Mode, String> {
     require_window(&window, "main")?;
     let next = state.session.set_mode(mode).await?;
+    state.session.clear_paused_prompt();
     state.overlay.cancel_confirm("Mode changed");
     state.overlay.set_state(BuddyVisualState::Idle, Some(format!("Mode: {}", next.as_str())));
     Ok(next)
@@ -439,6 +441,7 @@ fn set_drive_consent(
     require_window(&window, "main")?;
     state.session.set_drive_consent(consent);
     if !consent {
+        state.session.clear_paused_prompt();
         state.overlay.cancel_confirm("Drive consent revoked");
         state.overlay.set_state(BuddyVisualState::Idle, Some("Drive consent revoked".into()));
         reset_click_through(&app);
@@ -646,6 +649,10 @@ async fn run_agent_prompt(
     }
     let provider_opt = state.provider.lock().clone();
     let Some(provider) = provider_opt else {
+        if !state.session.kill_switch.is_killed() && state.session.is_interrupted() {
+            state.session.clear_interrupt();
+            state.session.clear_paused_prompt();
+        }
         // No provider configured: execute Channel 1 instant commands directly through Session
         // (never instantiate FakeProvider in production desktop runs).
         let (cx, cy) = state
@@ -808,10 +815,26 @@ async fn run_agent_prompt(
         }
     });
 
+    let busy = dive_runtime::BusyGuard::try_acquire(state.session.agent_busy.clone())?;
+    if !state.session.kill_switch.is_killed() && state.session.is_interrupted() {
+        state.session.clear_interrupt();
+    }
+    state.session.set_paused_prompt(Some(trimmed.to_string()));
     let brain = Brain::new(state.session.clone(), provider, 6)
         .with_decider(Arc::new(dive_model::LocalDecider))
         .with_observer(observer);
-    let rep = brain.run(trimmed).await?;
+    let rep = match brain.run_with_guard(trimmed, busy).await {
+        Ok(r) => r,
+        Err(e) => {
+            if !state.session.is_interrupted() {
+                state.session.clear_paused_prompt();
+            }
+            return Err(e);
+        }
+    };
+    if !matches!(rep.status, RunStatus::Stopped) || !state.session.is_interrupted() {
+        state.session.clear_paused_prompt();
+    }
     if let Some((cmd, reason)) = rep.pending_confirm {
         queue_overlay_confirm(&state, cmd, reason);
     }
@@ -852,6 +875,46 @@ fn get_session_tasks(
 ) -> Result<Vec<dive_runtime::TaskSummary>, String> {
     require_window(&window, "main")?;
     Ok(state.session.tasks.list())
+}
+
+#[tauri::command]
+async fn resume_agent_task(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<AgentRunResult, String> {
+    require_window(&window, "main")?;
+    if state.session.kill_switch.is_killed() {
+        return Err("kill switch is active".to_string());
+    }
+    if state.session.agent_busy.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("another agent run is already active".to_string());
+    }
+    let prompt =
+        state.session.take_paused_prompt().ok_or_else(|| "no paused task to resume".to_string())?;
+    state.session.clear_interrupt();
+    match run_agent_prompt(window, state.clone(), prompt.clone()).await {
+        Ok(res) => Ok(res),
+        Err(e) => {
+            if !state.session.kill_switch.is_killed()
+                && !state.session.agent_busy.load(std::sync::atomic::Ordering::SeqCst)
+                && !e.contains("already active")
+            {
+                state.session.set_paused_prompt(Some(prompt));
+            }
+            Err(e)
+        }
+    }
+}
+
+#[tauri::command]
+fn dismiss_takeover(window: WebviewWindow, state: State<'_, AppState>) -> Result<(), String> {
+    require_window(&window, "main")?;
+    state.session.clear_interrupt();
+    state.session.clear_paused_prompt();
+    if !state.session.kill_switch.is_killed() {
+        state.overlay.set_state(BuddyVisualState::Idle, Some("Ready".into()));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1169,6 +1232,9 @@ async fn voice_stop_and_transcribe(
             stopped: false,
             silence: true,
             cancelled: true,
+            raw_ms: 0,
+            sent_ms: 0,
+            vad_end_reason: None,
         });
     };
     let expected_epoch = token >> 2;
@@ -1613,10 +1679,11 @@ pub fn run() {
                         let _ = h2.run_on_main_thread(move || {
                             ov2.cancel_confirm("User took over");
                             ov2.set_state(
-                                BuddyVisualState::Idle,
+                                BuddyVisualState::WaitingForUser,
                                 Some("Paused — user took over".into()),
                             );
                             reset_click_through(&h3);
+                            let _ = tauri::Emitter::emit(&h3, "session://takeover", true);
                         });
                     }
                     dive_safety::InterruptAction::Ignore => {}
@@ -1646,6 +1713,8 @@ pub fn run() {
             get_provider_config,
             set_provider_config,
             run_agent_prompt,
+            resume_agent_task,
+            dismiss_takeover,
             steer_agent_task,
             get_session_tasks,
             run_instant_command,

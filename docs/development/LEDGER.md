@@ -23,8 +23,8 @@
 | **R15** | Mid-flight dynamic steering, speculative streaming line execution, real `Command::Task` delegation & live macOS `SCStream`/`AXPress` fixes | Completed | `895c68e` |
 | **R16** | Skydive-grade minimalist top-center floating pill HUD & on-overlay clickable Stop/Takeover pill | Completed | `74bd626` |
 | **R17** | Real-time perception depth: own-window exclusion, target-app `sourceRect` cropping & delta-box Live video | Completed | `89dae8d` |
-| **R18** | In-situ tutoring annotations (`Step` badges, `Answer` cards, TTL fade, dismiss) & full 9-tool Live synergy | Completed | Pending push |
-| **R19** | Native execution reliability, takeover pause/resume UX & early-endpointing voice | Planned | — |
+| **R18** | In-situ tutoring annotations (`Step` badges, `Answer` cards, TTL fade, dismiss) & full 9-tool Live synergy | Completed | `08057f7` |
+| **R19** | Native execution reliability, takeover pause/resume UX & VAD silence-trimming voice pipeline | Completed | Pending push |
 | **R20** | Dual-benchmark performance shootout, expanded closed-loop E2E, final adversarial audit & release | Planned | — |
 
 ## Architectural Decision Log (ADR)
@@ -667,3 +667,43 @@ Independent reviewer subagent (`R18 Adversarial Reviewer`) audited `dive-protoco
 
 ### Next Round (R19)
 Native execution reliability (`AXValue` readback verification & fallback for custom controls), instant user takeover pause/resume UX banner in `HudPill.tsx` (preserving paused prompt/context across 5-language i18n), and wiring `EnergyVAD` + `EarlyTranscriber` into `VoiceController`.
+
+## R19 Execution Log
+
+### Dual-Benchmark Gap Addressed
+- **Freefall gap**: `set_value_with_settle` silently returned `Ok(())` when `AXValue` failed to persist after 200ms, `perform_press` lacked a safe `-25206` (`kAXErrorActionUnsupported`) fallback, and push-to-talk uploaded leading/trailing dead air & steady-fan hum directly to STT.
+- **ChatGPT Skydive gap**: Physical user takeover (`MacInputTap`) dropped the active prompt context without presenting an explicit `"You're in control — Resume / Discard"` banner to hand control smoothly back to MateDive.
+
+### Completed Capabilities
+- `crates/dive-macos/src/ax.rs`:
+  - Added `attr_string_raw` (preserving `Some("")` when clearing a field), `verify_value_settled` (CRLF→LF normalized, zero raw text/secret leakage — char counts only), and strict post-write verification in `set_value_with_settle`.
+  - Added `AXConfirm` fallback on `perform_press` strictly for `-25206` (`kAXErrorActionUnsupported`), excluding text-input roles (`AXTextField`, `AXTextArea`, `AXSearchField`, `AXComboBox`, `AXSecureTextField`) and re-running `verify_not_stale` before fallback.
+  - Added unit test `verify_value_settled_catches_uncommitted_writes_without_leaking_text`.
+- `crates/dive-voice/src/lib.rs` & `apps/desktop/src-tauri/src/voice.rs`:
+  - Added `trim_silence_with_vad` using `EnergyVad` byte offsets (preserving ~420ms pre-roll + onset frames, preserving all speech across >500ms mid-sentence pauses, and trimming only outer silence/steady-fan air) + unit test `trim_silence_with_vad_keeps_preroll_and_cuts_trailing_air`.
+  - Wired `trim_silence_with_vad` into `VoiceController::stop_and_transcribe` and added `raw_ms`, `sent_ms`, and `vad_end_reason` telemetry on `TranscriptResult`.
+- `crates/dive-runtime/src/session.rs`:
+  - Added `paused_prompt`, `set_paused_prompt`, `take_paused_prompt`, `clear_paused_prompt`, and `RuntimeStatus::{user_interrupted, has_paused_task, paused_prompt_preview}` (redacted, 96-char cap, exposed **only** while `user_interrupted == true`).
+  - Preserved `paused_prompt` across `trigger_user_takeover()`; cleared both `user_interrupted` and `paused_prompt` in `emergency_stop_sync()`. Added unit test `takeover_preserves_redacted_paused_prompt_and_kill_clears_it`.
+- `apps/desktop/src-tauri/src/lib.rs`:
+  - Acquired `BusyGuard` before mutating `paused_prompt` in `run_agent_prompt` (`brain.run_with_guard`), preserved `paused_prompt` on takeover interruption, cleared it on `set_mode`, `set_target_window`, and `set_drive_consent(false)`.
+  - Added `"main"`-restricted `resume_agent_task` (safe conditional restore on `Err`) and `dismiss_takeover` commands.
+  - Emitted `session://takeover` and transitioned `MacInputTap` `Interrupt` to `BuddyVisualState::WaitingForUser`.
+- `apps/desktop/src/components/panels/TakeoverBanner.tsx`, `FloatingAssistant.tsx`, `types.ts`, & all 5 locale JSONs (`en`, `zh-CN`, `ja`, `es`, `ko`):
+  - Added compact `TakeoverBanner` rendered inside `pill-alert` (and expanded drawer) with Resume/Discard controls, `takeoverBusyRef` guard, `session://takeover` + confirm-clear refresh triggers, and 5 new `takeover.*` keys (**119 keys × 5 locales**, 100% parity enforced by Vitest).
+
+### Test Evidence (R19)
+- `cd apps/desktop && npm test`: **8/8 passed** (Vitest 5.1.2: 5-language 119-key parity + HUD math).
+- `cd apps/desktop && npm run build`: **PASS** (`tsc --noEmit && vite build`, 112 ms; `dist/assets/index-B2LKxLyd.js` 304.87 kB).
+- `cargo run -p xtask -- check`: **PASS** (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `Info.plist` byte parity).
+- `cargo run -p xtask -- verify-schemas`: **PASS** (`schema_spec` 4/4, `governance_spi` 3/3).
+- `cargo test --workspace`: **103/103 passed, 0 failed, 0 ignored** (incl. `dive-macos` 12/12, `dive-voice` 6/6, `dive-runtime` 15/15, `matedive-desktop-lib` 5/5, `matedive-e2e` 4/4).
+- `cargo build -p matedive-desktop`: **PASS**.
+- `cargo run -p xtask -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- Read-only reference repo: `git -C /Users/mate/Codes/Open-Source/ai/freefall status --short` returned empty.
+
+### Adversarial Review Summary (R19)
+Independent reviewer subagent (`R19 Adversarial Reviewer`) audited all R19 changes across `dive-macos/src/ax.rs`, `dive-voice/src/lib.rs`, `dive-runtime/src/session.rs`, `src-tauri/src/{voice,lib}.rs`, `TakeoverBanner.tsx`, `FloatingAssistant.tsx`, `types.ts`, and all 5 locale JSONs. Reported **0 P0 / 4 P1 / 3 P2**. Fixed **all 4 P1** (`trim_silence_with_vad` multi-clause preservation & onset/pre-roll byte-offset window; `BusyGuard`-serialized `paused_prompt` + safe `resume_agent_task` restore; `session://takeover` + confirm-clear refresh so `ApprovalBanner` never sticks; `attr_string_raw` preserving `Some("")` + CRLF→LF normalization in `verify_value_settled`) and **all 3 P2** (`perform_press` fallback restricted to `-25206` non-text roles + `verify_not_stale` re-check; `paused_prompt_preview` hidden unless `user_interrupted == true`; scope/mode/consent/kill-switch takeover state cleanup + `handleDismissTakeover` error refresh). Re-ran full verification suite with 103/103 Cargo + 8/8 Vitest passing.
+
+### Next Round (R20)
+Expand `tests/e2e` with closed-loop R15–R19 tests (steering, speculative execution, takeover pause→resume, 9-tool Live & tutoring TTL), run Criterion hot-path benchmarks, execute whole-repo R15–R20 adversarial audit, and verify distributable macOS `.app`/`.dmg` release build.

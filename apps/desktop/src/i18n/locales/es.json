@@ -112,5 +112,10 @@
   "hud.steered": "Tarea activa redirigida ({count} en cola)",
   "hud.stopPill": "Detener",
   "hud.tasksTitle": "Tareas de sesión",
-  "hud.tasksEmpty": "Sin tareas activas ni recientes."
+  "hud.tasksEmpty": "Sin tareas activas ni recientes.",
+  "takeover.title": "Tú tienes el control",
+  "takeover.subtitle": "En pausa inmediata al mover o escribir.",
+  "takeover.resume": "Reanudar",
+  "takeover.dismiss": "Descartar",
+  "takeover.resumed": "Tarea en pausa reanudada."
 }

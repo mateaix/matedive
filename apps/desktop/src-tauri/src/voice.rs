@@ -1,7 +1,7 @@
 use dive_voice::{
     DEFAULT_CAPTURE_RATE, MAX_UTTERANCE_BYTES, MicCapture, NativeTts, OpenAISttConfig,
     OpenAISttProvider, SttProvider, SttSecret, clean_transcript, has_default_mic, heard_speech,
-    is_stop,
+    is_stop, trim_silence_with_vad,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,9 @@ pub struct TranscriptResult {
     pub stopped: bool,
     pub silence: bool,
     pub cancelled: bool,
+    pub raw_ms: u32,
+    pub sent_ms: u32,
+    pub vad_end_reason: Option<String>,
 }
 
 struct SttHolder {
@@ -214,14 +217,21 @@ impl VoiceController {
             task.abort();
         }
         let audio = std::mem::take(&mut *self.pcm_buf.lock());
+        let raw_ms = ((audio.len() / 2) as u64 * 1000 / DEFAULT_CAPTURE_RATE as u64) as u32;
         if !heard_speech(&audio, DEFAULT_CAPTURE_RATE) {
             return Ok(TranscriptResult {
                 transcript: String::new(),
                 stopped: false,
                 silence: true,
                 cancelled: false,
+                raw_ms,
+                sent_ms: 0,
+                vad_end_reason: None,
             });
         }
+        let (trimmed_audio, vad_end_reason) = trim_silence_with_vad(&audio, DEFAULT_CAPTURE_RATE);
+        let sent_ms =
+            ((trimmed_audio.len() / 2) as u64 * 1000 / DEFAULT_CAPTURE_RATE as u64) as u32;
         let (provider, provider_name, endpoint) = self
             .stt
             .lock()
@@ -251,14 +261,19 @@ impl VoiceController {
             session.record_egress_blocked(&provider_name, "disallowed by allowed_providers").await;
             return Err("STT provider disallowed by governance policy".to_string());
         }
-        let raw =
-            provider.transcribe(&audio, DEFAULT_CAPTURE_RATE).await.map_err(|e| e.to_string())?;
+        let raw = provider
+            .transcribe(&trimmed_audio, DEFAULT_CAPTURE_RATE)
+            .await
+            .map_err(|e| e.to_string())?;
         if self.generation.load(Ordering::SeqCst) != my_gen {
             return Ok(TranscriptResult {
                 transcript: String::new(),
                 stopped: false,
                 silence: false,
                 cancelled: true,
+                raw_ms,
+                sent_ms,
+                vad_end_reason: vad_end_reason.map(str::to_string),
             });
         }
         let cleaned = clean_transcript(&raw);
@@ -268,10 +283,21 @@ impl VoiceController {
                 stopped: false,
                 silence: true,
                 cancelled: false,
+                raw_ms,
+                sent_ms,
+                vad_end_reason: vad_end_reason.map(str::to_string),
             });
         }
         let stopped = is_stop(&cleaned);
-        Ok(TranscriptResult { transcript: cleaned, stopped, silence: false, cancelled: false })
+        Ok(TranscriptResult {
+            transcript: cleaned,
+            stopped,
+            silence: false,
+            cancelled: false,
+            raw_ms,
+            sent_ms,
+            vad_end_reason: vad_end_reason.map(str::to_string),
+        })
     }
 
     pub fn speak(&self, text: &str) -> Result<(), String> {

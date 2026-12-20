@@ -23,6 +23,9 @@ export interface RuntimeStatus {
   killed: boolean;
   keep_local: boolean;
   agent_busy: boolean;
+  user_interrupted: boolean;
+  has_paused_task: boolean;
+  paused_prompt_preview: string | null;
   pending_approval: PendingApprovalView | null;
   device_id: string;
   audit_count: number;
@@ -98,6 +101,9 @@ export interface TranscriptResult {
   stopped: boolean;
   silence: boolean;
   cancelled: boolean;
+  raw_ms?: number;
+  sent_ms?: number;
+  vad_end_reason?: string | null;
 }
 
 export type LiveKind = 'openai-realtime' | 'gemini-live';
