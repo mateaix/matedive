@@ -649,10 +649,6 @@ async fn run_agent_prompt(
     }
     let provider_opt = state.provider.lock().clone();
     let Some(provider) = provider_opt else {
-        if !state.session.kill_switch.is_killed() && state.session.is_interrupted() {
-            state.session.clear_interrupt();
-            state.session.clear_paused_prompt();
-        }
         // No provider configured: execute Channel 1 instant commands directly through Session
         // (never instantiate FakeProvider in production desktop runs).
         let (cx, cy) = state
@@ -668,6 +664,10 @@ async fn run_agent_prompt(
             "no model provider configured (configure one above or use an instant command)"
                 .to_string()
         })?;
+        if !state.session.kill_switch.is_killed() && state.session.is_interrupted() {
+            state.session.clear_interrupt();
+            state.session.clear_paused_prompt();
+        }
         let summary = safe_command_summary(&cmd);
         let target = cmd.target_point();
         let rec = state.session.dispatch(cmd, Some("desktop-instant".to_string())).await;

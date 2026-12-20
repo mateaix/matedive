@@ -784,31 +784,6 @@ impl Brain {
                             state.turn_notes.push(note);
                         }
                         TaskOp::Add => {
-                            if let Some(m) = dive_safety::check_text_deny(text, &[]) {
-                                return match m {
-                                    dive_safety::DenyMatch::HardDeny(reason) => {
-                                        let r = format!("task add denied by safety rule: {reason}");
-                                        state.records.push(DispatchRecord {
-                                            command: rec.command,
-                                            verdict: Verdict::Deny { reason: r },
-                                            executed: false,
-                                            via: None,
-                                        });
-                                        Ok(CommandOutcome::Deny)
-                                    }
-                                    dive_safety::DenyMatch::RequireConfirm(reason) => {
-                                        let r = format!("task add requires confirmation: {reason}");
-                                        let pending = (rec.command.clone(), r.clone());
-                                        state.records.push(DispatchRecord {
-                                            command: rec.command,
-                                            verdict: Verdict::Confirm { reason: r },
-                                            executed: false,
-                                            via: None,
-                                        });
-                                        Ok(CommandOutcome::NeedsConfirm(pending))
-                                    }
-                                };
-                            }
                             if self.session.kill_switch.is_killed() || self.session.is_interrupted()
                             {
                                 return Ok(CommandOutcome::Stop);
@@ -834,35 +809,6 @@ impl Brain {
                             }
                         }
                         TaskOp::Delegate => {
-                            if let Some(m) = dive_safety::check_text_deny(text, &[]) {
-                                return match m {
-                                    dive_safety::DenyMatch::HardDeny(reason) => {
-                                        let r = format!(
-                                            "task delegate denied by safety rule: {reason}"
-                                        );
-                                        state.records.push(DispatchRecord {
-                                            command: rec.command,
-                                            verdict: Verdict::Deny { reason: r },
-                                            executed: false,
-                                            via: None,
-                                        });
-                                        Ok(CommandOutcome::Deny)
-                                    }
-                                    dive_safety::DenyMatch::RequireConfirm(reason) => {
-                                        let r = format!(
-                                            "task delegate requires confirmation: {reason}"
-                                        );
-                                        let pending = (rec.command.clone(), r.clone());
-                                        state.records.push(DispatchRecord {
-                                            command: rec.command,
-                                            verdict: Verdict::Confirm { reason: r },
-                                            executed: false,
-                                            via: None,
-                                        });
-                                        Ok(CommandOutcome::NeedsConfirm(pending))
-                                    }
-                                };
-                            }
                             if self.session.kill_switch.is_killed() || self.session.is_interrupted()
                             {
                                 return Ok(CommandOutcome::Stop);

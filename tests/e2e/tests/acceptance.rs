@@ -545,3 +545,191 @@ async fn e2e_macos_fixture_app_lifecycle_and_safety() {
         .expect("fixture_app did not emit SUBMITTED: after AXPress");
     assert!(submitted_line.starts_with("SUBMITTED:"), "unexpected output: {submitted_line}");
 }
+
+#[tokio::test]
+async fn e2e_r15_to_r19_steering_takeover_tutoring_and_live_tools() {
+    use dive_protocol::{CoordinateSpace, DrawShape, command::ParseContext, command::parse_line};
+    use dive_runtime::HarnessEvent;
+
+    // 1. Mid-flight steering redirects an active HTTP SSE run safely
+    let state = Arc::new(MockLlmState { calls: AtomicUsize::new(0) });
+    let app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(|State(s): State<Arc<MockLlmState>>, body: Bytes| async move {
+                let n = s.calls.fetch_add(1, Ordering::SeqCst);
+                let text = String::from_utf8_lossy(&body);
+                let reply = match n {
+                    0 => "move 120 140\nwait 150\nmove 200 220\n",
+                    _ => {
+                        assert!(
+                            text.contains("switch to summary"),
+                            "expected mid-flight steering directive in follow-up turn"
+                        );
+                        "step 1 120 140 \"Start\"\nanswer \"Summary ready\" keep\ndone \"steered\"\n"
+                    }
+                };
+                ([(CONTENT_TYPE, "text/event-stream")], sse_body(reply))
+            }),
+        )
+        .with_state(state.clone());
+    let listener =
+        tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let gov = Arc::new(LocalGovernance::new(None));
+    let session = Arc::new(Session::new(fake_backends(), gov));
+    let provider = Arc::new(
+        OpenAIProvider::new(ProviderConfig {
+            kind: ProviderKind::OpenaiCompat,
+            model: "e2e-r20".into(),
+            base_url: Some(format!("http://{addr}/v1")),
+            api_key: None,
+            timeout_secs: 10,
+            coordinate_space: None,
+        })
+        .unwrap(),
+    );
+    let sess_obs = session.clone();
+    let injected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let inj_obs = injected.clone();
+    let board = Arc::new(parking_lot::Mutex::new(dive_overlay::DrawBoard::new()));
+    let board_obs = board.clone();
+    let observer: dive_runtime::HarnessObserver = Arc::new(move |ev| match ev {
+        HarnessEvent::CommandEvaluated { summary, .. } => {
+            if summary.contains("move") && !inj_obs.swap(true, Ordering::SeqCst) {
+                let _ = sess_obs.steer("switch to summary");
+            }
+        }
+        HarnessEvent::DrawRequested { cmd } => {
+            let _ = board_obs.lock().add(cmd, &[]);
+        }
+        _ => {}
+    });
+    let brain = Brain::new(session.clone(), provider, 4)
+        .with_decider(Arc::new(LocalDecider))
+        .with_observer(observer);
+    let rep = brain.run("move cursor across form").await.unwrap();
+    assert_eq!(rep.status, RunStatus::Completed);
+    assert!(injected.load(Ordering::SeqCst));
+    assert!(state.calls.load(Ordering::SeqCst) >= 2);
+    // Tutoring Step badge + kept Answer card rendered onto DrawBoard, then Step fades via TTL
+    {
+        let mut b = board.lock();
+        assert!(b.items().iter().any(|i| i.shape == DrawShape::Step && i.step_number == Some(1)));
+        assert!(b.items().iter().any(|i| i.shape == DrawShape::Answer && i.keep));
+        for _ in 0..180 {
+            let _ = b.step_with_dirty(0.05);
+        }
+        assert!(b.items().iter().all(|i| i.shape != DrawShape::Step));
+        assert!(b.items().iter().any(|i| i.shape == DrawShape::Answer && i.keep));
+    }
+
+    // 2. Takeover preserves redacted paused prompt; resume consumes it; kill switch clears both
+    session.set_paused_prompt(Some("review invoice sk-9876543210abcdefghijklmnop".into()));
+    session.trigger_user_takeover();
+    let st = session.status().await;
+    assert!(st.user_interrupted && st.has_paused_task);
+    assert!(!st.paused_prompt_preview.as_deref().unwrap().contains("sk-9876543210"));
+    session.clear_interrupt();
+    assert!(session.status().await.paused_prompt_preview.is_none());
+    assert!(session.take_paused_prompt().is_some());
+    session.set_paused_prompt(Some("draft reply".into()));
+    session.trigger_user_takeover();
+    session.emergency_stop_sync("e2e kill");
+    let st_killed = session.status().await;
+    assert!(st_killed.killed && !st_killed.user_interrupted && !st_killed.has_paused_task);
+
+    // 3. Channel 2 Live exposes all 9 tools and protocol rejects invalid tutoring draw args
+    let tool_names: Vec<String> = dive_live::live_tool_declarations()
+        .into_iter()
+        .filter_map(|v| v.get("name").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    assert_eq!(tool_names.len(), 9);
+    for expected in [
+        "matedive_observe",
+        "matedive_act",
+        "matedive_find",
+        "matedive_draw",
+        "matedive_check",
+        "matedive_task",
+        "matedive_point",
+        "matedive_set_mode",
+        "matedive_stop",
+    ] {
+        assert!(tool_names.iter().any(|n| n == expected), "missing live tool {expected}");
+    }
+    let ctx = ParseContext {
+        frame_width: 1280,
+        frame_height: 800,
+        space: CoordinateSpace::Pixel,
+        platform: Platform::Macos,
+        elements: &[],
+    };
+    assert!(parse_line("step 100 10 10 \"bad\"", &ctx).is_err());
+    assert!(parse_line("highlight 10 20", &ctx).is_err());
+
+    // 4. Voice VAD trims outer silence while preserving mid-sentence pause between clauses
+    let rate = 16_000usize;
+    let tone = |ms: usize| -> Vec<u8> {
+        let count = (rate * ms) / 1000;
+        let mut out = Vec::with_capacity(count * 2);
+        for i in 0..count {
+            let v = ((i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin() * 0.5 * 32767.0)
+                as i16;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+    let mut pcm = vec![0u8; rate * 2];
+    pcm.extend_from_slice(&tone(240));
+    pcm.extend_from_slice(&vec![0u8; (rate * 7 / 10) * 2]);
+    pcm.extend_from_slice(&tone(240));
+    pcm.extend_from_slice(&vec![0u8; rate * 3]);
+    let (trimmed, reason) = dive_voice::trim_silence_with_vad(&pcm, rate as u32);
+    assert_eq!(reason, Some("hangover"));
+    assert!(trimmed.len() >= (rate * 115 / 100) * 2 && trimmed.len() < pcm.len());
+
+    // 5. Command::Task enforces built-in hard-deny AND governance extra_deny_substrings at SafetyGate
+    {
+        let gov_t = Arc::new(LocalGovernance::new(None));
+        let sess_t = Arc::new(Session::new(fake_backends(), gov_t.clone()));
+        let rec_builtin = sess_t
+            .dispatch(
+                Command::Task { op: dive_protocol::TaskOp::Delegate, text: "rm -rf /tmp/x".into() },
+                Some("r20-task-deny".into()),
+            )
+            .await;
+        assert!(matches!(rec_builtin.verdict, Verdict::Deny { .. }));
+        assert!(!rec_builtin.executed);
+        let bundle = PolicyBundle {
+            policy_id: "r20-deny".into(),
+            version: 1,
+            allowed_modes: vec![Mode::DryRun, Mode::Guide, Mode::Background],
+            allow_drive_mode: false,
+            require_confirm_for_all_mutations: false,
+            max_actions_per_minute: 60,
+            extra_deny_substrings: vec!["corp-blocked".into()],
+            allowed_providers: None,
+        };
+        dive_governance::PolicyEngine::apply_remote_policy(gov_t.as_ref(), bundle).await.unwrap();
+        let rec_policy = sess_t
+            .dispatch(
+                Command::Task {
+                    op: dive_protocol::TaskOp::Add,
+                    text: "export corp-blocked sheet".into(),
+                },
+                Some("r20-policy-deny".into()),
+            )
+            .await;
+        assert!(matches!(rec_policy.verdict, Verdict::Deny { .. }));
+        assert!(!rec_policy.executed);
+    }
+
+    srv.abort();
+}

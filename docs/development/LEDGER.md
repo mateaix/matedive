@@ -24,8 +24,11 @@
 | **R16** | Skydive-grade minimalist top-center floating pill HUD & on-overlay clickable Stop/Takeover pill | Completed | `74bd626` |
 | **R17** | Real-time perception depth: own-window exclusion, target-app `sourceRect` cropping & delta-box Live video | Completed | `89dae8d` |
 | **R18** | In-situ tutoring annotations (`Step` badges, `Answer` cards, TTL fade, dismiss) & full 9-tool Live synergy | Completed | `08057f7` |
-| **R19** | Native execution reliability, takeover pause/resume UX & VAD silence-trimming voice pipeline | Completed | Pending push |
-| **R20** | Dual-benchmark performance shootout, expanded closed-loop E2E, final adversarial audit & release | Planned | — |
+| **R19** | Native execution reliability, takeover pause/resume UX & VAD silence-trimming voice pipeline | Completed | `07e2267` |
+| **R20** | Expanded closed-loop E2E, Criterion benchmarks, whole-repo audit & `.app`/`.dmg` release | Completed | Pending push |
+| **R21** | Bbox-tagged delta-box Live video & Live `click @tN` coordinate-verb grounding parity | Planned | — |
+| **R22** | Speculative voice pre-transcription (`EarlyTranscriber`) & live mic level feedback | Planned | — |
+| **R23** | Benchmark expansion, 5-language docs parity sync, final audit & release refresh | Planned | — |
 
 ## Architectural Decision Log (ADR)
 
@@ -707,3 +710,42 @@ Independent reviewer subagent (`R19 Adversarial Reviewer`) audited all R19 chang
 
 ### Next Round (R20)
 Expand `tests/e2e` with closed-loop R15–R19 tests (steering, speculative execution, takeover pause→resume, 9-tool Live & tutoring TTL), run Criterion hot-path benchmarks, execute whole-repo R15–R20 adversarial audit, and verify distributable macOS `.app`/`.dmg` release build.
+
+## R20 Execution Log
+
+### Completed Capabilities
+- `tests/e2e/Cargo.toml` & `tests/e2e/tests/acceptance.rs`:
+  - Added `e2e_r15_to_r19_steering_takeover_tutoring_and_live_tools` covering: real loopback HTTP SSE mid-flight steering (`SteeringQueue` redirecting active turn); tutoring `DrawShape::{Step, Answer}` + `DrawBoard` TTL auto-fade (keeping `keep: true`); takeover pause → redacted `paused_prompt_preview` → resume consumption → `emergency_stop_sync` clearing; all 9 `dive_live::live_tool_declarations()` + invalid draw rejections; multi-clause `trim_silence_with_vad` pause preservation; and `Command::Task` denial under both built-in hard-deny and governance `extra_deny_substrings`.
+- **R15–R20 Final Audit Fixes**:
+  - `crates/dive-safety/src/gate.rs` & `crates/dive-runtime/src/harness.rs`: added `Command::Task { op: TaskOp::Add | TaskOp::Delegate, text }` arm inside `SafetyGate::evaluate` enforcing built-in & `extra_deny_substrings` upfront (so audit logs, `CommandEvaluated`, `Brain`, and `matedive_act` never log `Allow` before denying) and removed duplicate post-dispatch `check_text_deny(text, &[])` blocks from `harness.rs`.
+  - `apps/desktop/src-tauri/src/live.rs`: restricted `matedive_task` `delegate` approval queueing strictly to `if let Ok(s) = confirm_snap` (no orphan `live-{uuid}` approval) and made `matedive_check` `untrusted_action_data` delimiter sanitization case-insensitive.
+  - `crates/dive-macos/src/{capture,ax}.rs`: tightened `Private` `SCStream` reuse tolerance `area_tol` from `16.0pt` to `8.0pt` (matching crop padding) and passed `forbid_secure: true` in `perform_press` for defense-in-depth.
+  - `apps/desktop/src-tauri/src/lib.rs`: moved takeover clear in no-provider `run_agent_prompt` path to *after* `match_instant(...)` validates the command.
+
+### Test, Benchmark & Release Evidence (R20)
+- `cd apps/desktop && npm test`: **8/8 passed** (Vitest 5.1.2: 5-language 119-key parity + HUD math).
+- `cd apps/desktop && npm run build`: **PASS** (`tsc --noEmit && vite build`, 115 ms; `dist/assets/index-B2LKxLyd.js` 304.87 kB).
+- `cargo run -p xtask -- check`: **PASS** (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `Info.plist` byte parity).
+- `cargo run -p xtask -- verify-schemas`: **PASS** (`schema_spec` 4/4, `governance_spi` 3/3).
+- `cargo test --workspace`: **104/104 passed, 0 failed, 0 ignored** (incl. `matedive-e2e` **5/5** in 0.84s).
+- `cargo run -p xtask -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- `cargo run -p xtask -- bench` (Criterion `0.8.2`, `--quick`, arm64 release, zero regressions):
+  - `protocol_parse_line`: **654.27 ns** `[650.56 ns .. 669.10 ns]`
+  - `safety_gate_evaluate_and_deny`: **3.5169 µs** `[3.4794 µs .. 3.5263 µs]`
+  - `capture_change_gate_and_mask_1280x800`: **100.45 µs** `[100.04 µs .. 100.56 µs]`
+  - `overlay_buddy_tick_and_hit_test`: **34.118 ns** `[34.102 ns .. 34.183 ns]`
+  - `crypto_mcp_token_and_gov_hmac`: **376.81 ns** `[373.21 ns .. 377.71 ns]`
+  - `steering_queue_push_drain`: **39.777 ns** `[39.684 ns .. 40.147 ns]`
+  - `semantic_grounding_resolve_20ax`: **4.6899 µs** `[4.6859 µs .. 4.7060 µs]`
+  - `task_manager_add_list_64cap`: **8.6689 µs** `[8.4676 µs .. 8.7193 µs]`
+  - `vision_diff_box_crop_1280x800`: **2.3171 ms** `[2.3015 ms .. 2.3210 ms]`
+- `cd apps/desktop && cargo tauri build --bundles app,dmg`: **PASS**:
+  - `target/release/bundle/macos/MateDive.app` (`Mach-O 64-bit executable arm64`, `LSUIElement = true`, `LSMinimumSystemVersion = 14.0`, all 5 TCC usage descriptions verified via `plutil -p`).
+  - `target/release/bundle/dmg/MateDive_0.1.0_aarch64.dmg` (`5.9M`).
+- Read-only reference repo: `git -C /Users/mate/Codes/Open-Source/ai/freefall status --short` returned empty (`67d3757`).
+
+### Adversarial Review Summary (R20)
+Independent reviewer subagent (`R20 Final Adversarial Reviewer`) audited the entire R15–R20 delta (`b3e2549..07e2267` + working tree), verifying crate DAG boundaries, zero Vue/JVM/OpenSSL, 5-language 119-key parity, and test authenticity. Reported **0 P0 / 1 P1 / 5 P2**. Fixed **all P1 & code P2 findings** (`Command::Task` `SafetyGate` arm + `harness.rs` cleanup + E2E assertions; orphan `live-{uuid}` approval removal; `area_tol = 8.0pt`; no-provider takeover clear ordering; case-insensitive `untrusted_action_data` sanitization; `perform_press` `forbid_secure: true`) and verified 104/104 Cargo + 8/8 Vitest + `.app`/`.dmg` release build.
+
+### Next Round (R21)
+Enable bbox-tagged delta-box Live video in `GeminiLiveBackend` (`supports_delta_crop` + `send_image_with_caption` with non-turn-completing coordinate hint) and add screenshot-space projection for coordinate verbs (`click`, `double`, `move`, `point`) targeting `@tN`/`@"label"` in `resolve_live_line`.

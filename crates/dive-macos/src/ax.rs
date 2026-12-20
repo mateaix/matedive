@@ -99,7 +99,7 @@ impl AccessibilityBackend for MacAccessibility {
         {
             let snap = self.snapshots.lock().get(&n).cloned().ok_or("unknown element")?;
             let handle = self.handles.lock().get(&n).cloned().ok_or("stale element handle")?;
-            ax_ffi::verify_not_stale(&snap, &handle, false)?;
+            ax_ffi::verify_not_stale(&snap, &handle, true)?;
             match ax_ffi::perform_action(&handle, "AXPress") {
                 Ok(()) => Ok(()),
                 Err(press_err)
@@ -113,7 +113,7 @@ impl AccessibilityBackend for MacAccessibility {
                                 | "AXSecureTextField"
                         ) =>
                 {
-                    ax_ffi::verify_not_stale(&snap, &handle, false)?;
+                    ax_ffi::verify_not_stale(&snap, &handle, true)?;
                     ax_ffi::perform_action(&handle, "AXConfirm")
                         .map_err(|confirm_err| format!("{press_err}; fallback: {confirm_err}"))
                 }

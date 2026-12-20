@@ -341,7 +341,7 @@ impl MacCapture {
             }
             (_, d) => d.cloned(),
         };
-        let area_tol = if matches!(scope, CaptureScope::Private(_)) { 16.0 } else { 0.5 };
+        let area_tol = if matches!(scope, CaptureScope::Private(_)) { 8.0 } else { 0.5 };
 
         let mut reuse_shared: Option<Arc<stream::StreamShared>> = None;
         let mut stale_to_drop: Option<stream::ActiveStream> = None;

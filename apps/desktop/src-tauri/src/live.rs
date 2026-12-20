@@ -1130,7 +1130,18 @@ async fn dispatch_live_tool(
                     "error": "no vision decider configured for matedive_check"
                 });
             }
-            let safe_q = question.replace("</UNTRUSTED_ACTION_DATA>", "[/UNTRUSTED_ACTION_DATA]");
+            let safe_q = {
+                let mut s = question.to_string();
+                loop {
+                    let lower = s.to_ascii_lowercase();
+                    let Some(start) = lower.find("untrusted_action_data") else {
+                        break;
+                    };
+                    let end = start + "untrusted_action_data".len();
+                    s.replace_range(start..end, "untrusted_action_tag");
+                }
+                s
+            };
             let handler = SessionMcpHandler::new(session.clone(), decider.clone());
             let decide_args = json!({
                 "text": format!(
@@ -1271,14 +1282,8 @@ async fn dispatch_live_tool(
                                                 60,
                                             )
                                         });
-                                    let cid = confirm_snap
-                                        .as_ref()
-                                        .map(|s| s.confirm_id.clone())
-                                        .unwrap_or_else(|_| {
-                                            format!("live-{}", uuid::Uuid::new_v4())
-                                        });
-                                    if !s_bg.queue_approval(cid, cmd, reason, 60)
-                                        && confirm_snap.is_ok()
+                                    if let Ok(s) = confirm_snap
+                                        && !s_bg.queue_approval(s.confirm_id, cmd, reason, 60)
                                     {
                                         o_bg.cancel_confirm("Kill switch active");
                                     }

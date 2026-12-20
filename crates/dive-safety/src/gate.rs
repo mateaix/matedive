@@ -232,6 +232,15 @@ impl SafetyGate {
                 }
                 Verdict::Allow
             }
+            Command::Task {
+                op: dive_protocol::TaskOp::Add | dive_protocol::TaskOp::Delegate,
+                text,
+            } => {
+                if let Some(m) = check_text_deny(text, &cfg.extra_deny_substrings) {
+                    return deny_match_to_verdict(m);
+                }
+                Verdict::Allow
+            }
             _ => {
                 if cmd.is_mutating() && cfg.require_confirm_for_all_mutations {
                     Verdict::Confirm {
