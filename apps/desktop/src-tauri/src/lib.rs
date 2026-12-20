@@ -1,4 +1,5 @@
 mod hotkeys;
+mod live;
 mod overlay;
 mod tray;
 mod voice;
@@ -12,6 +13,7 @@ use dive_runtime::{
     Brain, HarnessEvent, RunStatus, RuntimeStatus, Session, match_instant, safe_command_summary,
 };
 use hotkeys::HotkeyStatus;
+use live::{LiveConfigInput, LiveController, LiveUiStatus};
 use overlay::{OverlayController, OverlaySnapshot, reset_click_through};
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -88,6 +90,7 @@ pub struct AppState {
     pub provider_cfg: Mutex<Option<ProviderConfig>>,
     pub provider: Mutex<Option<Arc<dyn Provider>>>,
     pub voice: Arc<VoiceController>,
+    pub live: Arc<LiveController>,
     pub hotkey_talking: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(target_os = "macos")]
     pub _event_tap: Mutex<Option<dive_macos::MacInputTap>>,
@@ -317,6 +320,7 @@ pub fn emergency_stop(app: &AppHandle, reason: &str) {
     let state = app.state::<AppState>();
     state.hotkey_talking.store(false, std::sync::atomic::Ordering::SeqCst);
     state.session.emergency_stop_sync(reason);
+    state.live.stop_sync();
     state.voice.stop_all();
     state.overlay.cancel_confirm("Emergency stop");
     state.overlay.clear_annotations();
@@ -357,6 +361,9 @@ fn set_keep_local(
 ) -> Result<bool, String> {
     require_window(&window, "main")?;
     state.session.set_keep_local(enabled);
+    if enabled {
+        state.live.stop_if_non_loopback();
+    }
     Ok(state.session.keep_local())
 }
 
@@ -927,6 +934,73 @@ fn voice_stop_speaking(window: WebviewWindow, state: State<'_, AppState>) -> Res
 }
 
 #[tauri::command]
+fn get_live_status(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<LiveUiStatus, String> {
+    require_window(&window, "main")?;
+    Ok(state.live.status())
+}
+
+#[tauri::command]
+fn set_live_config(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    input: LiveConfigInput,
+) -> Result<LiveUiStatus, String> {
+    require_window(&window, "main")?;
+    state.live.set_config(input)
+}
+
+#[tauri::command]
+async fn live_start(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    speak_audio: bool,
+    send_screen: bool,
+) -> Result<LiveUiStatus, String> {
+    require_window(&window, "main")?;
+    state
+        .live
+        .start(
+            app,
+            state.session.clone(),
+            state.overlay.clone(),
+            Arc::new(dive_model::LocalDecider),
+            speak_audio,
+            send_screen,
+        )
+        .await
+}
+
+#[tauri::command]
+async fn live_stop(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<LiveUiStatus, String> {
+    require_window(&window, "main")?;
+    Ok(state.live.stop(&app).await)
+}
+
+#[tauri::command]
+async fn live_send_text(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    text: String,
+) -> Result<(), String> {
+    require_window(&window, "main")?;
+    state.live.send_text(&state.session, &text).await
+}
+
+#[tauri::command]
+async fn live_interrupt(window: WebviewWindow, state: State<'_, AppState>) -> Result<(), String> {
+    require_window(&window, "main")?;
+    state.live.interrupt().await
+}
+
+#[tauri::command]
 fn toggle_assistant_window(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
     require_window(&window, "main")?;
     tray::toggle_assistant(&app);
@@ -944,6 +1018,7 @@ pub fn run() {
     let session = Arc::new(Session::new(backends, governance));
     let overlay = Arc::new(OverlayController::new());
     let voice = Arc::new(VoiceController::new());
+    let live = Arc::new(LiveController::new());
     let init_cfg = ProviderConfig::from_env();
     let init_provider = init_cfg.clone().and_then(|c| build_provider(c).ok());
 
@@ -959,6 +1034,7 @@ pub fn run() {
             provider_cfg: Mutex::new(init_cfg),
             provider: Mutex::new(init_provider),
             voice: voice.clone(),
+            live: live.clone(),
             hotkey_talking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(target_os = "macos")]
             _event_tap: Mutex::new(None),
@@ -995,6 +1071,7 @@ pub fn run() {
                         let _ = h2.run_on_main_thread(move || {
                             let st = h3.state::<AppState>();
                             st.hotkey_talking.store(false, std::sync::atomic::Ordering::SeqCst);
+                            st.live.stop_sync();
                             st.voice.stop_all();
                             st.overlay.cancel_confirm("Emergency stop (Esc ×2)");
                             st.overlay.clear_annotations();
@@ -1055,6 +1132,12 @@ pub fn run() {
             voice_stop_and_transcribe,
             voice_speak,
             voice_stop_speaking,
+            get_live_status,
+            set_live_config,
+            live_start,
+            live_stop,
+            live_send_text,
+            live_interrupt,
             get_overlay_snapshot,
             overlay_set_reduced_motion,
             overlay_fly_to,

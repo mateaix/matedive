@@ -199,8 +199,10 @@ pub fn scrub_live_secret(msg: &str, secret: Option<&str>) -> String {
                 break;
             };
             let mut start = from + rel + prefix.len();
-            while start < out.len() && matches!(out.as_bytes()[start], b' ' | b'\t') {
-                start += 1;
+            while let Some(ch) = out[start..].chars().next()
+                && ch.is_whitespace()
+            {
+                start += ch.len_utf8();
             }
             let rest = &out[start..];
             let end_rel = rest

@@ -2925,6 +2925,7 @@ dependencies = [
  "dive-governance",
  "dive-live",
  "dive-macos",
+ "dive-mcp",
  "dive-model",
  "dive-overlay",
  "dive-protocol",

@@ -18,6 +18,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 /// Credentials are transmitted strictly via `Authorization: Bearer` header.
 pub struct OpenAIRealtimeBackend {
     name: String,
+    endpoint: String,
     tx: mpsc::Sender<Message>,
     rx: Mutex<Option<mpsc::Receiver<LiveEvent>>>,
     reader_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -29,6 +30,7 @@ impl OpenAIRealtimeBackend {
     pub async fn connect(cfg: LiveConfig) -> Result<Self, LiveError> {
         let model = cfg.validate_model_name()?;
         let mut url = cfg.validate_ws_url()?;
+        let endpoint_clean = url.as_str().to_string();
         if !url.query_pairs().any(|(k, _)| k == "model") {
             url.query_pairs_mut().append_pair("model", &model);
         }
@@ -82,7 +84,7 @@ impl OpenAIRealtimeBackend {
                                 .await;
                             break;
                         }
-                        if let Some(ev) = parse_realtime_event(&txt, key_for_reader.as_deref()) {
+                        for ev in parse_realtime_event(&txt, key_for_reader.as_deref()) {
                             let _ = ev_tx.send(ev).await;
                         }
                     }
@@ -102,6 +104,17 @@ impl OpenAIRealtimeBackend {
             let _ = ev_tx.send(LiveEvent::Closed).await;
         });
 
+        let tools: Vec<Value> = crate::live_tool_declarations()
+            .into_iter()
+            .map(|t| {
+                json!({
+                    "type": "function",
+                    "name": t["name"],
+                    "description": t["description"],
+                    "parameters": t["parameters"]
+                })
+            })
+            .collect();
         let session_update = json!({
             "type": "session.update",
             "session": {
@@ -110,7 +123,8 @@ impl OpenAIRealtimeBackend {
                 "voice": cfg.voice.unwrap_or_else(|| "alloy".into()),
                 "input_audio_format": "pcm16",
                 "output_audio_format": "pcm16",
-                "turn_detection": { "type": "server_vad" }
+                "turn_detection": { "type": "server_vad" },
+                "tools": tools
             }
         });
         out_tx
@@ -120,6 +134,7 @@ impl OpenAIRealtimeBackend {
 
         Ok(Self {
             name: format!("openai-realtime:{model}"),
+            endpoint: endpoint_clean,
             tx: out_tx,
             rx: Mutex::new(Some(ev_rx)),
             reader_task: Mutex::new(Some(reader_task)),
@@ -147,37 +162,56 @@ impl OpenAIRealtimeBackend {
     }
 }
 
-fn parse_realtime_event(raw: &str, secret: Option<&str>) -> Option<LiveEvent> {
-    let v: Value = serde_json::from_str(raw).ok()?;
-    let typ = v.get("type").and_then(Value::as_str)?;
+fn parse_realtime_event(raw: &str, secret: Option<&str>) -> Vec<LiveEvent> {
+    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(typ) = v.get("type").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
     match typ {
-        "input_audio_buffer.speech_started" => Some(LiveEvent::Activity { active: true }),
-        "input_audio_buffer.speech_stopped" => Some(LiveEvent::Activity { active: false }),
-        "conversation.item.input_audio_transcription.completed" => Some(LiveEvent::TranscriptIn {
-            text: v.get("transcript").and_then(Value::as_str)?.to_string(),
-            is_final: true,
-        }),
-        "response.audio_transcript.delta" => Some(LiveEvent::TranscriptOut {
-            text: v.get("delta").and_then(Value::as_str)?.to_string(),
-        }),
-        "response.audio.delta" => {
-            let b64 = v.get("delta").and_then(Value::as_str)?;
-            let pcm = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
-            Some(LiveEvent::AudioOut { pcm_24k: Bytes::from(pcm) })
+        "input_audio_buffer.speech_started" => out.push(LiveEvent::Activity { active: true }),
+        "input_audio_buffer.speech_stopped" => out.push(LiveEvent::Activity { active: false }),
+        "conversation.item.input_audio_transcription.completed" => {
+            if let Some(t) = v.get("transcript").and_then(Value::as_str) {
+                out.push(LiveEvent::TranscriptIn {
+                    text: scrub_live_secret(t, secret),
+                    is_final: true,
+                });
+            }
         }
-        "response.function_call_arguments.done" => Some(LiveEvent::ToolCall {
-            call_id: v.get("call_id").and_then(Value::as_str)?.to_string(),
-            name: v.get("name").and_then(Value::as_str)?.to_string(),
-            args: v
-                .get("arguments")
-                .and_then(Value::as_str)
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or(Value::Null),
-        }),
-        "response.cancelled" => Some(LiveEvent::Interrupted),
+        "response.audio_transcript.delta" => {
+            if let Some(t) = v.get("delta").and_then(Value::as_str) {
+                out.push(LiveEvent::TranscriptOut { text: scrub_live_secret(t, secret) });
+            }
+        }
+        "response.audio.delta" => {
+            if let Some(b64) = v.get("delta").and_then(Value::as_str)
+                && let Ok(pcm) = base64::engine::general_purpose::STANDARD.decode(b64)
+            {
+                out.push(LiveEvent::AudioOut { pcm_24k: Bytes::from(pcm) });
+            }
+        }
+        "response.function_call_arguments.done" => {
+            if let (Some(call_id), Some(name)) =
+                (v.get("call_id").and_then(Value::as_str), v.get("name").and_then(Value::as_str))
+            {
+                out.push(LiveEvent::ToolCall {
+                    call_id: call_id.to_string(),
+                    name: name.to_string(),
+                    args: v
+                        .get("arguments")
+                        .and_then(Value::as_str)
+                        .and_then(|s| serde_json::from_str(s).ok())
+                        .unwrap_or(Value::Null),
+                });
+            }
+        }
+        "response.cancelled" => out.push(LiveEvent::Interrupted),
         "response.done" => {
             if let Some(u) = v.get("response").and_then(|r| r.get("usage")) {
-                return Some(LiveEvent::Usage(Usage {
+                out.push(LiveEvent::Usage(Usage {
                     in_text: u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
                     in_audio: u
                         .get("input_token_details")
@@ -193,7 +227,7 @@ fn parse_realtime_event(raw: &str, secret: Option<&str>) -> Option<LiveEvent> {
                         .unwrap_or(0),
                 }));
             }
-            Some(LiveEvent::TurnComplete)
+            out.push(LiveEvent::TurnComplete);
         }
         "error" => {
             let msg = v
@@ -201,10 +235,11 @@ fn parse_realtime_event(raw: &str, secret: Option<&str>) -> Option<LiveEvent> {
                 .and_then(|e| e.get("message"))
                 .and_then(Value::as_str)
                 .unwrap_or("realtime error");
-            Some(LiveEvent::Error(scrub_live_secret(msg, secret)))
+            out.push(LiveEvent::Error(scrub_live_secret(msg, secret)));
         }
-        _ => None,
+        _ => {}
     }
+    out
 }
 
 #[async_trait]
@@ -213,8 +248,12 @@ impl LiveBackend for OpenAIRealtimeBackend {
         &self.name
     }
 
+    fn endpoint_url(&self) -> Option<&str> {
+        Some(&self.endpoint)
+    }
+
     fn max_fps(&self) -> f32 {
-        1.0
+        0.0
     }
 
     fn audio_rate(&self) -> u32 {
@@ -223,6 +262,10 @@ impl LiveBackend for OpenAIRealtimeBackend {
 
     fn full_duplex(&self) -> bool {
         true
+    }
+
+    fn take_events(&self) -> Option<mpsc::Receiver<LiveEvent>> {
+        self.rx.lock().take()
     }
 
     async fn send_audio(&self, pcm: &[u8], rate: u32) -> Result<(), LiveError> {
@@ -244,15 +287,43 @@ impl LiveBackend for OpenAIRealtimeBackend {
         self.send_json(json!({ "type": "response.create" })).await
     }
 
-    async fn close(&self) -> Result<(), LiveError> {
-        let _ = self.tx.send(Message::Close(None)).await;
-        tokio::time::sleep(Duration::from_millis(25)).await;
+    async fn send_tool_result(
+        &self,
+        call_id: &str,
+        _name: &str,
+        output: &Value,
+    ) -> Result<(), LiveError> {
+        self.send_json(json!({
+            "type": "conversation.item.create",
+            "item": {
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": serde_json::to_string(output).unwrap_or_else(|_| "{}".into())
+            }
+        }))
+        .await?;
+        self.send_json(json!({ "type": "response.create" })).await
+    }
+
+    async fn interrupt(&self) -> Result<(), LiveError> {
+        OpenAIRealtimeBackend::interrupt(self).await
+    }
+
+    fn shutdown_sync(&self) {
         if let Some(h) = self.writer_task.lock().take() {
             h.abort();
         }
         if let Some(h) = self.reader_task.lock().take() {
             h.abort();
         }
+    }
+
+    async fn close(&self) -> Result<(), LiveError> {
+        let _ =
+            tokio::time::timeout(Duration::from_millis(250), self.tx.send(Message::Close(None)))
+                .await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        self.shutdown_sync();
         Ok(())
     }
 }

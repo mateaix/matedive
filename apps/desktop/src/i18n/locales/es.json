@@ -82,5 +82,17 @@
   "voice.stopped": "Detenido por comando de voz.",
   "security.keepLocal": "Privacidad solo local (bloquear nube)",
   "security.agentBusy": "Agente en ejecución...",
-  "security.pendingTitle": "Aprobación requerida"
+  "security.pendingTitle": "Aprobación requerida",
+  "live.title": "Multimodal en vivo",
+  "live.configure": "Configurar",
+  "live.connect": "Iniciar en vivo",
+  "live.disconnect": "Detener en vivo",
+  "live.interrupt": "Interrumpir",
+  "live.connected": "Conectado",
+  "live.disconnected": "Desconectado",
+  "live.wsUrl": "URL WebSocket (opcional)",
+  "live.apiKey": "Clave API en vivo (solo memoria)",
+  "live.sendScreen": "Compartir pantalla",
+  "live.speakAudio": "Salida de voz",
+  "live.emptyTranscript": "Sin transcripción en vivo aún."
 }

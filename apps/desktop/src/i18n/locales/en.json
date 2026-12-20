@@ -82,5 +82,17 @@
   "voice.stopped": "Stopped by voice command.",
   "security.keepLocal": "Local-only privacy mode (block cloud egress)",
   "security.agentBusy": "Agent running...",
-  "security.pendingTitle": "Approval Required"
+  "security.pendingTitle": "Approval Required",
+  "live.title": "Live Multimodal",
+  "live.configure": "Configure",
+  "live.connect": "Start Live",
+  "live.disconnect": "Stop Live",
+  "live.interrupt": "Barge-in",
+  "live.connected": "Connected",
+  "live.disconnected": "Offline",
+  "live.wsUrl": "WebSocket URL (optional)",
+  "live.apiKey": "Live API key (memory only)",
+  "live.sendScreen": "Share screen",
+  "live.speakAudio": "Voice output",
+  "live.emptyTranscript": "No live transcript yet."
 }

@@ -82,5 +82,17 @@
   "voice.stopped": "已通过语音指令停止。",
   "security.keepLocal": "仅本地隐私模式（拦截云端外发）",
   "security.agentBusy": "智能体执行中...",
-  "security.pendingTitle": "待人工审批"
+  "security.pendingTitle": "待人工审批",
+  "live.title": "实时多模态",
+  "live.configure": "配置",
+  "live.connect": "开启实时",
+  "live.disconnect": "断开实时",
+  "live.interrupt": "实时打断",
+  "live.connected": "已连接",
+  "live.disconnected": "未连接",
+  "live.wsUrl": "WebSocket 地址（可选）",
+  "live.apiKey": "实时 API 密钥（仅存内存）",
+  "live.sendScreen": "共享屏幕",
+  "live.speakAudio": "语音输出",
+  "live.emptyTranscript": "暂无实时转写内容。"
 }

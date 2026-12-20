@@ -14,8 +14,8 @@
 | **R6** | Security & operating modes: full Dry-run/Guide/Background/Drive enforcement, permission flows, approval UI, privacy guard, emergency stop | Completed | `d592429` |
 | **R7** | Governance interfaces & extensions: local governance endpoints, `dive-mcp` MCP server (9 tools), versioned protocol hardening | Completed | `cf33143` |
 | **R8** | Comprehensive acceptance & release: real E2E suite (`tests/e2e`), Criterion benchmarks (`benchmarks/`), macOS `.app` packaging & CSP hardening, independent final adversarial review, regression | Completed | `71e561f` |
-| **R9** | Desktop main-loop full wiring: `Brain` ↔ `OverlayController`/TTS/`4x` `Inspect` crop, global `Ctrl+Shift+M` real voice capture, async background `matedive_run_task` | Completed | Pending push |
-| **R10** | Channel 2 Live Multimodal integration: wire `OpenAIRealtimeClient` & `GeminiLiveClient` into desktop & `Session` with barge-in and tool calls | Pending | — |
+| **R9** | Desktop main-loop full wiring: `Brain` ↔ `OverlayController`/TTS/`4x` `Inspect` crop, global `Ctrl+Shift+M` real voice capture, async background `matedive_run_task` | Completed | `50d6b6f` |
+| **R10** | Channel 2 Live Multimodal integration: wire `OpenAIRealtimeBackend` & `GeminiLiveBackend` into desktop & `Session` with barge-in and safety-gated tools | Completed | Pending push |
 | **R11** | Persistence, Keychain & control-plane hosting: `keyring` secret storage, persisted settings/audit JSONL, desktop-hosted loopback MCP/Governance + `RemoteTaskIngress` consumer | Pending | — |
 | **R12** | macOS capture & multi-display depth: persistent `SCStream` + quiet-stream watchdog, multi-display overlays, `dive-grounding::Resolver` wired into `Brain` | Pending | — |
 | **R13** | Real macOS `FixtureApp` GUI E2E & UI modularization: real window/AX/background-input/password-mask/takeover E2E, split `FloatingAssistant.tsx` | Pending | — |
@@ -353,3 +353,28 @@ Independent reviewer subagent (`R8 Final Adversarial Reviewer`) audited `tests/e
 
 ### Adversarial Review Summary (R9)
 Independent reviewer subagent (`R9 Adversarial Reviewer`) audited all 7 R9 files and reported **0 P0 / 6 P1 / 9 P2**. Fixed all **6 P1** findings (`agent_busy` TOCTOU via pre-spawn `BusyGuard`, atomic `AbortHandle` insert/evict/stop lifecycle, `Private` screenshot suppression in `Brain::check_decider`, fast-release mic leak & `kill_switch` guards in `hotkeys.rs`, `DrawRequested` `kill_switch`/interrupt guards & `Erase` routing, and uniform aspect-ratio-preserving zoom in `crop_and_zoom_jpeg`) plus key P2s (`hotkey_talking` reset in `KillAll`, `SpeakRequested` re-check inside `spawn_blocking`, header RGB8 memory check + `into_rgb8()` + `u16::try_from` + out-of-bounds reject, `spawn_blocking` `Inspect` + repeat-signature stall guard, `set_target_window` `agent_busy` guard, stderr warning on bad MCP provider env, and `tRef` in `FloatingAssistant.tsx`). All post-review regression checks passed cleanly.
+
+## R10 Execution Log
+
+### Completed Capabilities
+- `dive-live`:
+  - `lib.rs`: extended `LiveBackend` with `endpoint_url`, `take_events`, `send_image`, `send_tool_result`, `interrupt`, and non-blocking `shutdown_sync`; added `connect_live` dispatcher and 5-tool `live_tool_declarations()`.
+  - `openai_realtime.rs`: stores clean `endpoint`, advertises 5 allowlisted tools in `session.update`, implements `send_tool_result` (`function_call_output` + `response.create`), returns `Vec<LiveEvent>` from `parse_realtime_event` so `response.done` emits both `Usage` and `TurnComplete`, scrubs transcripts, adds 250ms close timeout, implements `shutdown_sync`.
+  - `gemini_live.rs`: stores clean `endpoint`, advertises 5 tools in `setup.tools[0].functionDeclarations`, implements `send_tool_result` (`toolResponse`), scrubs transcripts, adds 250ms close timeout, implements `shutdown_sync`.
+  - `config.rs`: upgraded `scrub_live_secret` to skip Unicode `char::is_whitespace()` (handles NBSP `\u{00a0}` bearer spoofing).
+- `apps/desktop`:
+  - `src-tauri/src/live.rs`: added `LiveController` managing Channel 2 full-duplex WS sessions with `generation` epoch, cross-host API key isolation, pre-connect/post-handshake/per-chunk-mic/per-tick-screen/`send_text` `keep_local` & `allowed_providers` enforcement (with `egress.blocked` audits), publish-before-spawn lifecycle eliminating zombie `connected: true` races, instant barge-in `AudioPlayer::interrupt()`, secret-aware transcript/error redaction (`redact_with_secret`), scope-matched screen-frame sending, duplicate `call_id` abort + capped `MAX_CONCURRENT_LIVE_TOOLS`, `matedive_stop` emergency stop wiring, `stop_if_non_loopback`, and non-blocking `stop_sync` (`shutdown_sync`).
+  - `src-tauri/src/lib.rs`: wired `live.stop_sync()` into `emergency_stop()` & `MacInputTap` `KillAll`, `live.stop_if_non_loopback()` into `set_keep_local(true)`, and added 6 `"main"`-restricted commands (`get_live_status`, `set_live_config`, `live_start`, `live_stop`, `live_send_text`, `live_interrupt`).
+  - `src/components/FloatingAssistant.tsx` & 5 locale JSONs (`en`, `zh-CN`, `ja`, `es`, `ko`): added collapsible Live Multimodal card, StrictMode-safe `live://state` & `live://transcript` listeners, screen-share/audio-output toggles, Barge-In button, rolling transcript & token usage, `liveBusyRef`, `liveOpenRef`, `autoComplete="off"`, clear-key-on-close, and 12 new `live.*` keys (now **96 keys × 5 languages** at 100% parity).
+
+### Test Evidence (R10)
+- `cd apps/desktop && npm test`: **6/6 passed** (Vitest 5.1.2: 5-language 96-key parity + overlay math).
+- `cd apps/desktop && npm run build`: **PASS** (`tsc --noEmit && vite build`, 980 ms; `dist/assets/index-Bgn2olRr.js` 283.26 kB).
+- `cargo fmt --all -- --check`: **PASS**.
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings).
+- `cargo test --workspace`: **79/79 passed, 0 failed** (incl. `dive-live` 4/4 verifying `endpoint_url`, tool declarations, and `send_tool_result` over loopback WS for both OpenAI Realtime & Gemini Live, `matedive-e2e` 3/3, `dive-runtime` 9/9).
+- `cargo build -p matedive-desktop`: **PASS**.
+- `cargo run -p dive-runtime --bin matedive-cli -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+
+### Adversarial Review Summary (R10)
+Independent reviewer subagent (`R10 Adversarial Reviewer`) audited `dive-live`, `src-tauri/{live,lib}.rs`, `FloatingAssistant.tsx`, and all 5 locale JSONs. Reported **0 P0 / 4 P1 / 8 P2**. Fixed all **4 P1** findings (mid-session `keep_local`/`allowed_providers` enforcement across post-handshake, mic pump, `send_text`, and `set_keep_local`; publish-before-spawn eliminating zombie `connected: true`; active live secret redaction on transcripts/errors + Unicode whitespace in `scrub_live_secret`; duplicate `call_id` abort + stale tool-result guard + `matedive_stop` emergency stop) plus key P2s (`shutdown_sync`, `response.done` emitting both `Usage` and `TurnComplete`, 250ms `close()` timeout, scope-matched screen pump, `set_config` blocked while connected, `connect_live` error generation guard, and Live UI hygiene). All post-review regression checks passed cleanly.

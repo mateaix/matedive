@@ -11,6 +11,7 @@ import {
   Minimize2,
   MousePointerClick,
   OctagonX,
+  Radio,
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
@@ -114,6 +115,34 @@ interface TranscriptResult {
   cancelled: boolean;
 }
 
+type LiveKind = 'openai-realtime' | 'gemini-live';
+
+interface LiveUsage {
+  in_text: number;
+  in_audio: number;
+  in_image: number;
+  out_text: number;
+  out_audio: number;
+}
+
+interface LiveUiStatus {
+  connected: boolean;
+  kind: LiveKind;
+  model: string;
+  url: string;
+  has_api_key: boolean;
+  mic_streaming: boolean;
+  video_streaming: boolean;
+  usage: LiveUsage;
+  last_error: string | null;
+}
+
+interface LiveTranscriptEvent {
+  role: 'user' | 'agent';
+  text: string;
+  is_final: boolean;
+}
+
 const MODES: Array<{ id: string; labelKey: string }> = [
   { id: 'dry-run', labelKey: 'mode.dryRun' },
   { id: 'guide', labelKey: 'mode.guide' },
@@ -146,10 +175,21 @@ export function FloatingAssistant() {
   const [sttModel, setSttModel] = useState('whisper-1');
   const [sttBaseUrl, setSttBaseUrl] = useState('');
   const [sttApiKey, setSttApiKey] = useState('');
+  const [liveOpen, setLiveOpen] = useState(false);
+  const [liveStatus, setLiveStatus] = useState<LiveUiStatus | null>(null);
+  const [liveKind, setLiveKind] = useState<LiveKind>('gemini-live');
+  const [liveModel, setLiveModel] = useState('gemini-2.5-flash');
+  const [liveUrl, setLiveUrl] = useState('');
+  const [liveApiKey, setLiveApiKey] = useState('');
+  const [liveSendScreen, setLiveSendScreen] = useState(true);
+  const [liveSpeakAudio, setLiveSpeakAudio] = useState(true);
+  const [liveTranscripts, setLiveTranscripts] = useState<LiveTranscriptEvent[]>([]);
   const talkHeldRef = useRef(false);
   const talkStoppingRef = useRef(false);
   const prevVisualStateRef = useRef<BuddyVisualState>('idle');
   const replyingApprovalRef = useRef(false);
+  const liveBusyRef = useRef(false);
+  const liveOpenRef = useRef(false);
   const handleRunRef = useRef<(text: string) => Promise<void>>(async () => {});
   const tRef = useRef(t);
   useEffect(() => {
@@ -160,7 +200,7 @@ export function FloatingAssistant() {
   const refresh = useCallback(async () => {
     if (!isTauriHost()) return;
     try {
-      const [s, hk, a, p, w, pv, vs] = await Promise.all([
+      const [s, hk, a, p, w, pv, vs, lv] = await Promise.all([
         invoke<RuntimeStatus>('get_runtime_status'),
         invoke<HotkeyStatus>('get_hotkey_status'),
         invoke<AuditEvent[]>('get_recent_audits', { limit: 6 }),
@@ -168,6 +208,7 @@ export function FloatingAssistant() {
         invoke<WindowInfo[]>('list_target_windows'),
         invoke<ProviderStatus | null>('get_provider_config'),
         invoke<VoiceStatus>('get_voice_status'),
+        invoke<LiveUiStatus>('get_live_status'),
       ]);
       setStatus(s);
       setHotkeys(hk);
@@ -176,6 +217,11 @@ export function FloatingAssistant() {
       setWindows(w);
       setProviderStatus(pv);
       setVoiceStatus(vs);
+      setLiveStatus(lv);
+      if (!liveOpenRef.current) {
+        setLiveKind(lv.kind);
+        setLiveModel(lv.model);
+      }
       if (vs.stt_model) setSttModel(vs.stt_model);
       if (vs.stt_base_url) setSttBaseUrl(vs.stt_base_url);
       if (pv) {
@@ -188,6 +234,10 @@ export function FloatingAssistant() {
       setAttached(false);
     }
   }, []);
+
+  useEffect(() => {
+    liveOpenRef.current = liveOpen;
+  }, [liveOpen]);
 
   useEffect(() => {
     prevVisualStateRef.current = visualState;
@@ -222,6 +272,84 @@ export function FloatingAssistant() {
       unlistenErr?.();
     };
   }, []);
+
+  useEffect(() => {
+    if (!isTauriHost()) return;
+    let cancelled = false;
+    let unlistenState: (() => void) | undefined;
+    let unlistenTx: (() => void) | undefined;
+    void listen<LiveUiStatus>('live://state', (ev) => {
+      if (!cancelled) setLiveStatus(ev.payload);
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenState = fn;
+    });
+    void listen<LiveTranscriptEvent>('live://transcript', (ev) => {
+      if (!cancelled) {
+        setLiveTranscripts((prev) => [...prev.slice(-11), ev.payload]);
+      }
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenTx = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlistenState?.();
+      unlistenTx?.();
+    };
+  }, []);
+
+  const handleSaveLiveConfig = async () => {
+    if (!isTauriHost()) return;
+    try {
+      const saved = await invoke<LiveUiStatus>('set_live_config', {
+        input: {
+          kind: liveKind,
+          model: liveModel,
+          url: liveUrl.trim() || null,
+          api_key: liveApiKey.trim() || null,
+          voice: null,
+        },
+      });
+      setLiveStatus(saved);
+      setLiveApiKey('');
+      setLiveOpen(false);
+    } catch (err) {
+      setLiveApiKey('');
+      setOutput(t('command.error', { error: String(err) }));
+    }
+  };
+
+  const handleToggleLive = async () => {
+    if (!isTauriHost() || liveBusyRef.current) return;
+    liveBusyRef.current = true;
+    try {
+      if (liveStatus?.connected) {
+        const next = await invoke<LiveUiStatus>('live_stop');
+        setLiveStatus(next);
+      } else {
+        setLiveTranscripts([]);
+        const next = await invoke<LiveUiStatus>('live_start', {
+          speakAudio: liveSpeakAudio,
+          sendScreen: liveSendScreen,
+        });
+        setLiveStatus(next);
+      }
+    } catch (err) {
+      setOutput(t('command.error', { error: String(err) }));
+    } finally {
+      liveBusyRef.current = false;
+    }
+  };
+
+  const handleLiveInterrupt = async () => {
+    if (!isTauriHost()) return;
+    try {
+      await invoke('live_interrupt');
+    } catch (err) {
+      setOutput(t('command.error', { error: String(err) }));
+    }
+  };
 
   useEffect(() => {
     void refresh();
@@ -1020,6 +1148,163 @@ export function FloatingAssistant() {
                 secure: observeInfo.secure_field_count,
               })}
             </p>
+          )}
+        </section>
+
+        {/* Live Multimodal (Channel 2) */}
+        <section className="rounded-xl border border-slate-800/80 bg-slate-900/70 p-3 text-[11px]">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 font-medium text-slate-200">
+              <Radio
+                className={`h-3.5 w-3.5 ${
+                  liveStatus?.connected ? 'animate-pulse text-emerald-400' : 'text-slate-400'
+                }`}
+              />
+              <span>{t('live.title')}</span>
+              <span
+                className={`rounded px-1.5 py-0.5 text-[9px] font-medium ${
+                  liveStatus?.connected
+                    ? 'bg-emerald-500/20 text-emerald-300'
+                    : 'bg-slate-800 text-slate-400'
+                }`}
+              >
+                {liveStatus?.connected ? t('live.connected') : t('live.disconnected')}
+              </span>
+            </div>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setLiveOpen((o) => {
+                    if (o) setLiveApiKey('');
+                    return !o;
+                  });
+                }}
+                className="rounded border border-slate-700 px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800"
+              >
+                {t('live.configure')}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleToggleLive()}
+                className={`rounded border px-2 py-0.5 text-[10px] font-medium ${
+                  liveStatus?.connected
+                    ? 'border-rose-500/40 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25'
+                    : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+                }`}
+              >
+                {liveStatus?.connected ? t('live.disconnect') : t('live.connect')}
+              </button>
+            </div>
+          </div>
+
+          <div className="mt-2 flex flex-wrap items-center gap-3 text-[10px] text-slate-400">
+            <label className="flex items-center gap-1">
+              <input
+                type="checkbox"
+                checked={liveSendScreen}
+                onChange={(e) => setLiveSendScreen(e.target.checked)}
+                className="accent-sky-500"
+              />
+              <span>{t('live.sendScreen')}</span>
+            </label>
+            <label className="flex items-center gap-1">
+              <input
+                type="checkbox"
+                checked={liveSpeakAudio}
+                onChange={(e) => setLiveSpeakAudio(e.target.checked)}
+                className="accent-sky-500"
+              />
+              <span>{t('live.speakAudio')}</span>
+            </label>
+            {liveStatus?.connected && (
+              <button
+                type="button"
+                onClick={() => void handleLiveInterrupt()}
+                className="ml-auto rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] text-amber-200 hover:bg-amber-500/25"
+              >
+                {t('live.interrupt')}
+              </button>
+            )}
+          </div>
+
+          {liveOpen && (
+            <div className="mt-2 grid gap-1.5 rounded-lg border border-slate-800 bg-slate-950/60 p-2">
+              <div className="flex gap-1.5">
+                <select
+                  value={liveKind}
+                  onChange={(e) => setLiveKind(e.target.value as LiveKind)}
+                  className="rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-[10px] text-slate-200"
+                >
+                  <option value="gemini-live">Gemini Live</option>
+                  <option value="openai-realtime">OpenAI Realtime</option>
+                </select>
+                <input
+                  type="text"
+                  value={liveModel}
+                  onChange={(e) => setLiveModel(e.target.value)}
+                  placeholder={t('provider.model')}
+                  className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-[10px] text-slate-100 placeholder:text-slate-500"
+                />
+              </div>
+              <input
+                type="text"
+                value={liveUrl}
+                onChange={(e) => setLiveUrl(e.target.value)}
+                placeholder={t('live.wsUrl')}
+                className="rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-[10px] text-slate-100 placeholder:text-slate-500"
+              />
+              <div className="flex gap-1.5">
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={liveApiKey}
+                  onChange={(e) => setLiveApiKey(e.target.value)}
+                  placeholder={liveStatus?.has_api_key ? t('provider.keySet') : t('live.apiKey')}
+                  className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-[10px] text-slate-100 placeholder:text-slate-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleSaveLiveConfig()}
+                  className="rounded-md border border-sky-500/40 bg-sky-500/20 px-2.5 py-1 text-[10px] font-medium text-sky-200 hover:bg-sky-500/30"
+                >
+                  {t('provider.save')}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {(liveTranscripts.length > 0 || liveStatus?.connected) && (
+            <div className="mt-2 rounded-md border border-slate-800/80 bg-slate-950/60 p-2 font-mono text-[10px]">
+              {liveTranscripts.length === 0 ? (
+                <p className="text-slate-500">{t('live.emptyTranscript')}</p>
+              ) : (
+                <ul className="max-h-24 space-y-0.5 overflow-y-auto text-slate-300">
+                  {liveTranscripts.map((item, idx) => (
+                    <li key={idx} className="truncate">
+                      <span
+                        className={item.role === 'user' ? 'text-sky-400' : 'text-emerald-400'}
+                      >
+                        {item.role}:
+                      </span>{' '}
+                      {item.text}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {liveStatus &&
+                (liveStatus.usage.in_audio > 0 ||
+                  liveStatus.usage.out_audio > 0 ||
+                  liveStatus.usage.in_text > 0) && (
+                  <p className="mt-1 border-t border-slate-800 pt-1 text-[9px] text-slate-500">
+                    tok in={liveStatus.usage.in_text}/{liveStatus.usage.in_audio}a · out=
+                    {liveStatus.usage.out_text}/{liveStatus.usage.out_audio}a
+                  </p>
+                )}
+            </div>
+          )}
+          {liveStatus?.last_error && (
+            <p className="mt-1.5 font-mono text-[10px] text-rose-300">{liveStatus.last_error}</p>
           )}
         </section>
 

@@ -19,6 +19,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 /// header (never in the URL query string).
 pub struct GeminiLiveBackend {
     name: String,
+    endpoint: String,
     tx: mpsc::Sender<Message>,
     rx: Mutex<Option<mpsc::Receiver<LiveEvent>>>,
     reader_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -30,6 +31,7 @@ impl GeminiLiveBackend {
     pub async fn connect(cfg: LiveConfig) -> Result<Self, LiveError> {
         let model = cfg.validate_model_name()?;
         let url = cfg.validate_ws_url()?;
+        let endpoint_clean = url.as_str().to_string();
         let api_key =
             cfg.api_key.as_ref().filter(|k| !k.is_empty()).map(|k| k.expose().to_string());
 
@@ -112,6 +114,7 @@ impl GeminiLiveBackend {
             let _ = ev_tx.send(LiveEvent::Closed).await;
         });
 
+        let tools = crate::live_tool_declarations();
         let setup = json!({
             "setup": {
                 "model": format!("models/{model}"),
@@ -127,7 +130,8 @@ impl GeminiLiveBackend {
                 },
                 "systemInstruction": {
                     "parts": [{ "text": cfg.system_instruction.unwrap_or_else(|| "You are MateDive, a concise Computer Use Agent.".into()) }]
-                }
+                },
+                "tools": [{ "functionDeclarations": tools }]
             }
         });
         out_tx
@@ -137,6 +141,7 @@ impl GeminiLiveBackend {
 
         Ok(Self {
             name: format!("gemini-live:{model}"),
+            endpoint: endpoint_clean,
             tx: out_tx,
             rx: Mutex::new(Some(ev_rx)),
             reader_task: Mutex::new(Some(reader_task)),
@@ -189,7 +194,7 @@ fn parse_gemini_events(raw: &str, secret: Option<&str>) -> Vec<LiveEvent> {
                 if let Some(t) = p.get("text").and_then(Value::as_str)
                     && !t.is_empty()
                 {
-                    out.push(LiveEvent::TranscriptOut { text: t.to_string() });
+                    out.push(LiveEvent::TranscriptOut { text: scrub_live_secret(t, secret) });
                 }
                 if let Some(inline) = p.get("inlineData")
                     && let Some(mime) = inline.get("mimeType").and_then(Value::as_str)
@@ -238,6 +243,10 @@ impl LiveBackend for GeminiLiveBackend {
         &self.name
     }
 
+    fn endpoint_url(&self) -> Option<&str> {
+        Some(&self.endpoint)
+    }
+
     fn max_fps(&self) -> f32 {
         1.0
     }
@@ -248,6 +257,10 @@ impl LiveBackend for GeminiLiveBackend {
 
     fn full_duplex(&self) -> bool {
         true
+    }
+
+    fn take_events(&self) -> Option<mpsc::Receiver<LiveEvent>> {
+        self.rx.lock().take()
     }
 
     async fn send_audio(&self, pcm: &[u8], rate: u32) -> Result<(), LiveError> {
@@ -277,15 +290,43 @@ impl LiveBackend for GeminiLiveBackend {
         .await
     }
 
-    async fn close(&self) -> Result<(), LiveError> {
-        let _ = self.tx.send(Message::Close(None)).await;
-        tokio::time::sleep(Duration::from_millis(25)).await;
+    async fn send_image(&self, jpeg: &[u8]) -> Result<(), LiveError> {
+        GeminiLiveBackend::send_image(self, jpeg).await
+    }
+
+    async fn send_tool_result(
+        &self,
+        call_id: &str,
+        name: &str,
+        output: &Value,
+    ) -> Result<(), LiveError> {
+        self.send_json(json!({
+            "toolResponse": {
+                "functionResponses": [{
+                    "id": call_id,
+                    "name": name,
+                    "response": { "output": output }
+                }]
+            }
+        }))
+        .await
+    }
+
+    fn shutdown_sync(&self) {
         if let Some(h) = self.writer_task.lock().take() {
             h.abort();
         }
         if let Some(h) = self.reader_task.lock().take() {
             h.abort();
         }
+    }
+
+    async fn close(&self) -> Result<(), LiveError> {
+        let _ =
+            tokio::time::timeout(Duration::from_millis(250), self.tx.send(Message::Close(None)))
+                .await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        self.shutdown_sync();
         Ok(())
     }
 }

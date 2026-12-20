@@ -50,14 +50,93 @@ pub enum LiveError {
 #[async_trait]
 pub trait LiveBackend: Send + Sync {
     fn name(&self) -> &str;
+    fn endpoint_url(&self) -> Option<&str> {
+        None
+    }
     fn max_fps(&self) -> f32;
     fn audio_rate(&self) -> u32;
     fn full_duplex(&self) -> bool {
         false
     }
+    fn take_events(&self) -> Option<tokio::sync::mpsc::Receiver<LiveEvent>> {
+        None
+    }
     async fn send_audio(&self, pcm: &[u8], rate: u32) -> Result<(), LiveError>;
     async fn send_text(&self, text: &str) -> Result<(), LiveError>;
+    async fn send_image(&self, _jpeg: &[u8]) -> Result<(), LiveError> {
+        Ok(())
+    }
+    async fn send_tool_result(
+        &self,
+        _call_id: &str,
+        _name: &str,
+        _output: &serde_json::Value,
+    ) -> Result<(), LiveError> {
+        Ok(())
+    }
+    async fn interrupt(&self) -> Result<(), LiveError> {
+        Ok(())
+    }
+    /// Non-blocking teardown of internal reader/writer tasks safe from `Drop` or emergency stop.
+    fn shutdown_sync(&self) {}
     async fn close(&self) -> Result<(), LiveError>;
+}
+
+/// Connects to the configured live multimodal WebSocket backend (`OpenAI Realtime` or `Gemini Live`).
+pub async fn connect_live(cfg: LiveConfig) -> Result<std::sync::Arc<dyn LiveBackend>, LiveError> {
+    match cfg.kind {
+        LiveKind::OpenaiRealtime => {
+            Ok(std::sync::Arc::new(OpenAIRealtimeBackend::connect(cfg).await?))
+        }
+        LiveKind::GeminiLive => Ok(std::sync::Arc::new(GeminiLiveBackend::connect(cfg).await?)),
+    }
+}
+
+/// Returns the 5 allowlisted safe tool definitions advertised to live multimodal sessions.
+pub fn live_tool_declarations() -> Vec<serde_json::Value> {
+    vec![
+        serde_json::json!({
+            "name": "matedive_observe",
+            "description": "Return latest screen frame metadata and session state (secure fields redacted).",
+            "parameters": { "type": "object", "properties": {} }
+        }),
+        serde_json::json!({
+            "name": "matedive_act",
+            "description": "Parse and execute validated command lines strictly through SafetyGate.",
+            "parameters": {
+                "type": "object",
+                "properties": { "lines": { "type": "array", "items": { "type": "string" } } },
+                "required": ["lines"]
+            }
+        }),
+        serde_json::json!({
+            "name": "matedive_point",
+            "description": "Point to coordinates via the overlay (subject to SafetyGate).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "element": { "type": "integer" }
+                },
+                "required": ["x", "y"]
+            }
+        }),
+        serde_json::json!({
+            "name": "matedive_set_mode",
+            "description": "Switch operating mode while idle (subject to Drive consent and policy).",
+            "parameters": {
+                "type": "object",
+                "properties": { "mode": { "type": "string", "enum": ["dry-run", "guide", "background", "drive"] } },
+                "required": ["mode"]
+            }
+        }),
+        serde_json::json!({
+            "name": "matedive_stop",
+            "description": "Emergency stop active tasks, trigger kill switch, and release inputs.",
+            "parameters": { "type": "object", "properties": {} }
+        }),
+    ]
 }
 
 /// Linear PCM16 little-endian mono resampler (e.g. 24kHz <-> 16kHz).
@@ -152,7 +231,7 @@ mod tests {
             let (mut tx, mut rx) = ws.split();
             // Receive session.update, audio, cancel
             let mut received = Vec::new();
-            for _ in 0..3 {
+            for _ in 0..5 {
                 if let Some(Ok(Message::Text(t))) = rx.next().await {
                     received.push(t.to_string());
                 }
@@ -169,9 +248,14 @@ mod tests {
         cfg.url = Some(format!("ws://{addr}/v1/realtime"));
         cfg.api_key = Some(LiveSecret::new("sk-rt-test-1111"));
         let backend = OpenAIRealtimeBackend::connect(cfg).await.unwrap();
+        assert!(backend.endpoint_url().is_some());
         let mut events = backend.take_events().unwrap();
         backend.send_audio(&vec![0u8; 320], 16_000).await.unwrap();
         backend.interrupt().await.unwrap();
+        backend
+            .send_tool_result("call-1", "matedive_observe", &serde_json::json!({ "ok": true }))
+            .await
+            .unwrap();
 
         assert_eq!(events.recv().await.unwrap(), LiveEvent::Interrupted);
         assert!(matches!(events.recv().await.unwrap(), LiveEvent::AudioOut { .. }));
@@ -182,8 +266,11 @@ mod tests {
         assert_eq!(auth, "Bearer sk-rt-test-1111");
         assert_eq!(beta, "realtime=v1");
         assert!(received[0].contains("session.update"));
+        assert!(received[0].contains("matedive_observe"));
         assert!(received[1].contains("input_audio_buffer.append"));
         assert!(received[2].contains("response.cancel"));
+        assert!(received[3].contains("function_call_output"));
+        assert!(received[4].contains("response.create"));
     }
 
     #[tokio::test]
@@ -211,7 +298,7 @@ mod tests {
             .unwrap();
             let (mut tx, mut rx) = ws.split();
             let mut received = Vec::new();
-            for _ in 0..3 {
+            for _ in 0..4 {
                 if let Some(Ok(Message::Text(t))) = rx.next().await {
                     received.push(t.to_string());
                 }
@@ -231,9 +318,14 @@ mod tests {
         cfg.url = Some(format!("ws://{addr}/ws"));
         cfg.api_key = Some(LiveSecret::new("goog-live-7777"));
         let backend = GeminiLiveBackend::connect(cfg).await.unwrap();
+        assert!(backend.endpoint_url().is_some());
         let mut events = backend.take_events().unwrap();
         backend.send_image(&[0xff, 0xd8, 0xff, 0xd9]).await.unwrap();
         backend.send_text("hello").await.unwrap();
+        backend
+            .send_tool_result("c1", "matedive_observe", &serde_json::json!({ "ok": true }))
+            .await
+            .unwrap();
 
         assert_eq!(events.recv().await.unwrap(), LiveEvent::Interrupted);
         assert_eq!(events.recv().await.unwrap(), LiveEvent::TranscriptOut { text: "ok".into() });
@@ -245,7 +337,9 @@ mod tests {
         assert_eq!(key, "goog-live-7777");
         assert!(!uri.contains("goog-live-7777"));
         assert!(received[0].contains("\"setup\""));
+        assert!(received[0].contains("functionDeclarations"));
         assert!(received[1].contains("image/jpeg"));
         assert!(received[2].contains("clientContent"));
+        assert!(received[3].contains("toolResponse"));
     }
 }

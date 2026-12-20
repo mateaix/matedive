@@ -82,5 +82,17 @@
   "voice.stopped": "음성 명령으로 중지되었습니다.",
   "security.keepLocal": "로컬 전용 개인정보 보호 (클라우드 차단)",
   "security.agentBusy": "에이전트 실행 중...",
-  "security.pendingTitle": "승인 필요"
+  "security.pendingTitle": "승인 필요",
+  "live.title": "실시간 멀티모달",
+  "live.configure": "설정",
+  "live.connect": "라이브 시작",
+  "live.disconnect": "라이브 중지",
+  "live.interrupt": "끼어들기",
+  "live.connected": "연결됨",
+  "live.disconnected": "연결 안 됨",
+  "live.wsUrl": "WebSocket URL (선택)",
+  "live.apiKey": "라이브 API 키 (메모리 전용)",
+  "live.sendScreen": "화면 공유",
+  "live.speakAudio": "음성 출력",
+  "live.emptyTranscript": "아직 실시간 전사 내용이 없습니다."
 }

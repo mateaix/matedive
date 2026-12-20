@@ -82,5 +82,17 @@
   "voice.stopped": "音声コマンドで停止しました。",
   "security.keepLocal": "ローカル限定プライバシー（クラウド送信を遮断）",
   "security.agentBusy": "エージェント実行中...",
-  "security.pendingTitle": "承認待ち"
+  "security.pendingTitle": "承認待ち",
+  "live.title": "ライブマルチモーダル",
+  "live.configure": "設定",
+  "live.connect": "ライブ開始",
+  "live.disconnect": "ライブ停止",
+  "live.interrupt": "割り込み",
+  "live.connected": "接続済み",
+  "live.disconnected": "未接続",
+  "live.wsUrl": "WebSocket URL（任意）",
+  "live.apiKey": "ライブ API キー（メモリのみ）",
+  "live.sendScreen": "画面共有",
+  "live.speakAudio": "音声出力",
+  "live.emptyTranscript": "ライブ字幕はまだありません。"
 }
