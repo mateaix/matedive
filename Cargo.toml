@@ -90,7 +90,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSWindow", "NSScreen", "NSColor", "NSView", "NSResponder", "NSWorkspace", "NSRunningApplication", "objc2-core-foundation"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFBase", "CFString", "CFArray", "CFDictionary", "CFNumber", "CFData", "CFRunLoop", "CFCGTypes"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGImage", "CGDataProvider", "CGDirectDisplay", "CGWindow", "CGWindowLevel", "CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation", "CGColorSpace"] }
-objc2-screen-capture-kit = { version = "0.3.2", default-features = false, features = ["std", "SCShareableContent", "SCStream", "SCScreenshotManager", "block2", "dispatch2", "objc2-core-graphics"] }
+objc2-screen-capture-kit = { version = "0.3.2", default-features = false, features = ["std", "SCShareableContent", "SCStream", "SCScreenshotManager", "block2", "dispatch2", "objc2-core-foundation", "objc2-core-graphics", "libc"] }
 
 # Desktop (Tauri 2)
 tauri = { version = "2.13.1", features = ["tray-icon", "macos-private-api"] }

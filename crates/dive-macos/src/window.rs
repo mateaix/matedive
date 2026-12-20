@@ -223,6 +223,69 @@ pub fn primary_screen_frame() -> Option<DisplayGeometry> {
     })
 }
 
+/// Returns `true` when the macOS GUI session screen is locked (`CGSSessionScreenIsLocked`).
+/// On non-macOS platforms returns `false`.
+pub fn is_screen_locked() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_core_foundation::CFString;
+        use std::ffi::c_void;
+
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGSessionCopyCurrentDictionary() -> *const c_void;
+        }
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            fn CFRelease(cf: *const c_void);
+            fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
+            fn CFGetTypeID(cf: *const c_void) -> usize;
+            fn CFBooleanGetTypeID() -> usize;
+            fn CFBooleanGetValue(boolean: *const c_void) -> bool;
+            fn CFNumberGetTypeID() -> usize;
+            fn CFNumberGetValue(
+                number: *const c_void,
+                the_type: isize,
+                value_ptr: *mut c_void,
+            ) -> bool;
+        }
+
+        struct OwnedDict(*const c_void);
+        impl Drop for OwnedDict {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { CFRelease(self.0) };
+                }
+            }
+        }
+
+        let dict = OwnedDict(unsafe { CGSessionCopyCurrentDictionary() });
+        if dict.0.is_null() {
+            return false;
+        }
+        let key = CFString::from_str("CGSSessionScreenIsLocked");
+        let val = unsafe { CFDictionaryGetValue(dict.0, (key.as_ref() as *const CFString).cast()) };
+        if val.is_null() {
+            return false;
+        }
+        let ty = unsafe { CFGetTypeID(val) };
+        if ty == unsafe { CFBooleanGetTypeID() } {
+            unsafe { CFBooleanGetValue(val) }
+        } else if ty == unsafe { CFNumberGetTypeID() } {
+            let mut n: i32 = 0;
+            // kCFNumberSInt32Type = 3
+            let ok = unsafe { CFNumberGetValue(val, 3, (&mut n as *mut i32).cast()) };
+            ok && n != 0
+        } else {
+            false
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

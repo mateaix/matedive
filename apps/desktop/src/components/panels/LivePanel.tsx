@@ -183,10 +183,15 @@ export function LivePanel({
           {status &&
             (status.usage.in_audio > 0 ||
               status.usage.out_audio > 0 ||
-              status.usage.in_text > 0) && (
+              status.usage.in_text > 0 ||
+              (status.stats &&
+                (status.stats.frames_sent > 0 || status.stats.frames_skipped > 0))) && (
               <p className="mt-1 border-t border-slate-800 pt-1 text-[9px] text-slate-500">
                 tok in={status.usage.in_text}/{status.usage.in_audio}a · out=
                 {status.usage.out_text}/{status.usage.out_audio}a
+                {status.stats
+                  ? ` · frames=${status.stats.frames_sent} skip=${status.stats.frames_skipped} crop=${status.stats.crops_sent}`
+                  : ''}
               </p>
             )}
         </div>

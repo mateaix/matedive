@@ -376,8 +376,10 @@ async fn probe_observe_once(
     tokio::task::spawn_blocking(move || {
         session.observe_once(scope)?;
         let frame = session.frames.latest().ok_or("no frame captured")?;
-        if let Some(disp) = &frame.display {
-            overlay::sync_overlay_display(&app, &overlay, disp.clone());
+        if let Some(disp) = &frame.display
+            && let Some(host_disp) = overlay::resolve_host_display(disp)
+        {
+            overlay::sync_overlay_display(&app, &overlay, host_disp);
         }
         let el_count = session.elements.latest().map(|t| t.elements.len()).unwrap_or(0);
         let sec = session.backends.ax.secure_rects(scope);
@@ -727,8 +729,9 @@ async fn run_agent_prompt(
         HarnessEvent::TurnObserved { turn, changed, .. } => {
             if let Some(frame) = obs_session.frames.latest()
                 && let Some(disp) = &frame.display
+                && let Some(host_disp) = overlay::resolve_host_display(disp)
             {
-                overlay::sync_overlay_display(&obs_app, &overlay, disp.clone());
+                overlay::sync_overlay_display(&obs_app, &overlay, host_disp);
             }
             overlay.set_state(
                 BuddyVisualState::Working,
@@ -742,23 +745,22 @@ async fn run_agent_prompt(
             if cmd.shape == DrawShape::Clear {
                 overlay.clear_annotations();
             } else {
-                let (mapped_cmd, disp_origin) = if let Some(frame) = obs_session.frames.latest() {
-                    let origin = frame
-                        .display
-                        .as_ref()
-                        .map(|d| d.origin)
-                        .unwrap_or_else(|| overlay.active_display().origin);
-                    let projected = overlay::project_shot_draw_for_overlay(
-                        &obs_app,
-                        &overlay,
-                        frame.display.as_ref(),
-                        frame.width,
-                        frame.height,
-                        cmd,
-                    );
-                    (projected, origin)
-                } else {
-                    (cmd, overlay.active_display().origin)
+                let Some((mapped_cmd, disp_origin)) =
+                    (if let Some(frame) = obs_session.frames.latest() {
+                        overlay::project_shot_draw_for_overlay(
+                            &obs_app,
+                            &overlay,
+                            frame.display.as_ref(),
+                            frame.width,
+                            frame.height,
+                            cmd,
+                        )
+                        .map(|(projected, host_disp)| (projected, host_disp.origin))
+                    } else {
+                        Some((cmd, overlay.active_display().origin))
+                    })
+                else {
+                    return;
                 };
                 // Use the exact same display origin snapshot for secure-rect overlap checks.
                 let sec: Vec<Rect> = obs_secure

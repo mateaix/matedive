@@ -30,6 +30,43 @@ pub struct LiveConfigInput {
     pub voice: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveStreamStats {
+    pub frames_sent: u64,
+    pub frames_skipped: u64,
+    pub crops_sent: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum LiveFrameAction {
+    Skip,
+    SendFull,
+    SendDelta(dive_protocol::Rect),
+}
+
+pub(crate) fn decide_live_frame(
+    frame_changed: bool,
+    changed_rect: Option<dive_protocol::Rect>,
+    frame_w: u32,
+    frame_h: u32,
+    frames_sent: u64,
+    supports_delta: bool,
+) -> LiveFrameAction {
+    if !frame_changed && frames_sent > 0 {
+        return LiveFrameAction::Skip;
+    }
+    // Send full frame on #1, #9, #17, ... (1 full + 7 localized deltas when delta metadata is supported).
+    if !supports_delta || frames_sent == 0 || frames_sent.is_multiple_of(8) {
+        return LiveFrameAction::SendFull;
+    }
+    if let Some(rect) = changed_rect
+        && dive_vision::should_send_delta_crop(rect, frame_w, frame_h)
+    {
+        return LiveFrameAction::SendDelta(rect);
+    }
+    LiveFrameAction::SendFull
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct LiveUiStatus {
     pub connected: bool,
@@ -40,6 +77,7 @@ pub struct LiveUiStatus {
     pub mic_streaming: bool,
     pub video_streaming: bool,
     pub usage: Usage,
+    pub stats: LiveStreamStats,
     pub last_error: Option<String>,
 }
 
@@ -54,6 +92,7 @@ impl Default for LiveUiStatus {
             mic_streaming: false,
             video_streaming: false,
             usage: Usage::default(),
+            stats: LiveStreamStats::default(),
             last_error: None,
         }
     }
@@ -325,6 +364,7 @@ impl LiveController {
             st.mic_streaming = mic_streaming;
             st.video_streaming = video_streaming;
             st.usage = Usage::default();
+            st.stats = LiveStreamStats::default();
             st.last_error = None;
             st.clone()
         };
@@ -373,6 +413,7 @@ impl LiveController {
             let interval_ms = (1000.0 / backend.max_fps().clamp(0.2, 2.0)).round() as u64;
             spawned.push(tauri::async_runtime::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
+                let mut frames_sent = 0u64;
                 loop {
                     ticker.tick().await;
                     if gen_ref.load(Ordering::SeqCst) != my_gen || s.kill_switch.is_killed() {
@@ -395,12 +436,80 @@ impl LiveController {
                     .await
                     .ok()
                     .flatten();
-                    if let Some(frame) = frame_opt
-                        && frame.changed
-                        && !frame.jpeg.is_empty()
-                        && b.send_image(&frame.jpeg).await.is_err()
-                    {
-                        break;
+                    let Some(frame) = frame_opt else {
+                        continue;
+                    };
+                    if frame.jpeg.is_empty() {
+                        continue;
+                    }
+                    // Current WS Live mediaChunks carry raw JPEG without crop-bbox metadata,
+                    // so keep `supports_delta = false` until bbox-tagged frames land in R18.
+                    let action = decide_live_frame(
+                        frame.changed,
+                        frame.changed_rect,
+                        frame.width,
+                        frame.height,
+                        frames_sent,
+                        false,
+                    );
+                    let (payload_opt, is_crop) = match action {
+                        LiveFrameAction::Skip => {
+                            if gen_ref.load(Ordering::SeqCst) != my_gen {
+                                break;
+                            }
+                            let snap = {
+                                let mut st = ctrl.status.lock();
+                                st.stats.frames_skipped += 1;
+                                st.clone()
+                            };
+                            let _ = app_v.emit_to("main", "live://state", snap);
+                            continue;
+                        }
+                        LiveFrameAction::SendFull => (Some(frame.jpeg.to_vec()), false),
+                        LiveFrameAction::SendDelta(rect) => {
+                            let src = frame.jpeg.clone();
+                            let fw = frame.width;
+                            let fh = frame.height;
+                            let crop_res = tauri::async_runtime::spawn_blocking(move || {
+                                dive_vision::diff_box_crop_jpeg(&src, rect, fw, fh, 768)
+                            })
+                            .await;
+                            match crop_res {
+                                Ok(Ok(Some((bytes, _, _)))) if bytes.len() < frame.jpeg.len() => {
+                                    (Some(bytes), true)
+                                }
+                                Ok(Ok(_)) => (Some(frame.jpeg.to_vec()), false),
+                                Ok(Err(_)) | Err(_) => continue,
+                            }
+                        }
+                    };
+                    if let Some(bytes) = payload_opt {
+                        if gen_ref.load(Ordering::SeqCst) != my_gen || s.kill_switch.is_killed() {
+                            break;
+                        }
+                        if let Err(reason) = check_live_policy(&s, &pname, &url_v).await {
+                            ctrl.finish_with_error(&app_v, my_gen, Some(reason));
+                            break;
+                        }
+                        if gen_ref.load(Ordering::SeqCst) != my_gen || s.kill_switch.is_killed() {
+                            break;
+                        }
+                        if b.send_image(&bytes).await.is_err() {
+                            break;
+                        }
+                        if gen_ref.load(Ordering::SeqCst) != my_gen {
+                            break;
+                        }
+                        frames_sent += 1;
+                        let snap = {
+                            let mut st = ctrl.status.lock();
+                            st.stats.frames_sent += 1;
+                            if is_crop {
+                                st.stats.crops_sent += 1;
+                            }
+                            st.clone()
+                        };
+                        let _ = app_v.emit_to("main", "live://state", snap);
                     }
                 }
             }));
@@ -672,5 +781,36 @@ impl LiveController {
             st.clone()
         };
         let _ = app.emit_to("main", "live://state", snap);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dive_protocol::Rect;
+
+    #[test]
+    fn live_frame_decision_uses_full_skip_delta_and_periodic_refresh() {
+        let small = Rect::new(100.0, 100.0, 120.0, 80.0);
+        let huge = Rect::new(0.0, 0.0, 1000.0, 700.0);
+        assert_eq!(decide_live_frame(false, None, 1280, 800, 0, true), LiveFrameAction::SendFull);
+        assert_eq!(decide_live_frame(false, None, 1280, 800, 1, true), LiveFrameAction::Skip);
+        assert_eq!(
+            decide_live_frame(true, Some(small), 1280, 800, 1, true),
+            LiveFrameAction::SendDelta(small)
+        );
+        // Without bbox metadata support, stay on SendFull to preserve coordinate grounding.
+        assert_eq!(
+            decide_live_frame(true, Some(small), 1280, 800, 1, false),
+            LiveFrameAction::SendFull
+        );
+        assert_eq!(
+            decide_live_frame(true, Some(huge), 1280, 800, 2, true),
+            LiveFrameAction::SendFull
+        );
+        assert_eq!(
+            decide_live_frame(true, Some(small), 1280, 800, 8, true),
+            LiveFrameAction::SendFull
+        );
     }
 }

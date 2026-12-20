@@ -2918,6 +2918,8 @@ dependencies = [
  "dive-protocol",
  "dive-runtime",
  "dive-safety",
+ "dive-vision",
+ "jpeg-encoder",
 ]
 
 [[package]]
@@ -2937,6 +2939,7 @@ dependencies = [
  "dive-protocol",
  "dive-runtime",
  "dive-safety",
+ "dive-vision",
  "dive-voice",
  "libc",
  "parking_lot 0.13.0",
@@ -3394,7 +3397,9 @@ checksum = "74b7c5390f477482f001bc354d6571a70db7e4f8d5288e860c45521fbce11394"
 dependencies = [
  "block2",
  "dispatch2",
+ "libc",
  "objc2",
+ "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation",
 ]

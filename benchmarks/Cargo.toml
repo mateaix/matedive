@@ -15,6 +15,8 @@ dive-mcp.workspace = true
 dive-governance.workspace = true
 dive-runtime.workspace = true
 dive-grounding.workspace = true
+dive-vision.workspace = true
+jpeg-encoder.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true

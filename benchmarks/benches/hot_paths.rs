@@ -10,6 +10,7 @@ use dive_protocol::{
 };
 use dive_runtime::{SteeringQueue, TaskManager};
 use dive_safety::{GateConfig, GateContext, SafetyGate, check_text_deny};
+use dive_vision::diff_box_crop_jpeg;
 use std::hint::black_box;
 
 fn bench_protocol_parse_line(c: &mut Criterion) {
@@ -189,6 +190,34 @@ fn bench_task_manager_add_list(c: &mut Criterion) {
     });
 }
 
+fn bench_vision_diff_box_crop_jpeg(c: &mut Criterion) {
+    const W: u16 = 1280;
+    const H: u16 = 800;
+    let mut rgb = vec![0u8; (W as usize) * (H as usize) * 3];
+    for y in 0..H as usize {
+        for x in 0..W as usize {
+            let i = (y * W as usize + x) * 3;
+            rgb[i] = ((x * 3 + y * 5) & 255) as u8;
+            rgb[i + 1] = ((x * 7 + y * 2) & 255) as u8;
+            rgb[i + 2] = ((x * 11 + y) & 255) as u8;
+        }
+    }
+    let mut jpeg = Vec::new();
+    jpeg_encoder::Encoder::new(&mut jpeg, 72)
+        .encode(&rgb, W, H, jpeg_encoder::ColorType::Rgb)
+        .unwrap();
+    let dirty = Rect::new(220.0, 180.0, 160.0, 90.0);
+    c.bench_function("vision_diff_box_crop_1280x800", |b| {
+        b.iter(|| {
+            black_box(
+                diff_box_crop_jpeg(black_box(&jpeg), black_box(dirty), W as u32, H as u32, 768)
+                    .unwrap()
+                    .expect("expected localized delta crop"),
+            );
+        });
+    });
+}
+
 criterion_group!(
     benches,
     bench_protocol_parse_line,
@@ -199,5 +228,6 @@ criterion_group!(
     bench_steering_queue_push_drain,
     bench_semantic_grounding_resolve,
     bench_task_manager_add_list,
+    bench_vision_diff_box_crop_jpeg,
 );
 criterion_main!(benches);

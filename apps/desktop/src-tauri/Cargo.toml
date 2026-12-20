@@ -25,6 +25,7 @@ dive-overlay.workspace = true
 dive-protocol.workspace = true
 dive-runtime.workspace = true
 dive-safety.workspace = true
+dive-vision.workspace = true
 dive-voice.workspace = true
 parking_lot.workspace = true
 serde.workspace = true

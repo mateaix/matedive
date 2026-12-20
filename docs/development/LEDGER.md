@@ -21,8 +21,8 @@
 | **R13** | Real macOS `FixtureApp` GUI E2E & UI modularization: real window/AX/background-input/password-mask/takeover E2E, split `FloatingAssistant.tsx`, P2 hygiene | Completed | `4b45e10` |
 | **R14** | Final hardening, full adversarial review, regression & distributable macOS `.app`/`.dmg` release | Completed | `b3e2549` |
 | **R15** | Mid-flight dynamic steering, speculative streaming line execution, real `Command::Task` delegation & live macOS `SCStream`/`AXPress` fixes | Completed | `895c68e` |
-| **R16** | Skydive-grade minimalist top-center floating pill HUD & on-overlay clickable Stop/Takeover pill | Completed | Pending push |
-| **R17** | Real-time perception depth: own-window exclusion, target-app `sourceRect` cropping & delta-box Live video | Planned | — |
+| **R16** | Skydive-grade minimalist top-center floating pill HUD & on-overlay clickable Stop/Takeover pill | Completed | `74bd626` |
+| **R17** | Real-time perception depth: own-window exclusion, target-app `sourceRect` cropping & delta-box Live video | Completed | Pending push |
 | **R18** | In-situ tutoring annotations (`Step` badges, `Answer` cards, TTL fade, dismiss) & full Live tool synergy | Planned | — |
 | **R19** | Native execution reliability, takeover pause/resume UX & early-endpointing voice | Planned | — |
 | **R20** | Dual-benchmark performance shootout, expanded closed-loop E2E, final adversarial audit & release | Planned | — |
@@ -583,3 +583,49 @@ Independent reviewer subagent (`R16 Adversarial Reviewer`) audited `tauri.conf.j
 
 ### Next Round (R17)
 Deepen real-time perception: own-window exclusion in `MacCapture` (`FullScreen`), target-app `sourceRect` cropping (`Private`), and `ChangeGate` + `dive_vision::diff_box` delta-box streaming in `live.rs` with measured `frames_sent`/`frames_skipped`/`crops_sent` telemetry.
+
+## R17 Execution Log
+
+### Dual-Benchmark Gap Addressed
+- **Freefall gap (`Capture.swift`)**: `MacCapture` previously captured MateDive's own floating HUD/overlay windows in `FullScreen` mode and captured the entire display in `Private` mode instead of cropping `SCStreamConfiguration.sourceRect` to the target app's layer-0 window union.
+- **ChatGPT Skydive gap**: Live multimodal streaming lacked localized delta-box cropping (`dive-vision`) and frame/skip/crop telemetry in `LiveUiStatus`.
+
+### Completed Capabilities
+- `crates/dive-vision/src/lib.rs`:
+  - Added `should_send_delta_crop` (`< 45%` area, `>= 16×16` px, finite/clamped) and decompression-bomb-safe `diff_box_crop_jpeg` (validates `src_w == frame_w && src_h == frame_h`, padded `32px` crop with `>= 75%` bailout, downscale-only, Q70 re-encode matching `DEFAULT_JPEG_QUALITY`) + unit test `diff_box_crop_shrinks_localized_change_and_skips_fullscreen`.
+- `Cargo.toml` & `crates/dive-macos/src/{capture,window}.rs`:
+  - Enabled `"objc2-core-foundation", "libc"` on `objc2-screen-capture-kit` so `w.owningApplication()`, `app.processID()`, `candidate.processID()`, and `cfg.setSourceRect(sr)` use 100% typed bindings (zero raw `msg_send!` for those selectors).
+  - Added `select_excluded_window_indices` excluding MateDive's own process windows from `FullScreen` captures in both `SCStream` and `SCScreenshotManager`.
+  - Added `compute_target_crop_region` (padded `8pt` union of layer-0 windows, clipped to display bounds, `< 64×64pt` fallback `None`, non-finite safe) and `sourceRect` cropping in `Private` captures (`16pt` resize/move restart tolerance; explicit `removeStreamOutput`/`stopCapture` on post-start PID mismatch).
+  - Added safe `is_screen_locked()` (`CGSessionCopyCurrentDictionary` + `CGSSessionScreenIsLocked`) in `window.rs` and updated `tests/e2e/tests/acceptance.rs` to report `screen_locked={locked}` honestly when WindowServer locks the GUI session.
+- `apps/desktop/src-tauri/src/{overlay,live,lib}.rs`, `apps/desktop/src/lib/types.ts`, & `LivePanel.tsx`:
+  - Added `resolve_host_display -> Option<DisplayGeometry>` and updated `project_shot_draw_for_overlay -> Option<(DrawCommand, DisplayGeometry)>` (single snapshot, fail closed) so cropped `Private` frames never shrink the overlay window and secure-rect overlap checks stay locked to the exact same origin.
+  - Added `LiveStreamStats { frames_sent, frames_skipped, crops_sent }`, `decide_live_frame(..., supports_delta)` (keeping `supports_delta = false` for unannotated WS `mediaChunks` so Gemini Live coordinates stay accurate until R18 bbox-tagged frames), generation guards on stats/emits, mid-grab `check_live_policy`, and size-regression/decode-error handling; displayed live telemetry in `LivePanel.tsx`.
+- `benchmarks/Cargo.toml` & `benchmarks/benches/hot_paths.rs`: added `vision_diff_box_crop_1280x800` Criterion benchmark (9 total benchmarks).
+
+### Test & Benchmark Evidence (R17)
+- `cd apps/desktop && npm test`: **8/8 passed** (Vitest 5.1.2: 5-language 114-key parity + HUD math).
+- `cd apps/desktop && npm run build`: **PASS** (`tsc --noEmit && vite build`, 137 ms; `dist/assets/index-IKflG7oh.js` 298.77 kB).
+- `cargo run -p xtask -- check`: **PASS** (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `Info.plist` byte parity).
+- `cargo test --workspace`: **96/96 passed, 0 failed, 0 ignored** (incl. `dive-vision` 3/3, `dive-macos` 11/11, `matedive-desktop-lib` 4/4, `matedive-e2e` 4/4).
+  - *Unlocked live macOS run (`task-2365`)*: `e2e_macos_fixture_app_lifecycle_and_safety` passed live **in 1.56s** (vs 2.68s in R16) with the new `sourceRect` Private crop, decoded JPEG black-pixel masking, and `AXPress -> SUBMITTED:`.
+  - *Post-fix run (`task-2422`)*: host Mac had auto-locked (`CGSSessionScreenIsLocked = 1`); `acceptance.rs` ran all unconditional `fixture_app`/PID-reuse/takeover checks and truthfully reported `screen_locked=true`.
+- `cargo build -p matedive-desktop`: **PASS**.
+- `cargo run -p xtask -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- `cargo run -p xtask -- bench` (Criterion `0.8.2`, `--quick`, arm64 release):
+  - `protocol_parse_line`: **634.58 ns** `[632.69 ns .. 635.05 ns]`
+  - `safety_gate_evaluate_and_deny`: **3.5354 µs** `[3.5303 µs .. 3.5556 µs]`
+  - `capture_change_gate_and_mask_1280x800`: **102.00 µs** `[101.73 µs .. 103.09 µs]`
+  - `overlay_buddy_tick_and_hit_test`: **35.154 ns** `[34.965 ns .. 35.201 ns]`
+  - `crypto_mcp_token_and_gov_hmac`: **379.30 ns** `[378.82 ns .. 379.42 ns]`
+  - `steering_queue_push_drain`: **40.884 ns** `[39.456 ns .. 41.241 ns]`
+  - `semantic_grounding_resolve_20ax`: **4.7463 µs** `[4.7109 µs .. 4.7551 µs]`
+  - `task_manager_add_list_64cap`: **8.3100 µs** `[8.2896 µs .. 8.3916 µs]`
+  - `vision_diff_box_crop_1280x800`: **2.3303 ms** `[2.3196 ms .. 2.3733 ms]`
+- Read-only reference repo: `git -C /Users/mate/Codes/Open-Source/ai/freefall status --short` returned empty.
+
+### Adversarial Review Summary (R17)
+Independent reviewer subagent (`R17 Adversarial Reviewer`) audited `dive-vision/src/lib.rs`, `dive-macos/src/capture.rs`, `src-tauri/src/{overlay,live,lib}.rs`, `LivePanel.tsx`, and `benchmarks/*`. Reported **0 P0 / 4 P1 / 5 P2**. Fixed **all 4 P1** (gated unannotated delta crops behind `supports_delta = false` preventing Gemini Live coordinate corruption; single-snapshot `project_shot_draw_for_overlay -> Option`; generation guards + mid-grab `check_live_policy` in `live.rs`; typed `objc2-screen-capture-kit` bindings replacing raw `msg_send!`) and key **P2s** (`resolve_host_display -> Option`, `src_w == frame_w && src_h == frame_h` + `>= 75%` bailout + Q70 + size-check & error-skip in `live.rs`, explicit stream stop on post-start PID mismatch, loud `.expect()` in benchmark). Re-ran full verification suite with 96/96 Cargo + 8/8 Vitest passing.
+
+### Next Round (R18)
+Upgrade in-situ tutoring annotations (`DrawShape::Step` numbered badges, `Answer` cards, TTL auto-fade, click-to-dismiss) and expand Channel 2 Live tool synergy from 5 tools to full Freefall/Skydive parity (`matedive_find`, `matedive_draw`, `matedive_check`, `matedive_task`) with bbox-aware live frame descriptions.

@@ -401,8 +401,32 @@ fn global_to_local_rect(display: &DisplayGeometry, rect: Rect) -> Rect {
     }
 }
 
+/// Resolves the full host monitor geometry for a (possibly target-cropped) frame display.
+/// Returns `None` if macOS display enumeration transiently fails so callers never shrink
+/// the overlay window down to a cropped target rect.
+pub fn resolve_host_display(frame_display: &DisplayGeometry) -> Option<DisplayGeometry> {
+    #[cfg(target_os = "macos")]
+    {
+        let all = dive_macos::window::all_screen_frames();
+        if let Some(d) = all.iter().find(|d| d.id == frame_display.id) {
+            return Some(d.clone());
+        }
+        let rect = Rect::new(
+            frame_display.origin.x,
+            frame_display.origin.y,
+            frame_display.width_pt,
+            frame_display.height_pt,
+        );
+        dive_macos::window::display_for_rect(&all, rect).cloned()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Some(frame_display.clone())
+    }
+}
+
 /// Maps screenshot pixel coordinates from `Brain` to display-local overlay logical points,
-/// moving the overlay window onto the frame's display when needed.
+/// moving the overlay window onto the frame's full host display when needed.
 pub fn project_shot_point_for_overlay(
     app: &AppHandle,
     controller: &OverlayController,
@@ -418,12 +442,15 @@ pub fn project_shot_point_for_overlay(
         return shot_pt;
     };
     let global_pt = mapping.to_global(shot_pt.x, shot_pt.y);
-    sync_overlay_display(app, controller, disp.clone());
-    global_to_local_pt(disp, global_pt)
+    let host_disp = resolve_host_display(disp).unwrap_or_else(|| controller.active_display());
+    sync_overlay_display(app, controller, host_disp.clone());
+    global_to_local_pt(&host_disp, global_pt)
 }
 
 /// Maps a screenshot-space `DrawCommand` into display-local overlay logical coordinates,
-/// syncing the overlay window to the frame's display when provided.
+/// returning a single `(projected_cmd, host_display)` snapshot so secure-rect overlap checks
+/// and annotation geometry can never diverge across display topology changes.
+/// Returns `None` (fail closed) when `frame_display` is present but projection fails.
 pub fn project_shot_draw_for_overlay(
     app: &AppHandle,
     controller: &OverlayController,
@@ -431,27 +458,26 @@ pub fn project_shot_draw_for_overlay(
     frame_w: u32,
     frame_h: u32,
     mut cmd: DrawCommand,
-) -> DrawCommand {
+) -> Option<(DrawCommand, DisplayGeometry)> {
     let Some(disp) = frame_display else {
-        return cmd;
+        return Some((cmd, controller.active_display()));
     };
-    let Some(mapping) = Mapping::new(disp.clone(), frame_w, frame_h) else {
-        return cmd;
-    };
-    sync_overlay_display(app, controller, disp.clone());
+    let mapping = Mapping::new(disp.clone(), frame_w, frame_h)?;
+    let host_disp = resolve_host_display(disp)?;
+    sync_overlay_display(app, controller, host_disp.clone());
     if let Some(r) = cmd.target_rect {
         let p1 = mapping.to_global(r.x, r.y);
         let p2 = mapping.to_global(r.x + r.w, r.y + r.h);
         let g = Rect::new(p1.x, p1.y, (p2.x - p1.x).max(0.0), (p2.y - p1.y).max(0.0));
-        cmd.target_rect = Some(global_to_local_rect(disp, g));
+        cmd.target_rect = Some(global_to_local_rect(&host_disp, g));
     }
     if let Some(p) = cmd.from {
-        cmd.from = Some(global_to_local_pt(disp, mapping.to_global(p.x, p.y)));
+        cmd.from = Some(global_to_local_pt(&host_disp, mapping.to_global(p.x, p.y)));
     }
     if let Some(p) = cmd.to {
-        cmd.to = Some(global_to_local_pt(disp, mapping.to_global(p.x, p.y)));
+        cmd.to = Some(global_to_local_pt(&host_disp, mapping.to_global(p.x, p.y)));
     }
-    cmd
+    Some((cmd, host_disp))
 }
 
 /// Spawns an on-demand 60 Hz event emitter that sleeps completely when idle or hidden.

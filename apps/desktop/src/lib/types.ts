@@ -110,6 +110,12 @@ export interface LiveUsage {
   out_audio: number;
 }
 
+export interface LiveStreamStats {
+  frames_sent: number;
+  frames_skipped: number;
+  crops_sent: number;
+}
+
 export interface LiveUiStatus {
   connected: boolean;
   kind: LiveKind;
@@ -119,6 +125,7 @@ export interface LiveUiStatus {
   mic_streaming: boolean;
   video_streaming: boolean;
   usage: LiveUsage;
+  stats?: LiveStreamStats;
   last_error: string | null;
 }
 

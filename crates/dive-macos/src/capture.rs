@@ -51,6 +51,103 @@ pub fn select_display_for_bounds(
     crate::window::display_for_rect(displays, bounds).cloned()
 }
 
+/// Returns indices of windows belonging to MateDive's own process for exclusion
+/// in full-display captures so floating HUD/overlay chrome never self-occludes.
+pub fn select_excluded_window_indices(owner_pids: &[i32], own_pid: u32) -> Vec<usize> {
+    owner_pids
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &pid)| if pid > 0 && pid as u32 == own_pid { Some(idx) } else { None })
+        .collect()
+}
+
+/// Computes a display-clipped, padded union bounding box of a target app's layer-0 windows
+/// (matching Freefall's `CaptureSource.cropRegion`). Returns `None` if no valid window
+/// intersects `display` or the resulting region is smaller than 64×64 pt.
+pub fn compute_target_crop_region(
+    window_bounds: &[Rect],
+    display: &DisplayGeometry,
+    pad_pt: f64,
+) -> Option<DisplayGeometry> {
+    if !display.origin.x.is_finite()
+        || !display.origin.y.is_finite()
+        || !display.width_pt.is_finite()
+        || !display.height_pt.is_finite()
+        || display.width_pt <= 0.0
+        || display.height_pt <= 0.0
+    {
+        return None;
+    }
+    let dx0 = display.origin.x;
+    let dy0 = display.origin.y;
+    let dx1 = dx0 + display.width_pt;
+    let dy1 = dy0 + display.height_pt;
+
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for r in window_bounds {
+        if !r.x.is_finite()
+            || !r.y.is_finite()
+            || !r.w.is_finite()
+            || !r.h.is_finite()
+            || r.w <= 0.0
+            || r.h <= 0.0
+        {
+            continue;
+        }
+        let rx0 = r.x.max(dx0);
+        let ry0 = r.y.max(dy0);
+        let rx1 = (r.x + r.w).min(dx1);
+        let ry1 = (r.y + r.h).min(dy1);
+        if rx1 > rx0 && ry1 > ry0 {
+            min_x = min_x.min(rx0);
+            min_y = min_y.min(ry0);
+            max_x = max_x.max(rx1);
+            max_y = max_y.max(ry1);
+        }
+    }
+    if !min_x.is_finite() || !min_y.is_finite() {
+        return None;
+    }
+    let pad = if pad_pt.is_finite() { pad_pt.max(0.0) } else { 0.0 };
+    let x0 = (min_x - pad).floor().clamp(dx0, dx1);
+    let y0 = (min_y - pad).floor().clamp(dy0, dy1);
+    let x1 = (max_x + pad).ceil().clamp(dx0, dx1);
+    let y1 = (max_y + pad).ceil().clamp(dy0, dy1);
+    let w = (x1 - x0).max(0.0);
+    let h = (y1 - y0).max(0.0);
+    if w < 64.0 || h < 64.0 {
+        return None;
+    }
+    Some(DisplayGeometry {
+        id: display.id,
+        width_pt: w,
+        height_pt: h,
+        scale: display.scale,
+        origin: Point::new(x0, y0),
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn all_layer0_window_bounds(pid: u32) -> Vec<Rect> {
+    crate::windows::list_onscreen_windows()
+        .into_iter()
+        .filter(|w| {
+            w.layer == 0
+                && w.pid == pid
+                && w.bounds.x.is_finite()
+                && w.bounds.y.is_finite()
+                && w.bounds.w.is_finite()
+                && w.bounds.h.is_finite()
+                && w.bounds.w > 0.0
+                && w.bounds.h > 0.0
+        })
+        .map(|w| w.bounds)
+        .collect()
+}
+
 #[cfg(target_os = "macos")]
 fn best_layer0_window_bounds(pid: u32) -> Option<Rect> {
     crate::windows::list_onscreen_windows()
@@ -73,11 +170,16 @@ fn best_layer0_window_bounds(pid: u32) -> Option<Rect> {
 
 #[cfg(target_os = "macos")]
 fn same_geom(a: &DisplayGeometry, b: &DisplayGeometry) -> bool {
+    same_geom_tol(a, b, 0.5)
+}
+
+#[cfg(target_os = "macos")]
+fn same_geom_tol(a: &DisplayGeometry, b: &DisplayGeometry, tol: f64) -> bool {
     a.id == b.id
-        && (a.origin.x - b.origin.x).abs() <= 0.5
-        && (a.origin.y - b.origin.y).abs() <= 0.5
-        && (a.width_pt - b.width_pt).abs() <= 0.5
-        && (a.height_pt - b.height_pt).abs() <= 0.5
+        && (a.origin.x - b.origin.x).abs() <= tol
+        && (a.origin.y - b.origin.y).abs() <= tol
+        && (a.width_pt - b.width_pt).abs() <= tol
+        && (a.height_pt - b.height_pt).abs() <= tol
 }
 
 #[cfg(target_os = "macos")]
@@ -153,6 +255,7 @@ pub struct MacCapture {
     max_edge: u32,
     quality: u8,
     watchdog_hits: AtomicU64,
+    exclude_own_windows: AtomicBool,
     #[cfg(target_os = "macos")]
     active_stream: Mutex<Option<stream::ActiveStream>>,
     #[cfg(target_os = "macos")]
@@ -173,6 +276,7 @@ impl MacCapture {
             max_edge: DEFAULT_MAX_EDGE,
             quality: DEFAULT_JPEG_QUALITY,
             watchdog_hits: AtomicU64::new(0),
+            exclude_own_windows: AtomicBool::new(true),
             #[cfg(target_os = "macos")]
             active_stream: Mutex::new(None),
             #[cfg(target_os = "macos")]
@@ -208,26 +312,45 @@ impl MacCapture {
         *self.secure_rects.lock() = rects;
     }
 
+    pub fn set_exclude_own_windows(&self, exclude: bool) {
+        self.exclude_own_windows.store(exclude, Ordering::SeqCst);
+        self.stop_stream();
+    }
+
+    pub fn exclude_own_windows(&self) -> bool {
+        self.exclude_own_windows.load(Ordering::SeqCst)
+    }
+
     #[cfg(target_os = "macos")]
     fn grab_via_stream_or_watchdog(
         &self,
         scope: CaptureScope,
     ) -> Result<(Vec<u8>, u32, u32, Option<DisplayGeometry>), String> {
         let displays = self.displays();
+        let exclude_own = self.exclude_own_windows.load(Ordering::SeqCst);
         let desired_display = match scope {
             CaptureScope::FullScreen => displays.first().cloned(),
             CaptureScope::Private(binding) => best_layer0_window_bounds(binding.pid)
                 .and_then(|bounds| select_display_for_bounds(&displays, bounds))
                 .or_else(|| displays.first().cloned()),
         };
+        let desired_area = match (scope, desired_display.as_ref()) {
+            (CaptureScope::Private(binding), Some(disp)) => {
+                compute_target_crop_region(&all_layer0_window_bounds(binding.pid), disp, 8.0)
+                    .or_else(|| Some(disp.clone()))
+            }
+            (_, d) => d.cloned(),
+        };
+        let area_tol = if matches!(scope, CaptureScope::Private(_)) { 16.0 } else { 0.5 };
 
         let mut reuse_shared: Option<Arc<stream::StreamShared>> = None;
         let mut stale_to_drop: Option<stream::ActiveStream> = None;
         {
             let mut guard = self.active_stream.lock();
             if let Some(active) = guard.as_ref() {
-                let geom_ok =
-                    desired_display.as_ref().is_none_or(|d| same_geom(&active.display_geom, d));
+                let geom_ok = desired_area
+                    .as_ref()
+                    .is_none_or(|d| same_geom_tol(&active.display_geom, d, area_tol));
                 let matches = same_scope(active.scope, scope) && geom_ok;
                 if matches && !active.shared.stopped.load(Ordering::SeqCst) {
                     reuse_shared = Some(active.shared.clone());
@@ -255,9 +378,9 @@ impl MacCapture {
                 let existing = {
                     let guard = self.active_stream.lock();
                     guard.as_ref().and_then(|active| {
-                        let geom_ok = desired_display
+                        let geom_ok = desired_area
                             .as_ref()
-                            .is_none_or(|d| same_geom(&active.display_geom, d));
+                            .is_none_or(|d| same_geom_tol(&active.display_geom, d, area_tol));
                         if same_scope(active.scope, scope)
                             && geom_ok
                             && !active.shared.stopped.load(Ordering::SeqCst)
@@ -271,7 +394,11 @@ impl MacCapture {
                 if let Some(s) = existing {
                     Some(s)
                 } else {
-                    match stream::start_stream(scope, desired_display.as_ref().map(|d| d.id)) {
+                    match stream::start_stream(
+                        scope,
+                        desired_display.as_ref().map(|d| d.id),
+                        exclude_own,
+                    ) {
                         Ok(active) => {
                             let s = active.shared.clone();
                             let prev = self.active_stream.lock().replace(active);
@@ -335,7 +462,7 @@ impl MacCapture {
         // Quiet stream, unchanged/stale pre-action frame, startup timeout, or stream error:
         // fall back to a fresh SCScreenshotManager snapshot (never reuse stale pixels).
         self.watchdog_hits.fetch_add(1, Ordering::Relaxed);
-        capture_sck_bgra(scope)
+        capture_sck_bgra(scope, exclude_own)
     }
 }
 
@@ -680,6 +807,7 @@ mod stream {
     pub(super) fn start_stream(
         scope: CaptureScope,
         preferred_display_id: Option<u32>,
+        exclude_own: bool,
     ) -> Result<ActiveStream, String> {
         let (tx_content, rx_content) =
             mpsc::channel::<Result<Retained<SCShareableContent>, String>>();
@@ -726,14 +854,32 @@ mod stream {
             origin: Point::new(disp_frame.origin.x, disp_frame.origin.y),
         };
 
+        let mut output_geom = disp_geom.clone();
+        let mut source_rect_rel: Option<objc2_core_foundation::CGRect> = None;
         let filter = match scope {
             CaptureScope::FullScreen => {
-                let empty_windows = NSArray::new();
+                let empty_or_own = if exclude_own {
+                    let own_pid = std::process::id();
+                    let wins = unsafe { content.windows() };
+                    let mut owner_pids = Vec::with_capacity(wins.count());
+                    for i in 0..wins.count() {
+                        let w = wins.objectAtIndex(i);
+                        let pid: i32 =
+                            unsafe { w.owningApplication().map(|a| a.processID()).unwrap_or(0) };
+                        owner_pids.push(pid);
+                    }
+                    let excluded_idxs = select_excluded_window_indices(&owner_pids, own_pid);
+                    let excluded_wins: Vec<_> =
+                        excluded_idxs.into_iter().map(|i| wins.objectAtIndex(i)).collect();
+                    NSArray::from_retained_slice(&excluded_wins)
+                } else {
+                    NSArray::new()
+                };
                 unsafe {
                     SCContentFilter::initWithDisplay_excludingWindows(
                         SCContentFilter::alloc(),
                         &display,
-                        &empty_windows,
+                        &empty_or_own,
                     )
                 }
             }
@@ -747,13 +893,28 @@ mod stream {
                 let mut target_app = None;
                 for i in 0..apps.count() {
                     let candidate = apps.objectAtIndex(i);
-                    let cpid: i32 = unsafe { objc2::msg_send![&candidate, processID] };
+                    let cpid: i32 = unsafe { candidate.processID() };
                     if cpid == pid_i32 {
                         target_app = Some(candidate);
                         break;
                     }
                 }
                 let target_app = target_app.ok_or("target app not found in shareable content")?;
+                if let Some(area) = compute_target_crop_region(
+                    &all_layer0_window_bounds(binding.pid),
+                    &disp_geom,
+                    8.0,
+                ) && !same_geom(&area, &disp_geom)
+                {
+                    source_rect_rel = Some(objc2_core_foundation::CGRect::new(
+                        objc2_core_foundation::CGPoint::new(
+                            area.origin.x - disp_geom.origin.x,
+                            area.origin.y - disp_geom.origin.y,
+                        ),
+                        objc2_core_foundation::CGSize::new(area.width_pt, area.height_pt),
+                    ));
+                    output_geom = area;
+                }
                 let include_apps = NSArray::from_retained_slice(&[target_app]);
                 let empty_windows = NSArray::new();
                 unsafe {
@@ -770,8 +931,11 @@ mod stream {
         let cfg = unsafe { SCStreamConfiguration::new() };
         let interval = CmTime { value: 1, timescale: 4, flags: 1, epoch: 0 };
         unsafe {
-            cfg.setWidth((disp_frame.size.width as usize).max(1));
-            cfg.setHeight((disp_frame.size.height as usize).max(1));
+            cfg.setWidth((output_geom.width_pt as usize).max(1));
+            cfg.setHeight((output_geom.height_pt as usize).max(1));
+            if let Some(sr) = source_rect_rel {
+                cfg.setSourceRect(sr);
+            }
             cfg.setShowsCursor(true);
             cfg.setPixelFormat(BGRA_FOURCC);
             let _: () = msg_send![&cfg, setMinimumFrameInterval: interval];
@@ -785,7 +949,7 @@ mod stream {
             last_error: Mutex::new(None),
             cond: Condvar::new(),
             next_frame_id: AtomicU64::new(0),
-            display_geom: Mutex::new(disp_geom.clone()),
+            display_geom: Mutex::new(output_geom.clone()),
         });
         let delegate = StreamDelegate::new(shared.clone());
         let proto_delegate = ProtocolObject::from_ref(&*delegate);
@@ -829,12 +993,20 @@ mod stream {
         if let CaptureScope::Private(binding) = scope
             && MacProcessProbe.start_time_us(binding.pid) != Some(binding.start_time_us)
         {
+            shared.stopped.store(true, Ordering::SeqCst);
+            shared.cond.notify_all();
+            let proto_output = ProtocolObject::from_ref(&*delegate);
+            unsafe {
+                let _ =
+                    stream.removeStreamOutput_type_error(proto_output, SCStreamOutputType::Screen);
+                stream.stopCaptureWithCompletionHandler(None);
+            }
             return Err("target process exited or PID was reused".to_string());
         }
 
         Ok(ActiveStream {
             scope,
-            display_geom: disp_geom,
+            display_geom: output_geom,
             shared,
             stream,
             _delegate: delegate,
@@ -846,6 +1018,7 @@ mod stream {
 #[cfg(target_os = "macos")]
 fn capture_sck_bgra(
     scope: CaptureScope,
+    exclude_own: bool,
 ) -> Result<(Vec<u8>, u32, u32, Option<DisplayGeometry>), String> {
     use block2::RcBlock;
     use objc2::{AnyThread, rc::Retained};
@@ -921,14 +1094,32 @@ fn capture_sck_bgra(
         origin: Point::new(disp_frame.origin.x, disp_frame.origin.y),
     };
 
+    let mut output_geom = disp_geom.clone();
+    let mut source_rect_rel: Option<objc2_core_foundation::CGRect> = None;
     let filter = match scope {
         CaptureScope::FullScreen => {
-            let empty_windows = NSArray::new();
+            let empty_or_own = if exclude_own {
+                let own_pid = std::process::id();
+                let wins = unsafe { content.windows() };
+                let mut owner_pids = Vec::with_capacity(wins.count());
+                for i in 0..wins.count() {
+                    let w = wins.objectAtIndex(i);
+                    let pid: i32 =
+                        unsafe { w.owningApplication().map(|a| a.processID()).unwrap_or(0) };
+                    owner_pids.push(pid);
+                }
+                let excluded_idxs = select_excluded_window_indices(&owner_pids, own_pid);
+                let excluded_wins: Vec<_> =
+                    excluded_idxs.into_iter().map(|i| wins.objectAtIndex(i)).collect();
+                NSArray::from_retained_slice(&excluded_wins)
+            } else {
+                NSArray::new()
+            };
             unsafe {
                 SCContentFilter::initWithDisplay_excludingWindows(
                     SCContentFilter::alloc(),
                     &display,
-                    &empty_windows,
+                    &empty_or_own,
                 )
             }
         }
@@ -942,13 +1133,26 @@ fn capture_sck_bgra(
             let mut target_app = None;
             for i in 0..apps.count() {
                 let candidate = apps.objectAtIndex(i);
-                let cpid: i32 = unsafe { objc2::msg_send![&candidate, processID] };
+                let cpid: i32 = unsafe { candidate.processID() };
                 if cpid == pid_i32 {
                     target_app = Some(candidate);
                     break;
                 }
             }
             let target_app = target_app.ok_or("target app not found in shareable content")?;
+            if let Some(area) =
+                compute_target_crop_region(&all_layer0_window_bounds(binding.pid), &disp_geom, 8.0)
+                && !same_geom(&area, &disp_geom)
+            {
+                source_rect_rel = Some(objc2_core_foundation::CGRect::new(
+                    objc2_core_foundation::CGPoint::new(
+                        area.origin.x - disp_geom.origin.x,
+                        area.origin.y - disp_geom.origin.y,
+                    ),
+                    objc2_core_foundation::CGSize::new(area.width_pt, area.height_pt),
+                ));
+                output_geom = area;
+            }
             let include_apps = NSArray::from_retained_slice(&[target_app]);
             let empty_windows = NSArray::new();
             unsafe {
@@ -964,8 +1168,11 @@ fn capture_sck_bgra(
 
     let cfg = unsafe { SCStreamConfiguration::new() };
     unsafe {
-        cfg.setWidth((disp_frame.size.width as usize).max(1));
-        cfg.setHeight((disp_frame.size.height as usize).max(1));
+        cfg.setWidth((output_geom.width_pt as usize).max(1));
+        cfg.setHeight((output_geom.height_pt as usize).max(1));
+        if let Some(sr) = source_rect_rel {
+            cfg.setSourceRect(sr);
+        }
         cfg.setShowsCursor(true);
         // Explicitly request 32-bit BGRA pixels (FourCC 'BGRA' = 0x42475241).
         cfg.setPixelFormat(0x4247_5241);
@@ -1032,8 +1239,8 @@ fn capture_sck_bgra(
     {
         return Err("target process exited or PID was reused".to_string());
     }
-    let scale = if disp_frame.size.width > 0.0 { w as f64 / disp_frame.size.width } else { 1.0 };
-    let mut geom = disp_geom;
+    let scale = if output_geom.width_pt > 0.0 { w as f64 / output_geom.width_pt } else { 1.0 };
+    let mut geom = output_geom;
     geom.scale = scale;
     Ok((bgra, w, h, Some(geom)))
 }
@@ -1088,5 +1295,45 @@ mod tests {
         // Offscreen bounds fall back to primary.
         let off = Rect::new(5000.0, 5000.0, 400.0, 300.0);
         assert_eq!(select_display_for_bounds(&displays, off).map(|d| d.id), Some(1));
+    }
+
+    #[test]
+    fn excludes_only_own_process_window_indices() {
+        assert_eq!(select_excluded_window_indices(&[100, 42, -1, 0, 42, 99], 42), vec![1, 4]);
+        assert!(select_excluded_window_indices(&[100, 200], 42).is_empty());
+    }
+
+    #[test]
+    fn computes_clamped_target_crop_region_and_preserves_mapping() {
+        let disp = DisplayGeometry {
+            id: 2,
+            width_pt: 1920.0,
+            height_pt: 1080.0,
+            scale: 2.0,
+            origin: Point::new(-1920.0, 0.0),
+        };
+        // Union of two windows clipped to display edge, plus invalid/tiny ignored.
+        let wins = [
+            Rect::new(-2000.0, 100.0, 400.0, 300.0),
+            Rect::new(-1500.0, 250.0, 300.0, 200.0),
+            Rect::new(f64::NAN, 0.0, 100.0, 100.0),
+        ];
+        let crop = compute_target_crop_region(&wins, &disp, 8.0).expect("valid crop");
+        assert_eq!(crop.id, 2);
+        assert_eq!(crop.origin.x, -1920.0);
+        assert_eq!(crop.origin.y, 92.0);
+        assert_eq!(crop.width_pt, 728.0);
+        assert_eq!(crop.height_pt, 366.0);
+
+        // Verify Mapping translates a global point accurately into crop-local pixels & back.
+        let m = dive_protocol::Mapping::new(crop.clone(), 728, 366).expect("mapping");
+        let shot = m.to_shot(-1500.0, 250.0);
+        assert!((shot.x - 420.0).abs() < 1.0 && (shot.y - 158.0).abs() < 1.0);
+        let back = m.to_global(shot.x, shot.y);
+        assert!((back.x - (-1500.0)).abs() < 1.0 && (back.y - 250.0).abs() < 1.0);
+
+        // Tiny window falls back to None.
+        let tiny = [Rect::new(-1000.0, 100.0, 30.0, 30.0)];
+        assert!(compute_target_crop_region(&tiny, &disp, 8.0).is_none());
     }
 }

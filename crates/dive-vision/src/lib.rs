@@ -180,6 +180,123 @@ pub fn crop_and_zoom_jpeg(
     Ok((out, zw, zh))
 }
 
+/// Decides whether a dirty bounding box warrants sending a localized delta crop
+/// instead of a full frame (smaller than 45% of total frame area and at least 16×16 px).
+pub fn should_send_delta_crop(changed_rect: Rect, frame_w: u32, frame_h: u32) -> bool {
+    if frame_w == 0
+        || frame_h == 0
+        || !changed_rect.x.is_finite()
+        || !changed_rect.y.is_finite()
+        || !changed_rect.w.is_finite()
+        || !changed_rect.h.is_finite()
+        || changed_rect.w < 16.0
+        || changed_rect.h < 16.0
+    {
+        return false;
+    }
+    let fw = frame_w as f64;
+    let fh = frame_h as f64;
+    let x0 = changed_rect.x.clamp(0.0, fw);
+    let y0 = changed_rect.y.clamp(0.0, fh);
+    let x1 = (changed_rect.x + changed_rect.w).clamp(0.0, fw);
+    let y1 = (changed_rect.y + changed_rect.h).clamp(0.0, fh);
+    let cw = (x1 - x0).max(0.0);
+    let ch = (y1 - y0).max(0.0);
+    if cw < 16.0 || ch < 16.0 {
+        return false;
+    }
+    let fraction = (cw * ch) / (fw * fh);
+    fraction > 0.0 && fraction < 0.45
+}
+
+/// Decodes a JPEG frame with anti-decompression-bomb limits and returns a compact padded
+/// RGB JPEG crop (quality 72, downscale-only) when `changed_rect` covers `< 45%` of the frame.
+pub fn diff_box_crop_jpeg(
+    jpeg: &[u8],
+    changed_rect: Rect,
+    frame_w: u32,
+    frame_h: u32,
+    max_edge: u32,
+) -> Result<Option<(Vec<u8>, u32, u32)>, String> {
+    if !should_send_delta_crop(changed_rect, frame_w, frame_h) {
+        return Ok(None);
+    }
+    if !(16..=MAX_INSPECT_IMAGE_DIM).contains(&max_edge) {
+        return Err("max_edge must be within 16..=8192".to_string());
+    }
+    if jpeg.is_empty() || jpeg.len() > MAX_INSPECT_JPEG_BYTES {
+        return Err("JPEG payload empty or exceeds size limit".to_string());
+    }
+
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_INSPECT_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_INSPECT_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_INSPECT_DECODE_ALLOC);
+
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(jpeg), image::ImageFormat::Jpeg);
+    reader.limits(limits.clone());
+    let (src_w, src_h) =
+        reader.into_dimensions().map_err(|e| format!("JPEG header read failed: {e}"))?;
+    if src_w != frame_w || src_h != frame_h {
+        return Err("JPEG dimensions do not match caller frame dimensions".to_string());
+    }
+    let rgb_bytes = (src_w as u64).checked_mul(src_h as u64).and_then(|n| n.checked_mul(3));
+    if src_w == 0
+        || src_h == 0
+        || src_w > MAX_INSPECT_IMAGE_DIM
+        || src_h > MAX_INSPECT_IMAGE_DIM
+        || rgb_bytes.is_none_or(|b| b > MAX_INSPECT_DECODE_ALLOC)
+    {
+        return Err("JPEG dimensions exceed RGB8 memory limit".to_string());
+    }
+
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(jpeg), image::ImageFormat::Jpeg);
+    reader.limits(limits);
+    let img = reader.decode().map_err(|e| format!("JPEG decode failed: {e}"))?.into_rgb8();
+
+    let crop = padded_crop(changed_rect, 32.0, img.width(), img.height());
+    if crop.w <= 0.0
+        || crop.h <= 0.0
+        || crop.x >= img.width() as f64
+        || crop.y >= img.height() as f64
+    {
+        return Ok(None);
+    }
+    let padded_frac = (crop.w * crop.h) / ((img.width() as f64) * (img.height() as f64));
+    if padded_frac >= 0.75 {
+        return Ok(None);
+    }
+    let x0 = crop.x.floor() as u32;
+    let y0 = crop.y.floor() as u32;
+    let cw = (crop.w.ceil() as u32).clamp(1, img.width() - x0);
+    let ch = (crop.h.ceil() as u32).clamp(1, img.height() - y0);
+    let cropped = image::imageops::crop_imm(&img, x0, y0, cw, ch).to_image();
+
+    // Downscale-only so delta crops never waste bandwidth upscaling small regions.
+    let long = cw.max(ch) as f64;
+    let (out_img, zw, zh) = if long > max_edge as f64 {
+        let scale = max_edge as f64 / long;
+        let dw = ((cw as f64 * scale).round() as u32).clamp(1, max_edge);
+        let dh = ((ch as f64 * scale).round() as u32).clamp(1, max_edge);
+        let resized =
+            image::imageops::resize(&cropped, dw, dh, image::imageops::FilterType::Triangle);
+        (resized, dw, dh)
+    } else {
+        (cropped, cw, ch)
+    };
+
+    let zw_u16 = u16::try_from(zw).map_err(|_| "delta width exceeds u16".to_string())?;
+    let zh_u16 = u16::try_from(zh).map_err(|_| "delta height exceeds u16".to_string())?;
+    let mut out = Vec::new();
+    let encoder = jpeg_encoder::Encoder::new(&mut out, 70);
+    encoder
+        .encode(out_img.as_raw(), zw_u16, zh_u16, jpeg_encoder::ColorType::Rgb)
+        .map_err(|e| format!("JPEG encode failed: {e}"))?;
+    Ok(Some((out, zw, zh)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,5 +348,55 @@ mod tests {
         // Reject invalid rects & empty payload
         assert!(crop_and_zoom_jpeg(&[], Rect::new(0.0, 0.0, 10.0, 10.0), 640).is_err());
         assert!(crop_and_zoom_jpeg(&jpeg, Rect::new(f64::NAN, 0.0, 10.0, 10.0), 640).is_err());
+    }
+
+    #[test]
+    fn diff_box_crop_shrinks_localized_change_and_skips_fullscreen() {
+        let mut src = vec![0u8; 640 * 400 * 3];
+        for y in 0..400 {
+            for x in 0..640 {
+                let i = (y * 640 + x) * 3;
+                src[i] = ((x * 5 + y * 3) & 255) as u8;
+                src[i + 1] = ((x * 7 + y * 11) & 255) as u8;
+                src[i + 2] = ((x * 13 + y * 2) & 255) as u8;
+            }
+        }
+        let mut full_jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut full_jpeg, 72)
+            .encode(&src, 640, 400, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+
+        // Localized 80×60 change => padded 144×124 valid JPEG smaller than full frame.
+        let (crop_jpeg, cw, ch) =
+            diff_box_crop_jpeg(&full_jpeg, Rect::new(100.0, 80.0, 80.0, 60.0), 640, 400, 768)
+                .unwrap()
+                .expect("expected delta crop for small change");
+        assert!(cw < 640 && ch < 400);
+        assert!(crop_jpeg.len() < full_jpeg.len());
+        let decoded =
+            image::load_from_memory_with_format(&crop_jpeg, image::ImageFormat::Jpeg).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (cw, ch));
+
+        // Large change (>= 45%) => Ok(None).
+        assert!(
+            diff_box_crop_jpeg(&full_jpeg, Rect::new(0.0, 0.0, 500.0, 300.0), 640, 400, 768)
+                .unwrap()
+                .is_none()
+        );
+        // Tiny / NaN / zero frame => Ok(None).
+        assert!(
+            diff_box_crop_jpeg(&full_jpeg, Rect::new(10.0, 10.0, 8.0, 8.0), 640, 400, 768)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            diff_box_crop_jpeg(&full_jpeg, Rect::new(f64::NAN, 10.0, 80.0, 60.0), 640, 400, 768)
+                .unwrap()
+                .is_none()
+        );
+        // Empty JPEG for a valid localized box => Err (fail closed).
+        assert!(
+            diff_box_crop_jpeg(&[], Rect::new(100.0, 80.0, 80.0, 60.0), 640, 400, 768).is_err()
+        );
     }
 }

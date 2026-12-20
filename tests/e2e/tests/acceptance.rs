@@ -460,7 +460,8 @@ async fn e2e_macos_fixture_app_lifecycle_and_safety() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    if !perms.accessibility || !perms.screen_recording || fx_wins.is_empty() {
+    let locked = dive_macos::window::is_screen_locked();
+    if !perms.accessibility || !perms.screen_recording || fx_wins.is_empty() || locked {
         if !perms.accessibility {
             assert!(ax.elements(CaptureScope::Private(binding)).is_empty());
         }
@@ -468,10 +469,11 @@ async fn e2e_macos_fixture_app_lifecycle_and_safety() {
             assert!(cap.grab(CaptureScope::Private(binding)).is_err());
         }
         eprintln!(
-            "fixture_app live window note: accessibility={} screen_recording={} onscreen_wins={} (fail-closed checks verified; live AXPress + JPEG mask require an active interactive desktop Space)",
+            "fixture_app live window note: accessibility={} screen_recording={} onscreen_wins={} screen_locked={} (fail-closed checks verified; live AXPress + JPEG mask require an unlocked interactive desktop Space)",
             perms.accessibility,
             perms.screen_recording,
-            fx_wins.len()
+            fx_wins.len(),
+            locked
         );
         return;
     }
