@@ -199,10 +199,13 @@ impl VoiceController {
         Ok(())
     }
 
-    /// Stops capture, checks speech energy, transcribes via configured STT, and checks
-    /// 12-language whole-utterance `is_stop`. Returns `cancelled: true` if superseded by
-    /// `stop_all()` / kill-switch / another voice turn while STT was in flight.
-    pub async fn stop_and_transcribe(&self, keep_local: bool) -> Result<TranscriptResult, String> {
+    /// Stops capture, checks speech energy, enforces `keep_local` & governance
+    /// `allowed_providers` (auditing `egress.blocked` on denial), transcribes via configured STT,
+    /// and checks 12-language whole-utterance `is_stop`. Returns `cancelled: true` if superseded.
+    pub async fn stop_and_transcribe(
+        &self,
+        session: &dive_runtime::Session,
+    ) -> Result<TranscriptResult, String> {
         let my_gen = self.generation.load(Ordering::SeqCst);
         if let Some(mut cap) = self.mic.lock().take() {
             cap.stop();
@@ -219,11 +222,34 @@ impl VoiceController {
                 cancelled: false,
             });
         }
-        let provider = self.stt.lock().as_ref().map(|h| h.provider.clone()).ok_or_else(|| {
-            "STT provider not configured (configure it in Voice panel)".to_string()
-        })?;
-        if keep_local && !provider.is_local() {
-            return Err("cloud STT blocked by Local-Only privacy mode".to_string());
+        let (provider, provider_name, endpoint) = self
+            .stt
+            .lock()
+            .as_ref()
+            .map(|h| {
+                (
+                    h.provider.clone(),
+                    format!("openai-stt:{}", h.cfg.model),
+                    h.cfg.effective_base_url().to_string(),
+                )
+            })
+            .ok_or_else(|| {
+                "STT provider not configured (configure it in Voice panel)".to_string()
+            })?;
+        if let Err(reason) =
+            session.check_egress_with_offline(&provider_name, Some(&endpoint), provider.is_local())
+        {
+            session.record_egress_blocked(&provider_name, &reason).await;
+            return Err(format!("STT blocked by privacy policy: {reason}"));
+        }
+        let policy = dive_governance::PolicyEngine::effective_policy(&*session.governance).await;
+        if let Some(allowed) = &policy.allowed_providers
+            && !allowed
+                .iter()
+                .any(|p| dive_safety::EgressPolicy::provider_matches(p, &provider_name))
+        {
+            session.record_egress_blocked(&provider_name, "disallowed by allowed_providers").await;
+            return Err("STT provider disallowed by governance policy".to_string());
         }
         let raw =
             provider.transcribe(&audio, DEFAULT_CAPTURE_RATE).await.map_err(|e| e.to_string())?;

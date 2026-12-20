@@ -218,6 +218,18 @@ impl Decider for FallbackDecider {
         self.primary.name()
     }
 
+    fn text_only(&self) -> bool {
+        self.primary.text_only()
+    }
+
+    fn endpoint_url(&self) -> Option<&str> {
+        self.primary.endpoint_url()
+    }
+
+    fn is_offline(&self) -> bool {
+        self.primary.is_offline()
+    }
+
     async fn decide(
         &self,
         questions: &[Question],

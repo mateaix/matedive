@@ -138,15 +138,29 @@ pub fn save_settings(settings: &PersistedSettings) -> Result<(), String> {
 }
 
 pub fn load_settings_from(path: &Path) -> PersistedSettings {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let Ok(f) = opts.open(path) else {
         return PersistedSettings::default();
     };
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_SETTINGS_BYTES {
+    let Ok(meta) = f.metadata() else {
+        return PersistedSettings::default();
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_SETTINGS_BYTES {
         return PersistedSettings::default();
     }
-    let Ok(bytes) = std::fs::read(path) else {
+    let mut bytes = Vec::with_capacity(meta.len().min(MAX_SETTINGS_BYTES) as usize);
+    if f.take(MAX_SETTINGS_BYTES + 1).read_to_end(&mut bytes).is_err()
+        || bytes.len() as u64 > MAX_SETTINGS_BYTES
+    {
         return PersistedSettings::default();
-    };
+    }
     serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
@@ -164,7 +178,8 @@ pub fn save_settings_to(path: &Path, settings: &PersistedSettings) -> Result<(),
         if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
             return Err("refusing to write settings inside symlink/non-directory".to_string());
         }
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("failed to secure data dir permissions: {e}"))?;
         if let Ok(meta) = std::fs::symlink_metadata(path)
             && meta.file_type().is_symlink()
         {

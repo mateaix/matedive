@@ -88,9 +88,9 @@ pub fn register_hotkeys(app: &AppHandle) -> HotkeyStatus {
                 let voice = state.voice.clone();
                 let overlay = state.overlay.clone();
                 let talk = state.talk.clone();
-                let keep_local = state.session.keep_local();
+                let session = state.session.clone();
                 tauri::async_runtime::spawn(async move {
-                    let res = voice.stop_and_transcribe(keep_local).await;
+                    let res = voice.stop_and_transcribe(&session).await;
                     if talk.epoch() != expected_epoch
                         || app_handle.state::<AppState>().session.kill_switch.is_killed()
                     {

@@ -100,6 +100,7 @@ pub struct MicCapture {
 }
 
 // `cpal::Stream` on macOS wraps CoreAudio handles; dropping it stops capture cleanly.
+#[cfg(target_os = "macos")]
 unsafe impl Send for MicCapture {}
 
 impl MicCapture {
@@ -207,6 +208,7 @@ pub struct AudioPlayer {
     max_samples: usize,
 }
 
+#[cfg(target_os = "macos")]
 unsafe impl Send for AudioPlayer {}
 
 impl AudioPlayer {

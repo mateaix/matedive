@@ -1138,7 +1138,7 @@ async fn voice_stop_and_transcribe(
         });
     };
     let expected_epoch = token >> 2;
-    let mut res = state.voice.stop_and_transcribe(state.session.keep_local()).await?;
+    let mut res = state.voice.stop_and_transcribe(&state.session).await?;
     if res.cancelled
         || state.session.kill_switch.is_killed()
         || state.talk.epoch() != expected_epoch

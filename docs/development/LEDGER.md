@@ -18,8 +18,8 @@
 | **R10** | Channel 2 Live Multimodal integration: wire `OpenAIRealtimeBackend` & `GeminiLiveBackend` into desktop & `Session` with barge-in and safety-gated tools | Completed | `e227d2a` |
 | **R11** | Persistence, Keychain & control-plane hosting: OS Keychain secret storage, atomic settings/audit JSONL, desktop-hosted loopback MCP/Governance + `RemoteTaskIngress` consumer | Completed | `06af3ad` |
 | **R12** | macOS capture & multi-display depth: persistent `SCStream` + quiet-stream watchdog, multi-display overlays, `dive-grounding::Resolver` wired into `Brain` | Completed | `10bae26` |
-| **R13** | Real macOS `FixtureApp` GUI E2E & UI modularization: real window/AX/background-input/password-mask/takeover E2E, split `FloatingAssistant.tsx`, P2 hygiene | Completed | Pending push |
-| **R14** | Final hardening, full adversarial review, regression & distributable macOS `.app`/`.dmg` release | Pending | — |
+| **R13** | Real macOS `FixtureApp` GUI E2E & UI modularization: real window/AX/background-input/password-mask/takeover E2E, split `FloatingAssistant.tsx`, P2 hygiene | Completed | `4b45e10` |
+| **R14** | Final hardening, full adversarial review, regression & distributable macOS `.app`/`.dmg` release | Completed | Pending push |
 
 ## Architectural Decision Log (ADR)
 
@@ -454,3 +454,40 @@ Independent reviewer subagent (`R12 Adversarial Reviewer`) audited `dive-macos/{
 
 ### Adversarial Review Summary (R13)
 Independent reviewer subagent (`R13 Adversarial Reviewer`) audited `tests/e2e/*`, `apps/desktop/src/{lib/types.ts, components/FloatingAssistant.tsx, components/panels/*}`, `src-tauri/{lib,overlay,hotkeys}.rs`, and `xtask/src/main.rs`. Reported **0 P0 / 4 P1 / 11 P2**. Fixed all **4 P1** findings (post-emergency-stop mic leak & UI↔hotkey TOCTOU race via lock-free `TalkGuard`, explicit PID-reuse error check when TCC is granted, and live JPEG mask + `"TOPSECRET-12345"` leak + `SUBMITTED:` stdout assertions in `acceptance.rs`) plus key P2s (immediate `ChildGuard` wrap, `FixtureHandler` drop order, React 19 updater purity, Save busy refs, synchronous open-panel ref sync, `reply_pending_approval` error state, tap-thread `KillAll` mic stop, and `CARGO_MANIFEST_DIR` `Info.plist` check). All post-review regression checks passed cleanly.
+
+## R14 Execution Log
+
+### Completed Capabilities & Hardening
+- Updated [freefall-parity-matrix.md](../architecture/freefall-parity-matrix.md) and all 5 root READMEs (`README.md`, `README.zh-CN.md`, `README.ja.md`, `README.es.md`, `README.ko.md`) to reflect completed R9–R13 capabilities and `xtask` verification commands.
+- Verified `/Users/mate/Codes/Open-Source/ai/freefall` is untouched, zero Vue dependencies/files exist, zero OpenSSL/JVM/DB runtime deps exist on `aarch64-apple-darwin`, and zero `TODO`/`FIXME`/`XXX`/`HACK` markers remain in `crates/` or `apps/desktop/`.
+- Fixed all **2 P1 + 5 P2** findings from `R14 Final Adversarial Reviewer`:
+  - `apps/desktop/src-tauri/src/{voice,hotkeys,lib}.rs`: STT/Voice now enforces governance `allowed_providers` (alongside `keep_local`) and records `egress.blocked` audits on denials.
+  - `crates/dive-voice/src/audio.rs`: gated `unsafe impl Send` for `MicCapture` and `AudioPlayer` behind `#[cfg(target_os = "macos")]`.
+  - `apps/desktop/src-tauri/{Cargo.toml, src/storage.rs}`: hardened `load_settings_from` with `libc::O_NOFOLLOW` + regular-file check and propagated parent `0o700` `set_permissions` errors in `save_settings_to`.
+  - `crates/dive-model/src/decider.rs`: forwarded `text_only()`, `endpoint_url()`, and `is_offline()` through `FallbackDecider`.
+  - `benchmarks/Cargo.toml` & `tests/e2e/Cargo.toml`: added `[lints] workspace = true` (inheriting `unsafe_op_in_unsafe_fn = "deny"`).
+  - `crates/dive-runtime/src/session.rs`: added follow-up `command.execution_failed` audit event when `backends.input.execute` returns `Err`.
+  - `crates/dive-safety/src/gate.rs`: stripped `?`/`#` and redacted `target` in `Command::Open` confirmation reason.
+
+### Final Test, Benchmark & Release Evidence (R14)
+- `cd apps/desktop && npm test`: **6/6 passed** (Vitest 5.1.2: 5-language 106-key parity + overlay math).
+- `cd apps/desktop && npm run build`: **PASS** (`tsc --noEmit && vite build`, 560 ms; `dist/assets/index-Cpmk_vfz.js` 291.02 kB).
+- `cargo run -p xtask -- check`: **PASS** (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `Info.plist` byte parity).
+- `cargo run -p xtask -- verify-schemas`: **PASS** (`schema_spec` 4/4, `governance_spi` 3/3, `Info.plist` parity).
+- `cargo test --workspace`: **87/87 passed, 0 failed** (incl. `matedive-e2e` 4/4, `dive-macos` 9/9, `dive-grounding` 2/2, `dive-runtime` 10/10, `dive-governance` 1/1 unit + 3/3 SPI, `dive-safety` 13/13, `dive-model` 9/9, `dive-voice` 5/5, `dive-live` 4/4, `matedive-desktop-lib` 2/2).
+- `cargo run -p xtask -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- `cargo run -p dive-runtime --bin matedive-cli -- plan --fake --prompt "inspect screen and summarize"`: **PASS** (`status=Completed instant=false turns=1 cmds=2`).
+- `printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | cargo run -p dive-runtime --bin matedive-cli -- mcp --stdio`: **PASS** (9 tools with strict `inputSchema`).
+- `cargo run -p xtask -- bench` (Criterion `0.8.2`, `--quick`, arm64 release):
+  - `protocol_parse_line`: **1.3150 µs** `[1.3016 µs .. 1.3686 µs]`
+  - `safety_gate_evaluate_and_deny`: **8.5832 µs** `[8.4951 µs .. 8.9357 µs]`
+  - `capture_change_gate_and_mask_1280x800`: **248.22 µs** `[239.36 µs .. 250.44 µs]`
+  - `overlay_buddy_tick_and_hit_test`: **113.09 ns** `[109.22 ns .. 114.05 ns]`
+  - `crypto_mcp_token_and_gov_hmac`: **1.1213 µs** `[1.0868 µs .. 1.1299 µs]`
+- `cd apps/desktop && cargo tauri build --bundles app,dmg`: **PASS** (exit 0)
+  - `target/release/bundle/macos/MateDive.app` (**13M**, `Mach-O 64-bit executable arm64`; `Info.plist` contains `LSUIElement`, `NSScreenCaptureUsageDescription`, `NSAccessibilityUsageDescription`, `NSMicrophoneUsageDescription`).
+  - `target/release/bundle/dmg/MateDive_0.1.0_aarch64.dmg` (**5.8M**, `hdiutil verify`: CRC32 `$9AB0D39A` **VALID**).
+- Read-only reference repo: `git -C /Users/mate/Codes/Open-Source/ai/freefall status --short` returned empty.
+
+### Final Adversarial Review Summary (R14)
+Independent reviewer subagent (`R14 Final Adversarial Reviewer`) audited `crates/*`, `apps/desktop/*`, `tests/e2e/*`, `benchmarks/*`, `xtask/*`, `packaging/macos/*`, and `protocols/*`. Reported **0 P0 / 2 P1 / 6 P2** (DAG, safety, privacy, zero Vue, zero OpenSSL/JVM/DB, CSP/capabilities/entitlements/`Info.plist` parity, and Freefall read-only all verified passing). Fixed all **2 P1** and **5 P2** findings (`P2-5` non-fatal persistence error propagation noted as a minor follow-up). All post-review regression checks, benchmarks, and `.app`/`.dmg` release builds passed cleanly.

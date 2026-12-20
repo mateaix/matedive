@@ -8,7 +8,7 @@
 
 ## 現在のステータス
 
-**v0.1.0 リリース準備完了**（macOS 優先、Windows/Linux アダプタ予約）。ストリーミング Agent Harness、macOS ネイティブ認識/入力、音声・リアルタイム通信、9 ツール MCP HTTP/stdio サーバー、HMAC 署名ガバナンス REST API、E2E 受入テスト（`tests/e2e`）、Criterion ベンチマーク（`benchmarks/`）を備えています。詳細は [docs/development/LEDGER.md](docs/development/LEDGER.md) を参照してください。
+**v0.1.0 リリース準備完了**（macOS 優先、Windows/Linux アダプタ予約）。3 層 fail-closed グラウンディング付きストリーミング Agent Harness、常駐 `SCStream` キャプチャ＋静黙ストリーム監視、マルチディスプレイオーバーレイ、全二重ライブマルチモーダル（OpenAI Realtime / Gemini Live）、macOS キーチェーン＋設定・監査 JSONL 永続化、デスクトップホスト型ループバック MCP（9 ツール）と HMAC ガバナンス REST API（`RemoteTaskIngress`）、モジュール化 React 19 UI（106 キー・5 言語）、macOS ネイティブ `FixtureApp` E2E（`tests/e2e`）、Criterion ベンチマーク（`benchmarks/`）を備えています。詳細は [docs/development/LEDGER.md](docs/development/LEDGER.md) を参照してください。
 
 ## クイックスタート
 

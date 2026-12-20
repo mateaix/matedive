@@ -146,7 +146,10 @@ impl SafetyGate {
                     return deny_match_to_verdict(m);
                 }
                 if cfg.require_confirm_for_all_mutations {
-                    return Verdict::Confirm { reason: format!("policy confirm: open {target}") };
+                    let base = target.split(['?', '#']).next().unwrap_or("");
+                    return Verdict::Confirm {
+                        reason: format!("policy confirm: open {}", crate::redact(base, &[])),
+                    };
                 }
                 Verdict::Allow
             }

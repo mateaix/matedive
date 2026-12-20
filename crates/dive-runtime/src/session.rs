@@ -616,6 +616,13 @@ impl Session {
             Ok(v) => Some(v),
             Err(err) => {
                 let err_verdict = Verdict::Deny { reason: format!("backend error: {err}") };
+                self.record_audit(
+                    &cmd,
+                    mode,
+                    &err_verdict,
+                    Some("command.execution_failed".to_string()),
+                )
+                .await;
                 return DispatchRecord {
                     command: cmd,
                     verdict: err_verdict,

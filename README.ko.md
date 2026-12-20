@@ -8,7 +8,7 @@ v0.1.0은 로컬 우선으로 JVM, 외부 데이터베이스, 미들웨어 없�
 
 ## 현재 상태
 
-**v0.1.0 릴리스 준비 완료** (macOS 우선, Windows/Linux 어댑터 예약). 스트리밍 Agent Harness, macOS 네이티브 인식/입력, 음성·실시간 멀티모달, 9개 도구 MCP HTTP/stdio 서버, HMAC 서명 거버넌스 REST API, E2E 인수 테스트(`tests/e2e`) 및 Criterion 벤치마크(`benchmarks/`)를 포함합니다. 자세한 내용은 [docs/development/LEDGER.md](docs/development/LEDGER.md)를 참고하세요.
+**v0.1.0 릴리스 준비 완료** (macOS 우선, Windows/Linux 어댑터 예약). 3계층 fail-closed 그라운딩 기반 스트리밍 Agent Harness, 상시 `SCStream` 캡처 및 정지 스트림 워치독, 멀티 디스플레이 오버레이, 전이중 실시간 멀티모달(OpenAI Realtime / Gemini Live), macOS 키체인 및 설정·감사 JSONL 영속화, 데스크톱 호스트 루프백 MCP(9개 도구) 및 HMAC 거버넌스 REST API(`RemoteTaskIngress`), 모듈형 React 19 UI(106키·5개 언어), macOS 네이티브 `FixtureApp` E2E(`tests/e2e`), Criterion 벤치마크(`benchmarks/`)를 포함합니다. 자세한 내용은 [docs/development/LEDGER.md](docs/development/LEDGER.md)를 참고하세요.
 
 ## 빠른 시작
 

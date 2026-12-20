@@ -8,7 +8,7 @@ It delivers a local-first execution plane inspired by OpenAI Skydive and Freefal
 
 ## Status
 
-**v0.1.0 Release Ready** (macOS-first, Windows/Linux adapter traits reserved). Includes the real HTTP/SSE Agent Harness, native macOS perception/input/tap, voice/live adapters, 9-tool MCP HTTP/stdio server, HMAC-signed governance REST API, end-to-end acceptance suite (`tests/e2e`), and Criterion benchmarks (`benchmarks/`). See [docs/development/LEDGER.md](docs/development/LEDGER.md) for test evidence and benchmark timings.
+**v0.1.0 Release Ready** (macOS-first, Windows/Linux adapter traits reserved). Includes the real HTTP/SSE Agent Harness with 3-tier fail-closed AX/semantic/visual grounding, persistent `SCStream` capture with quiet-stream watchdog, multi-display overlays, full-duplex Live Multimodal (OpenAI Realtime & Gemini Live), macOS Keychain secret storage & atomic settings/audit JSONL persistence, desktop-hosted loopback MCP (9 tools) & HMAC-signed governance REST API (`RemoteTaskIngress`), modular React 19 UI with 106-key 5-language i18n, real macOS Cocoa `FixtureApp` E2E (`tests/e2e`), and Criterion benchmarks (`benchmarks/`). See [docs/development/LEDGER.md](docs/development/LEDGER.md) for test evidence and benchmark timings.
 
 ## Architecture
 
@@ -33,9 +33,9 @@ It delivers a local-first execution plane inspired by OpenAI Skydive and Freefal
 # 1. Build React frontend
 cd apps/desktop && npm install && npm test && npm run build && cd ../..
 
-# 2. Verify formatting, lints, and tests
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
+# 2. Verify formatting, lints, Info.plist parity, schemas, and tests
+cargo run -p xtask -- check
+cargo run -p xtask -- verify-schemas
 cargo test --workspace
 
 # 3. Run offline smoke, E2E acceptance suite, MCP stdio server, and benchmarks

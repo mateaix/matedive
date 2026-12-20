@@ -39,3 +39,6 @@ uuid.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 dive-macos.workspace = true
+
+[lints]
+workspace = true

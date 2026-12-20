@@ -8,7 +8,7 @@
 
 ## 当前状态
 
-**v0.1.0 发布就绪**（macOS 优先，预留 Windows/Linux 适配接口）。已交付流式 Agent Harness、macOS 原生感知与执行、语音/实时多模态、9 工具 MCP HTTP/stdio 服务、HMAC 签名治理 REST API、端到端验收测试（`tests/e2e`）及 Criterion 性能基准（`benchmarks/`）。详见 [docs/development/LEDGER.md](docs/development/LEDGER.md)。
+**v0.1.0 发布就绪**（macOS 优先，预留 Windows/Linux 适配接口）。已交付流式 Agent Harness 与三层 fail-closed 定位器、常驻 `SCStream` 采集与静默流看门狗、多屏悬浮覆盖层、全双工实时多模态（OpenAI Realtime / Gemini Live）、macOS 钥匙串密钥与原子化设置/审计 JSONL 持久化、桌面托管环回 MCP（9 工具）与 HMAC 治理 REST API（`RemoteTaskIngress`）、模块化 React 19 界面（106 键 5 语言）、macOS 原生 `FixtureApp` E2E（`tests/e2e`）及 Criterion 性能基准（`benchmarks/`）。详见 [docs/development/LEDGER.md](docs/development/LEDGER.md)。
 
 ## 工程结构
 

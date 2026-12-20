@@ -2936,6 +2936,7 @@ dependencies = [
  "dive-runtime",
  "dive-safety",
  "dive-voice",
+ "libc",
  "parking_lot 0.13.0",
  "security-framework",
  "serde",

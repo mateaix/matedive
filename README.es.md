@@ -8,7 +8,7 @@ Prioriza la ejecución local (sin JVM, bases de datos externas ni middleware en 
 
 ## Estado actual
 
-**v0.1.0 lista para publicación** (prioridad macOS, adaptadores Windows/Linux reservados). Incluye el Agent Harness en streaming, percepción/entrada nativa de macOS, voz y multimodal en tiempo real, servidor MCP HTTP/stdio de 9 herramientas, API REST de gobernanza firmada con HMAC, suite E2E (`tests/e2e`) y benchmarks Criterion (`benchmarks/`). Consulta [docs/development/LEDGER.md](docs/development/LEDGER.md).
+**v0.1.0 lista para publicación** (prioridad macOS, adaptadores Windows/Linux reservados). Incluye Agent Harness en streaming con grounding fail-closed de 3 niveles, captura persistente `SCStream` con watchdog, superposición multipantalla, multimodal en vivo dúplex (OpenAI Realtime y Gemini Live), Llavero de macOS y persistencia atómica de ajustes/auditoría JSONL, servidor MCP loopback (9 herramientas) y API REST de gobernanza firmada con HMAC (`RemoteTaskIngress`), UI modular React 19 (106 claves en 5 idiomas), E2E nativo macOS `FixtureApp` (`tests/e2e`) y benchmarks Criterion (`benchmarks/`). Consulta [docs/development/LEDGER.md](docs/development/LEDGER.md).
 
 ## Inicio rápido
 
