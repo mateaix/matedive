@@ -79,5 +79,8 @@
   "voice.sttSave": "Save STT",
   "voice.stopSpeaking": "Stop Speech",
   "voice.silence": "No speech detected.",
-  "voice.stopped": "Stopped by voice command."
+  "voice.stopped": "Stopped by voice command.",
+  "security.keepLocal": "Local-only privacy mode (block cloud egress)",
+  "security.agentBusy": "Agent running...",
+  "security.pendingTitle": "Approval Required"
 }

@@ -1,5 +1,15 @@
+use dive_protocol::Platform;
 use parking_lot::Mutex;
 use std::time::{Duration, Instant};
+
+/// Returns the native Escape keycode/keysym for each supported OS platform.
+pub fn escape_keycode_for(platform: Platform) -> u16 {
+    match platform {
+        Platform::Macos => 53,
+        Platform::Windows => 0x1B,
+        Platform::Linux => 0xFF1B,
+    }
+}
 
 /// Unique synthetic event tag stamped onto every MateDive-generated OS event
 /// so the global input monitor ignores agent input.
@@ -94,6 +104,7 @@ impl KillSwitch {
 /// Arbitrates raw OS events to ignore MateDive's own `EVENT_TAG` and detect human takeover.
 pub struct InputArbiter {
     pub tolerance: PointerTolerance,
+    pub platform: Platform,
     pub kill_switch: KillSwitch,
     moves: Mutex<Vec<(f64, f64, Instant)>>,
 }
@@ -106,7 +117,16 @@ impl Default for InputArbiter {
 
 impl InputArbiter {
     pub fn new(tolerance: PointerTolerance) -> Self {
-        Self { tolerance, kill_switch: KillSwitch::default(), moves: Mutex::new(Vec::new()) }
+        Self::for_platform(tolerance, Platform::current())
+    }
+
+    pub fn for_platform(tolerance: PointerTolerance, platform: Platform) -> Self {
+        Self {
+            tolerance,
+            platform,
+            kill_switch: KillSwitch::default(),
+            moves: Mutex::new(Vec::new()),
+        }
     }
 
     pub fn handle(&self, ev: UserInputEvent, agent_busy: bool) -> InterruptAction {
@@ -122,8 +142,9 @@ impl InputArbiter {
             _ => {}
         }
 
+        let esc_code = escape_keycode_for(self.platform);
         match ev {
-            UserInputEvent::KeyDown { keycode: 53, at, .. } => {
+            UserInputEvent::KeyDown { keycode, at, .. } if keycode == esc_code => {
                 if self.kill_switch.press_escape(at) {
                     InterruptAction::KillAll
                 } else if agent_busy {
@@ -195,5 +216,33 @@ mod tests {
             InterruptAction::KillAll
         );
         assert!(arbiter.kill_switch.is_killed());
+    }
+
+    #[test]
+    fn supports_windows_and_linux_escape_keycodes() {
+        let t0 = Instant::now();
+        for (platform, code) in [(Platform::Windows, 0x1B), (Platform::Linux, 0xFF1B)] {
+            let arbiter = InputArbiter::for_platform(PointerTolerance::Standard, platform);
+            assert_eq!(
+                arbiter.handle(UserInputEvent::KeyDown { keycode: 53, tag: 0, at: t0 }, true),
+                InterruptAction::Interrupt
+            );
+            assert_eq!(
+                arbiter.handle(UserInputEvent::KeyDown { keycode: code, tag: 0, at: t0 }, true),
+                InterruptAction::Interrupt
+            );
+            assert_eq!(
+                arbiter.handle(
+                    UserInputEvent::KeyDown {
+                        keycode: code,
+                        tag: 0,
+                        at: t0 + Duration::from_millis(200),
+                    },
+                    false
+                ),
+                InterruptAction::KillAll
+            );
+            assert!(arbiter.kill_switch.is_killed());
+        }
     }
 }

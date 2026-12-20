@@ -68,6 +68,7 @@ pub fn bgra_to_rgb(bgra: &[u8]) -> Vec<u8> {
 pub struct MacCapture {
     seq: Mutex<u64>,
     gate: Mutex<ChangeGate>,
+    frame_guard: Mutex<dive_vision::FrameGuard>,
     secure_rects: Arc<Mutex<Vec<Rect>>>,
     max_edge: u32,
     quality: u8,
@@ -78,10 +79,15 @@ impl MacCapture {
         Self {
             seq: Mutex::new(0),
             gate: Mutex::new(ChangeGate::default()),
+            frame_guard: Mutex::new(dive_vision::FrameGuard::default()),
             secure_rects,
             max_edge: DEFAULT_MAX_EDGE,
             quality: DEFAULT_JPEG_QUALITY,
         }
+    }
+
+    pub fn reset_frame_guard(&self) {
+        *self.frame_guard.lock() = dive_vision::FrameGuard::default();
     }
 
     pub fn set_secure_rects(&self, rects: Vec<Rect>) {
@@ -137,6 +143,10 @@ impl CaptureBackend for MacCapture {
         }
     }
 
+    fn reset_frame_guard(&self) {
+        self.reset_frame_guard();
+    }
+
     fn grab(&self, scope: CaptureScope) -> Result<Frame, String> {
         if !check_permissions().screen_recording {
             return Err("screen recording permission required".to_string());
@@ -157,17 +167,50 @@ impl CaptureBackend for MacCapture {
             }
 
             let global_secure = self.secure_rects.lock().clone();
-            if !global_secure.is_empty()
-                && let Some(disp) = &display
-                && let Some(mapping) = dive_protocol::Mapping::new(disp.clone(), w, h)
-            {
+            if !global_secure.is_empty() {
+                let Some(disp) = &display else {
+                    return Err("cannot mask secure fields without display geometry".to_string());
+                };
+                let Some(mapping) = dive_protocol::Mapping::new(disp.clone(), w, h) else {
+                    return Err("cannot mask secure fields without valid mapping".to_string());
+                };
                 let shot_rects: Vec<Rect> =
                     global_secure.into_iter().map(|r| mapping.rect_to_shot(r)).collect();
                 mask_rects_bgra(&mut bgra, w, h, &shot_rects);
             }
 
-            let changed_rect = self.gate.lock().check_bgra(&bgra, w, h);
             let rgb = bgra_to_rgb(&bgra);
+
+            // Fail-closed privacy guard in Private scope: validate each individual layer-0
+            // window rect (NOT a union box!) before updating ChangeGate or encoding JPEG.
+            if let CaptureScope::Private(binding) = scope {
+                let wins = crate::windows::list_onscreen_windows();
+                let allowed_shot: Vec<Rect> = match display.as_ref() {
+                    Some(disp) => match dive_protocol::Mapping::new(disp.clone(), w, h) {
+                        Some(m) => wins
+                            .iter()
+                            .filter(|win| win.layer == 0 && win.pid == binding.pid)
+                            .filter(|win| {
+                                win.bounds.x.is_finite()
+                                    && win.bounds.y.is_finite()
+                                    && win.bounds.w.is_finite()
+                                    && win.bounds.h.is_finite()
+                                    && win.bounds.w > 0.0
+                                    && win.bounds.h > 0.0
+                            })
+                            .map(|win| m.rect_to_shot(win.bounds))
+                            .collect(),
+                        None => Vec::new(),
+                    },
+                    None => Vec::new(),
+                };
+                self.frame_guard
+                    .lock()
+                    .check_rgb(&rgb, w, h, &allowed_shot)
+                    .map_err(|r| format!("private capture FrameGuard tripped: {r}"))?;
+            }
+
+            let changed_rect = self.gate.lock().check_bgra(&bgra, w, h);
             let jpeg = encode_rgb_jpeg(&rgb, w as u16, h as u16, self.quality)?;
 
             let mut seq = self.seq.lock();

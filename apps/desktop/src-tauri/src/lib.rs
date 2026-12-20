@@ -208,8 +208,9 @@ fn set_target_window(
             CaptureScope::Private(TargetBinding { pid: p, start_time_us })
         }
     };
-    // Clear stale secure_rects immediately when switching capture scope/target!
+    // Clear stale secure_rects and cancel any pending overlay confirmation on scope switch.
     state.secure_rects.lock().clear();
+    state.overlay.cancel_confirm("Target window changed");
     *state.target_scope.lock() = scope;
     state.session.set_scope(scope);
     Ok(())
@@ -265,6 +266,7 @@ async fn set_mode(
 ) -> Result<Mode, String> {
     require_window(&window, "main")?;
     let next = state.session.set_mode(mode).await?;
+    state.overlay.cancel_confirm("Mode changed");
     state.overlay.set_state(BuddyVisualState::Idle, Some(format!("Mode: {}", next.as_str())));
     Ok(next)
 }
@@ -286,20 +288,76 @@ fn set_drive_consent(
     Ok(())
 }
 
-#[tauri::command]
-fn trigger_kill_switch(
-    window: WebviewWindow,
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
-    require_window(&window, "main")?;
-    state.session.kill_switch.trigger("user emergency stop");
+/// Unified emergency stop invoked from UI, global hotkey, tray menu, `Esc ×2`, and voice stop words.
+/// Runs `emergency_stop_sync` strictly once on the caller thread, then spawns ONLY the async audit write.
+pub fn emergency_stop(app: &AppHandle, reason: &str) {
+    let state = app.state::<AppState>();
+    state.session.emergency_stop_sync(reason);
     state.voice.stop_all();
     state.overlay.cancel_confirm("Emergency stop");
     state.overlay.clear_annotations();
     state.overlay.set_state(BuddyVisualState::Error, Some("Emergency stop".into()));
-    reset_click_through(&app);
+    reset_click_through(app);
+    let sess = state.session.clone();
+    let msg = reason.to_string();
+    tauri::async_runtime::spawn(async move {
+        sess.record_emergency_stop_audit(&msg).await;
+    });
+}
+
+fn queue_overlay_confirm(state: &AppState, cmd: dive_protocol::Command, reason: String) {
+    let summary = safe_command_summary(&cmd);
+    let snap = state
+        .overlay
+        .request_confirm(reason.clone(), 60)
+        .or_else(|_| state.overlay.request_confirm(format!("Approval required: {summary}"), 60));
+    if let Ok(s) = snap
+        && !state.session.queue_approval(s.confirm_id, cmd, reason, 60)
+    {
+        state.overlay.cancel_confirm("Kill switch active");
+    }
+}
+
+#[tauri::command]
+fn trigger_kill_switch(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
+    require_window(&window, "main")?;
+    emergency_stop(&app, "user emergency stop");
     Ok(())
+}
+
+#[tauri::command]
+fn set_keep_local(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    require_window(&window, "main")?;
+    state.session.set_keep_local(enabled);
+    Ok(state.session.keep_local())
+}
+
+#[tauri::command]
+async fn reply_pending_approval(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    confirm_id: String,
+    approved: bool,
+) -> Result<String, String> {
+    if window.label() != "main" && window.label() != "overlay" {
+        return Err("unauthorized window".to_string());
+    }
+    // Enforce ConfirmGuard anti-self-approval settle window BEFORE touching Session approvals.
+    let accepted = state.overlay.reply_confirm(&confirm_id, approved, false)?;
+    reset_click_through(&app);
+    let rec = state.session.resolve_approval(&confirm_id, accepted).await?;
+    let summary = safe_command_summary(&rec.command);
+    if rec.executed {
+        state.overlay.set_state(BuddyVisualState::Done, Some(summary.clone()));
+    } else {
+        state.overlay.set_state(BuddyVisualState::Idle, Some(summary.clone()));
+    }
+    Ok(format!("{summary} verdict={:?} executed={}", rec.verdict, rec.executed))
 }
 
 #[tauri::command]
@@ -426,7 +484,7 @@ async fn run_agent_prompt(
                 "Completed"
             }
             dive_safety::Verdict::Confirm { reason } => {
-                let _ = state.overlay.request_confirm(reason.clone(), 60);
+                queue_overlay_confirm(&state, rec.command.clone(), reason.clone());
                 "NeedsConfirm"
             }
             dive_safety::Verdict::Deny { reason } => {
@@ -456,7 +514,7 @@ async fn run_agent_prompt(
                     overlay.set_state(BuddyVisualState::Working, Some(summary));
                 }
                 dive_safety::Verdict::Confirm { reason } => {
-                    let _ = overlay.request_confirm(reason, 60);
+                    overlay.set_state(BuddyVisualState::WaitingForUser, Some(reason));
                 }
                 dive_safety::Verdict::Deny { reason } => {
                     overlay.set_state(BuddyVisualState::Error, Some(reason));
@@ -485,6 +543,9 @@ async fn run_agent_prompt(
         .with_decider(Arc::new(dive_model::LocalDecider))
         .with_observer(observer);
     let rep = brain.run(trimmed).await?;
+    if let Some((cmd, reason)) = rep.pending_confirm {
+        queue_overlay_confirm(&state, cmd, reason);
+    }
     let summary_lines = rep
         .records
         .iter()
@@ -537,7 +598,7 @@ async fn run_instant_command(
             state.overlay.set_state(BuddyVisualState::Done, Some(summary));
         }
         dive_safety::Verdict::Confirm { reason } => {
-            let _ = state.overlay.request_confirm(reason.clone(), 60);
+            queue_overlay_confirm(&state, rec.command.clone(), reason.clone());
         }
         dive_safety::Verdict::Deny { reason } => {
             state.overlay.set_state(BuddyVisualState::Error, Some(reason.clone()));
@@ -705,6 +766,9 @@ fn overlay_request_confirm(
     countdown_s: u32,
 ) -> Result<ConfirmSnapshot, String> {
     require_window(&window, "main")?;
+    if state.session.approvals.peek_view(std::time::Instant::now()).is_some() {
+        return Err("cannot start preview confirmation while a real approval is pending".into());
+    }
     state.overlay.request_confirm(summary, countdown_s)
 }
 
@@ -720,17 +784,25 @@ fn overlay_set_confirm_hovered(
 }
 
 #[tauri::command]
-fn overlay_reply_confirm(
+async fn overlay_reply_confirm(
     window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     confirm_id: String,
     approved: bool,
 ) -> Result<bool, String> {
-    require_window(&window, "overlay")?;
-    let res = state.overlay.reply_confirm(&confirm_id, approved, false);
+    if window.label() != "overlay" && window.label() != "main" {
+        return Err("unauthorized window".to_string());
+    }
+    let res = state.overlay.reply_confirm(&confirm_id, approved, false)?;
     reset_click_through(&app);
-    res
+    // Execute/deny pending command if one is queued under this confirm_id (ignore sample previews).
+    if let Ok(rec) = state.session.resolve_approval(&confirm_id, res).await {
+        let summary = safe_command_summary(&rec.command);
+        let visual = if rec.executed { BuddyVisualState::Done } else { BuddyVisualState::Idle };
+        state.overlay.set_state(visual, Some(summary));
+    }
+    Ok(res)
 }
 
 #[tauri::command]
@@ -770,19 +842,14 @@ async fn voice_stop_and_transcribe(
     state: State<'_, AppState>,
 ) -> Result<TranscriptResult, String> {
     require_window(&window, "main")?;
-    let mut res = state.voice.stop_and_transcribe().await?;
+    let mut res = state.voice.stop_and_transcribe(state.session.keep_local()).await?;
     if res.cancelled || state.session.kill_switch.is_killed() {
         res.cancelled = true;
         res.transcript.clear();
         return Ok(res);
     }
     if res.stopped {
-        state.session.kill_switch.trigger("voice stop word");
-        state.voice.stop_all();
-        state.overlay.cancel_confirm("Stopped by voice");
-        state.overlay.clear_annotations();
-        state.overlay.set_state(BuddyVisualState::Error, Some("Stopped".into()));
-        reset_click_through(&app);
+        emergency_stop(&app, "voice stop word");
     } else if res.silence {
         state.overlay.set_state(BuddyVisualState::Idle, None);
     } else {
@@ -865,27 +932,46 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             {
                 let arbiter = Arc::new(dive_safety::InputArbiter::default());
-                let agent_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let agent_busy = session.agent_busy.clone();
                 let sess = session.clone();
                 let ov = overlay.clone();
-                let vc = voice.clone();
                 let h2 = handle.clone();
-                let cb: dive_macos::TapCallback = Arc::new(move |action| {
-                    if action == dive_safety::InterruptAction::KillAll {
-                        sess.kill_switch.trigger("Esc pressed twice");
-                        vc.stop_all();
-                        let ov2 = ov.clone();
+                let cb: dive_macos::TapCallback = Arc::new(move |action| match action {
+                    dive_safety::InterruptAction::KillAll => {
+                        // Trip kill switch & release inputs IMMEDIATELY on the tap thread so a hung
+                        // main thread can never delay emergency stop.
+                        sess.emergency_stop_sync("Esc pressed twice");
                         let h3 = h2.clone();
+                        let sess2 = sess.clone();
                         let _ = h2.run_on_main_thread(move || {
-                            ov2.cancel_confirm("Emergency stop (Esc ×2)");
-                            ov2.clear_annotations();
-                            ov2.set_state(
+                            let st = h3.state::<AppState>();
+                            st.voice.stop_all();
+                            st.overlay.cancel_confirm("Emergency stop (Esc ×2)");
+                            st.overlay.clear_annotations();
+                            st.overlay.set_state(
                                 BuddyVisualState::Error,
                                 Some("Emergency stop (Esc ×2)".into()),
                             );
                             reset_click_through(&h3);
+                            tauri::async_runtime::spawn(async move {
+                                sess2.record_emergency_stop_audit("Esc pressed twice").await;
+                            });
                         });
                     }
+                    dive_safety::InterruptAction::Interrupt => {
+                        sess.trigger_user_takeover();
+                        let ov2 = ov.clone();
+                        let h3 = h2.clone();
+                        let _ = h2.run_on_main_thread(move || {
+                            ov2.cancel_confirm("User took over");
+                            ov2.set_state(
+                                BuddyVisualState::Idle,
+                                Some("Paused — user took over".into()),
+                            );
+                            reset_click_through(&h3);
+                        });
+                    }
+                    dive_safety::InterruptAction::Ignore => {}
                 });
                 if let Ok(tap) = dive_macos::MacInputTap::start(arbiter, agent_busy, cb) {
                     *app.state::<AppState>()._event_tap.lock() = Some(tap);
@@ -906,6 +992,8 @@ pub fn run() {
             set_drive_consent,
             trigger_kill_switch,
             reset_kill_switch,
+            set_keep_local,
+            reply_pending_approval,
             get_recent_audits,
             get_provider_config,
             set_provider_config,

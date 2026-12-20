@@ -1085,6 +1085,7 @@ dependencies = [
  "dive-grounding",
  "dive-protocol",
  "dive-safety",
+ "dive-vision",
  "libc",
  "objc2",
  "objc2-app-kit",
@@ -1182,6 +1183,7 @@ dependencies = [
  "serde",
  "thiserror 2.0.21",
  "unicode-normalization",
+ "url",
 ]
 
 [[package]]

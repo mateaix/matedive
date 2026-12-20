@@ -20,6 +20,14 @@ import {
 import { useI18n, type LocaleCode } from '../i18n';
 import { isTauriHost, stateColor, type BuddyVisualState } from '../lib/overlayMath';
 
+interface PendingApprovalView {
+  confirm_id: string;
+  summary: string;
+  reason: string;
+  mode: string;
+  remaining_ms: number;
+}
+
 interface RuntimeStatus {
   version: string;
   platform: string;
@@ -27,6 +35,9 @@ interface RuntimeStatus {
   locale: LocaleCode;
   drive_consent: boolean;
   killed: boolean;
+  keep_local: boolean;
+  agent_busy: boolean;
+  pending_approval: PendingApprovalView | null;
   device_id: string;
   audit_count: number;
 }
@@ -201,6 +212,27 @@ export function FloatingAssistant() {
     if (!isTauriHost()) return;
     try {
       await invoke('set_drive_consent', { consent });
+      await refresh();
+    } catch (err) {
+      setOutput(t('command.error', { error: String(err) }));
+    }
+  };
+
+  const handleKeepLocal = async (enabled: boolean) => {
+    if (!isTauriHost()) return;
+    try {
+      await invoke('set_keep_local', { enabled });
+      await refresh();
+    } catch (err) {
+      setOutput(t('command.error', { error: String(err) }));
+    }
+  };
+
+  const handleReplyApproval = async (confirmId: string, approved: boolean) => {
+    if (!isTauriHost()) return;
+    try {
+      const res = await invoke<string>('reply_pending_approval', { confirmId, approved });
+      setOutput(res);
       await refresh();
     } catch (err) {
       setOutput(t('command.error', { error: String(err) }));
@@ -555,6 +587,45 @@ export function FloatingAssistant() {
               className="accent-sky-500"
             />
           </label>
+          <label className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-slate-300">
+            <span>{t('security.keepLocal')}</span>
+            <input
+              type="checkbox"
+              checked={Boolean(status?.keep_local)}
+              onChange={(e) => void handleKeepLocal(e.target.checked)}
+              className="accent-emerald-500"
+            />
+          </label>
+          {status?.agent_busy && (
+            <p className="mt-1.5 font-mono text-[10px] text-sky-300">{t('security.agentBusy')}</p>
+          )}
+          {status?.pending_approval && (
+            <div className="mt-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2 text-[10px]">
+              <p className="font-semibold text-amber-200">{t('security.pendingTitle')}</p>
+              <p className="mt-0.5 font-mono text-amber-100">{status.pending_approval.summary}</p>
+              <p className="mt-0.5 text-amber-200/80">{status.pending_approval.reason}</p>
+              <div className="mt-2 flex gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleReplyApproval(status.pending_approval!.confirm_id, true)
+                  }
+                  className="rounded border border-emerald-500/50 bg-emerald-500/20 px-2 py-0.5 font-medium text-emerald-200 hover:bg-emerald-500/30"
+                >
+                  {t('confirm.approve')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleReplyApproval(status.pending_approval!.confirm_id, false)
+                  }
+                  className="rounded border border-rose-500/50 bg-rose-500/20 px-2 py-0.5 font-medium text-rose-200 hover:bg-rose-500/30"
+                >
+                  {t('confirm.cancel')}
+                </button>
+              </div>
+            </div>
+          )}
         </section>
 
         {/* Instant Command & Push-to-Talk */}

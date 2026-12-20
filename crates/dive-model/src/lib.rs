@@ -73,6 +73,14 @@ pub trait Provider: Send + Sync {
     fn coordinate_space(&self) -> CoordinateSpace {
         CoordinateSpace::Pixel
     }
+    /// Returns the HTTP(S) endpoint URL when this provider performs network egress.
+    fn endpoint_url(&self) -> Option<&str> {
+        None
+    }
+    /// True only for zero-network in-process providers (`FakeProvider`).
+    fn is_offline(&self) -> bool {
+        false
+    }
     async fn stream(&self, req: StreamRequest) -> Result<ProviderStream, ProviderError>;
 }
 
@@ -197,6 +205,12 @@ pub trait Decider: Send + Sync {
     fn text_only(&self) -> bool {
         false
     }
+    fn endpoint_url(&self) -> Option<&str> {
+        None
+    }
+    fn is_offline(&self) -> bool {
+        false
+    }
     async fn decide(
         &self,
         questions: &[Question],
@@ -215,6 +229,10 @@ impl Decider for LocalDecider {
     }
 
     fn text_only(&self) -> bool {
+        true
+    }
+
+    fn is_offline(&self) -> bool {
         true
     }
 
@@ -257,6 +275,10 @@ impl FakeProvider {
 impl Provider for FakeProvider {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn is_offline(&self) -> bool {
+        true
     }
 
     async fn stream(&self, _req: StreamRequest) -> Result<ProviderStream, ProviderError> {

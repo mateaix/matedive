@@ -12,6 +12,7 @@ dive-capture.workspace = true
 dive-grounding.workspace = true
 dive-protocol.workspace = true
 dive-safety.workspace = true
+dive-vision.workspace = true
 libc.workspace = true
 parking_lot.workspace = true
 serde.workspace = true

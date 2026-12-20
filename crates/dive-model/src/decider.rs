@@ -112,6 +112,10 @@ impl Decider for StructuredDecider {
         &self.name
     }
 
+    fn endpoint_url(&self) -> Option<&str> {
+        Some(self.endpoint.as_str())
+    }
+
     async fn decide(
         &self,
         questions: &[Question],

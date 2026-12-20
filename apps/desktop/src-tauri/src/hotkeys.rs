@@ -1,4 +1,4 @@
-use crate::{AppState, overlay::reset_click_through, tray::toggle_assistant};
+use crate::{AppState, emergency_stop, tray::toggle_assistant};
 use dive_overlay::BuddyVisualState;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
@@ -58,13 +58,7 @@ pub fn register_hotkeys(app: &AppHandle) -> HotkeyStatus {
 
     if let Err(err) = gs.on_shortcut(stop_combo, |app, _sc, ev| {
         if ev.state == ShortcutState::Pressed {
-            let state = app.state::<AppState>();
-            state.session.kill_switch.trigger("global emergency stop hotkey");
-            state.voice.stop_all();
-            state.overlay.cancel_confirm("Emergency stop");
-            state.overlay.clear_annotations();
-            state.overlay.set_state(BuddyVisualState::Error, Some("Emergency stop".into()));
-            reset_click_through(app);
+            emergency_stop(app, "global emergency stop hotkey");
         }
     }) {
         status.warnings.push(format!("emergency stop hotkey unavailable: {err}"));

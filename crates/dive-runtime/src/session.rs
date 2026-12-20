@@ -1,3 +1,4 @@
+use crate::approval::{ApprovalError, ApprovalStore, PendingApprovalView};
 use chrono::Utc;
 use dive_action::{Backends, HeldState, plan_command};
 use dive_capture::{CaptureScope, FrameRing};
@@ -6,11 +7,12 @@ use dive_governance::{
 };
 use dive_grounding::{ElementTable, ElementTableStore};
 use dive_protocol::{Command, Locale, Mode, ObservedVia, Platform, Point};
-use dive_safety::{GateConfig, GateContext, KillSwitch, SafetyGate, Verdict};
+use dive_safety::{EgressPolicy, GateConfig, GateContext, KillSwitch, SafetyGate, Verdict};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -22,6 +24,9 @@ pub struct RuntimeStatus {
     pub locale: Locale,
     pub drive_consent: bool,
     pub killed: bool,
+    pub keep_local: bool,
+    pub agent_busy: bool,
+    pub pending_approval: Option<PendingApprovalView>,
     pub device_id: String,
     pub audit_count: usize,
 }
@@ -44,6 +49,10 @@ pub struct Session {
     pub gate: SafetyGate,
     pub governance: Arc<LocalGovernance>,
     pub kill_switch: KillSwitch,
+    pub approvals: ApprovalStore,
+    pub egress: Mutex<EgressPolicy>,
+    pub agent_busy: Arc<AtomicBool>,
+    user_interrupted: AtomicBool,
     mode: Mutex<Mode>,
     locale: Mutex<Locale>,
     drive_consent: Mutex<bool>,
@@ -64,6 +73,10 @@ impl Session {
             gate: SafetyGate::new(),
             governance,
             kill_switch: KillSwitch::default(),
+            approvals: ApprovalStore::new(),
+            egress: Mutex::new(EgressPolicy::default()),
+            agent_busy: Arc::new(AtomicBool::new(false)),
+            user_interrupted: AtomicBool::new(false),
             mode: Mutex::new(Mode::DryRun),
             locale: Mutex::new(Locale::En),
             drive_consent: Mutex::new(false),
@@ -76,12 +89,329 @@ impl Session {
     }
 
     pub fn set_scope(&self, scope: CaptureScope) {
+        self.approvals.cancel();
         *self.scope.lock() = scope;
+        self.backends.capture.reset_frame_guard();
         self.backends.input.set_target(scope);
     }
 
     pub fn scope(&self) -> CaptureScope {
         *self.scope.lock()
+    }
+
+    pub fn set_keep_local(&self, enabled: bool) {
+        self.egress.lock().keep_local = enabled;
+    }
+
+    pub fn keep_local(&self) -> bool {
+        self.egress.lock().keep_local
+    }
+
+    pub fn check_egress(&self, name: &str, endpoint: Option<&str>) -> Result<(), String> {
+        self.check_egress_with_offline(name, endpoint, false)
+    }
+
+    pub fn check_egress_with_offline(
+        &self,
+        name: &str,
+        endpoint: Option<&str>,
+        is_offline: bool,
+    ) -> Result<(), String> {
+        self.egress
+            .lock()
+            .check_endpoint_with_offline(name, endpoint, is_offline)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn trigger_user_takeover(&self) {
+        self.user_interrupted.store(true, Ordering::SeqCst);
+        self.approvals.cancel();
+        self.release_all_inputs();
+    }
+
+    pub fn is_interrupted(&self) -> bool {
+        self.user_interrupted.load(Ordering::SeqCst)
+    }
+
+    pub fn clear_interrupt(&self) {
+        self.user_interrupted.store(false, Ordering::SeqCst);
+    }
+
+    pub fn release_all_inputs(&self) {
+        let mut held = self.held.lock();
+        self.backends.input.release_all(&mut held);
+    }
+
+    /// Unified runtime emergency stop: trips kill switch, releases held inputs,
+    /// cancels any pending approval, and records a governance audit event.
+    pub fn emergency_stop_sync(&self, reason: &str) {
+        self.kill_switch.trigger(reason);
+        self.approvals.cancel();
+        self.release_all_inputs();
+    }
+
+    pub async fn record_emergency_stop_audit(&self, reason: &str) {
+        let ev = AuditEvent {
+            event_id: Uuid::new_v4().to_string(),
+            timestamp: Utc::now().to_rfc3339(),
+            device_id: self.governance.device_id(),
+            subject_id: self.governance.subject_id(),
+            event_type: "session.emergency_stop".to_string(),
+            mode: self.mode(),
+            verdict: AuditVerdict::Deny,
+            summary: format!("emergency_stop: {reason}"),
+            correlation_id: None,
+        };
+        let _ = self.governance.record(ev).await;
+    }
+
+    pub async fn emergency_stop(&self, reason: &str) {
+        self.emergency_stop_sync(reason);
+        self.record_emergency_stop_audit(reason).await;
+    }
+
+    /// Queues a pending approval only if the kill switch is NOT active.
+    pub fn queue_approval(
+        &self,
+        confirm_id: String,
+        cmd: Command,
+        reason: String,
+        ttl_secs: u64,
+    ) -> bool {
+        if self.kill_switch.is_killed() {
+            return false;
+        }
+        let summary = crate::harness::safe_command_summary(&cmd);
+        self.approvals.set(confirm_id, cmd, summary, reason, self.mode(), ttl_secs);
+        if self.kill_switch.is_killed() {
+            self.approvals.cancel();
+            return false;
+        }
+        true
+    }
+
+    /// Resolves a pending user approval. Clicking Approve NEVER bypasses hard `Deny`
+    /// rules, kill-switch, expired TTL, or tightened governance policies.
+    pub async fn resolve_approval(
+        &self,
+        confirm_id: &str,
+        approved: bool,
+    ) -> Result<DispatchRecord, String> {
+        let pending = match self.approvals.take_matching(confirm_id, Instant::now()) {
+            Ok(p) => p,
+            Err(ApprovalError::Expired) => {
+                let ev = AuditEvent {
+                    event_id: Uuid::new_v4().to_string(),
+                    timestamp: Utc::now().to_rfc3339(),
+                    device_id: self.governance.device_id(),
+                    subject_id: self.governance.subject_id(),
+                    event_type: "command.approval_expired".to_string(),
+                    mode: self.mode(),
+                    verdict: AuditVerdict::Deny,
+                    summary: "approval expired".to_string(),
+                    correlation_id: Some(confirm_id.to_string()),
+                };
+                let _ = self.governance.record(ev).await;
+                return Err("pending approval expired".to_string());
+            }
+            Err(ApprovalError::Mismatch) => {
+                return Err("approval id mismatch".to_string());
+            }
+            Err(ApprovalError::NotFound) => {
+                return Err("no pending approval".to_string());
+            }
+        };
+
+        if self.kill_switch.is_killed() {
+            let verdict = Verdict::Deny { reason: "kill switch active".to_string() };
+            self.record_typed_audit(
+                "command.approval_denied",
+                &pending.command,
+                pending.mode,
+                &verdict,
+                Some(confirm_id.to_string()),
+            )
+            .await;
+            return Ok(DispatchRecord {
+                command: pending.command,
+                verdict,
+                executed: false,
+                via: None,
+            });
+        }
+
+        if !approved {
+            let verdict = Verdict::Deny { reason: "user denied approval".to_string() };
+            self.record_typed_audit(
+                "command.approval_denied",
+                &pending.command,
+                pending.mode,
+                &verdict,
+                Some(confirm_id.to_string()),
+            )
+            .await;
+            return Ok(DispatchRecord {
+                command: pending.command,
+                verdict,
+                executed: false,
+                via: None,
+            });
+        }
+
+        let current_mode = self.mode();
+        if current_mode != pending.mode {
+            let verdict =
+                Verdict::Deny { reason: "mode changed while approval was pending".to_string() };
+            self.record_typed_audit(
+                "command.approval_denied",
+                &pending.command,
+                current_mode,
+                &verdict,
+                Some(confirm_id.to_string()),
+            )
+            .await;
+            return Ok(DispatchRecord {
+                command: pending.command,
+                verdict,
+                executed: false,
+                via: None,
+            });
+        }
+
+        let policy = self.governance.effective_policy().await;
+        if !policy.allowed_modes.contains(&current_mode) {
+            let verdict = Verdict::Deny {
+                reason: format!("mode `{}` disallowed by governance policy", current_mode.as_str()),
+            };
+            self.record_typed_audit(
+                "command.approval_denied",
+                &pending.command,
+                current_mode,
+                &verdict,
+                Some(confirm_id.to_string()),
+            )
+            .await;
+            return Ok(DispatchRecord {
+                command: pending.command,
+                verdict,
+                executed: false,
+                via: None,
+            });
+        }
+
+        // Re-run SafetyGate so a hard Deny or newly tightened policy can NEVER be bypassed.
+        let effective_cfg = apply_policy_to_gate(&self.gate_cfg.lock(), &policy);
+        let els = self.elements.latest().map(|t| t.elements).unwrap_or_default();
+        let held_keys = self.held.lock().snapshot_keys();
+        let drive_consent = *self.drive_consent.lock();
+        let private_capture = matches!(*self.scope.lock(), CaptureScope::Private(_));
+        let recheck = self.gate.evaluate(
+            &pending.command,
+            &GateContext {
+                mode: current_mode,
+                drive_consent,
+                private_capture,
+                elements: &els,
+                held_keys: &held_keys,
+            },
+            &effective_cfg,
+        );
+        if matches!(recheck, Verdict::Deny { .. }) {
+            self.record_typed_audit(
+                "command.approval_denied",
+                &pending.command,
+                current_mode,
+                &recheck,
+                Some(confirm_id.to_string()),
+            )
+            .await;
+            return Ok(DispatchRecord {
+                command: pending.command,
+                verdict: recheck,
+                executed: false,
+                via: None,
+            });
+        }
+
+        if pending.command.is_mutating()
+            && !self.check_and_record_rate_limit(policy.max_actions_per_minute)
+        {
+            let verdict = Verdict::Deny {
+                reason: format!(
+                    "governance rate limit exceeded ({} actions/min)",
+                    policy.max_actions_per_minute
+                ),
+            };
+            self.record_typed_audit(
+                "command.approval_denied",
+                &pending.command,
+                current_mode,
+                &verdict,
+                Some(confirm_id.to_string()),
+            )
+            .await;
+            return Ok(DispatchRecord {
+                command: pending.command,
+                verdict,
+                executed: false,
+                via: None,
+            });
+        }
+
+        if self.kill_switch.is_killed() || self.is_interrupted() {
+            let verdict = Verdict::Deny { reason: "interrupted or kill switch active".to_string() };
+            self.record_typed_audit(
+                "command.approval_denied",
+                &pending.command,
+                current_mode,
+                &verdict,
+                Some(confirm_id.to_string()),
+            )
+            .await;
+            return Ok(DispatchRecord {
+                command: pending.command,
+                verdict,
+                executed: false,
+                via: None,
+            });
+        }
+        if let Some(pt) = pending.command.target_point() {
+            *self.pointer.lock() = pt;
+        }
+        let events = {
+            let mut held = self.held.lock();
+            plan_command(&pending.command, &mut held, *self.pointer.lock())
+        };
+        let via = match self.backends.input.execute(current_mode, &events) {
+            Ok(v) => Some(v),
+            Err(err) => {
+                let err_verdict = Verdict::Deny { reason: format!("backend error: {err}") };
+                self.record_typed_audit(
+                    "command.approval_denied",
+                    &pending.command,
+                    current_mode,
+                    &err_verdict,
+                    Some(confirm_id.to_string()),
+                )
+                .await;
+                return Ok(DispatchRecord {
+                    command: pending.command,
+                    verdict: err_verdict,
+                    executed: false,
+                    via: None,
+                });
+            }
+        };
+        let verdict = Verdict::Allow;
+        self.record_typed_audit(
+            "command.approved_executed",
+            &pending.command,
+            current_mode,
+            &verdict,
+            Some(confirm_id.to_string()),
+        )
+        .await;
+        Ok(DispatchRecord { command: pending.command, verdict, executed: via.is_some(), via })
     }
 
     pub fn mode(&self) -> Mode {
@@ -98,11 +428,13 @@ impl Session {
 
     pub fn set_drive_consent(&self, consent: bool) {
         *self.drive_consent.lock() = consent;
-        if !consent && self.mode() == Mode::Drive {
-            *self.mode.lock() = Mode::DryRun;
-            self.kill_switch.trigger("drive consent revoked");
-            let mut held = self.held.lock();
-            self.backends.input.release_all(&mut held);
+        if !consent {
+            self.approvals.cancel();
+            if self.mode() == Mode::Drive {
+                *self.mode.lock() = Mode::DryRun;
+                self.kill_switch.trigger("drive consent revoked");
+                self.release_all_inputs();
+            }
         }
     }
 
@@ -116,6 +448,7 @@ impl Session {
                 "Drive mode requires explicit local consent and policy approval".to_string()
             );
         }
+        self.approvals.cancel();
         *self.mode.lock() = next;
         Ok(next)
     }
@@ -141,6 +474,9 @@ impl Session {
         let mode = self.mode();
         let locale = self.locale();
         let killed = self.kill_switch.is_killed();
+        let keep_local = self.keep_local();
+        let agent_busy = self.agent_busy.load(Ordering::SeqCst);
+        let pending_approval = self.approvals.peek_view(Instant::now());
         let device_id = self.governance.device_id();
         let audit_count = self.governance.recent(1000).await.len();
         RuntimeStatus {
@@ -150,6 +486,9 @@ impl Session {
             locale,
             drive_consent,
             killed,
+            keep_local,
+            agent_busy,
+            pending_approval,
             device_id,
             audit_count,
         }
@@ -199,8 +538,9 @@ impl Session {
         Fut: std::future::Future<Output = Option<Verdict>>,
     {
         let mode = self.mode();
-        if self.kill_switch.is_killed() {
-            let verdict = Verdict::Deny { reason: "kill switch active".to_string() };
+        if self.kill_switch.is_killed() || self.is_interrupted() {
+            let verdict =
+                Verdict::Deny { reason: "kill switch or user takeover active".to_string() };
             self.record_audit(&cmd, mode, &verdict, correlation_id).await;
             return DispatchRecord { command: cmd, verdict, executed: false, via: None };
         }
@@ -257,7 +597,10 @@ impl Session {
 
         self.record_audit(&cmd, mode, &verdict, correlation_id).await;
 
-        if !matches!(verdict, Verdict::Allow) || self.kill_switch.is_killed() {
+        if !matches!(verdict, Verdict::Allow)
+            || self.kill_switch.is_killed()
+            || self.is_interrupted()
+        {
             return DispatchRecord { command: cmd, verdict, executed: false, via: None };
         }
 
@@ -284,8 +627,34 @@ impl Session {
         DispatchRecord { command: cmd, verdict, executed: via.is_some(), via }
     }
 
+    pub async fn record_egress_blocked(&self, provider_name: &str, reason: &str) {
+        let ev = AuditEvent {
+            event_id: Uuid::new_v4().to_string(),
+            timestamp: Utc::now().to_rfc3339(),
+            device_id: self.governance.device_id(),
+            subject_id: self.governance.subject_id(),
+            event_type: "egress.blocked".to_string(),
+            mode: self.mode(),
+            verdict: AuditVerdict::Deny,
+            summary: format!("egress blocked for {provider_name}: {reason}"),
+            correlation_id: None,
+        };
+        let _ = self.governance.record(ev).await;
+    }
+
     async fn record_audit(
         &self,
+        cmd: &Command,
+        mode: Mode,
+        verdict: &Verdict,
+        correlation_id: Option<String>,
+    ) {
+        self.record_typed_audit("command.evaluated", cmd, mode, verdict, correlation_id).await;
+    }
+
+    async fn record_typed_audit(
+        &self,
+        event_type: &str,
         cmd: &Command,
         mode: Mode,
         verdict: &Verdict,
@@ -333,7 +702,7 @@ impl Session {
             timestamp: Utc::now().to_rfc3339(),
             device_id: self.governance.device_id(),
             subject_id: self.governance.subject_id(),
-            event_type: "command.evaluated".to_string(),
+            event_type: event_type.to_string(),
             mode,
             verdict: audit_verdict,
             summary,

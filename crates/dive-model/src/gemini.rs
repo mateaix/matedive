@@ -119,6 +119,10 @@ impl Provider for GeminiProvider {
         self.coord_space
     }
 
+    fn endpoint_url(&self) -> Option<&str> {
+        Some(self.endpoint.as_str())
+    }
+
     async fn stream(&self, req: StreamRequest) -> Result<ProviderStream, ProviderError> {
         let mut http = self.client.post(self.endpoint.clone()).json(&self.build_payload(&req));
         if let Some(key) = &self.api_key {

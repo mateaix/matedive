@@ -79,5 +79,8 @@
   "voice.sttSave": "Guardar STT",
   "voice.stopSpeaking": "Detener voz",
   "voice.silence": "No se detectó voz.",
-  "voice.stopped": "Detenido por comando de voz."
+  "voice.stopped": "Detenido por comando de voz.",
+  "security.keepLocal": "Privacidad solo local (bloquear nube)",
+  "security.agentBusy": "Agente en ejecución...",
+  "security.pendingTitle": "Aprobación requerida"
 }

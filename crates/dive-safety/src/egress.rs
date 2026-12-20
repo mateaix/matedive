@@ -24,9 +24,38 @@ impl EgressPolicy {
             || lower.starts_with("ollama:")
     }
 
-    pub fn check_provider(&self, name: &str) -> Result<(), EgressError> {
-        if self.keep_local && !Self::is_local_backend(name) {
-            return Err(EgressError::KeepLocalViolation(name.to_string()));
+    pub fn is_loopback_endpoint(endpoint: &str) -> bool {
+        let Ok(url) = url::Url::parse(endpoint.trim()) else {
+            return false;
+        };
+        match url.host() {
+            Some(url::Host::Domain(d)) => d.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        }
+    }
+
+    pub fn check_endpoint(&self, name: &str, endpoint: Option<&str>) -> Result<(), EgressError> {
+        self.check_endpoint_with_offline(name, endpoint, false)
+    }
+
+    /// Strict egress check: when `keep_local` is true, allows only backends that are
+    /// explicitly marked `is_offline` (in-process/zero-network) OR have an explicit loopback URL.
+    pub fn check_endpoint_with_offline(
+        &self,
+        name: &str,
+        endpoint: Option<&str>,
+        is_offline: bool,
+    ) -> Result<(), EgressError> {
+        if self.keep_local {
+            let local_by_url = endpoint.is_some_and(Self::is_loopback_endpoint);
+            if !is_offline && !local_by_url {
+                return Err(EgressError::KeepLocalViolation(name.to_string()));
+            }
+            if endpoint.is_some() && !local_by_url {
+                return Err(EgressError::KeepLocalViolation(name.to_string()));
+            }
         }
         if !self.allowed_providers.is_empty()
             && !self.allowed_providers.iter().any(|p| p.eq_ignore_ascii_case(name))
@@ -34,6 +63,10 @@ impl EgressPolicy {
             return Err(EgressError::ProviderNotAllowed(name.to_string()));
         }
         Ok(())
+    }
+
+    pub fn check_provider(&self, name: &str) -> Result<(), EgressError> {
+        self.check_endpoint_with_offline(name, None, Self::is_local_backend(name))
     }
 }
 

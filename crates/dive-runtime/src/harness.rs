@@ -11,7 +11,26 @@ use dive_safety::{Verdict, risk_score};
 use futures_util::StreamExt;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+struct BusyGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl BusyGuard {
+    fn try_acquire(flag: Arc<AtomicBool>) -> Result<Self, String> {
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .map_err(|_| "another agent run is already active".to_string())?;
+        Ok(Self { flag })
+    }
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::SeqCst);
+    }
+}
 
 const MAX_HISTORY_MESSAGES: usize = 17; // 1 goal + 8 (assistant, user) pairs
 const MAX_TRANSIENT_RETRIES: u32 = 2;
@@ -60,6 +79,7 @@ pub struct RunReport {
     pub used_instant_channel: bool,
     pub turns: u32,
     pub records: Vec<DispatchRecord>,
+    pub pending_confirm: Option<(Command, String)>,
 }
 
 /// Produces a privacy-safe summary of a command without leaking raw typed text,
@@ -178,8 +198,8 @@ impl Brain {
     ) -> Result<dive_model::ProviderStream, String> {
         let mut attempt = 0u32;
         loop {
-            if self.session.kill_switch.is_killed() {
-                return Err("kill switch active".to_string());
+            if self.session.kill_switch.is_killed() || self.session.is_interrupted() {
+                return Err("kill switch or user takeover active".to_string());
             }
             match self.provider.stream(req.clone()).await {
                 Ok(stream) => return Ok(stream),
@@ -207,6 +227,26 @@ impl Brain {
         let decider = self.decider.as_ref()?;
         if !needs_decider_check(cmd) {
             return None;
+        }
+        // Check Decider egress & governance allowlist BEFORE sending screenshots to a remote judge.
+        if self
+            .session
+            .check_egress_with_offline(decider.name(), decider.endpoint_url(), decider.is_offline())
+            .is_err()
+        {
+            return Some(Verdict::Confirm {
+                reason: "decider blocked by local-only privacy policy; manual approval required"
+                    .to_string(),
+            });
+        }
+        let policy = self.session.governance.effective_policy().await;
+        if let Some(allowed) = &policy.allowed_providers
+            && !allowed.iter().any(|p| p.eq_ignore_ascii_case(decider.name()))
+        {
+            return Some(Verdict::Confirm {
+                reason: "decider disallowed by governance policy; manual approval required"
+                    .to_string(),
+            });
         }
         let q = vec![Question {
             name: "risk".to_string(),
@@ -247,6 +287,9 @@ impl Brain {
     }
 
     pub async fn run(&self, prompt: &str) -> Result<RunReport, String> {
+        let _busy = BusyGuard::try_acquire(self.session.agent_busy.clone())?;
+        self.session.clear_interrupt();
+
         let scope = self.session.scope();
         self.session.observe_once(scope)?;
         let latest = self.session.frames.latest().ok_or("no frame captured")?;
@@ -276,10 +319,12 @@ impl Brain {
                 executed: rec.executed,
                 target,
             });
-            let status = match rec.verdict {
-                Verdict::Allow => RunStatus::Completed,
-                Verdict::Confirm { .. } => RunStatus::NeedsConfirm,
-                Verdict::Deny { .. } => RunStatus::Denied,
+            let (status, pending_confirm) = match &rec.verdict {
+                Verdict::Allow => (RunStatus::Completed, None),
+                Verdict::Confirm { reason } => {
+                    (RunStatus::NeedsConfirm, Some((rec.command.clone(), reason.clone())))
+                }
+                Verdict::Deny { .. } => (RunStatus::Denied, None),
             };
             self.emit(HarnessEvent::Finished { status: status.clone(), turns: 0 });
             return Ok(RunReport {
@@ -287,6 +332,24 @@ impl Brain {
                 used_instant_channel: true,
                 turns: 0,
                 records: vec![rec],
+                pending_confirm,
+            });
+        }
+
+        // Enforce local-only privacy egress policy BEFORE sending screenshots to Channel 3.
+        if let Err(reason) = self.session.check_egress_with_offline(
+            self.provider.name(),
+            self.provider.endpoint_url(),
+            self.provider.is_offline(),
+        ) {
+            self.session.record_egress_blocked(self.provider.name(), &reason).await;
+            self.emit(HarnessEvent::Finished { status: RunStatus::Denied, turns: 0 });
+            return Ok(RunReport {
+                status: RunStatus::Denied,
+                used_instant_channel: false,
+                turns: 0,
+                records: Vec::new(),
+                pending_confirm: None,
             });
         }
 
@@ -301,6 +364,7 @@ impl Brain {
                 used_instant_channel: false,
                 turns: 0,
                 records: Vec::new(),
+                pending_confirm: None,
             });
         }
 
@@ -314,18 +378,36 @@ impl Brain {
         let mut last_sig: Option<String> = None;
 
         while turns < self.max_turns {
-            if self.session.kill_switch.is_killed() {
+            if self.session.kill_switch.is_killed() || self.session.is_interrupted() {
+                self.session.release_all_inputs();
                 self.emit(HarnessEvent::Finished { status: RunStatus::Stopped, turns });
                 return Ok(RunReport {
                     status: RunStatus::Stopped,
                     used_instant_channel: false,
                     turns,
                     records,
+                    pending_confirm: None,
                 });
             }
             turns += 1;
 
             let frame = self.session.frames.latest().ok_or("no frame")?;
+            // Re-check keep_local egress policy on EVERY turn in case user toggled privacy mid-run.
+            if let Err(reason) = self.session.check_egress_with_offline(
+                self.provider.name(),
+                self.provider.endpoint_url(),
+                self.provider.is_offline(),
+            ) {
+                self.session.record_egress_blocked(self.provider.name(), &reason).await;
+                self.emit(HarnessEvent::Finished { status: RunStatus::Denied, turns });
+                return Ok(RunReport {
+                    status: RunStatus::Denied,
+                    used_instant_channel: false,
+                    turns,
+                    records,
+                    pending_confirm: None,
+                });
+            }
             let els = self.session.elements.latest().map(|t| t.elements).unwrap_or_default();
             let sys_prompt = build_system_prompt(
                 self.session.mode(),
@@ -341,13 +423,15 @@ impl Brain {
             let req = StreamRequest { messages, images: vec![frame.clone()], max_tokens: 512 };
             let mut stream = match self.stream_with_retry(req).await {
                 Ok(s) => s,
-                Err(_) if self.session.kill_switch.is_killed() => {
+                Err(_) if self.session.kill_switch.is_killed() || self.session.is_interrupted() => {
+                    self.session.release_all_inputs();
                     self.emit(HarnessEvent::Finished { status: RunStatus::Stopped, turns });
                     return Ok(RunReport {
                         status: RunStatus::Stopped,
                         used_instant_channel: false,
                         turns,
                         records,
+                        pending_confirm: None,
                     });
                 }
                 Err(e) => return Err(e),
@@ -365,13 +449,15 @@ impl Brain {
 
             let mut parsed = Vec::new();
             while let Some(item) = stream.next().await {
-                if self.session.kill_switch.is_killed() {
+                if self.session.kill_switch.is_killed() || self.session.is_interrupted() {
+                    self.session.release_all_inputs();
                     self.emit(HarnessEvent::Finished { status: RunStatus::Stopped, turns });
                     return Ok(RunReport {
                         status: RunStatus::Stopped,
                         used_instant_channel: false,
                         turns,
                         records,
+                        pending_confirm: None,
                     });
                 }
                 let chunk = item.map_err(|e| e.to_string())?;
@@ -391,6 +477,7 @@ impl Brain {
                     used_instant_channel: false,
                     turns,
                     records,
+                    pending_confirm: None,
                 });
             }
 
@@ -412,6 +499,17 @@ impl Brain {
             let mut turn_summaries = Vec::new();
 
             for cmd in validated_cmds {
+                if self.session.kill_switch.is_killed() || self.session.is_interrupted() {
+                    self.session.release_all_inputs();
+                    self.emit(HarnessEvent::Finished { status: RunStatus::Stopped, turns });
+                    return Ok(RunReport {
+                        status: RunStatus::Stopped,
+                        used_instant_channel: false,
+                        turns,
+                        records,
+                        pending_confirm: None,
+                    });
+                }
                 if matches!(cmd, Command::Done { .. }) {
                     done = true;
                 }
@@ -447,7 +545,7 @@ impl Brain {
                         any_mutating = true;
                     }
                 }
-                match rec.verdict {
+                match &rec.verdict {
                     Verdict::Deny { .. } => {
                         records.push(rec);
                         self.emit(HarnessEvent::Finished { status: RunStatus::Denied, turns });
@@ -456,9 +554,11 @@ impl Brain {
                             used_instant_channel: false,
                             turns,
                             records,
+                            pending_confirm: None,
                         });
                     }
-                    Verdict::Confirm { .. } => {
+                    Verdict::Confirm { reason } => {
+                        let pending = (rec.command.clone(), reason.clone());
                         records.push(rec);
                         self.emit(HarnessEvent::Finished {
                             status: RunStatus::NeedsConfirm,
@@ -469,6 +569,7 @@ impl Brain {
                             used_instant_channel: false,
                             turns,
                             records,
+                            pending_confirm: Some(pending),
                         });
                     }
                     Verdict::Allow => records.push(rec),
@@ -482,6 +583,7 @@ impl Brain {
                     used_instant_channel: false,
                     turns,
                     records,
+                    pending_confirm: None,
                 });
             }
 
@@ -511,6 +613,7 @@ impl Brain {
                     used_instant_channel: false,
                     turns,
                     records,
+                    pending_confirm: None,
                 });
             }
 
@@ -535,7 +638,13 @@ impl Brain {
         }
 
         self.emit(HarnessEvent::Finished { status: RunStatus::Stuck, turns });
-        Ok(RunReport { status: RunStatus::Stuck, used_instant_channel: false, turns, records })
+        Ok(RunReport {
+            status: RunStatus::Stuck,
+            used_instant_channel: false,
+            turns,
+            records,
+            pending_confirm: None,
+        })
     }
 }
 
@@ -741,5 +850,126 @@ mod tests {
         let recorded = scopes.lock();
         assert!(!recorded.is_empty());
         assert!(recorded.iter().all(|s| *s == target_scope));
+    }
+
+    struct RemoteProviderStub {
+        name: &'static str,
+        endpoint: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for RemoteProviderStub {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn endpoint_url(&self) -> Option<&str> {
+            Some(self.endpoint)
+        }
+        async fn stream(&self, _req: StreamRequest) -> Result<ProviderStream, ProviderError> {
+            let chunks = vec![
+                Ok(StreamChunk::Plain("done \"ok\"\n".into())),
+                Ok(StreamChunk::Done { truncated: false }),
+            ];
+            Ok(Box::pin(futures_util::stream::iter(chunks)))
+        }
+    }
+
+    #[tokio::test]
+    async fn enforces_modes_approval_roundtrip_takeover_and_keep_local() {
+        let gov = Arc::new(LocalGovernance::new(None));
+        let session = Arc::new(Session::new(fake_backends(), gov.clone()));
+
+        // 1. Mode enforcement: Guide denies click, Drive requires consent
+        session.set_mode(Mode::Guide).await.unwrap();
+        let rec_guide = session
+            .dispatch(
+                Command::Click {
+                    x: 10.0,
+                    y: 10.0,
+                    button: dive_protocol::MouseButton::Left,
+                    count: 1,
+                },
+                None,
+            )
+            .await;
+        assert!(matches!(rec_guide.verdict, Verdict::Deny { .. }));
+        assert!(session.set_mode(Mode::Drive).await.is_err());
+
+        // 2. Drive consent & revocation cancels pending approval and triggers kill switch
+        session.set_drive_consent(true);
+        session.set_mode(Mode::Drive).await.unwrap();
+        session.queue_approval(
+            "cid-1".into(),
+            Command::Open { target: "https://example.com".into() },
+            "confirm open".into(),
+            60,
+        );
+        assert!(session.approvals.peek_view(std::time::Instant::now()).is_some());
+        session.set_drive_consent(false);
+        assert_eq!(session.mode(), Mode::DryRun);
+        assert!(session.kill_switch.is_killed());
+        assert!(session.approvals.peek_view(std::time::Instant::now()).is_none());
+        session.kill_switch.reset();
+
+        // 3. Approval round-trip: approve executes, deny refuses, hard-deny cannot be bypassed
+        session.queue_approval(
+            "cid-allow".into(),
+            Command::Open { target: "https://example.com".into() },
+            "open site".into(),
+            60,
+        );
+        let ok_rec = session.resolve_approval("cid-allow", true).await.unwrap();
+        assert_eq!(ok_rec.verdict, Verdict::Allow);
+        assert!(ok_rec.executed);
+
+        session.queue_approval(
+            "cid-hard-deny".into(),
+            Command::Type { text: "rm -rf /tmp/x".into() },
+            "spoofed confirm".into(),
+            60,
+        );
+        let denied_rec = session.resolve_approval("cid-hard-deny", true).await.unwrap();
+        assert!(matches!(denied_rec.verdict, Verdict::Deny { .. }));
+        assert!(!denied_rec.executed);
+
+        session.queue_approval(
+            "cid-user-no".into(),
+            Command::Open { target: "https://example.com".into() },
+            "open site".into(),
+            60,
+        );
+        let no_rec = session.resolve_approval("cid-user-no", false).await.unwrap();
+        assert!(matches!(no_rec.verdict, Verdict::Deny { .. }));
+        assert!(!no_rec.executed);
+
+        // 4. keep_local egress blocks remote cloud URL but allows loopback URL
+        session.set_keep_local(true);
+        let cloud_brain = Brain::new(
+            session.clone(),
+            Arc::new(RemoteProviderStub {
+                name: "openai:gpt-5",
+                endpoint: "https://api.openai.com/v1/chat/completions",
+            }),
+            2,
+        );
+        let cloud_rep = cloud_brain.run("analyze my screen").await.unwrap();
+        assert_eq!(cloud_rep.status, RunStatus::Denied);
+
+        let local_brain = Brain::new(
+            session.clone(),
+            Arc::new(RemoteProviderStub {
+                name: "openai-compat:qwen2.5-vl",
+                endpoint: "http://127.0.0.1:11434/v1/chat/completions",
+            }),
+            2,
+        );
+        let local_rep = local_brain.run("analyze my screen").await.unwrap();
+        assert_eq!(local_rep.status, RunStatus::Completed);
+
+        // 5. Concurrent run guard rejects overlapping Brain::run
+        session.agent_busy.store(true, Ordering::SeqCst);
+        let busy_err = local_brain.run("overlapping").await;
+        assert!(busy_err.is_err());
+        session.agent_busy.store(false, Ordering::SeqCst);
     }
 }

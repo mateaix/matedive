@@ -178,7 +178,7 @@ impl VoiceController {
     /// Stops capture, checks speech energy, transcribes via configured STT, and checks
     /// 12-language whole-utterance `is_stop`. Returns `cancelled: true` if superseded by
     /// `stop_all()` / kill-switch / another voice turn while STT was in flight.
-    pub async fn stop_and_transcribe(&self) -> Result<TranscriptResult, String> {
+    pub async fn stop_and_transcribe(&self, keep_local: bool) -> Result<TranscriptResult, String> {
         let my_gen = self.generation.load(Ordering::SeqCst);
         if let Some(mut cap) = self.mic.lock().take() {
             cap.stop();
@@ -198,6 +198,9 @@ impl VoiceController {
         let provider = self.stt.lock().as_ref().map(|h| h.provider.clone()).ok_or_else(|| {
             "STT provider not configured (configure it in Voice panel)".to_string()
         })?;
+        if keep_local && !provider.is_local() {
+            return Err("cloud STT blocked by Local-Only privacy mode".to_string());
+        }
         let raw =
             provider.transcribe(&audio, DEFAULT_CAPTURE_RATE).await.map_err(|e| e.to_string())?;
         if self.generation.load(Ordering::SeqCst) != my_gen {

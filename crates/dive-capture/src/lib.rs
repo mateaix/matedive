@@ -35,6 +35,8 @@ pub struct Frame {
 pub trait CaptureBackend: Send + Sync {
     fn displays(&self) -> Vec<DisplayGeometry>;
     fn grab(&self, scope: CaptureScope) -> Result<Frame, String>;
+    /// Resets any latching privacy `FrameGuard` when switching target windows/PIDs.
+    fn reset_frame_guard(&self) {}
 }
 
 /// Async-notifying bounded ring buffer of recent captured frames.

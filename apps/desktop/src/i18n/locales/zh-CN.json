@@ -79,5 +79,8 @@
   "voice.sttSave": "保存语音配置",
   "voice.stopSpeaking": "停止播报",
   "voice.silence": "未检测到语音。",
-  "voice.stopped": "已通过语音指令停止。"
+  "voice.stopped": "已通过语音指令停止。",
+  "security.keepLocal": "仅本地隐私模式（拦截云端外发）",
+  "security.agentBusy": "智能体执行中...",
+  "security.pendingTitle": "待人工审批"
 }

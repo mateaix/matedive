@@ -10,8 +10,8 @@
 | **R2** | Desktop prototype & interactive overlay: system tray, global hotkeys, floating assistant, independent AI cursor, target highlight, screen annotations, state animations | Completed | `1416381` |
 | **R3** | Native macOS perception & execution: ScreenCaptureKit + watchdog, ChangeGate, `AXUIElement` tree, window detection, `CGEvent` / `CGEventPostToPid` (fields 91/92), `CGEventTap` | Completed | `55bad3a` |
 | **R4** | Rust Agent Harness: real cloud/local model HTTP/SSE adapters (OpenAI, Anthropic, Gemini, Ollama/OpenAI-compat), `Decider`, streaming planning, execution, verification, recovery | Completed | `76a9113` |
-| **R5** | Real-time multimodal interaction: `cpal` mic capture, streaming STT/TTS, barge-in, OpenAI Realtime / Gemini Live | Completed | Pending push |
-| **R6** | Security & operating modes: full Dry-run/Guide/Background/Drive enforcement, permission flows, approval UI, privacy guard, emergency stop | Pending | — |
+| **R5** | Real-time multimodal interaction: `cpal` mic capture, streaming STT/TTS, barge-in, OpenAI Realtime / Gemini Live | Completed | `b877bd6` |
+| **R6** | Security & operating modes: full Dry-run/Guide/Background/Drive enforcement, permission flows, approval UI, privacy guard, emergency stop | Completed | Pending push |
 | **R7** | Governance interfaces & extensions: local governance endpoints, `rmcp` MCP server (9 tools), versioned protocol hardening | Pending | — |
 | **R8** | Comprehensive acceptance & release: real desktop E2E (FixtureApp), benchmarks, independent adversarial review, regression, macOS packaging | Pending | — |
 
@@ -205,3 +205,43 @@ Independent reviewer subagent (`R5 Adversarial Reviewer`) audited `dive-voice`, 
 - Live-poll/emit `voiceStatus.speaking` event so the `Stop Speech` button tracks `/usr/bin/say` exit in real time.
 - Add DNS-level IP pinning (`reqwest::dns::Resolve` / custom WS connector) against DNS rebinding for non-loopback endpoints.
 - Move `has_default_mic()` off the synchronous command thread; add `ZeroizeOnDrop` on secret wrappers.
+
+## R6 Execution Log
+
+### Completed Capabilities
+- `dive-safety`:
+  - `interrupt.rs`: generalized Escape keycode via `escape_keycode_for(Platform)` (`macOS=53`, `Windows=0x1B`, `Linux=0xFF1B`) with `InputArbiter::for_platform(...)` and unit test coverage.
+  - `egress.rs`: added `is_loopback_endpoint`, `check_endpoint`, and strict `check_endpoint_with_offline` (when `keep_local == true`, allows only explicit `is_offline` backends or explicit loopback URLs; rejects remote `openai-compat` URLs and spoofed hostnames).
+- `dive-capture` & `dive-macos`:
+  - Added default no-op `CaptureBackend::reset_frame_guard(&self)`; wired latching `dive_vision::FrameGuard` into `MacCapture` validating **individual layer-0 window rects** (not a union box) before `ChangeGate` update and JPEG encode in `CaptureScope::Private`.
+  - Failed closed when `!global_secure.is_empty()` and display geometry or mapping is missing.
+- `dive-model`: added `endpoint_url()` and `is_offline()` to `Provider` and `Decider` (`FakeProvider` & `LocalDecider` explicitly offline; HTTP providers & `StructuredDecider` expose their endpoint URL).
+- `dive-runtime`:
+  - `approval.rs`: single-slot `ApprovalStore`, `PendingApprovalView` (no raw payload), `ApprovalError::{NotFound, Mismatch, Expired}`.
+  - `session.rs`: integrated `approvals`, `egress`, `agent_busy`, `user_interrupted`, `release_all_inputs`, `emergency_stop_sync`, `record_emergency_stop_audit`, `queue_approval` (rejects while killed), and `resolve_approval` (re-checks `kill_switch`, `user_interrupted`, `mode`, `Governance`, `SafetyGate`, and rate limit; audits actual post-execution outcome). Cancels pending approvals on `set_mode`, `set_scope` (also resets `FrameGuard`), `set_drive_consent(false)`, and `trigger_user_takeover`.
+  - `harness.rs`: `BusyGuard` prevents overlapping runs, clears `user_interrupted` on start, re-checks `keep_local` before every turn and before every `Decider` call, checks `user_interrupted` inside retry backoff / turn command loop / `dispatch_with_escalation`, and returns `pending_confirm` on `RunReport`.
+- `apps/desktop`:
+  - Unified `emergency_stop()` called from all 5 paths (`trigger_kill_switch`, `Alt+Shift+Esc` hotkey, tray menu, `MacInputTap` `Esc ×2` with immediate tap-thread `emergency_stop_sync`, and voice stop-word).
+  - Wired `MacInputTap` `agent_busy` + `InterruptAction::Interrupt` user takeover; wired `keep_local` check into `VoiceController::stop_and_transcribe`.
+  - Added `queue_overlay_confirm` fallback (if `asks_for_secret` rejects raw reason), preview-confirm guard when a real approval is pending, `set_keep_local`, `reply_pending_approval`, and `FloatingAssistant.tsx` `keep_local` toggle + live Pending Approval card + 3 new `security.*` keys across all 5 locales (now **84 keys** with 100% parity).
+
+### Test Evidence (R6)
+- `cd apps/desktop && npm test`: **6/6 passed** (Vitest 5.1.2: 5-language 84-key parity + overlay math).
+- `cd apps/desktop && npm run build`: **PASS** (`tsc --noEmit && vite build`, 222 ms; `dist/assets/index-zpojKMnw.js` 274.22 kB).
+- `cargo fmt --all -- --check`: **PASS**.
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings).
+- `cargo test --workspace`: **68/68 passed, 0 failed** (incl. `dive-safety` 13/13 with Windows/Linux Esc keycodes, `dive-runtime` 5/5 with 4-mode/approval-roundtrip/hard-deny-recheck/keep_local/concurrency test, `dive-model` 9/9, `dive-voice` 5/5, `dive-live` 4/4, `dive-macos` 6/6).
+- `cargo build -p matedive-desktop`: **PASS**.
+- `cargo run -p dive-runtime --bin matedive-cli -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- `cargo run -p dive-runtime --bin matedive-cli -- plan --fake --prompt "inspect screen and summarize"`: **PASS** (`status=Completed instant=false turns=1 cmds=2`).
+
+### Adversarial Review Summary (R6)
+Independent reviewer subagent (`R6 Adversarial Reviewer`) audited `dive-safety`, `dive-macos/src/capture.rs`, `dive-runtime/{approval,session,harness}.rs`, `src-tauri/{lib,hotkeys,tray,voice}.rs`, `FloatingAssistant.tsx`, and all 5 locale JSONs. **0 P0** findings; fixed all **9 P1** findings (`emergency_stop` double-sync race & immediate tap-thread kill switch, mid-run `keep_local` re-check, `Decider` egress/allowlist checks, strict `is_offline` requirement on `EgressPolicy`, approval slot desync & preview guard, fallback-safe `queue_overlay_confirm` with `kill_switch` check, post-execution audit ordering in `resolve_approval`, `user_interrupted` checks inside turn loop/retries/`dispatch_with_escalation`, per-window `FrameGuard` rects + `reset_frame_guard()` on PID switch, and fail-closed `secure_rects` masking).
+
+### Deferred P2 Follow-ups (R7–R8)
+- Surface `resolve_approval` error truthfully in `overlay_reply_confirm` and align `ConfirmGuard` hover-pause TTL with `ApprovalStore`.
+- Offload `NativeTts::stop()` `child.wait()` off UI thread and `release_all_inputs()` off `CGEventTap` callback thread.
+- Add side-effect-free multiline `typed_line` recheck inside `resolve_approval` for tightened `extra_deny_substrings`.
+- Match `allowed_providers` prefix (`provider:model` vs bare `provider`) cleanly in `EgressPolicy`.
+- Refresh `FloatingAssistant.tsx` status on overlay state transitions and disable Approve/Cancel buttons while reply is in flight.
+- Wire `Ctrl+Shift+M` global hotkey directly to `VoiceController`.

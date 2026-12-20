@@ -79,5 +79,8 @@
   "voice.sttSave": "STT 저장",
   "voice.stopSpeaking": "음성 중지",
   "voice.silence": "음성이 감지되지 않았습니다.",
-  "voice.stopped": "음성 명령으로 중지되었습니다."
+  "voice.stopped": "음성 명령으로 중지되었습니다.",
+  "security.keepLocal": "로컬 전용 개인정보 보호 (클라우드 차단)",
+  "security.agentBusy": "에이전트 실행 중...",
+  "security.pendingTitle": "승인 필요"
 }

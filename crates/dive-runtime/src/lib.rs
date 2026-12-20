@@ -1,11 +1,13 @@
 //! MateDive Agent Harness runtime orchestrating Channel 1 (instant commands),
 //! Channel 3 (streaming planner loop), 4 operating modes, `SafetyGate`, and `Governance`.
 
+pub mod approval;
 pub mod harness;
 pub mod instant;
 pub mod prompt;
 pub mod session;
 
+pub use approval::{ApprovalError, ApprovalStore, PendingApproval, PendingApprovalView};
 pub use harness::{
     Brain, HarnessEvent, HarnessObserver, RunReport, RunStatus, safe_command_summary,
 };

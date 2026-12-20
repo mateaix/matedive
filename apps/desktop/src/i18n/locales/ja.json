@@ -79,5 +79,8 @@
   "voice.sttSave": "STT を保存",
   "voice.stopSpeaking": "読み上げ停止",
   "voice.silence": "音声が検出されませんでした。",
-  "voice.stopped": "音声コマンドで停止しました。"
+  "voice.stopped": "音声コマンドで停止しました。",
+  "security.keepLocal": "ローカル限定プライバシー（クラウド送信を遮断）",
+  "security.agentBusy": "エージェント実行中...",
+  "security.pendingTitle": "承認待ち"
 }

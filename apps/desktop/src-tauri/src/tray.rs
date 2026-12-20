@@ -105,12 +105,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                     crate::overlay::reset_click_through(app);
                 }
                 "kill_switch" => {
-                    state.session.kill_switch.trigger("tray emergency stop");
-                    state.voice.stop_all();
-                    state.overlay.cancel_confirm("Emergency stop");
-                    state.overlay.clear_annotations();
-                    state.overlay.set_state(BuddyVisualState::Error, Some("Emergency stop".into()));
-                    crate::overlay::reset_click_through(app);
+                    crate::emergency_stop(app, "tray emergency stop");
                 }
                 "quit" => app.exit(0),
                 _ => {}

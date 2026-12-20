@@ -109,6 +109,10 @@ impl Provider for AnthropicProvider {
         self.coord_space
     }
 
+    fn endpoint_url(&self) -> Option<&str> {
+        Some(self.endpoint.as_str())
+    }
+
     async fn stream(&self, req: StreamRequest) -> Result<ProviderStream, ProviderError> {
         let mut http = self
             .client
