@@ -12,8 +12,8 @@
 | **R4** | Rust Agent Harness: real cloud/local model HTTP/SSE adapters (OpenAI, Anthropic, Gemini, Ollama/OpenAI-compat), `Decider`, streaming planning, execution, verification, recovery | Completed | `76a9113` |
 | **R5** | Real-time multimodal interaction: `cpal` mic capture, streaming STT/TTS, barge-in, OpenAI Realtime / Gemini Live | Completed | `b877bd6` |
 | **R6** | Security & operating modes: full Dry-run/Guide/Background/Drive enforcement, permission flows, approval UI, privacy guard, emergency stop | Completed | `d592429` |
-| **R7** | Governance interfaces & extensions: local governance endpoints, `dive-mcp` MCP server (9 tools), versioned protocol hardening | Completed | Pending push |
-| **R8** | Comprehensive acceptance & release: real desktop E2E (FixtureApp), benchmarks, independent adversarial review, regression, macOS packaging | Pending | — |
+| **R7** | Governance interfaces & extensions: local governance endpoints, `dive-mcp` MCP server (9 tools), versioned protocol hardening | Completed | `cf33143` |
+| **R8** | Comprehensive acceptance & release: real E2E suite (`tests/e2e`), Criterion benchmarks (`benchmarks/`), macOS `.app` packaging & CSP hardening, independent final adversarial review, regression | Completed | Pending push |
 
 ## Architectural Decision Log (ADR)
 
@@ -279,3 +279,46 @@ Independent reviewer subagent (`R7 Adversarial Reviewer`) audited `dive-mcp`, `d
 
 ### Next Round Plan (R8)
 Comprehensive acceptance & release: real desktop E2E scenarios (FixtureApp), Criterion performance benchmarks (`benchmarks/`), macOS packaging/entitlements/CSP audit (`packaging/macos/`, `tauri.conf.json`), open P2 triage, final independent adversarial review, regression, and `v0.1.0` readiness commit/push.
+
+## R8 Execution Log
+
+### Completed Capabilities
+- `tests/e2e` (`matedive-e2e`): added 3 real deterministic end-to-end acceptance tests:
+  - `e2e_closed_loop_http_sse_fixture_app_and_safety`: real loopback `axum` OpenAI-compatible `/v1/chat/completions` SSE server verifying Channel 1 zero-LLM instant execution, Channel 3 2-turn streaming SSE execution, obfuscated `r\m -rf` hard-deny, `Guide`/`Drive` mode enforcement, `keep_local` blocking cloud egress + `egress.blocked` audit, `ApprovalStore` round-trip (confirm executes; hard-deny stays denied even if approved), and `emergency_stop`.
+  - `e2e_cross_plane_governance_and_mcp_servers`: real loopback `spawn_governance_http` (bearer + HMAC-SHA256) + `spawn_mcp_http` (`SessionMcpHandler`) verifying signed policy tightening propagates to `matedive_act` (`extra_deny_substrings`), `matedive_set_mode` (`allowed_modes`), `matedive_decide` (`allowed_providers` + `egress.blocked` audit), `/v1/governance/audits`, and `/v1/governance/tasks` FIFO dequeue.
+  - `e2e_macos_host_perception_probe` (`#[cfg(target_os = "macos")]`): exercises live `MacProcessProbe`, `check_permissions()`, and `list_onscreen_windows()`.
+- `benchmarks` (`matedive-benchmarks`): added Criterion `0.8.2` hot-path benchmarks (`benches/hot_paths.rs`) covering `parse_line`, `SafetyGate::evaluate` + `check_text_deny`, `ChangeGate::check_bgra` + `mask_rects_bgra` (1280×800 dirty frame), `BuddyAnimator::step` (active Bézier flight) + `DrawBoard::hit_test`, and `constant_time_eq` + `verify_hmac_signature`. Added `xtask e2e` and `xtask bench` (`--bench hot_paths -- --quick`).
+- **P2 Polish, Packaging & CSP Hardening**:
+  - `dive-safety/src/egress.rs`: added `EgressPolicy::provider_matches` (matches `"ollama"` vs `"ollama:llama3"`, rejects `"ollama-evil"` and empty suffix `"ollama:"`); wired into `harness.rs` and `mcp.rs`.
+  - `apps/desktop/src-tauri/src/lib.rs`: truthful `overlay_reply_confirm` error/return handling distinguishing real approvals from sample previews.
+  - `apps/desktop/src/components/FloatingAssistant.tsx`: synchronous `replyingApprovalRef` double-submit guard + `prevVisualStateRef` synced via `useEffect` refreshing status on `waiting-for-user`, `error`, and completion transitions.
+  - `apps/desktop/src-tauri/Info.plist`: synced from `packaging/macos/Info.plist` (all 5 TCC usage descriptions + `LSUIElement`).
+  - `apps/desktop/src-tauri/tauri.conf.json`: tightened CSP (`font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`).
+  - Updated all 5 root READMEs (`README.md`, `README.zh-CN.md`, `README.ja.md`, `README.es.md`, `README.ko.md`) to **v0.1.0 Release Ready** with `npm test`, `xtask`, `mcp --stdio`, and `cargo tauri build --bundles app`.
+
+### Test & Benchmark Evidence (R8)
+- `cd apps/desktop && npm test`: **6/6 passed** (Vitest 5.1.2: 5-language 84-key parity + overlay math).
+- `cd apps/desktop && npm run build`: **PASS** (`tsc --noEmit && vite build`, 158 ms; `dist/assets/index-CVX85Mxb.js` 274.63 kB).
+- `cargo fmt --all -- --check`: **PASS**.
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings).
+- `cargo test --workspace`: **75/75 passed, 0 failed** (incl. `matedive-e2e` 3/3, `dive-safety` 13/13, `dive-runtime` 6/6, `dive-governance` 3/3, `dive-mcp` 2/2, `dive-protocol` 7/7 + `schema_spec` 4/4, `dive-model` 9/9, `dive-voice` 5/5, `dive-live` 4/4, `dive-macos` 6/6, `dive-overlay` 4/4, `dive-action` 3/3, `dive-capture` 1/1, `dive-grounding` 1/1, `dive-vision` 1/1, `dive-windows` 1/1, `dive-linux` 1/1, `matedive-desktop-lib` 1/1).
+- `cargo run -p xtask -- verify-schemas`: **PASS**.
+- `cargo run -p xtask -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- `cargo run -p dive-runtime --bin matedive-cli -- plan --fake --prompt "inspect screen and summarize"`: **PASS** (`status=Completed instant=false turns=1 cmds=2`).
+- `printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | cargo run -p dive-runtime --bin matedive-cli -- mcp --stdio`: **PASS** (returned all 9 tools).
+- `cargo run -p xtask -- bench` (Criterion `0.8.2`, arm64 release, post-review dirty-frame & active-flight):
+  - `protocol_parse_line` (3 cmds): **832.24 ns** `[799.13 ns .. 840.52 ns]`
+  - `safety_gate_evaluate_and_deny`: **5.5437 µs** `[5.3798 µs .. 6.1996 µs]`
+  - `capture_change_gate_and_mask_1280x800`: **119.68 µs** `[118.57 µs .. 119.95 µs]`
+  - `overlay_buddy_tick_and_hit_test`: **49.295 ns** `[45.971 ns .. 62.593 ns]`
+  - `crypto_mcp_token_and_gov_hmac`: **460.73 ns** `[458.63 ns .. 469.14 ns]`
+- `cd apps/desktop && cargo tauri build --bundles app`: **PASS** (`target/release/bundle/macos/MateDive.app`, `Mach-O 64-bit executable arm64`, `Info.plist` verified to contain `LSUIElement`, `NSScreenCaptureUsageDescription`, `NSAccessibilityUsageDescription`, `NSMicrophoneUsageDescription`).
+- Read-only reference repo check: `git -C /Users/mate/Codes/Open-Source/ai/freefall status --short` returned empty (untouched).
+
+### Adversarial Review Summary (R8)
+Independent reviewer subagent (`R8 Final Adversarial Reviewer`) audited `tests/e2e`, `benchmarks/`, `xtask`, `egress.rs`, `harness.rs`, `mcp.rs`, `src-tauri/{lib.rs,tauri.conf.json,Info.plist}`, `packaging/macos/`, `FloatingAssistant.tsx`, and all 5 READMEs. Reported **0 P0 / 1 P1 / 8 P2**. Fixed the **P1** (`policy.allowed_providers` re-checked on every turn inside `Brain::run` with `egress.blocked` audit on both initial & mid-run denials) plus key P2s (synchronous `replyingApprovalRef`, `prevVisualStateRef` sync + `waiting-for-user`/`error` refresh, `provider_matches` rejecting empty `"ollama:"` suffix, dirty-frame & active-flight benchmark fixes, stricter E2E JSON/call-count assertions, and `README.md` `npm test` parity). All post-review regression checks passed cleanly.
+
+### Remaining Low-Priority P2 Notes (Post-v0.1.0)
+- Unify `overlay_reply_confirm` return type into a small struct `{ executed, preview }` (currently returns `executed` for real approvals and `approved` for previews) and defer `BuddyVisualState::Done` until after `resolve_approval` confirms execution.
+- Add an `xtask` check verifying `apps/desktop/src-tauri/Info.plist` and `packaging/macos/Info.plist` stay byte-identical; add optional Architecture summary bullets to `README.{ja,es,ko}.md`.
+- Avoid overwriting unsaved form edits when `overlay://snapshot` triggers `refresh()`.

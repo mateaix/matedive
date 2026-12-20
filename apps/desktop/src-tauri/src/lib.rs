@@ -797,12 +797,22 @@ async fn overlay_reply_confirm(
     let res = state.overlay.reply_confirm(&confirm_id, approved, false)?;
     reset_click_through(&app);
     // Execute/deny pending command if one is queued under this confirm_id (ignore sample previews).
-    if let Ok(rec) = state.session.resolve_approval(&confirm_id, res).await {
-        let summary = safe_command_summary(&rec.command);
-        let visual = if rec.executed { BuddyVisualState::Done } else { BuddyVisualState::Idle };
-        state.overlay.set_state(visual, Some(summary));
+    match state.session.resolve_approval(&confirm_id, res).await {
+        Ok(rec) => {
+            let summary = safe_command_summary(&rec.command);
+            let visual = if rec.executed {
+                BuddyVisualState::Done
+            } else if res {
+                BuddyVisualState::Error
+            } else {
+                BuddyVisualState::Idle
+            };
+            state.overlay.set_state(visual, Some(summary));
+            Ok(rec.executed)
+        }
+        Err(err) if err == "no pending approval" => Ok(res),
+        Err(err) => Err(err),
     }
-    Ok(res)
 }
 
 #[tauri::command]

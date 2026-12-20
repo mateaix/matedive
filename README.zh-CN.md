@@ -8,7 +8,7 @@
 
 ## 当前状态
 
-正在多轮推进 **v0.1.0**（macOS 优先，预留 Windows/Linux 适配接口）。进度与测试证据见 [docs/development/LEDGER.md](docs/development/LEDGER.md)。
+**v0.1.0 发布就绪**（macOS 优先，预留 Windows/Linux 适配接口）。已交付流式 Agent Harness、macOS 原生感知与执行、语音/实时多模态、9 工具 MCP HTTP/stdio 服务、HMAC 签名治理 REST API、端到端验收测试（`tests/e2e`）及 Criterion 性能基准（`benchmarks/`）。详见 [docs/development/LEDGER.md](docs/development/LEDGER.md)。
 
 ## 工程结构
 
@@ -25,6 +25,10 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo run -p dive-runtime --bin matedive-cli -- smoke
+cargo run -p xtask -- e2e
+cargo run -p xtask -- bench
+printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | cargo run -p dive-runtime --bin matedive-cli -- mcp --stdio
+cd apps/desktop && cargo tauri build --bundles app
 ```
 
 ## 开源协议

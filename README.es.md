@@ -6,6 +6,10 @@
 
 Prioriza la ejecución local (sin JVM, bases de datos externas ni middleware en v0.1.0) y reserva contratos SPI desacoplados en `dive-governance` para futuras plataformas de gobernanza Java/Spring Boot (**MateGovern**, **MateHive**, **MateOne**), con políticas estrictamente restrictivas.
 
+## Estado actual
+
+**v0.1.0 lista para publicación** (prioridad macOS, adaptadores Windows/Linux reservados). Incluye el Agent Harness en streaming, percepción/entrada nativa de macOS, voz y multimodal en tiempo real, servidor MCP HTTP/stdio de 9 herramientas, API REST de gobernanza firmada con HMAC, suite E2E (`tests/e2e`) y benchmarks Criterion (`benchmarks/`). Consulta [docs/development/LEDGER.md](docs/development/LEDGER.md).
+
 ## Inicio rápido
 
 ```bash
@@ -14,6 +18,10 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo run -p dive-runtime --bin matedive-cli -- smoke
+cargo run -p xtask -- e2e
+cargo run -p xtask -- bench
+printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | cargo run -p dive-runtime --bin matedive-cli -- mcp --stdio
+cd apps/desktop && cargo tauri build --bundles app
 ```
 
 ## Licencia

@@ -241,7 +241,9 @@ impl Brain {
         }
         let policy = self.session.governance.effective_policy().await;
         if let Some(allowed) = &policy.allowed_providers
-            && !allowed.iter().any(|p| p.eq_ignore_ascii_case(decider.name()))
+            && !allowed
+                .iter()
+                .any(|p| dive_safety::EgressPolicy::provider_matches(p, decider.name()))
         {
             return Some(Verdict::Confirm {
                 reason: "decider disallowed by governance policy; manual approval required"
@@ -336,7 +338,8 @@ impl Brain {
             });
         }
 
-        // Enforce local-only privacy egress policy BEFORE sending screenshots to Channel 3.
+        // Enforce local-only privacy egress policy & governance provider allowlist
+        // BEFORE sending screenshots to Channel 3.
         if let Err(reason) = self.session.check_egress_with_offline(
             self.provider.name(),
             self.provider.endpoint_url(),
@@ -352,12 +355,15 @@ impl Brain {
                 pending_confirm: None,
             });
         }
-
-        // Enforce governance provider allowlist before invoking Channel 3 planner.
         let policy = self.session.governance.effective_policy().await;
         if let Some(allowed) = &policy.allowed_providers
-            && !allowed.iter().any(|p| p.eq_ignore_ascii_case(self.provider.name()))
+            && !allowed
+                .iter()
+                .any(|p| dive_safety::EgressPolicy::provider_matches(p, self.provider.name()))
         {
+            self.session
+                .record_egress_blocked(self.provider.name(), "disallowed by allowed_providers")
+                .await;
             self.emit(HarnessEvent::Finished { status: RunStatus::Denied, turns: 0 });
             return Ok(RunReport {
                 status: RunStatus::Denied,
@@ -392,13 +398,32 @@ impl Brain {
             turns += 1;
 
             let frame = self.session.frames.latest().ok_or("no frame")?;
-            // Re-check keep_local egress policy on EVERY turn in case user toggled privacy mid-run.
+            // Re-check keep_local egress policy & governance provider allowlist on EVERY turn
+            // in case user toggled privacy or remote governance tightened policy mid-run.
             if let Err(reason) = self.session.check_egress_with_offline(
                 self.provider.name(),
                 self.provider.endpoint_url(),
                 self.provider.is_offline(),
             ) {
                 self.session.record_egress_blocked(self.provider.name(), &reason).await;
+                self.emit(HarnessEvent::Finished { status: RunStatus::Denied, turns });
+                return Ok(RunReport {
+                    status: RunStatus::Denied,
+                    used_instant_channel: false,
+                    turns,
+                    records,
+                    pending_confirm: None,
+                });
+            }
+            let turn_policy = self.session.governance.effective_policy().await;
+            if let Some(allowed) = &turn_policy.allowed_providers
+                && !allowed
+                    .iter()
+                    .any(|p| dive_safety::EgressPolicy::provider_matches(p, self.provider.name()))
+            {
+                self.session
+                    .record_egress_blocked(self.provider.name(), "disallowed by allowed_providers")
+                    .await;
                 self.emit(HarnessEvent::Finished { status: RunStatus::Denied, turns });
                 return Ok(RunReport {
                     status: RunStatus::Denied,

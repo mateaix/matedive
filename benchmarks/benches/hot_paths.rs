@@ -1,0 +1,144 @@
+use criterion::{Criterion, criterion_group, criterion_main};
+use dive_capture::{ChangeGate, mask_rects_bgra};
+use dive_governance::{compute_hmac_signature, verify_hmac_signature};
+use dive_mcp::constant_time_eq;
+use dive_overlay::{BuddyAnimator, DrawBoard};
+use dive_protocol::{
+    CoordinateSpace, DrawCommand, DrawShape, Mode, Platform, Point, Rect,
+    command::{ParseContext, parse_line},
+};
+use dive_safety::{GateConfig, GateContext, SafetyGate, check_text_deny};
+use std::hint::black_box;
+
+fn bench_protocol_parse_line(c: &mut Criterion) {
+    let ctx = ParseContext {
+        frame_width: 1280,
+        frame_height: 800,
+        space: CoordinateSpace::Pixel,
+        platform: Platform::Macos,
+        elements: &[],
+    };
+    let lines = ["click 500 300", "type \"hello world\"", "press cmd+shift+p"];
+    c.bench_function("protocol_parse_line", |b| {
+        b.iter(|| {
+            for line in lines {
+                black_box(parse_line(black_box(line), &ctx).unwrap());
+            }
+        });
+    });
+}
+
+fn bench_safety_gate_evaluate_and_deny(c: &mut Criterion) {
+    let gate = SafetyGate::new();
+    let cfg = GateConfig::default();
+    let ctx = GateContext {
+        mode: Mode::DryRun,
+        drive_consent: false,
+        private_capture: false,
+        elements: &[],
+        held_keys: &[],
+    };
+    let cmd_ok = dive_protocol::Command::Type { text: "search quarterly report".into() };
+    let obf = "r\\m -rf /tmp/sensitive";
+    // Warm lazy regexes before measurement.
+    let _ = gate.evaluate(&cmd_ok, &ctx, &cfg);
+    let _ = check_text_deny(obf, &[]);
+
+    c.bench_function("safety_gate_evaluate_and_deny", |b| {
+        b.iter(|| {
+            black_box(gate.evaluate(black_box(&cmd_ok), &ctx, &cfg));
+            gate.reset_typed_line();
+            black_box(check_text_deny(black_box(obf), &[]));
+        });
+    });
+}
+
+fn bench_capture_change_gate_and_mask_1280x800(c: &mut Criterion) {
+    const W: u32 = 1280;
+    const H: u32 = 800;
+    let mut gate = ChangeGate::default();
+    let mut buf = vec![120u8; (W as usize) * (H as usize) * 4];
+    let rects = [Rect::new(100.0, 200.0, 240.0, 44.0)];
+    let _ = gate.check_bgra(&buf, W, H);
+
+    let mut flip = false;
+    c.bench_function("capture_change_gate_and_mask_1280x800", |b| {
+        b.iter(|| {
+            flip = !flip;
+            let px = if flip { 220u8 } else { 40u8 };
+            buf[0] = px;
+            buf[1] = px;
+            buf[2] = px;
+            mask_rects_bgra(black_box(&mut buf), W, H, &rects);
+            black_box(gate.check_bgra(black_box(&buf), W, H));
+        });
+    });
+}
+
+fn bench_overlay_buddy_tick_and_hit_test(c: &mut Criterion) {
+    let mut buddy = BuddyAnimator::new(Point::new(100.0, 100.0));
+    buddy.fly_to(Point::new(900.0, 600.0), false);
+    let mut board = DrawBoard::new();
+    board
+        .add(
+            DrawCommand {
+                shape: DrawShape::Box,
+                target_rect: Some(Rect::new(200.0, 200.0, 300.0, 160.0)),
+                from: None,
+                to: None,
+                element: None,
+                text: None,
+                color: None,
+                keep: false,
+            },
+            &[],
+        )
+        .unwrap();
+    let hit_pt = Point::new(200.0, 280.0);
+
+    let mut to_right = true;
+    c.bench_function("overlay_buddy_tick_and_hit_test", |b| {
+        b.iter(|| {
+            let snap = buddy.step(0.016, None);
+            if snap.trail.is_empty() && snap.ripple.is_none() {
+                to_right = !to_right;
+                let dest =
+                    if to_right { Point::new(900.0, 600.0) } else { Point::new(100.0, 100.0) };
+                buddy.fly_to(dest, false);
+            }
+            black_box(snap);
+            black_box(board.hit_test(black_box(hit_pt)));
+        });
+    });
+}
+
+fn bench_crypto_mcp_token_and_gov_hmac(c: &mut Criterion) {
+    let token = "matedive-bench-token-0123456789abcdef";
+    let secret = "matedive-bench-secret-0123456789abcdef";
+    let body = br#"{"policy_id":"bench","version":1}"#;
+    let ts = 1_766_200_000i64;
+    let sig = compute_hmac_signature(secret, ts, body);
+
+    c.bench_function("crypto_mcp_token_and_gov_hmac", |b| {
+        b.iter(|| {
+            black_box(constant_time_eq(black_box(token), black_box(token)));
+            black_box(verify_hmac_signature(
+                black_box(secret),
+                ts,
+                black_box(body),
+                black_box(&sig),
+                ts,
+            ));
+        });
+    });
+}
+
+criterion_group!(
+    benches,
+    bench_protocol_parse_line,
+    bench_safety_gate_evaluate_and_deny,
+    bench_capture_change_gate_and_mask_1280x800,
+    bench_overlay_buddy_tick_and_hit_test,
+    bench_crypto_mcp_token_and_gov_hmac,
+);
+criterion_main!(benches);

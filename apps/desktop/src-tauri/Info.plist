@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>MateDive</string>
+    <key>CFBundleIdentifier</key>
+    <string>dev.matedive.desktop</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>MateDive captures screen frames locally to perceive UI context for your requested tasks.</string>
+    <key>NSAccessibilityUsageDescription</key>
+    <string>MateDive reads accessibility elements and performs approved UI actions.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>MateDive uses the microphone for push-to-talk and live voice commands.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>MateDive supports optional on-device speech recognition fallback.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>MateDive coordinates with target applications when executing user-approved tasks.</string>
+</dict>
+</plist>

@@ -8,7 +8,7 @@ It delivers a local-first execution plane inspired by OpenAI Skydive and Freefal
 
 ## Status
 
-Active multi-round development targeting **v0.1.0** (macOS-first, Windows/Linux adapter traits reserved). See [docs/development/LEDGER.md](docs/development/LEDGER.md) for current progress and test evidence.
+**v0.1.0 Release Ready** (macOS-first, Windows/Linux adapter traits reserved). Includes the real HTTP/SSE Agent Harness, native macOS perception/input/tap, voice/live adapters, 9-tool MCP HTTP/stdio server, HMAC-signed governance REST API, end-to-end acceptance suite (`tests/e2e`), and Criterion benchmarks (`benchmarks/`). See [docs/development/LEDGER.md](docs/development/LEDGER.md) for test evidence and benchmark timings.
 
 ## Architecture
 
@@ -31,15 +31,21 @@ Active multi-round development targeting **v0.1.0** (macOS-first, Windows/Linux 
 
 ```bash
 # 1. Build React frontend
-cd apps/desktop && npm install && npm run build && cd ../..
+cd apps/desktop && npm install && npm test && npm run build && cd ../..
 
 # 2. Verify formatting, lints, and tests
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# 3. Run the end-to-end offline harness smoke test
+# 3. Run offline smoke, E2E acceptance suite, MCP stdio server, and benchmarks
 cargo run -p dive-runtime --bin matedive-cli -- smoke
+cargo run -p xtask -- e2e
+cargo run -p xtask -- bench
+printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | cargo run -p dive-runtime --bin matedive-cli -- mcp --stdio
+
+# 4. Build macOS desktop .app bundle
+cd apps/desktop && cargo tauri build --bundles app
 ```
 
 ## License

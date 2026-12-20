@@ -1,0 +1,22 @@
+[package]
+name = "matedive-benchmarks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+dive-protocol.workspace = true
+dive-safety.workspace = true
+dive-capture.workspace = true
+dive-overlay.workspace = true
+dive-mcp.workspace = true
+dive-governance.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "hot_paths"
+harness = false

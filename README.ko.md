@@ -6,6 +6,10 @@
 
 v0.1.0은 로컬 우선으로 JVM, 외부 데이터베이스, 미들웨어 없이 독립 실행되며, `dive-governance` 및 JSON Schema를 통해 향후 Java/Spring Boot 엔터프라이즈 거버넌스 생태계(**MateGovern**, **MateHive**, **MateOne**)와 안전하게 연동할 수 있는 인터페이스를 예약합니다.
 
+## 현재 상태
+
+**v0.1.0 릴리스 준비 완료** (macOS 우선, Windows/Linux 어댑터 예약). 스트리밍 Agent Harness, macOS 네이티브 인식/입력, 음성·실시간 멀티모달, 9개 도구 MCP HTTP/stdio 서버, HMAC 서명 거버넌스 REST API, E2E 인수 테스트(`tests/e2e`) 및 Criterion 벤치마크(`benchmarks/`)를 포함합니다. 자세한 내용은 [docs/development/LEDGER.md](docs/development/LEDGER.md)를 참고하세요.
+
 ## 빠른 시작
 
 ```bash
@@ -14,6 +18,10 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo run -p dive-runtime --bin matedive-cli -- smoke
+cargo run -p xtask -- e2e
+cargo run -p xtask -- bench
+printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | cargo run -p dive-runtime --bin matedive-cli -- mcp --stdio
+cd apps/desktop && cargo tauri build --bundles app
 ```
 
 ## 라이선스

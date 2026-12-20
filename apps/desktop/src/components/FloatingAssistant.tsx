@@ -148,6 +148,9 @@ export function FloatingAssistant() {
   const [sttApiKey, setSttApiKey] = useState('');
   const talkHeldRef = useRef(false);
   const talkStoppingRef = useRef(false);
+  const prevVisualStateRef = useRef<BuddyVisualState>('idle');
+  const replyingApprovalRef = useRef(false);
+  const [replyingApproval, setReplyingApproval] = useState(false);
 
   const refresh = useCallback(async () => {
     if (!isTauriHost()) return;
@@ -182,12 +185,28 @@ export function FloatingAssistant() {
   }, []);
 
   useEffect(() => {
+    prevVisualStateRef.current = visualState;
+  }, [visualState]);
+
+  useEffect(() => {
     void refresh();
     if (!isTauriHost()) return;
     let cancelled = false;
     let unlisten: (() => void) | undefined;
     void listen<{ buddy: { state: BuddyVisualState } }>('overlay://snapshot', (ev) => {
-      if (!cancelled) setVisualState(ev.payload.buddy.state);
+      if (cancelled) return;
+      const next = ev.payload.buddy.state;
+      const prev = prevVisualStateRef.current;
+      prevVisualStateRef.current = next;
+      setVisualState(next);
+      if (
+        ((prev === 'working' || prev === 'listening') &&
+          (next === 'done' || next === 'error' || next === 'idle')) ||
+        (next === 'waiting-for-user' && prev !== 'waiting-for-user') ||
+        (next === 'error' && prev !== 'error')
+      ) {
+        void refresh();
+      }
     }).then((fn) => {
       if (cancelled) fn();
       else unlisten = fn;
@@ -229,13 +248,18 @@ export function FloatingAssistant() {
   };
 
   const handleReplyApproval = async (confirmId: string, approved: boolean) => {
-    if (!isTauriHost()) return;
+    if (!isTauriHost() || replyingApprovalRef.current) return;
+    replyingApprovalRef.current = true;
+    setReplyingApproval(true);
     try {
       const res = await invoke<string>('reply_pending_approval', { confirmId, approved });
       setOutput(res);
       await refresh();
     } catch (err) {
       setOutput(t('command.error', { error: String(err) }));
+    } finally {
+      replyingApprovalRef.current = false;
+      setReplyingApproval(false);
     }
   };
 
@@ -607,19 +631,21 @@ export function FloatingAssistant() {
               <div className="mt-2 flex gap-1.5">
                 <button
                   type="button"
+                  disabled={replyingApproval}
                   onClick={() =>
                     void handleReplyApproval(status.pending_approval!.confirm_id, true)
                   }
-                  className="rounded border border-emerald-500/50 bg-emerald-500/20 px-2 py-0.5 font-medium text-emerald-200 hover:bg-emerald-500/30"
+                  className="rounded border border-emerald-500/50 bg-emerald-500/20 px-2 py-0.5 font-medium text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-50"
                 >
                   {t('confirm.approve')}
                 </button>
                 <button
                   type="button"
+                  disabled={replyingApproval}
                   onClick={() =>
                     void handleReplyApproval(status.pending_approval!.confirm_id, false)
                   }
-                  className="rounded border border-rose-500/50 bg-rose-500/20 px-2 py-0.5 font-medium text-rose-200 hover:bg-rose-500/30"
+                  className="rounded border border-rose-500/50 bg-rose-500/20 px-2 py-0.5 font-medium text-rose-200 hover:bg-rose-500/30 disabled:opacity-50"
                 >
                   {t('confirm.cancel')}
                 </button>

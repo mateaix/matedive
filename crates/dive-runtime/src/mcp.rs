@@ -72,7 +72,9 @@ impl SessionMcpHandler {
         }
         let policy = self.session.governance.effective_policy().await;
         if let Some(allowed) = &policy.allowed_providers
-            && !allowed.iter().any(|p| p.eq_ignore_ascii_case(self.decider.name()))
+            && !allowed
+                .iter()
+                .any(|p| dive_safety::EgressPolicy::provider_matches(p, self.decider.name()))
         {
             self.session
                 .record_egress_blocked(self.decider.name(), "disallowed by allowed_providers")
@@ -163,9 +165,12 @@ impl McpHandler for SessionMcpHandler {
                                     }
                                     let policy = session.governance.effective_policy().await;
                                     if let Some(allowed) = &policy.allowed_providers
-                                        && !allowed
-                                            .iter()
-                                            .any(|p| p.eq_ignore_ascii_case(decider.name()))
+                                        && !allowed.iter().any(|p| {
+                                            dive_safety::EgressPolicy::provider_matches(
+                                                p,
+                                                decider.name(),
+                                            )
+                                        })
                                     {
                                         return Some(Verdict::Confirm {
                                             reason: "decider disallowed by policy".into(),

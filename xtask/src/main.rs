@@ -13,6 +13,8 @@ struct Cli {
 enum Task {
     Check,
     Test,
+    E2e,
+    Bench,
     Smoke,
     VerifySchemas,
 }
@@ -32,6 +34,11 @@ fn main() -> Result<()> {
             run("cargo", &["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"])?;
         }
         Task::Test => run("cargo", &["test", "--workspace"])?,
+        Task::E2e => run("cargo", &["test", "-p", "matedive-e2e"])?,
+        Task::Bench => run(
+            "cargo",
+            &["bench", "-p", "matedive-benchmarks", "--bench", "hot_paths", "--", "--quick"],
+        )?,
         Task::Smoke => {
             run("cargo", &["run", "-p", "dive-runtime", "--bin", "matedive-cli", "--", "smoke"])?
         }

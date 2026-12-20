@@ -24,6 +24,20 @@ impl EgressPolicy {
             || lower.starts_with("ollama:")
     }
 
+    /// Matches a configured allowlist entry (`"ollama"`, `"openai-compat"`) against a runtime
+    /// provider name (`"ollama"` or `"ollama:llama3"`), without allowing prefix spoofing
+    /// such as `"ollama"` matching `"ollama-evil"`.
+    pub fn provider_matches(allowed: &str, name: &str) -> bool {
+        let a = allowed.trim();
+        let n = name.trim();
+        if a.is_empty() || n.is_empty() {
+            return false;
+        }
+        n.eq_ignore_ascii_case(a)
+            || n.split_once(':')
+                .is_some_and(|(pfx, rest)| pfx.eq_ignore_ascii_case(a) && !rest.trim().is_empty())
+    }
+
     pub fn is_loopback_endpoint(endpoint: &str) -> bool {
         let Ok(url) = url::Url::parse(endpoint.trim()) else {
             return false;
@@ -58,7 +72,7 @@ impl EgressPolicy {
             }
         }
         if !self.allowed_providers.is_empty()
-            && !self.allowed_providers.iter().any(|p| p.eq_ignore_ascii_case(name))
+            && !self.allowed_providers.iter().any(|p| Self::provider_matches(p, name))
         {
             return Err(EgressError::ProviderNotAllowed(name.to_string()));
         }
@@ -85,5 +99,10 @@ mod tests {
             p.check_provider("openai"),
             Err(EgressError::KeepLocalViolation("openai".into()))
         );
+        assert!(EgressPolicy::provider_matches("ollama", "ollama"));
+        assert!(EgressPolicy::provider_matches("ollama", "ollama:llama3"));
+        assert!(!EgressPolicy::provider_matches("ollama", "ollama-evil"));
+        assert!(!EgressPolicy::provider_matches("ollama", "ollama:"));
+        assert!(!EgressPolicy::provider_matches("ollama", "openai:gpt-4o"));
     }
 }
