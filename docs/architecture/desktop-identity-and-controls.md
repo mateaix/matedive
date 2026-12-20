@@ -62,3 +62,12 @@ claimed autonomy certification or a replacement for existing safety behavior.
   of spawning a duplicate.
 - [Skydive overview](https://openai.com/index/meet-skydive/): text/voice entry,
   desktop overlays, steering, explicit review, and immediate stop.
+
+## Native microphone callback runtime
+
+`VoiceController::spawn_pcm_drain` explicitly uses Tauri's owned Tokio handle.
+A synchronous IPC/native callback on the macOS main thread does not carry Tokio's
+thread-local runtime context, so bare `tokio::spawn` here panics across WebKit FFI
+and aborts the process. The same owned handle also works for hotkey callbacks.
+Capture cancellation/generation ownership is unchanged. A plain `#[test]` without
+an entered Tokio runtime must exercise drain startup, receipt, and cancellation.

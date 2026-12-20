@@ -284,7 +284,9 @@ impl VoiceController {
         let cap_gen_ref = self.capture_gen.clone();
         #[cfg(test)]
         let drained_ref = self.drained_bytes.clone();
-        tokio::spawn(async move {
+        // Native/UI callbacks need not have a thread-local Tokio context.
+        // Use Tauri's owned handle instead of panicking across the WebKit FFI boundary.
+        tauri::async_runtime::handle().inner().spawn(async move {
             let mut last_meter = Instant::now();
             while let Some(chunk) = rx.recv().await {
                 if gen_ref.load(Ordering::SeqCst) != my_gen
@@ -855,6 +857,28 @@ mod tests {
         let session =
             Arc::new(dive_runtime::Session::new(dive_action::fake_backends(), gov.clone()));
         (session, gov)
+    }
+
+    #[test]
+    fn pcm_drain_starts_from_native_callback_without_tokio_context() {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let (session, _gov) = make_session();
+        let voice = VoiceController::new();
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        voice.start_with_test_rx(session, rx);
+        tx.try_send(vec![0; 64]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while voice.drained_bytes.load(Ordering::SeqCst) < 64 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(voice.drained_bytes.load(Ordering::SeqCst), 64);
+        let abort = voice.drain_task.lock().as_ref().unwrap().abort_handle();
+        voice.stop_all();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !abort.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(abort.is_finished(), "stop must cancel the native-started drain");
     }
 
     #[tokio::test]

@@ -1656,3 +1656,54 @@ and conditional send. Width is bounded at 576px including outer spacing. The
 new canvas silhouette preserves the previous companion’s `(3, 3)` pointer hotspot;
 listening rings and thinking accents follow its new center. The final frontend
 build and all 21 Vitest tests were rerun after that alignment change.
+
+## Installed Native Verification & Microphone Callback Crash Fix (2026-12-20)
+
+### Installation and real Dock evidence
+- User explicitly authorized quitting the old app, replacing `/Applications`,
+  launching the new build, and native AppleScript/screenshot verification.
+- Quit the old instance, retained a full rollback copy under
+  `/Users/mate/Library/Application Support/MateDive Backups/20261220-184501/`,
+  installed by a staged directory swap, and verified executable/icon hashes
+  against the built bundle plus `codesign --verify --deep --strict`.
+- Native Dock captures: `docs/development/evidence/dive-core-native/`.
+  Actual global shortcut → main window absent, titanium icon; actual Dock item
+  click → existing main window present, obsidian/cyan icon. Same PID 22616.
+  Retina 2x captures are 168×200 px with no resizing or sharpening. The sharp
+  silhouette and cyan base line remain distinct at actual Dock size.
+
+### Reproduced crash and implementation
+- The installed app crashed on microphone press (SIGABRT on the main WebKit IPC
+  thread). A new ordinary `#[test]`, outside any Tokio context, reproduced the
+  cause before the fix: `voice.rs:287: there is no reactor running, must be called
+  from the context of a Tokio 1.x runtime` (1 test failed, 0 passed).
+- `VoiceController::spawn_pcm_drain` now spawns on
+  `tauri::async_runtime::handle().inner()`; native synchronous callbacks need not
+  enter a thread-local Tokio context. The existing Tokio JoinHandle type,
+  generation checks, speculative child task, and cancellation remain unchanged.
+- Regression actually feeds 64 bytes of synthetic PCM from a live sender, waits
+  for consumption, then verifies `stop_all()` cancels the drain. It does not open
+  a real device or falsely stand in for the installed-app microphone test.
+- Independent reviewer `/root/review_logo`: no P0/P1 or important P2. Static
+  review confirmed the child spawn context and cancellation assertions.
+
+### Executed checks
+- All five desktop voice tests: PASS, including the formerly failing regression.
+- Desktop production build / optimized app bundle: PASS, **14.22 MiB**.
+- `npm test`: **22 passed**, 5 files, zero skipped.
+- `cargo fmt --all -- --check`: PASS.
+- `cargo clippy --workspace --all-targets -- -D warnings`: PASS.
+- `cargo test --workspace`: **157 passed, 0 failed, 0 ignored**.
+- CLI smoke: `matedive-cli smoke OK | instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`.
+- Reinstalled fixed signed bundle and verified the installed executable/icon match
+  the source build. The microphone press no longer aborts the process; PID 22616
+  remains alive, with no new crash report or stderr panic.
+
+### Explicitly pending native device verification
+The new signed build triggered macOS's microphone permission dialog. A process
+sample showed CoreAudio waiting for system authorization, rather than another
+runtime panic. The app's settings confirmed STT is unconfigured. Actual granted
+capture/start/release, repeated presses, and post-capture focus checks are still
+pending the user's device-access confirmation. No microphone permission was
+silently granted and no claim of successful real recording is made yet. Dock
+show/hide and clarity were independently verified before this prompt.
