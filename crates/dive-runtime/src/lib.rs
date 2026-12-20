@@ -6,6 +6,7 @@ pub mod diagnostics;
 pub mod harness;
 pub mod history;
 pub mod instant;
+pub mod journal;
 pub mod mcp;
 pub mod notes;
 pub mod prompt;
@@ -23,6 +24,7 @@ pub use harness::{
 };
 pub use history::{RunHistoryEntry, RunHistoryStore};
 pub use instant::match_instant;
+pub use journal::{HeldJournal, MAX_JOURNAL_BYTES};
 pub use mcp::{McpTaskRecord, SessionMcpHandler};
 pub use notes::{AppNote, AppNotesStore, normalize_app_key};
 pub use prompt::build_system_prompt;

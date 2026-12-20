@@ -1144,6 +1144,34 @@ Customizable Global Hotkeys — validated shortcut parser + conflict check (no d
 ### Adversarial Review Summary (R32)
 Independent reviewer subagent (`R32 Adversarial Reviewer`) returned **NO-GO** (1 P0, 4 P1, 6 P2). Fixed **P0-1** (`storage.rs` test missing `hotkeys`), **all 4 P1** (P1-1 transactional `save_settings` rollback without mutating `state.settings` early; P1-2 startup `effective_hk` stored instead of invalid config; P1-3 checked rollback status + `active_hotkeys` serialization mutex; P1-4 `e.code` capture fixing macOS `Option+Shift+M`/`K`), and key **P2s** (`Shift`-only chord rejection, platform-aware default toggle, bare `Escape` cancel, disabled inputs while busy, `CmdOrCtrl`/`Key*`/`Digit*`/duplicate-mod display cleanup, early `raw.len() > 64` check, expanded unit tests). Post-fix full verification passed 121/121 Cargo + 10/10 Vitest cleanly.
 
+## Round 42 — Crash-Safe Persistent `HeldJournal` + macOS Chromium/Electron AX Activation (2026-12-20)
+
+### Benchmark Gap & Target
+Clean-room MIT adaptation of two key reliability mechanisms identified against `agent-desktop`: (1) crash-safe persistent tracking of held keyboard modifiers and mouse drag origin so crashed runs never leave stuck keys/buttons, and (2) macOS Chromium/Electron renderer accessibility activation tolerating `kAXErrorNotImplemented` (`-25208`) when live readback confirms `AXEnhancedUserInterface == true`.
+
+### Completed Capabilities
+- `crates/dive-runtime/src/journal.rs` & `lib.rs`:
+  - Added `HeldJournal` backed by `dive_safety::private_fs` (`MAX_JOURNAL_BYTES = 16 KiB`, `{pid}.json`, `0o700` dir, `0o600` files, control-char/key-len filtering).
+  - Implemented `record()`, `clear()`, and `sweep_stale_entries(probe, is_pid_alive)` with `ensure_private_dir` validation, filename-stem-matches-PID check, `rec.pid == self.pid && rec.start_time_us == self.start_time_us` self-skip (recovering crashed prior instances after PID reuse), live-peer preservation when `probe.start_time_us` returns `None`, `json_seen` vs `MAX_TOTAL_DIR_SCAN` anti-starvation caps, and safe non-overwriting `quarantine_file` (`*.unreadable`).
+  - Added unit test `records_clears_sweeps_stale_and_quarantines_corrupt_entries`.
+- `crates/dive-runtime/src/session.rs`:
+  - Wired optional `HeldJournal` via `set_held_journal` and `recover_crashed_held_inputs`.
+  - Recorded pre-edge held state before OS dispatch with `Send`-safe lock rollback on journal error AND `restore_held_after_backend_err` on backend `Err(...)` across both `resolve_approval` and `dispatch_with_escalation`.
+  - Updated `Drop for Session` to call `release_all_inputs()` (clearing `held_journal`), and updated `release_keys_only_if_release_all` to persist popped keys.
+- `crates/dive-macos/src/ax.rs`:
+  - Added `AX_ERROR_NOT_IMPLEMENTED` (`-25208`), `RendererAxActivationStatus`, pure cross-host `classify_renderer_ax_activation(setter_rc, readback, has_readable_tree)`, and bounded lazy `ensure_renderer_accessibility` (`MAX_RENDERER_AX_CACHE = 256`, reusing `AXWindows` fetch, never permanently caching transient `-25204`/`-25211` errors).
+  - Added `classifies_chromium_and_electron_renderer_ax_activation` unit test.
+
+### Test Evidence (R42)
+- `cargo clippy -p dive-runtime --all-targets -- -D warnings`: **PASS**.
+- `cargo test -p dive-macos`: **16/16 passed, 0 failed, 0 ignored**.
+- `cargo test -p dive-runtime`: **24/24 passed** (`journal` re-run after MockProbe fix: 1/1; `matedive-cli` 3/3 passed earlier in R42).
+- `cargo run -p dive-runtime --bin matedive-cli -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- Read-only reference repos: `freefall` and `agent-desktop` both clean.
+
+### Adversarial Review Summary (R42)
+Independent reviewer subagent (`R42 Adversarial Reviewer`) initially returned **NO-GO** (2 P1, 5 P2, 5 P3). Fixed **both P1** (P1-1 `restore_held_after_backend_err` on `execute` `Err`; P1-2 self-skip matching both `pid` and `start_time_us`), **all 5 P2** (`Drop` clears journal; `ensure_private_dir` + `json_seen`/non-overwriting `quarantine_file`; live peer `probe == None` skip; `MAX_RENDERER_AX_CACHE = 256`; reused `AXWindows` + transient `-25204`/`-25211` not cached), and **key P3s** (control-char filter, stem validation, `release_keys_only_if_release_all` journal persist, expanded classifier & PID-reuse tests). Post-fix checks passed cleanly.
+
 ## Round 41 — Cross-Platform Private File Hardening (`dive-safety::private_fs`) & Storage Unification (2026-12-20)
 
 ### Benchmark Gap & Target

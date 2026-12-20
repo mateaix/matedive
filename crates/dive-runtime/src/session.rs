@@ -161,6 +161,7 @@ pub struct Session {
     locale: Mutex<Locale>,
     drive_consent: Mutex<bool>,
     held: Mutex<HeldState>,
+    held_journal: Mutex<Option<crate::journal::HeldJournal>>,
     pointer: Mutex<Point>,
     scope: Mutex<CaptureScope>,
     gate_cfg: Mutex<GateConfig>,
@@ -192,6 +193,7 @@ impl Session {
             locale: Mutex::new(Locale::En),
             drive_consent: Mutex::new(false),
             held: Mutex::new(HeldState::default()),
+            held_journal: Mutex::new(None),
             pointer: Mutex::new(Point::new(640.0, 400.0)),
             scope: Mutex::new(CaptureScope::FullScreen),
             gate_cfg: Mutex::new(GateConfig::default()),
@@ -223,6 +225,32 @@ impl Session {
 
     pub fn set_keep_local(&self, enabled: bool) {
         self.egress.lock().keep_local = enabled;
+    }
+
+    /// Attaches a crash-safe persistent `HeldJournal` used to record held inputs before
+    /// OS down-edges and sweep stale records from crashed peer processes.
+    pub fn set_held_journal(&self, journal: crate::journal::HeldJournal) {
+        *self.held_journal.lock() = Some(journal);
+    }
+
+    /// Sweeps stale journal records from dead/PID-reused peer processes and returns
+    /// safe release events (`Move` + `MouseUp` at drag origin, then reverse-order `KeyUp`).
+    pub fn recover_crashed_held_inputs(
+        &self,
+        is_pid_alive: impl Fn(u32) -> bool,
+    ) -> Vec<dive_action::PlannedEvent> {
+        let Some(journal) = self.held_journal.lock().clone() else {
+            return Vec::new();
+        };
+        journal.sweep_stale_entries(self.backends.probe.as_ref(), is_pid_alive)
+    }
+
+    fn persist_held_state(&self, held: &HeldState, is_hold: bool) -> Result<(), String> {
+        let Some(journal) = self.held_journal.lock().clone() else {
+            return Ok(());
+        };
+        let res = journal.record(held);
+        if is_hold { res } else { Ok(()) }
     }
 
     pub fn keep_local(&self) -> bool {
@@ -360,6 +388,9 @@ impl Session {
     pub fn release_all_inputs(&self) {
         let mut held = self.held.lock();
         self.backends.input.release_all(&mut held);
+        if let Some(journal) = self.held_journal.lock().clone() {
+            journal.clear();
+        }
     }
 
     /// Enqueues a mid-flight steering directive for the currently active agent run.
@@ -705,13 +736,49 @@ impl Session {
         if let Some(pt) = pending.command.target_point() {
             *self.pointer.lock() = pt;
         }
-        let events = {
+        let (prev_keys, prev_mouse, planned_res): (
+            Vec<String>,
+            Option<Point>,
+            Result<Vec<dive_action::PlannedEvent>, String>,
+        ) = {
             let mut held = self.held.lock();
-            plan_command(&pending.command, &mut held, *self.pointer.lock())
+            let prev_keys = held.held_keys.clone();
+            let prev_mouse = held.mouse_pressed_at;
+            let evs = plan_command(&pending.command, &mut held, *self.pointer.lock());
+            if let Err(err) =
+                self.persist_held_state(&held, matches!(pending.command, Command::Hold { .. }))
+            {
+                held.held_keys = prev_keys.clone();
+                held.mouse_pressed_at = prev_mouse;
+                (prev_keys, prev_mouse, Err(err))
+            } else {
+                (prev_keys, prev_mouse, Ok(evs))
+            }
+        };
+        let events = match planned_res {
+            Ok(evs) => evs,
+            Err(err) => {
+                let err_verdict = Verdict::Deny { reason: format!("held journal error: {err}") };
+                self.record_typed_audit(
+                    "command.approval_denied",
+                    &pending.command,
+                    current_mode,
+                    &err_verdict,
+                    Some(confirm_id.to_string()),
+                )
+                .await;
+                return Ok(DispatchRecord {
+                    command: pending.command,
+                    verdict: err_verdict,
+                    executed: false,
+                    via: None,
+                });
+            }
         };
         let via = match self.backends.input.execute(current_mode, &events) {
             Ok(v) => Some(v),
             Err(err) => {
+                self.restore_held_after_backend_err(prev_keys, prev_mouse);
                 let err_verdict = Verdict::Deny { reason: format!("backend error: {err}") };
                 self.record_typed_audit(
                     "command.approval_denied",
@@ -782,6 +849,13 @@ impl Session {
         None
     }
 
+    fn restore_held_after_backend_err(&self, prev_keys: Vec<String>, prev_mouse: Option<Point>) {
+        let mut held = self.held.lock();
+        held.held_keys = prev_keys;
+        held.mouse_pressed_at = prev_mouse;
+        let _ = self.persist_held_state(&held, false);
+    }
+
     /// When `Release { All }` cannot emit pointer events due to `physical_pointer_refusal()`,
     /// still release any held keyboard keys so modifiers are never stranded.
     fn release_keys_only_if_release_all(&self, cmd: &Command, mode: Mode) {
@@ -793,6 +867,9 @@ impl Session {
             let mut held = self.held.lock();
             while let Some(key) = held.held_keys.pop() {
                 key_ups.push(dive_action::PlannedEvent::KeyUp { key });
+            }
+            if !key_ups.is_empty() {
+                let _ = self.persist_held_state(&held, false);
             }
         }
         if !key_ups.is_empty() {
@@ -1015,13 +1092,41 @@ impl Session {
         if let Some(pt) = cmd.target_point() {
             *self.pointer.lock() = pt;
         }
-        let events = {
+        let (prev_keys, prev_mouse, planned_res): (
+            Vec<String>,
+            Option<Point>,
+            Result<Vec<dive_action::PlannedEvent>, String>,
+        ) = {
             let mut held = self.held.lock();
-            plan_command(&cmd, &mut held, *self.pointer.lock())
+            let prev_keys = held.held_keys.clone();
+            let prev_mouse = held.mouse_pressed_at;
+            let evs = plan_command(&cmd, &mut held, *self.pointer.lock());
+            if let Err(err) = self.persist_held_state(&held, matches!(cmd, Command::Hold { .. })) {
+                held.held_keys = prev_keys.clone();
+                held.mouse_pressed_at = prev_mouse;
+                (prev_keys, prev_mouse, Err(err))
+            } else {
+                (prev_keys, prev_mouse, Ok(evs))
+            }
+        };
+        let events = match planned_res {
+            Ok(evs) => evs,
+            Err(err) => {
+                let err_verdict = Verdict::Deny { reason: format!("held journal error: {err}") };
+                self.record_audit(&cmd, mode, &err_verdict, Some("command.journal_error".into()))
+                    .await;
+                return DispatchRecord {
+                    command: cmd,
+                    verdict: err_verdict,
+                    executed: false,
+                    via: None,
+                };
+            }
         };
         let via = match self.backends.input.execute(mode, &events) {
             Ok(v) => Some(v),
             Err(err) => {
+                self.restore_held_after_backend_err(prev_keys, prev_mouse);
                 let err_verdict = Verdict::Deny { reason: format!("backend error: {err}") };
                 self.record_audit(
                     &cmd,
@@ -1129,8 +1234,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let mut held = self.held.lock();
-        self.backends.input.release_all(&mut held);
+        self.release_all_inputs();
     }
 }
 

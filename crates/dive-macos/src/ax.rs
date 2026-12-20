@@ -457,14 +457,72 @@ mod ax_ffi {
         dialog: Option<String>,
     }
 
+    const MAX_RENDERER_AX_CACHE: usize = 256;
+
+    fn renderer_ax_cache() -> &'static parking_lot::Mutex<HashSet<(u32, i64)>> {
+        static CACHE: std::sync::OnceLock<parking_lot::Mutex<HashSet<(u32, i64)>>> =
+            std::sync::OnceLock::new();
+        CACHE.get_or_init(|| parking_lot::Mutex::new(HashSet::new()))
+    }
+
+    fn cache_renderer_ax(pid: u32, start_us: i64) {
+        let mut cache = renderer_ax_cache().lock();
+        if cache.len() >= MAX_RENDERER_AX_CACHE {
+            cache.clear();
+        }
+        cache.insert((pid, start_us));
+    }
+
+    fn set_bool_attr(el: &AxRef, name: &str, value: bool) -> i32 {
+        let _guard = ActionTimeoutGuard::new(el);
+        let attr = CFString::from_str(name);
+        let val = CFBoolean::new(value);
+        unsafe {
+            AXUIElementSetAttributeValue(
+                el.as_ptr(),
+                (attr.as_ref() as *const CFString).cast(),
+                (val as *const CFBoolean).cast(),
+            )
+        }
+    }
+
+    /// Lazily activates Chromium/Electron renderer accessibility once per `(pid, start_time_us)`.
+    /// Never delays already-active apps, avoids caching transient AX errors (`-25204`/`-25211`),
+    /// and tolerates Chromium's `kAXErrorNotImplemented` (`-25208`) when readback confirms `true`.
+    fn ensure_renderer_accessibility(app: &AxRef, pid: u32, has_windows: bool) {
+        use dive_action::ProcessProbe;
+        let Some(start_us) = crate::process::MacProcessProbe.start_time_us(pid) else {
+            return;
+        };
+        if renderer_ax_cache().lock().contains(&(pid, start_us)) {
+            return;
+        }
+        if attr_bool(app, "AXEnhancedUserInterface") == Some(true) {
+            cache_renderer_ax(pid, start_us);
+            return;
+        }
+        let rc = set_bool_attr(app, "AXEnhancedUserInterface", true);
+        let readback = attr_bool(app, "AXEnhancedUserInterface");
+        let status = super::classify_renderer_ax_activation(rc, readback, has_windows);
+        if status == super::RendererAxActivationStatus::NeedsDebounceWait {
+            let _ = set_bool_attr(app, "AXManualAccessibility", true);
+        }
+        // Do not permanently cache transient AX errors (kAXErrorCannotComplete / kAXErrorAPIDisabled).
+        if !matches!(rc, -25204 | -25211) {
+            cache_renderer_ax(pid, start_us);
+        }
+    }
+
     pub fn collect_app_elements(pid: u32) -> (Vec<AxElement>, Vec<Rect>, HashMap<u32, AxRef>) {
         let Some(app) = AxRef::from_owned(unsafe { AXUIElementCreateApplication(pid as i32) })
         else {
             return (Vec::new(), Vec::new(), HashMap::new());
         };
+        let windows = attr_children(&app, "AXWindows");
+        ensure_renderer_accessibility(&app, pid, !windows.is_empty());
         let mut queue: VecDeque<AxQueueEntry> = VecDeque::new();
         let mut seen: HashSet<usize> = HashSet::new();
-        for w in attr_children(&app, "AXWindows") {
+        for w in windows {
             queue.push_back(AxQueueEntry { node: w, layer: None, ancestor: None, dialog: None });
         }
         for c in attr_children(&app, "AXChildren") {
@@ -789,9 +847,92 @@ pub fn verify_value_settled(readback: Option<&str>, expected: &str) -> Result<()
     }
 }
 
+/// macOS error code returned by Chromium after accepting `AXEnhancedUserInterface`.
+pub const AX_ERROR_NOT_IMPLEMENTED: i32 = -25208;
+
+/// Classification of renderer accessibility activation (`AXEnhancedUserInterface` /
+/// `AXManualAccessibility`) on Chromium/Electron apps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RendererAxActivationStatus {
+    /// Already enabled or tree exposes readable elements.
+    AlreadyActive,
+    /// Setter reported success or Chromium's `-25208`, and live readback confirmed `true`.
+    ActivatedAfterReadback,
+    /// Setter accepted or returned ambiguous state; caller may retry/try `AXManualAccessibility`.
+    NeedsDebounceWait,
+    /// Platform/app does not support renderer accessibility activation.
+    Unsupported,
+}
+
+/// Pure cross-host classifier for Chromium/Electron AX activation.
+/// Tolerates `kAXErrorNotImplemented` (`-25208`) only when live readback confirms `Some(true)`.
+pub fn classify_renderer_ax_activation(
+    setter_rc: i32,
+    readback: Option<bool>,
+    has_readable_tree: bool,
+) -> RendererAxActivationStatus {
+    if readback == Some(true) {
+        return if setter_rc == 0 || setter_rc == AX_ERROR_NOT_IMPLEMENTED {
+            RendererAxActivationStatus::ActivatedAfterReadback
+        } else {
+            RendererAxActivationStatus::AlreadyActive
+        };
+    }
+    if setter_rc == 0 {
+        return RendererAxActivationStatus::NeedsDebounceWait;
+    }
+    if has_readable_tree {
+        return RendererAxActivationStatus::AlreadyActive;
+    }
+    RendererAxActivationStatus::Unsupported
+}
+
 #[cfg(test)]
 mod settle_tests {
-    use super::{sanitize_ax_context, verify_value_settled};
+    use super::{
+        AX_ERROR_NOT_IMPLEMENTED, RendererAxActivationStatus, classify_renderer_ax_activation,
+        sanitize_ax_context, verify_value_settled,
+    };
+
+    #[test]
+    fn classifies_chromium_and_electron_renderer_ax_activation() {
+        // Chromium returns -25208 even after enabling AXEnhancedUserInterface.
+        assert_eq!(
+            classify_renderer_ax_activation(AX_ERROR_NOT_IMPLEMENTED, Some(true), false),
+            RendererAxActivationStatus::ActivatedAfterReadback
+        );
+        // Contradictory readback must NOT claim activation.
+        assert_eq!(
+            classify_renderer_ax_activation(AX_ERROR_NOT_IMPLEMENTED, Some(false), false),
+            RendererAxActivationStatus::Unsupported
+        );
+        // Electron readable tree with missing/false getter stays usable.
+        assert_eq!(
+            classify_renderer_ax_activation(AX_ERROR_NOT_IMPLEMENTED, None, true),
+            RendererAxActivationStatus::AlreadyActive
+        );
+        // Setter rc=0 with pending readback signals debounce/manual follow-up.
+        assert_eq!(
+            classify_renderer_ax_activation(0, Some(false), true),
+            RendererAxActivationStatus::NeedsDebounceWait
+        );
+        assert_eq!(
+            classify_renderer_ax_activation(0, Some(true), true),
+            RendererAxActivationStatus::ActivatedAfterReadback
+        );
+        assert_eq!(
+            classify_renderer_ax_activation(0, None, false),
+            RendererAxActivationStatus::NeedsDebounceWait
+        );
+        assert_eq!(
+            classify_renderer_ax_activation(-25204, None, false),
+            RendererAxActivationStatus::Unsupported
+        );
+        assert_eq!(
+            classify_renderer_ax_activation(-1, Some(true), false),
+            RendererAxActivationStatus::AlreadyActive
+        );
+    }
 
     #[test]
     fn verify_value_settled_catches_uncommitted_writes_without_leaking_text() {
