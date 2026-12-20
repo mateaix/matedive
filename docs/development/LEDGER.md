@@ -1144,8 +1144,41 @@ Customizable Global Hotkeys — validated shortcut parser + conflict check (no d
 ### Adversarial Review Summary (R32)
 Independent reviewer subagent (`R32 Adversarial Reviewer`) returned **NO-GO** (1 P0, 4 P1, 6 P2). Fixed **P0-1** (`storage.rs` test missing `hotkeys`), **all 4 P1** (P1-1 transactional `save_settings` rollback without mutating `state.settings` early; P1-2 startup `effective_hk` stored instead of invalid config; P1-3 checked rollback status + `active_hotkeys` serialization mutex; P1-4 `e.code` capture fixing macOS `Option+Shift+M`/`K`), and key **P2s** (`Shift`-only chord rejection, platform-aware default toggle, bare `Escape` cancel, disabled inputs while busy, `CmdOrCtrl`/`Key*`/`Digit*`/duplicate-mod display cleanup, early `raw.len() > 64` check, expanded unit tests). Post-fix full verification passed 121/121 Cargo + 10/10 Vitest cleanly.
 
-### Next Round (R36)
-Skydive overlay choreography — live key-chord toast (`⌘K` pill) in `dive-overlay` (`OverlaySnapshot.chord_toast` with TTL auto-fade) + `OverlayView.tsx`, smooth `Step` sequence animation, `prefers-reduced-motion` parity, and Vitest coverage.
+### Next Round (R37)
+First-run Permission & Privacy Readiness panel (`ReadinessPanel.tsx` surfacing all 4 macOS TCC permissions, local-first disclosure, 1-click System Settings links, "Run Diagnostics" wired to R30's `run_diagnostics`, and 5-language i18n parity).
+
+## Round 36 — Skydive Overlay Choreography: Live Key-Chord Toast & Step Pop Animation (2026-12-20)
+
+### Benchmark Gap & Target
+ChatGPT Skydive renders crisp, transient visual feedback for shortcuts and step-by-step guidance without noisy chrome or motion-sickness jitter. R36 adds a Skydive-style live key-chord HUD pill (`⌘K` / `Ctrl+Shift+P`) with silent TTL hold and fade-out, smooth cubic ease-out `Step` badge pop-in choreography, and strict `prefers-reduced-motion` parity.
+
+### Completed Capabilities
+- `crates/dive-overlay/src/toast.rs` & `lib.rs`:
+  - Added `ChordToast`, `ChordToastSnapshot`, `DEFAULT_CHORD_TOAST_TTL_S` (`1.6s`), `CHORD_TOAST_FADE_S` (`0.35s`), `MAX_CHORD_TOAST_CHARS` (`32`), and `format_key_chord_badge(raw, is_macos)` (macOS glyphs `⌃⌥⇧⌘⏎⎋⇥⌫␣↑↓←→`, non-macOS `Ctrl+Shift+...`, `F1`..`F20`, `PgUp`/`PgDn`/`Home`/`End`/`Caps`/`Ins`/`Help`, literal `+`/`++`, extended invisible/bidi/tag-char filtering).
+  - Implemented `dirty: bool` signaling so re-showing or clearing during a silent hold emits immediately, guarded `last_opacity` against micro-`dt` creep, and clamped `NaN`/`±Inf`/negative `dt` & TTL safely.
+  - Added 3 unit tests (`formats_macos_and_non_macos_key_chord_badges`, `chord_toast_holds_silently_fades_and_expires_safely`, `chord_toast_truncates_and_clamps_ttl`).
+- `crates/dive-runtime/src/{harness.rs, session.rs}`:
+  - Changed `Command::Press` summary format from Rust `Debug` (`press({combo:?})`) to canonical `press({})` (`combo.canonical()`).
+- `apps/desktop/src-tauri/src/{overlay.rs, lib.rs}`:
+  - Added backwards-compatible `#[serde(default, skip_serializing_if = "Option::is_none")] pub chord_toast: Option<ChordToastSnapshot>` on `OverlaySnapshot`, `show_chord_toast()`, `clear_chord_toast()`, and cleared toast on `set_active_display` and `emergency_stop`.
+  - Added `maybe_show_chord_toast()` gated on `executed && Verdict::Allow && session.mode() != Mode::DryRun && !killed && !interrupted`, wired across all 3 executed `Command::Press` paths (`CommandEvaluated`, `reply_pending_approval`, `overlay_reply_confirm`, and instant command path).
+  - Extended `overlay_controller_guards_confirm_settle_phishing_and_cancel` with isolated `ChordToast` serde omission, silent hold, re-show/clear emit, and display-change clear assertions.
+- `apps/desktop/src/{lib/overlayMath.ts, lib/overlayMath.test.ts, components/OverlayStage.tsx}`:
+  - Added `ChordToastSnapshot`, `stepPopTransform(progress, reducedMotion)`, and `computeChordToastPosition(viewportW, viewportH)`.
+  - Rendered centered variable-width key-chord pill (`left: '50%', translateX(-50%)`, `max-w-[calc(100vw-24px)] truncate`) positioned cleanly above the Stop pill, persistent `sr-only` live region (`role="status" aria-live="polite"`), removed unnecessary 60 Hz canvas redraw for DOM-only toast, added `pointerEvents: pop.opacity > 0.05 ? 'auto' : 'none'` on `Step` badges, and enforced `prefers-reduced-motion` parity.
+  - Added 2 Vitest tests (**12/12 total**).
+
+### Test Evidence (R36)
+- `cd apps/desktop && npm test`: **12/12 passed** (Vitest 5.1.2).
+- `cd apps/desktop && npm run build`: **PASS** (`tsc --noEmit && vite build`).
+- `cargo fmt --all -- --check`: **PASS**.
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS**.
+- `cargo test --workspace`: **137/137 passed, 0 failed, 0 ignored** (`dive-overlay` **9/9**, `matedive-desktop-lib` **10/10**, `matedive-e2e` 5/5 in 1.87s).
+- `cargo run -p dive-runtime --bin matedive-cli -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- Read-only reference repo: `git -C /Users/mate/Codes/Open-Source/ai/freefall status -s` returned empty.
+
+### Adversarial Review Summary (R36)
+Independent reviewer subagent (`R36 Adversarial Reviewer`) found **0 P0, 2 P1, 5 P2, 4 P3**. Fixed **both P1** (P1-1 `maybe_show_chord_toast` guarded on `executed && !DryRun && !killed && !interrupted`; P1-2 `ChordToast.dirty` flag ensuring immediate emit on re-show/clear during silent hold), **all 5 P2** (P2-3 removed DOM-only toast from 60 Hz canvas rAF; P2-4 CSS horizontal centering + compact Stop-pill gap; P2-5 wired instant & approval `Command::Press` paths; P2-6 fixed micro-`dt` `last_opacity` creep; P2-7 added `F1`..`F20`/`PgUp`/`PgDn`/`Home`/`End`/`Caps`/`Ins`/`Help`/literal `+` formatting), and **key P3s** (`pointerEvents` on frame-0 `Step` badges, persistent `sr-only` live region, extended invisible-char filter). Post-fix full regression passed **137/137 Cargo** + **12/12 Vitest**.
 
 ## Round 35 — `VoiceController` Loopback `axum` STT Tests & Real Cancellation Hardening (2026-12-20)
 

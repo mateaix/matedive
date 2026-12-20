@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
   clampOverlayPill,
+  computeChordToastPosition,
   computeHudLayoutMode,
   cubicEaseOut,
   stateColor,
+  stepPopTransform,
   upwardArcControl,
 } from './overlayMath';
 
@@ -62,5 +64,35 @@ describe('overlay math helpers', () => {
     expect(computeHudLayoutMode(false, takeoverAlert || approvalAlert)).toBe('pill-alert');
     expect(computeHudLayoutMode(true, takeoverAlert || approvalAlert)).toBe('drawer');
     expect(computeHudLayoutMode(false, false)).toBe('pill');
+  });
+
+  it('animates tutoring Step badges cleanly and respects prefers-reduced-motion', () => {
+    const start = stepPopTransform(0, false);
+    expect(start.scale).toBeCloseTo(0.72, 5);
+    expect(start.translateY).toBeCloseTo(6, 5);
+    expect(start.opacity).toBeCloseTo(0, 5);
+
+    const mid = stepPopTransform(0.5, false);
+    expect(mid.scale).toBeGreaterThan(start.scale);
+    expect(mid.scale).toBeLessThan(1);
+    expect(mid.opacity).toBeCloseTo(0.875, 5);
+
+    const done = stepPopTransform(1, false);
+    expect(done).toEqual({ scale: 1, translateY: 0, opacity: 1 });
+
+    // Reduced motion snaps straight to resting state.
+    expect(stepPopTransform(0, true)).toEqual({ scale: 1, translateY: 0, opacity: 1 });
+    expect(stepPopTransform(Number.NaN, false)).toEqual({ scale: 0.72, translateY: 6, opacity: 0 });
+  });
+
+  it('positions live key-chord toast pill centered above the Stop pill', () => {
+    expect(computeChordToastPosition(1280, 800)).toEqual({ x: 640, y: 690 });
+    expect(computeChordToastPosition(Number.NaN, -1)).toEqual({ x: 640, y: 690 });
+    const tiny = computeChordToastPosition(100, 90);
+    expect(tiny.x).toBe(50);
+    expect(tiny.y).toBe(12);
+    // Standard compact display preserves gap above Stop pill (height - 62).
+    const compact = computeChordToastPosition(640, 220);
+    expect(compact.y + 34).toBeLessThan(220 - 62);
   });
 });

@@ -1013,7 +1013,7 @@ impl Session {
             Command::DoubleClick { x, y } => format!("double({x:.0},{y:.0})"),
             Command::Drag { x1, y1, x2, y2 } => format!("drag({x1:.0},{y1:.0}->{x2:.0},{y2:.0})"),
             Command::Scroll { x, y, dx, dy } => format!("scroll({x:.0},{y:.0},{dx:.0},{dy:.0})"),
-            Command::Press { combo } => format!("press({combo:?})"),
+            Command::Press { combo } => format!("press({})", combo.canonical()),
             Command::ElementPress { n } => format!("el_press(#{n})"),
             Command::ElementFocus { n } => format!("el_focus(#{n})"),
             Command::Wait { ms } => format!("wait({ms}ms)"),

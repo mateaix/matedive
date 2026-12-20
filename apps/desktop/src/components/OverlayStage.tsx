@@ -5,9 +5,11 @@ import { OctagonX, X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import {
   clampOverlayPill,
+  computeChordToastPosition,
   cubicEaseOut,
   isTauriHost,
   stateColor,
+  stepPopTransform,
   upwardArcControl,
   type AnnotationItem,
   type OverlaySnapshot,
@@ -30,6 +32,7 @@ const INITIAL_SNAPSHOT: OverlaySnapshot = {
   },
   annotations: [],
   confirm: null,
+  chord_toast: null,
 };
 
 function drawDropCursor(
@@ -405,6 +408,8 @@ export function OverlayStage() {
     28,
     34,
   );
+  const chordToast = snap.chord_toast;
+  const chordPos = computeChordToastPosition(window.innerWidth, window.innerHeight);
 
   return (
     <div className="pointer-events-none fixed inset-0 overflow-hidden select-none">
@@ -416,6 +421,25 @@ export function OverlayStage() {
           style={{ left: bubblePos.x, top: bubblePos.y }}
         >
           {snap.buddy.bubble.text}
+        </div>
+      )}
+
+      <div role="status" aria-live="polite" className="sr-only">
+        {chordToast ? chordToast.label : ''}
+      </div>
+
+      {chordToast && (
+        <div
+          aria-hidden="true"
+          style={{
+            left: '50%',
+            top: chordPos.y,
+            transform: 'translateX(-50%)',
+            opacity: reducedMotion ? 1 : chordToast.opacity,
+          }}
+          className="pointer-events-none fixed flex h-[34px] min-w-[72px] max-w-[calc(100vw-24px)] items-center justify-center truncate rounded-xl border border-slate-500/50 bg-slate-950/92 px-3.5 font-mono text-sm font-semibold tracking-wider text-slate-50 shadow-2xl backdrop-blur-md"
+        >
+          {chordToast.label}
         </div>
       )}
 
@@ -453,12 +477,20 @@ export function OverlayStage() {
             0,
             0,
           );
+          const pop = stepPopTransform(ann.progress, reducedMotion);
           return (
             <div
               key={ann.id}
               onMouseEnter={() => enterInteractive(ann.id)}
               onMouseLeave={() => leaveInteractive(ann.id)}
-              style={{ left: stepPos.x, top: stepPos.y, opacity }}
+              style={{
+                left: stepPos.x,
+                top: stepPos.y,
+                opacity: opacity * pop.opacity,
+                transform: `translateY(${pop.translateY}px) scale(${pop.scale})`,
+                transformOrigin: 'center center',
+                pointerEvents: pop.opacity > 0.05 ? 'auto' : 'none',
+              }}
               className="pointer-events-auto fixed flex items-center gap-1.5 rounded-full border border-sky-400/70 bg-slate-950/94 py-0.5 pr-1.5 pl-0.5 text-[11px] font-medium text-slate-100 shadow-xl backdrop-blur"
             >
               <span

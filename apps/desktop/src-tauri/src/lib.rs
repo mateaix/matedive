@@ -461,6 +461,7 @@ pub fn emergency_stop(app: &AppHandle, reason: &str) {
     state.voice.stop_all();
     state.overlay.cancel_confirm("Emergency stop");
     state.overlay.clear_annotations();
+    state.overlay.clear_chord_toast();
     state.overlay.set_state(BuddyVisualState::Error, Some("Emergency stop".into()));
     reset_click_through(app);
     let sess = state.session.clone();
@@ -509,6 +510,27 @@ fn set_keep_local(
     Ok(state.session.keep_local())
 }
 
+fn maybe_show_chord_toast(
+    overlay: &OverlayController,
+    session: &Session,
+    summary: &str,
+    verdict: &dive_safety::Verdict,
+    executed: bool,
+) {
+    if executed
+        && matches!(verdict, dive_safety::Verdict::Allow)
+        && session.mode() != Mode::DryRun
+        && !session.kill_switch.is_killed()
+        && !session.is_interrupted()
+        && let Some(chord) = summary.strip_prefix("press(").and_then(|s| s.strip_suffix(')'))
+    {
+        let badge = dive_overlay::format_key_chord_badge(chord, cfg!(target_os = "macos"));
+        if !badge.is_empty() {
+            overlay.show_chord_toast(&badge);
+        }
+    }
+}
+
 #[tauri::command]
 async fn reply_pending_approval(
     window: WebviewWindow,
@@ -526,6 +548,13 @@ async fn reply_pending_approval(
     let rec = state.session.resolve_approval(&confirm_id, accepted).await?;
     let summary = safe_command_summary(&rec.command);
     if rec.executed {
+        maybe_show_chord_toast(
+            &state.overlay,
+            &state.session,
+            &summary,
+            &rec.verdict,
+            rec.executed,
+        );
         state.overlay.set_state(BuddyVisualState::Done, Some(summary.clone()));
     } else if accepted {
         state.overlay.set_state(BuddyVisualState::Error, Some(summary.clone()));
@@ -678,6 +707,13 @@ async fn run_agent_prompt(
         }
         let status = match &rec.verdict {
             dive_safety::Verdict::Allow => {
+                maybe_show_chord_toast(
+                    &state.overlay,
+                    &state.session,
+                    &summary,
+                    &rec.verdict,
+                    rec.executed,
+                );
                 state.overlay.set_state(BuddyVisualState::Done, Some(summary.clone()));
                 "Completed"
             }
@@ -723,7 +759,7 @@ async fn run_agent_prompt(
         HarnessEvent::Status { status, .. } => {
             overlay.set_state(BuddyVisualState::Working, Some(status.to_string()));
         }
-        HarnessEvent::CommandEvaluated { summary, verdict, target, .. } => {
+        HarnessEvent::CommandEvaluated { summary, verdict, executed, target } => {
             if let Some(pt) = target {
                 let mapped = if let Some(frame) = obs_session.frames.latest() {
                     overlay::project_shot_point_for_overlay(
@@ -741,6 +777,7 @@ async fn run_agent_prompt(
             }
             match verdict {
                 dive_safety::Verdict::Allow => {
+                    maybe_show_chord_toast(&overlay, &obs_session, &summary, &verdict, executed);
                     overlay.set_state(BuddyVisualState::Working, Some(summary));
                 }
                 dive_safety::Verdict::Confirm { reason } => {
@@ -1408,6 +1445,13 @@ async fn overlay_reply_confirm(
         Ok(rec) => {
             let summary = safe_command_summary(&rec.command);
             let visual = if rec.executed {
+                maybe_show_chord_toast(
+                    &state.overlay,
+                    &state.session,
+                    &summary,
+                    &rec.verdict,
+                    rec.executed,
+                );
                 BuddyVisualState::Done
             } else if res {
                 BuddyVisualState::Error

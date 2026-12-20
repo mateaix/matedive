@@ -1,6 +1,7 @@
 use dive_overlay::{
-    AnnotationItem, BuddyAnimator, BuddySnapshot, BuddyVisualState, ConfirmGuard, ConfirmSnapshot,
-    DrawBoard, DrawBoardError, asks_for_secret, strip_links,
+    AnnotationItem, BuddyAnimator, BuddySnapshot, BuddyVisualState, ChordToast, ChordToastSnapshot,
+    ConfirmGuard, ConfirmSnapshot, DEFAULT_CHORD_TOAST_TTL_S, DrawBoard, DrawBoardError,
+    asks_for_secret, strip_links,
 };
 use dive_protocol::{DisplayGeometry, DrawCommand, Mapping, Point, Rect};
 use parking_lot::Mutex;
@@ -19,6 +20,8 @@ pub struct OverlaySnapshot {
     pub buddy: BuddySnapshot,
     pub annotations: Vec<AnnotationItem>,
     pub confirm: Option<ConfirmSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chord_toast: Option<ChordToastSnapshot>,
 }
 
 struct OverlayInner {
@@ -28,6 +31,7 @@ struct OverlayInner {
     board: DrawBoard,
     confirm: Option<ConfirmGuard>,
     confirm_result: Option<(String, bool)>,
+    chord_toast: ChordToast,
 }
 
 fn default_display() -> DisplayGeometry {
@@ -63,6 +67,7 @@ impl OverlayController {
                 board: DrawBoard::new(),
                 confirm: None,
                 confirm_result: None,
+                chord_toast: ChordToast::default(),
             }),
             wake: Notify::new(),
         }
@@ -92,6 +97,7 @@ impl OverlayController {
                 // coordinates never ghost onto the resized/relocated overlay.
                 s.board.clear();
                 s.board.new_turn();
+                s.chord_toast.clear();
             }
             diff
         };
@@ -119,6 +125,7 @@ impl OverlayController {
             buddy,
             annotations: s.board.items().to_vec(),
             confirm,
+            chord_toast: s.chord_toast.snapshot(),
         }
     }
 
@@ -129,6 +136,7 @@ impl OverlayController {
         let now = Instant::now();
         let buddy = s.buddy.step(dt, None);
         let (board_keep, board_dirty) = s.board.step_with_dirty(dt);
+        let (toast_keep, toast_dirty) = s.chord_toast.step(dt);
         let mut confirm_active = false;
         let mut confirm_expired = false;
         if let Some(c) = &s.confirm {
@@ -149,15 +157,30 @@ impl OverlayController {
             buddy,
             annotations: s.board.items().to_vec(),
             confirm,
+            chord_toast: s.chord_toast.snapshot(),
         };
-        let keep_ticking = snap.visible && (snap.buddy.active_anim || board_keep || confirm_active);
-        let should_emit =
-            snap.buddy.active_anim || board_dirty || confirm_active || confirm_expired;
+        let keep_ticking =
+            snap.visible && (snap.buddy.active_anim || board_keep || confirm_active || toast_keep);
+        let should_emit = snap.buddy.active_anim
+            || board_dirty
+            || toast_dirty
+            || confirm_active
+            || confirm_expired;
         (snap, keep_ticking, should_emit)
     }
 
     pub fn set_reduced_motion(&self, enabled: bool) {
         self.inner.lock().buddy.reduced_motion = enabled;
+        self.wake_loop();
+    }
+
+    pub fn show_chord_toast(&self, label: &str) {
+        self.inner.lock().chord_toast.show(label, DEFAULT_CHORD_TOAST_TTL_S);
+        self.wake_loop();
+    }
+
+    pub fn clear_chord_toast(&self) {
+        self.inner.lock().chord_toast.clear();
         self.wake_loop();
     }
 
@@ -582,5 +605,27 @@ mod tests {
         resized.width_pt = 1920.0;
         assert!(ctrl.set_active_display(resized));
         assert!(ctrl.snapshot().annotations.is_empty());
+
+        // ChordToast serde omission when None, dirty emit on re-show/clear, cleared on display change.
+        let tc = OverlayController::new();
+        let empty_json = serde_json::to_value(tc.snapshot()).unwrap();
+        assert!(!empty_json.as_object().unwrap().contains_key("chord_toast"));
+        tc.show_chord_toast("⌘K");
+        let (snap1, keep1, emit1) = tc.step(0.05);
+        assert!(keep1 && emit1);
+        assert_eq!(snap1.chord_toast.unwrap().label, "⌘K");
+        let (_, keep_hold, emit_hold) = tc.step(0.1);
+        assert!(keep_hold && !emit_hold);
+        tc.show_chord_toast("⌘P");
+        let (snap2, _, emit2) = tc.step(0.01);
+        assert!(emit2 && snap2.chord_toast.unwrap().label == "⌘P");
+        tc.clear_chord_toast();
+        let (snap3, keep3, emit3) = tc.step(0.01);
+        assert!(!keep3 && emit3 && snap3.chord_toast.is_none());
+        tc.show_chord_toast("⌘L");
+        let mut moved = tc.active_display();
+        moved.origin.x = 1440.0;
+        assert!(tc.set_active_display(moved));
+        assert!(tc.snapshot().chord_toast.is_none());
     }
 }

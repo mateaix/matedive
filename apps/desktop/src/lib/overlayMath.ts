@@ -92,11 +92,19 @@ export interface ConfirmSnapshot {
   settled: boolean;
 }
 
+export interface ChordToastSnapshot {
+  label: string;
+  remaining_s: number;
+  total_s: number;
+  opacity: number;
+}
+
 export interface OverlaySnapshot {
   visible: boolean;
   buddy: BuddySnapshot;
   annotations: AnnotationItem[];
   confirm: ConfirmSnapshot | null;
+  chord_toast?: ChordToastSnapshot | null;
 }
 
 export function cubicEaseOut(t: number): number {
@@ -185,6 +193,32 @@ export function clampOverlayPill(
   return {
     x: Math.max(margin, Math.min(maxX, safeAX + safeOX)),
     y: Math.max(margin, Math.min(maxY, safeAY + safeOY)),
+  };
+}
+
+export function stepPopTransform(
+  progress: number,
+  reducedMotion: boolean,
+): { scale: number; translateY: number; opacity: number } {
+  if (reducedMotion) {
+    return { scale: 1, translateY: 0, opacity: 1 };
+  }
+  const k = cubicEaseOut(progress);
+  return {
+    scale: 0.72 + 0.28 * k,
+    translateY: 6 * (1 - k),
+    opacity: k,
+  };
+}
+
+export function computeChordToastPosition(viewportW: number, viewportH: number): Point {
+  const safeW = Number.isFinite(viewportW) && viewportW > 0 ? viewportW : 1280;
+  const safeH = Number.isFinite(viewportH) && viewportH > 0 ? viewportH : 800;
+  const stopY = clampOverlayPill(safeW / 2 - 58, safeH - 62, 116, 34, safeW, safeH, 0, 0).y;
+  const desiredY = Math.min(safeH - 110, stopY - 44);
+  return {
+    x: safeW / 2,
+    y: Math.max(12, desiredY),
   };
 }
 

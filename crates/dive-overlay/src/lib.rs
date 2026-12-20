@@ -5,6 +5,7 @@
 pub mod board;
 pub mod confirm;
 pub mod cursor;
+pub mod toast;
 
 pub use board::{
     ANNOTATION_FADE_OUT_S, ANSWER_ANNOTATION_TTL_S, AnnotationItem, DEFAULT_ANNOTATION_TTL_S,
@@ -15,6 +16,10 @@ pub use confirm::{ConfirmGuard, ConfirmSnapshot};
 pub use cursor::{
     BuddyAnimator, BuddySnapshot, BuddySpring, BuddyVisualState, ClickRipple, CometDot, Flight,
     FlightSample, SpeechBubble, cubic_ease_in_out,
+};
+pub use toast::{
+    CHORD_TOAST_FADE_S, ChordToast, ChordToastSnapshot, DEFAULT_CHORD_TOAST_TTL_S,
+    MAX_CHORD_TOAST_CHARS, format_key_chord_badge,
 };
 
 #[cfg(test)]
