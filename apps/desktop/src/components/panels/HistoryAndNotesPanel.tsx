@@ -1,5 +1,6 @@
 import { Clock, RotateCcw, StickyNote, Trash2 } from 'lucide-react';
-import { useState } from 'react';
+import { useId, useState } from 'react';
+import { isTauriHost } from '../../lib/overlayMath';
 import type { AppNote, RunHistoryEntry, TranslateFn } from '../../lib/types';
 
 interface HistoryAndNotesPanelProps {
@@ -23,6 +24,8 @@ export function HistoryAndNotesPanel({
   onRefresh,
   t,
 }: HistoryAndNotesPanelProps) {
+  const bodyId = useId();
+  const inTauri = isTauriHost();
   const [open, setOpen] = useState(false);
   const noteApps = Object.entries(notes);
 
@@ -32,14 +35,15 @@ export function HistoryAndNotesPanel({
         <button
           type="button"
           aria-expanded={open}
+          aria-controls={bodyId}
           onClick={() => {
             const next = !open;
             setOpen(next);
-            if (next) onRefresh();
+            if (next && inTauri) onRefresh();
           }}
           className="flex flex-1 items-center gap-1.5 text-left font-medium text-slate-200 hover:text-white"
         >
-          <Clock className="h-3.5 w-3.5 text-sky-400" />
+          <Clock aria-hidden="true" className="h-3.5 w-3.5 text-sky-400" />
           <span>
             {t('history.title')} ({history.length}) · {t('notes.title')} ({noteApps.length})
           </span>
@@ -47,8 +51,9 @@ export function HistoryAndNotesPanel({
         {open && (
           <button
             type="button"
+            disabled={!inTauri}
             onClick={onRefresh}
-            className="rounded border border-slate-700 bg-slate-950/60 px-1.5 py-0.5 text-[10px] text-slate-300 hover:border-slate-600 hover:text-white"
+            className="rounded border border-slate-700 bg-slate-950/60 px-1.5 py-0.5 text-[10px] text-slate-300 hover:border-slate-600 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
           >
             {t('notes.refresh')}
           </button>
@@ -56,17 +61,18 @@ export function HistoryAndNotesPanel({
       </div>
 
       {open && (
-        <div className="mt-2.5 space-y-3 border-t border-slate-800/80 pt-2.5">
+        <div id={bodyId} className="mt-2.5 space-y-3 border-t border-slate-800/80 pt-2.5">
           <div>
             <div className="mb-1.5 flex items-center justify-between">
               <span className="font-medium text-slate-300">{t('history.title')}</span>
               {history.length > 0 && (
                 <button
                   type="button"
+                  disabled={!inTauri}
                   onClick={onClearHistory}
-                  className="inline-flex items-center gap-1 text-[10px] text-slate-400 hover:text-rose-300"
+                  className="inline-flex items-center gap-1 text-[10px] text-slate-400 hover:text-rose-300 disabled:cursor-not-allowed disabled:opacity-40"
                 >
-                  <Trash2 className="h-3 w-3" />
+                  <Trash2 aria-hidden="true" className="h-3 w-3" />
                   {t('history.clear')}
                 </button>
               )}
@@ -88,12 +94,12 @@ export function HistoryAndNotesPanel({
                     </div>
                     <button
                       type="button"
-                      disabled={disabled}
+                      disabled={disabled || !inTauri}
                       onClick={() => onRerun(item.prompt)}
                       title={t('history.rerun')}
-                      className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] text-sky-300 hover:border-sky-500/60 hover:text-sky-200 disabled:opacity-40"
+                      className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] text-sky-300 hover:border-sky-500/60 hover:text-sky-200 disabled:cursor-not-allowed disabled:opacity-40"
                     >
-                      <RotateCcw className="h-3 w-3" />
+                      <RotateCcw aria-hidden="true" className="h-3 w-3" />
                       {t('history.rerun')}
                     </button>
                   </li>
@@ -105,16 +111,17 @@ export function HistoryAndNotesPanel({
           <div className="border-t border-slate-800/80 pt-2">
             <div className="mb-1.5 flex items-center justify-between">
               <span className="inline-flex items-center gap-1 font-medium text-slate-300">
-                <StickyNote className="h-3 w-3 text-amber-300" />
+                <StickyNote aria-hidden="true" className="h-3 w-3 text-amber-300" />
                 {t('notes.title')} ({t('notes.appsCount', { count: noteApps.length })})
               </span>
               {noteApps.length > 0 && (
                 <button
                   type="button"
+                  disabled={!inTauri}
                   onClick={() => onClearNotes()}
-                  className="inline-flex items-center gap-1 text-[10px] text-slate-400 hover:text-rose-300"
+                  className="inline-flex items-center gap-1 text-[10px] text-slate-400 hover:text-rose-300 disabled:cursor-not-allowed disabled:opacity-40"
                 >
-                  <Trash2 className="h-3 w-3" />
+                  <Trash2 aria-hidden="true" className="h-3 w-3" />
                   {t('notes.clearAll')}
                 </button>
               )}
@@ -134,8 +141,9 @@ export function HistoryAndNotesPanel({
                       </span>
                       <button
                         type="button"
+                        disabled={!inTauri}
                         onClick={() => onClearNotes(appKey)}
-                        className="text-[10px] text-slate-400 hover:text-rose-300"
+                        className="text-[10px] text-slate-400 hover:text-rose-300 disabled:cursor-not-allowed disabled:opacity-40"
                       >
                         {t('notes.clearApp')}
                       </button>

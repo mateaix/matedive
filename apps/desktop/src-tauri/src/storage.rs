@@ -146,6 +146,12 @@ pub fn run_history_path() -> Option<PathBuf> {
     data_dir().map(|d| d.join("run_history.json"))
 }
 
+/// Directory for crash-safe `HeldJournal` records; wired in `lib.rs` once concurrent branding edits land.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn held_journal_dir() -> Option<PathBuf> {
+    data_dir().map(|d| d.join("held_journal"))
+}
+
 pub fn load_settings() -> PersistedSettings {
     settings_path().map(|p| load_settings_from(&p)).unwrap_or_default()
 }
@@ -214,6 +220,7 @@ mod tests {
         }
 
         assert_eq!(load_settings_from(&path), settings);
+        assert!(held_journal_dir().is_some_and(|p| p.ends_with("MateDive/held_journal")));
 
         // Unknown field (e.g. injected api_key) must fall back to Default cleanly.
         std::fs::write(&path, r#"{"keep_local":true,"api_key":"leaked"}"#).unwrap();

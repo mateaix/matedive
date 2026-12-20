@@ -53,6 +53,17 @@ export interface MacPermissions {
   post_events: boolean;
 }
 
+export interface PlatformCapabilities {
+  platform: 'macos' | 'windows' | 'linux';
+  supports_background_click: boolean;
+  supports_window_activation: boolean;
+  supports_physical_pointer: boolean;
+  supports_clipboard_readback: boolean;
+  supports_global_input_tap: boolean;
+  supports_window_capture: boolean;
+  display_server?: string | null;
+}
+
 export interface WindowInfo {
   window_id: number;
   pid: number;

@@ -3,9 +3,11 @@ import {
   computeReadinessSummary,
   formatDiagnosticError,
   isDiagnosticReport,
+  isPlatformCapabilities,
   summarizeDiagnostics,
+  summarizePlatformCapabilities,
 } from './readiness';
-import type { DiagnosticReport } from './types';
+import type { DiagnosticReport, PlatformCapabilities } from './types';
 
 describe('readiness helpers', () => {
   it('handles null, partial, and all-granted macOS permissions with exact pane mapping', () => {
@@ -112,5 +114,44 @@ describe('readiness helpers', () => {
     expect(formatDiagnosticError(undefined)).toBe('Unknown error');
     expect(formatDiagnosticError('   \u200b\n\u202e  ')).toBe('Unknown error');
     expect(formatDiagnosticError('🚀'.repeat(300)).length).toBe(480); // 240 code points
+  });
+
+  it('validates and summarizes cross-platform PlatformCapabilities fail-closed', () => {
+    const linuxWayland: PlatformCapabilities = {
+      platform: 'linux',
+      supports_background_click: false,
+      supports_window_activation: false,
+      supports_physical_pointer: false,
+      supports_clipboard_readback: false,
+      supports_global_input_tap: false,
+      supports_window_capture: false,
+      display_server: 'wayland',
+    };
+    expect(isPlatformCapabilities(linuxWayland)).toBe(true);
+    expect(isPlatformCapabilities({ ...linuxWayland, platform: 'plan9' })).toBe(false);
+    expect(isPlatformCapabilities({ ...linuxWayland, supports_physical_pointer: 'yes' })).toBe(
+      false,
+    );
+    expect(isPlatformCapabilities({ ...linuxWayland, display_server: 123 })).toBe(false);
+    expect(isPlatformCapabilities(null)).toBe(false);
+
+    const badges = summarizePlatformCapabilities({
+      ...linuxWayland,
+      platform: 'macos',
+      supports_physical_pointer: true,
+      supports_background_click: true,
+      supports_clipboard_readback: true,
+      supports_window_capture: true,
+      supports_global_input_tap: true,
+      display_server: 'quartz',
+    });
+    expect(badges.map((b) => [b.id, b.supported])).toEqual([
+      ['pointer', true],
+      ['background', true],
+      ['clipboard', true],
+      ['capture', true],
+      ['inputTap', true],
+      ['activation', false],
+    ]);
   });
 });

@@ -15,14 +15,21 @@ import {
   formatDiagnosticError,
   isDiagnosticReport,
   summarizeDiagnostics,
+  summarizePlatformCapabilities,
   type PrivacyPane,
 } from '../../lib/readiness';
-import type { DiagnosticReport, MacPermissions, TranslateFn } from '../../lib/types';
+import type {
+  DiagnosticReport,
+  MacPermissions,
+  PlatformCapabilities,
+  TranslateFn,
+} from '../../lib/types';
 
 interface ReadinessPanelProps {
   perms: MacPermissions | null;
   isMacos: boolean;
   keepLocal: boolean;
+  capabilities?: PlatformCapabilities | null;
   onRefresh: () => void;
   onOpenPrivacy: (pane: PrivacyPane) => void;
   t: TranslateFn;
@@ -32,6 +39,7 @@ export function ReadinessPanel({
   perms,
   isMacos,
   keepLocal,
+  capabilities = null,
   onRefresh,
   onOpenPrivacy,
   t,
@@ -170,6 +178,30 @@ export function ReadinessPanel({
                   </button>
                 );
               })}
+            </div>
+          )}
+
+          {capabilities && (
+            <div className="flex flex-wrap gap-1" aria-label="Platform capabilities">
+              <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[9px] text-sky-200">
+                {capabilities.display_server
+                  ? `${capabilities.platform}:${capabilities.display_server}`
+                  : capabilities.platform}
+              </span>
+              {summarizePlatformCapabilities(capabilities).map((badge) => (
+                <span
+                  key={badge.id}
+                  aria-label={`${badge.label}: ${badge.supported ? t('readiness.ready') : t('readiness.setupNeeded')}`}
+                  className={`rounded border px-1.5 py-0.5 font-mono text-[9px] ${
+                    badge.supported
+                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                      : 'border-slate-800 bg-slate-950/60 text-slate-500'
+                  }`}
+                >
+                  <span aria-hidden="true">{badge.supported ? '✓ ' : '– '}</span>
+                  {badge.label}
+                </span>
+              ))}
             </div>
           )}
 

@@ -44,6 +44,12 @@ libc.workspace = true
 dive-macos.workspace = true
 security-framework = "3.7.0"
 
+[target.'cfg(target_os = "windows")'.dependencies]
+dive-windows.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+dive-linux.workspace = true
+
 [dev-dependencies]
 async-trait.workspace = true
 axum.workspace = true

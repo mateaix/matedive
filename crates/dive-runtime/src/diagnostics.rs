@@ -314,6 +314,42 @@ fn check_env_providers_with(get: impl Fn(&str) -> Option<OsString>) -> Diagnosti
     }
 }
 
+fn check_multi_platform_primitives() -> DiagnosticCheck {
+    let owner_ok = dive_safety::private_fs::validate_private_owner(501, 501, 1).is_ok()
+        && dive_safety::private_fs::validate_private_owner(502, 501, 1).is_err()
+        && dive_safety::private_fs::validate_private_owner(501, 501, 2).is_err();
+    let retry_ok = dive_safety::private_fs::should_retry_atomic_replace(
+        std::io::ErrorKind::Other,
+        Some(32),
+        0,
+        4,
+        true,
+    ) && !dive_safety::private_fs::should_retry_atomic_replace(
+        std::io::ErrorKind::PermissionDenied,
+        Some(5),
+        0,
+        4,
+        false,
+    );
+    let judge_ok = dive_action::judge_text_write_effect("a\nb", Some(""), Some("a\rb"), false)
+        == dive_action::DeliveryOutcome::Verified
+        && dive_action::judge_text_write_effect("secret", Some("old"), Some("secret"), true)
+            == dive_action::DeliveryOutcome::DeliveredUnverified;
+    if owner_ok && retry_ok && judge_ok {
+        DiagnosticCheck {
+            name: "private_fs_and_delivery".into(),
+            status: DiagnosticStatus::Pass,
+            detail: "private_fs owner/retry policy and DeliveryOutcome reducer OK".into(),
+        }
+    } else {
+        DiagnosticCheck {
+            name: "private_fs_and_delivery".into(),
+            status: DiagnosticStatus::Fail,
+            detail: "multi-platform private_fs or DeliveryOutcome self-test failed".into(),
+        }
+    }
+}
+
 /// Runs deterministic offline self-tests and appends redacted host checks.
 /// Never echoes API keys, tokens, passwords, URLs, or raw user text.
 pub fn run_core_diagnostics(extra_checks: Vec<DiagnosticCheck>) -> DiagnosticReport {
@@ -323,6 +359,7 @@ pub fn run_core_diagnostics(extra_checks: Vec<DiagnosticCheck>) -> DiagnosticRep
         check_safety_gate(),
         check_governance_policy(),
         check_app_notes_storage(),
+        check_multi_platform_primitives(),
         check_env_providers_with(|k| std::env::var_os(k)),
     ];
     checks.extend(extra_checks);

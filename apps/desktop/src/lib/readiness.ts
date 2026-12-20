@@ -1,4 +1,4 @@
-import type { DiagnosticReport, MacPermissions } from './types';
+import type { DiagnosticReport, MacPermissions, PlatformCapabilities } from './types';
 
 export type PrivacyPane = 'screen' | 'accessibility' | 'input';
 
@@ -95,6 +95,55 @@ export function summarizeDiagnostics(report: DiagnosticReport): DiagnosticCounts
     else failCount += 1;
   }
   return { passCount, warnCount, failCount, ok: report.ok === true && failCount === 0 };
+}
+
+export interface PlatformCapabilityBadge {
+  id: 'pointer' | 'background' | 'clipboard' | 'capture' | 'inputTap' | 'activation';
+  label: string;
+  supported: boolean;
+}
+
+export function isPlatformCapabilities(value: unknown): value is PlatformCapabilities {
+  if (!value || typeof value !== 'object') return false;
+  const obj = value as Record<string, unknown>;
+  if (obj.platform !== 'macos' && obj.platform !== 'windows' && obj.platform !== 'linux') {
+    return false;
+  }
+  const flags = [
+    'supports_background_click',
+    'supports_window_activation',
+    'supports_physical_pointer',
+    'supports_clipboard_readback',
+    'supports_global_input_tap',
+    'supports_window_capture',
+  ];
+  if (!flags.every((k) => typeof obj[k] === 'boolean')) return false;
+  if (
+    obj.display_server !== undefined &&
+    obj.display_server !== null &&
+    (typeof obj.display_server !== 'string' ||
+      obj.display_server.length > 64 ||
+      Array.from(obj.display_server).some((c) => {
+        const cp = c.codePointAt(0) ?? 0;
+        return cp < 0x20 || cp === 0x7f || (cp >= 0x80 && cp <= 0x9f) || isInvisibleOrBidi(cp);
+      }))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function summarizePlatformCapabilities(
+  caps: PlatformCapabilities,
+): PlatformCapabilityBadge[] {
+  return [
+    { id: 'pointer', label: 'Pointer', supported: caps.supports_physical_pointer },
+    { id: 'background', label: 'Background', supported: caps.supports_background_click },
+    { id: 'clipboard', label: 'Clipboard', supported: caps.supports_clipboard_readback },
+    { id: 'capture', label: 'Capture', supported: caps.supports_window_capture },
+    { id: 'inputTap', label: 'InputTap', supported: caps.supports_global_input_tap },
+    { id: 'activation', label: 'Activate', supported: caps.supports_window_activation },
+  ];
 }
 
 function isInvisibleOrBidi(cp: number): boolean {

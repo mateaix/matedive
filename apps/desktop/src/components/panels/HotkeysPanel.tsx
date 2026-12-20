@@ -1,11 +1,13 @@
 import { Keyboard } from 'lucide-react';
 import { useState, type KeyboardEvent } from 'react';
+import { isTauriHost } from '../../lib/overlayMath';
 import type { AuditEvent, HotkeyStatus, TranslateFn } from '../../lib/types';
 
 interface HotkeysPanelProps {
   hotkeys: HotkeyStatus | null;
   audits: AuditEvent[];
   auditCount: number;
+  isMacos?: boolean;
   onSave: (next: {
     toggleAssistant: string;
     holdToTalk: string;
@@ -14,9 +16,10 @@ interface HotkeysPanelProps {
   t: TranslateFn;
 }
 
-function defaultToggleChord(): string {
+function defaultToggleChord(isMacos?: boolean): string {
   const isMac =
-    typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.platform ?? '');
+    isMacos ??
+    (typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.platform ?? ''));
   return isMac ? 'Shift+Cmd+Space' : 'Shift+Ctrl+Space';
 }
 
@@ -64,7 +67,15 @@ function captureChord(e: KeyboardEvent<HTMLInputElement>): string | null {
   return [...mods, key].join('+');
 }
 
-export function HotkeysPanel({ hotkeys, audits, auditCount, onSave, t }: HotkeysPanelProps) {
+export function HotkeysPanel({
+  hotkeys,
+  audits,
+  auditCount,
+  isMacos,
+  onSave,
+  t,
+}: HotkeysPanelProps) {
+  const inTauri = isTauriHost();
   const [editing, setEditing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [toggleDraft, setToggleDraft] = useState('');
@@ -73,7 +84,7 @@ export function HotkeysPanel({ hotkeys, audits, auditCount, onSave, t }: Hotkeys
   const [error, setError] = useState<string | null>(null);
 
   const openEditor = () => {
-    setToggleDraft(hotkeys?.toggle_assistant ?? defaultToggleChord());
+    setToggleDraft(hotkeys?.toggle_assistant ?? defaultToggleChord(isMacos));
     setTalkDraft(hotkeys?.hold_to_talk ?? 'Ctrl+Shift+M');
     setStopDraft(hotkeys?.emergency_stop ?? 'Alt+Shift+Esc');
     setError(null);
@@ -98,7 +109,7 @@ export function HotkeysPanel({ hotkeys, audits, auditCount, onSave, t }: Hotkeys
   };
 
   const handleReset = () => {
-    setToggleDraft(defaultToggleChord());
+    setToggleDraft(defaultToggleChord(isMacos));
     setTalkDraft('Ctrl+Shift+M');
     setStopDraft('Alt+Shift+Esc');
     setError(null);
@@ -123,14 +134,15 @@ export function HotkeysPanel({ hotkeys, audits, auditCount, onSave, t }: Hotkeys
     <section className="rounded-xl border border-slate-800/80 bg-slate-900/70 p-3 text-[11px]">
       <div className="mb-1.5 flex items-center justify-between gap-2">
         <h2 className="inline-flex items-center gap-1.5 font-medium text-slate-200">
-          <Keyboard className="h-3.5 w-3.5 text-sky-400" />
+          <Keyboard aria-hidden="true" className="h-3.5 w-3.5 text-sky-400" />
           {t('hotkey.title')}
         </h2>
         {!editing ? (
           <button
             type="button"
+            disabled={!inTauri}
             onClick={openEditor}
-            className="rounded border border-slate-700 bg-slate-950/60 px-1.5 py-0.5 text-[10px] text-slate-300 hover:border-slate-600 hover:text-white"
+            className="rounded border border-slate-700 bg-slate-950/60 px-1.5 py-0.5 text-[10px] text-slate-300 hover:border-slate-600 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
           >
             {t('hotkey.edit')}
           </button>
@@ -169,7 +181,7 @@ export function HotkeysPanel({ hotkeys, audits, auditCount, onSave, t }: Hotkeys
           <div>
             <span className="block text-slate-500">{t('hotkey.toggle')}</span>
             <code className="text-slate-200">
-              {hotkeys?.toggle_assistant ?? defaultToggleChord()}
+              {hotkeys?.toggle_assistant ?? defaultToggleChord(isMacos)}
             </code>
           </div>
           <div>
@@ -219,7 +231,11 @@ export function HotkeysPanel({ hotkeys, audits, auditCount, onSave, t }: Hotkeys
               />
             </label>
           </div>
-          {error && <p className="text-[10px] text-rose-300">{error}</p>}
+          {error && (
+            <p role="alert" className="text-[10px] text-rose-300">
+              {error}
+            </p>
+          )}
         </div>
       )}
 

@@ -1144,6 +1144,44 @@ Customizable Global Hotkeys — validated shortcut parser + conflict check (no d
 ### Adversarial Review Summary (R32)
 Independent reviewer subagent (`R32 Adversarial Reviewer`) returned **NO-GO** (1 P0, 4 P1, 6 P2). Fixed **P0-1** (`storage.rs` test missing `hotkeys`), **all 4 P1** (P1-1 transactional `save_settings` rollback without mutating `state.settings` early; P1-2 startup `effective_hk` stored instead of invalid config; P1-3 checked rollback status + `active_hotkeys` serialization mutex; P1-4 `e.code` capture fixing macOS `Option+Shift+M`/`K`), and key **P2s** (`Shift`-only chord rejection, platform-aware default toggle, bare `Escape` cancel, disabled inputs while busy, `CmdOrCtrl`/`Key*`/`Digit*`/duplicate-mod display cleanup, early `raw.len() > 64` check, expanded unit tests). Post-fix full verification passed 121/121 Cargo + 10/10 Vitest cleanly.
 
+## Round 45 — Desktop Multi-Platform Wiring, Capability-Aware `ReadinessPanel` & A11y Polish (2026-12-20)
+
+### Scope & Conflict Isolation
+Completes the **R40–R45** clean-room multi-platform campaign inspired by `agent-desktop`. To avoid touching unrelated concurrent branding/UI edits present in the working tree (`lib.rs`, `window.rs`, `tray.rs`, `FloatingAssistant.tsx`, `locales/*.json`, `icons/*`, `assets/`, `scripts/`), R45 touches ONLY clean files and queues `lib.rs` backend/`get_platform_capabilities`/`HeldJournal` wiring and 5-locale capability badge `t(...)` keys as an explicit follow-up once those concurrent edits land.
+
+### Completed Capabilities
+- `apps/desktop/src-tauri/Cargo.toml`: added target-gated `dive-windows` (`cfg(target_os = "windows")`) and `dive-linux` (`cfg(target_os = "linux")`) dependencies.
+- `apps/desktop/src-tauri/src/storage.rs`: added `held_journal_dir()` (`MateDive/held_journal`, `#[cfg_attr(not(test), allow(dead_code))]` until `lib.rs` wiring lands) and test assertion.
+- `crates/dive-runtime/src/diagnostics.rs`: added pure in-memory `private_fs_and_delivery` self-test verifying `private_fs::{validate_private_owner, should_retry_atomic_replace}` and `judge_text_write_effect`.
+- `apps/desktop/src/lib/{types,readiness,readiness.test}.ts`: added `PlatformCapabilities` interface, fail-closed `isPlatformCapabilities` validator (with `display_server` length/control/bidi bounds), `summarizePlatformCapabilities`, and Vitest coverage.
+- `apps/desktop/src/components/panels/ReadinessPanel.tsx`: added optional `capabilities?: PlatformCapabilities | null` prop rendering compact non-color-only capability badges (`✓`/`–` + `aria-label`, always showing `platform`).
+- `apps/desktop/src/components/panels/{HotkeysPanel,HistoryAndNotesPanel}.tsx`: resolved R39 P3 a11y items (`role="alert"`, `aria-hidden="true"` on decorative icons, `useId()` + `aria-controls`, `!isTauriHost()` disabling, optional `isMacos` prop).
+- `docs/architecture/{multi-platform-roadmap,freefall-parity-matrix}.md`: synced R40–R45 status and explicit follow-up note.
+
+### Test Evidence (R45)
+- `cd apps/desktop && npm test`: **22/22 passed** (Vitest 5.1.2, 128 ms; 5 test files incl. `readiness.test.ts` 5/5).
+- `cd apps/desktop && npm run build`: **PASS** (`tsc --noEmit && vite build`, 157 ms; `dist/assets/index-XSDGGh5b.js` 344.67 kB).
+- `cargo fmt -p dive-runtime -- --check`: **PASS**.
+- `cargo clippy -p dive-action -p dive-safety -p dive-runtime -p dive-windows -p dive-linux --all-targets -- -D warnings`: **PASS**.
+- `cargo run -p xtask -- verify-schemas`: **PASS** (`schema_spec` 4/4, `governance_spi` 3/3).
+- `cargo test --workspace`: **156/156 passed, 0 failed, 0 ignored** (incl. `matedive-e2e` 5/5; post-fix targeted `diagnostics` 2/2 and `storage` 1/1 passed).
+- `cargo run -p dive-runtime --bin matedive-cli -- doctor`: **PASS** (all 6 checks `[PASS]`, incl. `private_fs_and_delivery`).
+- `cargo run -p xtask -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- Read-only reference repos: `freefall` and `agent-desktop` both clean.
+
+### Adversarial Review Summary (R45)
+Independent reviewer subagent (`R45 Multi-Platform Final Reviewer`) verified crate DAG, zero Apache-2.0 copying, contract parity, non-breaking props, and diagnostics safety, initially returning **NO-GO** solely on `P1` `dead_code` for `held_journal_dir()`. Fixed **P1** (`#[cfg_attr(not(test), allow(dead_code))]`), **P2-1** (`✓`/`–` + `aria-label` on capability badges), **P3-1** (`private_fs_and_delivery` rename), **P3-2** (`display_server` length/control/bidi guard + `platform` fallback), and **P3-3** (aligned roadmap wording). P2-2 (5-locale `t(...)` keys for badge labels) is explicitly queued alongside the `lib.rs` follow-up while `locales/*.json` remain concurrently edited.
+
+### R40–R45 Multi-Platform Campaign Summary
+| Round | Commit | Focus |
+| :--- | :--- | :--- |
+| R40 | `0a7b457` | Roadmap doc, `PlatformCapabilities`, `DeliveryPhase`/`DeliveryOutcome`, pre-flight `BeforeSend` refusal |
+| R41 | `ab2b762` | Cross-platform `dive-safety::private_fs` unifying `notes.rs`, `history.rs`, and `storage.rs` |
+| R42 | `4a4ef49` | Crash-safe `HeldJournal` + macOS Chromium/Electron AX activation classifier |
+| R43 | `ddf3ece` | `dive-windows`: full `VK_*`, UIPI RID gate, Effective DPI, WGC/GDI planner, UIA & `WindowsBackends` |
+| R44 | `836d09d` | `dive-linux`: X11 keysym/evdev, X11/Wayland/Portal session policy, AT-SPI2 roles 40/61/79 & `LinuxBackends` |
+| R45 | *(this commit)* | Target-gated desktop deps, `held_journal_dir`, `private_fs_and_delivery` doctor check, capability UI & a11y polish |
+
 ## Round 44 — `dive-linux` Deep Cross-Platform Readiness (2026-12-20)
 
 ### Benchmark Gap & Target
