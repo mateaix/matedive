@@ -20,7 +20,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 pub struct GeminiLiveBackend {
     name: String,
     endpoint: String,
-    tx: mpsc::Sender<Message>,
+    tx: mpsc::Sender<Vec<Message>>,
     rx: Mutex<Option<mpsc::Receiver<LiveEvent>>>,
     reader_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     writer_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -58,12 +58,19 @@ impl GeminiLiveBackend {
         .map_err(|e| LiveError::Backend(scrub_live_secret(&e.to_string(), api_key.as_deref())))?;
         let (mut sink, mut stream) = ws_stream.split();
 
-        let (out_tx, mut out_rx) = mpsc::channel::<Message>(64);
+        let (out_tx, mut out_rx) = mpsc::channel::<Vec<Message>>(64);
         let (ev_tx, ev_rx) = mpsc::channel::<LiveEvent>(128);
 
         let writer_task = tokio::spawn(async move {
-            while let Some(msg) = out_rx.recv().await {
-                if sink.send(msg).await.is_err() {
+            while let Some(batch) = out_rx.recv().await {
+                let mut failed = false;
+                for msg in batch {
+                    if sink.send(msg).await.is_err() {
+                        failed = true;
+                        break;
+                    }
+                }
+                if failed {
                     break;
                 }
             }
@@ -135,7 +142,7 @@ impl GeminiLiveBackend {
             }
         });
         out_tx
-            .send(Message::Text(setup.to_string().into()))
+            .send(vec![Message::Text(setup.to_string().into())])
             .await
             .map_err(|_| LiveError::NotConnected)?;
 
@@ -168,7 +175,14 @@ impl GeminiLiveBackend {
     }
 
     async fn send_json(&self, val: Value) -> Result<(), LiveError> {
-        self.tx.send(Message::Text(val.to_string().into())).await.map_err(|_| {
+        self.tx.send(vec![Message::Text(val.to_string().into())]).await.map_err(|_| {
+            LiveError::Backend(scrub_live_secret("live send closed", self.api_key.as_deref()))
+        })
+    }
+
+    async fn send_json_batch(&self, vals: Vec<Value>) -> Result<(), LiveError> {
+        let msgs = vals.into_iter().map(|v| Message::Text(v.to_string().into())).collect();
+        self.tx.send(msgs).await.map_err(|_| {
             LiveError::Backend(scrub_live_secret("live send closed", self.api_key.as_deref()))
         })
     }
@@ -259,6 +273,10 @@ impl LiveBackend for GeminiLiveBackend {
         true
     }
 
+    fn supports_delta_crop(&self) -> bool {
+        true
+    }
+
     fn take_events(&self) -> Option<mpsc::Receiver<LiveEvent>> {
         self.rx.lock().take()
     }
@@ -294,6 +312,39 @@ impl LiveBackend for GeminiLiveBackend {
         GeminiLiveBackend::send_image(self, jpeg).await
     }
 
+    async fn send_image_with_caption(
+        &self,
+        jpeg: &[u8],
+        caption: Option<&str>,
+    ) -> Result<(), LiveError> {
+        // Base64-encode before enqueueing and send caption + JPEG as one atomic batch
+        // so concurrent senders/cancels can never interleave or emit an orphan caption.
+        let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
+        let media = json!({
+            "realtimeInput": {
+                "mediaChunks": [{
+                    "mimeType": "image/jpeg",
+                    "data": b64
+                }]
+            }
+        });
+        if let Some(note) = caption.filter(|s| !s.trim().is_empty()) {
+            let safe_note = scrub_live_secret(note, self.api_key.as_deref());
+            let cap = json!({
+                "clientContent": {
+                    "turns": [{
+                        "role": "user",
+                        "parts": [{ "text": safe_note }]
+                    }],
+                    "turnComplete": false
+                }
+            });
+            self.send_json_batch(vec![cap, media]).await
+        } else {
+            self.send_json(media).await
+        }
+    }
+
     async fn send_tool_result(
         &self,
         call_id: &str,
@@ -322,9 +373,11 @@ impl LiveBackend for GeminiLiveBackend {
     }
 
     async fn close(&self) -> Result<(), LiveError> {
-        let _ =
-            tokio::time::timeout(Duration::from_millis(250), self.tx.send(Message::Close(None)))
-                .await;
+        let _ = tokio::time::timeout(
+            Duration::from_millis(250),
+            self.tx.send(vec![Message::Close(None)]),
+        )
+        .await;
         tokio::time::sleep(Duration::from_millis(25)).await;
         self.shutdown_sync();
         Ok(())

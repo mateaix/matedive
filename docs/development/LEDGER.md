@@ -25,8 +25,8 @@
 | **R17** | Real-time perception depth: own-window exclusion, target-app `sourceRect` cropping & delta-box Live video | Completed | `89dae8d` |
 | **R18** | In-situ tutoring annotations (`Step` badges, `Answer` cards, TTL fade, dismiss) & full 9-tool Live synergy | Completed | `08057f7` |
 | **R19** | Native execution reliability, takeover pause/resume UX & VAD silence-trimming voice pipeline | Completed | `07e2267` |
-| **R20** | Expanded closed-loop E2E, Criterion benchmarks, whole-repo audit & `.app`/`.dmg` release | Completed | Pending push |
-| **R21** | Bbox-tagged delta-box Live video & Live `click @tN` coordinate-verb grounding parity | Planned | — |
+| **R20** | Expanded closed-loop E2E, Criterion benchmarks, whole-repo audit & `.app`/`.dmg` release | Completed | `55e04a0` |
+| **R21** | Bbox-tagged delta-box Live video & Live `click @tN` coordinate-verb grounding parity | Completed | Pending push |
 | **R22** | Speculative voice pre-transcription (`EarlyTranscriber`) & live mic level feedback | Planned | — |
 | **R23** | Benchmark expansion, 5-language docs parity sync, final audit & release refresh | Planned | — |
 
@@ -749,3 +749,32 @@ Independent reviewer subagent (`R20 Final Adversarial Reviewer`) audited the ent
 
 ### Next Round (R21)
 Enable bbox-tagged delta-box Live video in `GeminiLiveBackend` (`supports_delta_crop` + `send_image_with_caption` with non-turn-completing coordinate hint) and add screenshot-space projection for coordinate verbs (`click`, `double`, `move`, `point`) targeting `@tN`/`@"label"` in `resolve_live_line`.
+
+## R21 Execution Log
+
+### Dual-Benchmark Gap Addressed
+- **Freefall / Skydive gap**: Channel 2 Live `GeminiLiveBackend` previously sent full frames only because delta JPEG chunks lacked crop-bbox coordinate metadata; additionally, `resolve_live_line` returned `#n` for coordinate-only verbs (`click @t1`, `drag`, `scroll`, `arrow`), causing parse errors in `matedive_act` / `matedive_draw`.
+
+### Completed Capabilities
+- `crates/dive-vision/src/lib.rs`: added `DeltaCrop` struct and `diff_box_crop_jpeg_with_rect(...)` returning exact 32px-padded integer source bounds `(src_x, src_y, src_w, src_h)` plus encoded output size `(out_w, out_h)` (`diff_box_crop_jpeg` delegates cleanly).
+- `crates/dive-live/src/{lib,gemini_live}.rs`:
+  - Added `LiveBackend::supports_delta_crop(&self) -> bool` (default `false`) and `send_image_with_caption(&self, jpeg, caption)`.
+  - Upgraded `GeminiLiveBackend` to atomic batch channel `mpsc::Sender<Vec<Message>>`, base64-encoding JPEG before enqueueing, scrubbing caption secrets via `scrub_live_secret`, and emitting `[clientContent(turnComplete: false), mediaChunks]` as one indivisible batch so concurrent senders/cancels cannot interleave or orphan captions.
+  - Upgraded WS loopback tests to parse JSON strictly (verifying `role == "user"`, `turnComplete == false`, decoded JPEG bytes, whitespace-only caption suppression, and `!OpenAIRealtimeBackend::supports_delta_crop()`).
+- `apps/desktop/src-tauri/src/live.rs`:
+  - Passed `b.supports_delta_crop()` into `decide_live_frame(...)` and formatted exact `[x,y,w,h]` + encoded `out_w×out_h` crop captions from `DeltaCrop`.
+  - Added `strip_leading_decorations` + `is_coordinate_verb` (covering decorated bullets/numbers/backticks, `ink arrow`/`ink line`, `click`/`left_click`/`tap`/`double`/`dblclick`/`double_click`/`move`/`drag`/`scroll`/`copy`/`inspect`/`point`/`arrow`/`line`; removed unsupported `right_click`).
+  - Eliminated double-projection of `Resolver::resolve_semantic` / `FoundEntry` screenshot-pixel coordinates on 2× Retina and negative-origin multi-display setups, enforced bounds checks against `[0, table.width) × [0, table.height)`, and required `table.frame_seq == frame.seq` when pairing `elements.latest()` with `frames.latest()` in `matedive_draw`.
+
+### Test Evidence (R21)
+- `cargo run -p xtask -- check`: **PASS** (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `Info.plist` byte parity).
+- `cargo test --workspace`: **104/104 passed, 0 failed, 0 ignored** (incl. `dive-live` 4/4, `dive-vision` 3/3, `matedive-desktop-lib` 5/5 with 2× Retina + negative-origin left secondary display grounding tests, `matedive-e2e` 5/5 in 0.72s).
+- `cargo build -p matedive-desktop`: **PASS**.
+- `cargo run -p xtask -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- Read-only reference repo: `git -C /Users/mate/Codes/Open-Source/ai/freefall status --short` returned empty.
+
+### Adversarial Review Summary (R21)
+Independent reviewer subagent (`R21 Adversarial Reviewer`) audited `dive-live/src/{lib,gemini_live}.rs` and `src-tauri/src/live.rs` plus cross-crate callers. Reported **1 P0 / 4 P1 / 4 P2**. Fixed **the P0** (removed double `mapping.to_shot` projection in `resolve_live_line` and updated tests to set `table.display = Some(...)` across 2× Retina & negative-origin secondary displays), **all 4 P1** (`DeltaCrop` exact padded/downscaled caption; decorated/missing verbs in `is_coordinate_verb`; atomic `Vec<Message>` caption+JPEG batching in `GeminiLiveBackend`; `table.frame_seq == frame.seq` frame/element pairing), and **P2s** (edge-rounding bounds check, `CoordinateSpace::Pixel` invariant comment, `scrub_live_secret` on captions, strict JSON/base64 WS assertions + whitespace-only caption test + `!OpenAIRealtimeBackend::supports_delta_crop()`). Re-ran full verification suite green.
+
+### Next Round (R22)
+Add `EarlyTranscriber` in `crates/dive-voice` for speculative push-to-talk pre-transcription (0ms post-release wait on clean pause, automatic invalidation on continued speech) and live RMS mic-level metering feeding `OverlayController` / `BuddyAnimator`.

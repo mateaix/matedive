@@ -58,6 +58,11 @@ pub trait LiveBackend: Send + Sync {
     fn full_duplex(&self) -> bool {
         false
     }
+    /// Returns `true` when the backend supports attaching crop-bbox coordinate metadata
+    /// alongside localized delta JPEG frames (keeping model coordinates full-frame accurate).
+    fn supports_delta_crop(&self) -> bool {
+        false
+    }
     fn take_events(&self) -> Option<tokio::sync::mpsc::Receiver<LiveEvent>> {
         None
     }
@@ -65,6 +70,14 @@ pub trait LiveBackend: Send + Sync {
     async fn send_text(&self, text: &str) -> Result<(), LiveError>;
     async fn send_image(&self, _jpeg: &[u8]) -> Result<(), LiveError> {
         Ok(())
+    }
+    /// Sends an image frame with an optional coordinate-context caption for localized delta crops.
+    async fn send_image_with_caption(
+        &self,
+        jpeg: &[u8],
+        _caption: Option<&str>,
+    ) -> Result<(), LiveError> {
+        self.send_image(jpeg).await
     }
     async fn send_tool_result(
         &self,
@@ -268,7 +281,7 @@ mod tests {
             .await
             .unwrap();
             let (mut tx, mut rx) = ws.split();
-            // Receive session.update, audio, cancel
+            // Receive session.update, audio, cancel, function_call_output, response.create
             let mut received = Vec::new();
             for _ in 0..5 {
                 if let Some(Ok(Message::Text(t))) = rx.next().await {
@@ -288,6 +301,7 @@ mod tests {
         cfg.api_key = Some(LiveSecret::new("sk-rt-test-1111"));
         let backend = OpenAIRealtimeBackend::connect(cfg).await.unwrap();
         assert!(backend.endpoint_url().is_some());
+        assert!(!backend.supports_delta_crop());
         let mut events = backend.take_events().unwrap();
         backend.send_audio(&vec![0u8; 320], 16_000).await.unwrap();
         backend.interrupt().await.unwrap();
@@ -349,7 +363,7 @@ mod tests {
             .unwrap();
             let (mut tx, mut rx) = ws.split();
             let mut received = Vec::new();
-            for _ in 0..4 {
+            for _ in 0..6 {
                 if let Some(Ok(Message::Text(t))) = rx.next().await {
                     received.push(t.to_string());
                 }
@@ -370,8 +384,17 @@ mod tests {
         cfg.api_key = Some(LiveSecret::new("goog-live-7777"));
         let backend = GeminiLiveBackend::connect(cfg).await.unwrap();
         assert!(backend.endpoint_url().is_some());
+        assert!(backend.supports_delta_crop());
         let mut events = backend.take_events().unwrap();
-        backend.send_image(&[0xff, 0xd8, 0xff, 0xd9]).await.unwrap();
+        backend
+            .send_image_with_caption(
+                &[0xff, 0xd8, 0xff, 0xd9],
+                Some("Delta crop [10,20,100,80] of 1280x800 frame"),
+            )
+            .await
+            .unwrap();
+        // Whitespace-only caption sends only the JPEG media chunk (no clientContent).
+        backend.send_image_with_caption(&[0xff, 0xd8, 0xff, 0xd9], Some("   ")).await.unwrap();
         backend.send_text("hello").await.unwrap();
         backend
             .send_tool_result("c1", "matedive_observe", &serde_json::json!({ "ok": true }))
@@ -402,8 +425,26 @@ mod tests {
         ] {
             assert!(received[0].contains(tool), "missing tool {tool} in Gemini setup");
         }
-        assert!(received[1].contains("image/jpeg"));
-        assert!(received[2].contains("clientContent"));
-        assert!(received[3].contains("toolResponse"));
+        use base64::Engine;
+        let cap_json: serde_json::Value = serde_json::from_str(&received[1]).unwrap();
+        assert_eq!(cap_json["clientContent"]["turnComplete"], false);
+        assert_eq!(cap_json["clientContent"]["turns"][0]["role"], "user");
+        assert!(
+            cap_json["clientContent"]["turns"][0]["parts"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Delta crop [10,20,100,80]")
+        );
+        let img_json: serde_json::Value = serde_json::from_str(&received[2]).unwrap();
+        assert_eq!(img_json["realtimeInput"]["mediaChunks"][0]["mimeType"], "image/jpeg");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(img_json["realtimeInput"]["mediaChunks"][0]["data"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(decoded, vec![0xff, 0xd8, 0xff, 0xd9]);
+        let ws_only_img: serde_json::Value = serde_json::from_str(&received[3]).unwrap();
+        assert!(ws_only_img.get("clientContent").is_none());
+        assert_eq!(ws_only_img["realtimeInput"]["mediaChunks"][0]["mimeType"], "image/jpeg");
+        assert!(received[4].contains("clientContent"));
+        assert!(received[5].contains("toolResponse"));
     }
 }

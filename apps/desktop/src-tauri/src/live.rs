@@ -101,9 +101,96 @@ fn parse_quoted_prefix(s: &str) -> Result<(String, &str), String> {
     Err("unterminated quote in semantic target".to_string())
 }
 
+fn strip_leading_decorations(raw: &str) -> &str {
+    let mut s = raw.trim();
+    for prefix in ["- ", "* ", "• "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+            break;
+        }
+    }
+    if let Some(dot) = s.find(". ")
+        && dot > 0
+        && s[..dot].bytes().all(|b| b.is_ascii_digit())
+    {
+        s = s[dot + 2..].trim();
+    }
+    if s.len() >= 2 && s.starts_with('`') && s.ends_with('`') {
+        s = s[1..s.len() - 1].trim();
+    }
+    s
+}
+
+fn is_coordinate_verb(line: &str) -> bool {
+    let cleaned = strip_leading_decorations(line);
+    let mut parts = cleaned.split_whitespace();
+    let first = parts.next().unwrap_or("").to_ascii_lowercase();
+    let first = first.split('(').next().unwrap_or(&first);
+    let verb = if first == "ink" {
+        parts.next().unwrap_or("").to_ascii_lowercase()
+    } else {
+        first.to_string()
+    };
+    matches!(
+        verb.as_str(),
+        "click"
+            | "left_click"
+            | "tap"
+            | "double"
+            | "dblclick"
+            | "double_click"
+            | "move"
+            | "drag"
+            | "scroll"
+            | "copy"
+            | "inspect"
+            | "point"
+            | "arrow"
+            | "line"
+    )
+}
+
+/// Formats a resolved target for `CoordinateSpace::Pixel` parsing.
+/// `shot_pt` comes from `Resolver::resolve_semantic` (or cached `FoundEntry.point`) and is
+/// ALREADY projected into screenshot pixels using `table.display/width/height` — never re-project it.
+fn format_resolved_target(
+    element_n: Option<u32>,
+    shot_pt: Point,
+    coord_verb: bool,
+    table: &ElementTable,
+) -> Result<String, String> {
+    if coord_verb {
+        if !shot_pt.x.is_finite() || !shot_pt.y.is_finite() {
+            return Err("non-finite target coordinates".to_string());
+        }
+        let max_x = table.width.saturating_sub(1) as f64;
+        let max_y = table.height.saturating_sub(1) as f64;
+        if shot_pt.x < -0.5
+            || shot_pt.y < -0.5
+            || shot_pt.x > table.width as f64
+            || shot_pt.y > table.height as f64
+        {
+            return Err("target coordinates outside current frame bounds".to_string());
+        }
+        let x = shot_pt.x.round().clamp(0.0, max_x) as i64;
+        let y = shot_pt.y.round().clamp(0.0, max_y) as i64;
+        Ok(format!("{x} {y}"))
+    } else if let Some(n) = element_n {
+        Ok(format!("#{n}"))
+    } else {
+        if !shot_pt.x.is_finite() || !shot_pt.y.is_finite() {
+            return Err("non-finite target coordinates".to_string());
+        }
+        let x = shot_pt.x.round().max(0.0) as i64;
+        let y = shot_pt.y.round().max(0.0) as i64;
+        Ok(format!("{x} {y}"))
+    }
+}
+
 /// Resolves `@tN` cached find refs and `@"semantic label"` targets into concrete
-/// element refs or pixel coordinates before command parsing. Fails closed on secure fields
-/// or unknown/stale references.
+/// element refs (`#n`) for AX/draw verbs or screenshot-pixel coordinates (`x y`) for
+/// coordinate verbs (`CoordinateSpace::Pixel` invariant). Preserves `@` inside quotes
+/// verbatim and fails closed on secure fields, missing tables, or unknown/stale references.
 pub(crate) fn resolve_live_line(
     raw_line: &str,
     cache: &LiveFindCache,
@@ -113,6 +200,7 @@ pub(crate) fn resolve_live_line(
     if trimmed.is_empty() || !trimmed.contains('@') {
         return Ok(trimmed.to_string());
     }
+    let coord_verb = is_coordinate_verb(trimmed);
     let mut out = String::with_capacity(trimmed.len());
     let mut rest = trimmed;
     let mut in_quote = false;
@@ -153,11 +241,7 @@ pub(crate) fn resolve_live_line(
                 }
                 other => format!("grounding failed: {other:?}"),
             })?;
-            if let Some(n) = gt.element_n {
-                out.push_str(&format!("#{n}"));
-            } else {
-                out.push_str(&format!("{:.0} {:.0}", gt.point.x, gt.point.y));
-            }
+            out.push_str(&format_resolved_target(gt.element_n, gt.point, coord_verb, tbl)?);
             rest = tail;
         } else if let Some(after_t) = after_at.strip_prefix('t') {
             let digits_end = after_t.find(|c: char| !c.is_ascii_digit()).unwrap_or(after_t.len());
@@ -173,14 +257,12 @@ pub(crate) fn resolve_live_line(
             if tbl.frame_seq != entry.frame_seq || tbl.id != entry.table_id {
                 return Err(format!("stale find ref @{key} (screen changed; call find again)"));
             }
-            if let Some(n) = entry.element_n {
-                if tbl.elements.iter().any(|e| e.n == n && e.is_secure_field()) {
-                    return Err("refusing find ref targeting secure password field".to_string());
-                }
-                out.push_str(&format!("#{n}"));
-            } else {
-                out.push_str(&format!("{:.0} {:.0}", entry.point.x, entry.point.y));
+            if let Some(n) = entry.element_n
+                && tbl.elements.iter().any(|e| e.n == n && e.is_secure_field())
+            {
+                return Err("refusing find ref targeting secure password field".to_string());
             }
+            out.push_str(&format_resolved_target(entry.element_n, entry.point, coord_verb, tbl)?);
             rest = &after_at[digits_end + 1..];
         } else {
             out.push('@');
@@ -614,17 +696,15 @@ impl LiveController {
                     if frame.jpeg.is_empty() {
                         continue;
                     }
-                    // Current WS Live mediaChunks carry raw JPEG without crop-bbox metadata,
-                    // so keep `supports_delta = false` until bbox-tagged frames land in R18.
                     let action = decide_live_frame(
                         frame.changed,
                         frame.changed_rect,
                         frame.width,
                         frame.height,
                         frames_sent,
-                        false,
+                        b.supports_delta_crop(),
                     );
-                    let (payload_opt, is_crop) = match action {
+                    let (payload_opt, caption_opt, is_crop) = match action {
                         LiveFrameAction::Skip => {
                             if gen_ref.load(Ordering::SeqCst) != my_gen {
                                 break;
@@ -637,20 +717,31 @@ impl LiveController {
                             let _ = app_v.emit_to("main", "live://state", snap);
                             continue;
                         }
-                        LiveFrameAction::SendFull => (Some(frame.jpeg.to_vec()), false),
+                        LiveFrameAction::SendFull => (Some(frame.jpeg.to_vec()), None, false),
                         LiveFrameAction::SendDelta(rect) => {
                             let src = frame.jpeg.clone();
                             let fw = frame.width;
                             let fh = frame.height;
                             let crop_res = tauri::async_runtime::spawn_blocking(move || {
-                                dive_vision::diff_box_crop_jpeg(&src, rect, fw, fh, 768)
+                                dive_vision::diff_box_crop_jpeg_with_rect(&src, rect, fw, fh, 768)
                             })
                             .await;
                             match crop_res {
-                                Ok(Ok(Some((bytes, _, _)))) if bytes.len() < frame.jpeg.len() => {
-                                    (Some(bytes), true)
+                                Ok(Ok(Some(crop))) if crop.jpeg.len() < frame.jpeg.len() => {
+                                    let note = format!(
+                                        "Delta crop [x={},y={},w={},h={}] encoded as {}x{} from {}x{} full frame; coordinates remain full-frame.",
+                                        crop.src_x,
+                                        crop.src_y,
+                                        crop.src_w,
+                                        crop.src_h,
+                                        crop.out_w,
+                                        crop.out_h,
+                                        frame.width,
+                                        frame.height
+                                    );
+                                    (Some(crop.jpeg), Some(note), true)
                                 }
-                                Ok(Ok(_)) => (Some(frame.jpeg.to_vec()), false),
+                                Ok(Ok(_)) => (Some(frame.jpeg.to_vec()), None, false),
                                 Ok(Err(_)) | Err(_) => continue,
                             }
                         }
@@ -666,7 +757,8 @@ impl LiveController {
                         if gen_ref.load(Ordering::SeqCst) != my_gen || s.kill_switch.is_killed() {
                             break;
                         }
-                        if b.send_image(&bytes).await.is_err() {
+                        if b.send_image_with_caption(&bytes, caption_opt.as_deref()).await.is_err()
+                        {
                             break;
                         }
                         if gen_ref.load(Ordering::SeqCst) != my_gen {
@@ -1081,7 +1173,10 @@ async fn dispatch_live_tool(
                         overlay.clear_annotations();
                         drawn += 1;
                     } else {
-                        let projected = if let Some(frame) = frame_opt.as_ref() {
+                        let matched_frame = frame_opt
+                            .as_ref()
+                            .filter(|f| table.as_ref().is_none_or(|t| t.frame_seq == f.seq));
+                        let projected = if let Some(frame) = matched_frame {
                             crate::overlay::project_shot_draw_for_overlay(
                                 app,
                                 overlay,
@@ -1090,6 +1185,8 @@ async fn dispatch_live_tool(
                                 frame.height,
                                 d,
                             )
+                        } else if table.is_some() && frame_opt.is_some() {
+                            None
                         } else {
                             Some((d, overlay.active_display()))
                         };
@@ -1399,12 +1496,18 @@ mod tests {
 
     #[test]
     fn live_find_cache_and_resolve_live_line_ground_and_fail_closed() {
-        let table = ElementTable {
+        let mut table = ElementTable {
             id: "e1".into(),
             frame_seq: 7,
             width: 1280,
-            height: 800,
-            display: None,
+            height: 832,
+            display: Some(dive_protocol::DisplayGeometry {
+                id: 1,
+                width_pt: 1512.0,
+                height_pt: 982.0,
+                scale: 2.0,
+                origin: Point::new(0.0, 0.0),
+            }),
             elements: vec![
                 AxElement {
                     n: 3,
@@ -1417,7 +1520,7 @@ mod tests {
                     help: None,
                     ancestor: None,
                     dialog: None,
-                    frame: Rect::new(100.0, 200.0, 80.0, 32.0),
+                    frame: Rect::new(716.0, 475.0, 80.0, 32.0), // center (756, 491) -> shot (640, 416)
                     enabled: true,
                     layer: None,
                 },
@@ -1441,12 +1544,39 @@ mod tests {
         let mut cache = LiveFindCache::default();
         let ref1 = cache.insert(FoundEntry {
             element_n: Some(3),
-            point: Point::new(140.0, 216.0),
+            point: Point::new(640.0, 416.0), // already projected shot px from resolve_semantic
             frame_seq: 7,
             table_id: "e1".into(),
         });
         assert_eq!(ref1, "t1");
         assert_eq!(resolve_live_line("press @t1", &cache, Some(&table)).unwrap(), "press #3");
+        // No double-projection on 2x Retina: both `@t1` and `@"Save"` emit exact shot pixels (640, 416).
+        assert_eq!(resolve_live_line("click @t1", &cache, Some(&table)).unwrap(), "click 640 416");
+        assert_eq!(
+            resolve_live_line("click @\"Save\"", &cache, Some(&table)).unwrap(),
+            "click 640 416"
+        );
+        // Decorated coordinate verbs are recognized and projected.
+        assert_eq!(
+            resolve_live_line("- click @t1", &cache, Some(&table)).unwrap(),
+            "- click 640 416"
+        );
+        // Left secondary display (negative origin) must not double-project.
+        let left_disp = dive_protocol::DisplayGeometry {
+            id: 2,
+            width_pt: 1920.0,
+            height_pt: 1080.0,
+            scale: 1.0,
+            origin: Point::new(-1920.0, 0.0),
+        };
+        table.display = Some(left_disp);
+        table.width = 1280;
+        table.height = 720;
+        table.elements[0].frame = Rect::new(-1000.0, 524.0, 80.0, 32.0); // center (-960, 540) -> shot (640, 360)
+        assert_eq!(
+            resolve_live_line("click @\"Save\"", &cache, Some(&table)).unwrap(),
+            "click 640 360"
+        );
         assert_eq!(
             resolve_live_line("step 1 @\"Save\" \"Click here\"", &cache, Some(&table)).unwrap(),
             "step 1 #3 \"Click here\""

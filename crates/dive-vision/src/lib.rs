@@ -209,15 +209,28 @@ pub fn should_send_delta_crop(changed_rect: Rect, frame_w: u32, frame_h: u32) ->
     fraction > 0.0 && fraction < 0.45
 }
 
+/// Exact source crop coordinates and encoded output dimensions for a localized delta JPEG.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeltaCrop {
+    pub jpeg: Vec<u8>,
+    pub src_x: u32,
+    pub src_y: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+    pub out_w: u32,
+    pub out_h: u32,
+}
+
 /// Decodes a JPEG frame with anti-decompression-bomb limits and returns a compact padded
-/// RGB JPEG crop (quality 72, downscale-only) when `changed_rect` covers `< 45%` of the frame.
-pub fn diff_box_crop_jpeg(
+/// RGB JPEG crop (quality 70, downscale-only) plus exact `(src_x, src_y, src_w, src_h, out_w, out_h)`
+/// when `changed_rect` covers `< 45%` of the frame.
+pub fn diff_box_crop_jpeg_with_rect(
     jpeg: &[u8],
     changed_rect: Rect,
     frame_w: u32,
     frame_h: u32,
     max_edge: u32,
-) -> Result<Option<(Vec<u8>, u32, u32)>, String> {
+) -> Result<Option<DeltaCrop>, String> {
     if !should_send_delta_crop(changed_rect, frame_w, frame_h) {
         return Ok(None);
     }
@@ -294,7 +307,28 @@ pub fn diff_box_crop_jpeg(
     encoder
         .encode(out_img.as_raw(), zw_u16, zh_u16, jpeg_encoder::ColorType::Rgb)
         .map_err(|e| format!("JPEG encode failed: {e}"))?;
-    Ok(Some((out, zw, zh)))
+    Ok(Some(DeltaCrop {
+        jpeg: out,
+        src_x: x0,
+        src_y: y0,
+        src_w: cw,
+        src_h: ch,
+        out_w: zw,
+        out_h: zh,
+    }))
+}
+
+/// Decodes a JPEG frame with anti-decompression-bomb limits and returns a compact padded
+/// RGB JPEG crop (quality 70, downscale-only) when `changed_rect` covers `< 45%` of the frame.
+pub fn diff_box_crop_jpeg(
+    jpeg: &[u8],
+    changed_rect: Rect,
+    frame_w: u32,
+    frame_h: u32,
+    max_edge: u32,
+) -> Result<Option<(Vec<u8>, u32, u32)>, String> {
+    Ok(diff_box_crop_jpeg_with_rect(jpeg, changed_rect, frame_w, frame_h, max_edge)?
+        .map(|d| (d.jpeg, d.out_w, d.out_h)))
 }
 
 #[cfg(test)]
