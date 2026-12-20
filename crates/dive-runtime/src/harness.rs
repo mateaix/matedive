@@ -17,12 +17,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-pub(crate) struct BusyGuard {
+pub struct BusyGuard {
     flag: Arc<AtomicBool>,
 }
 
 impl BusyGuard {
-    pub(crate) fn try_acquire(flag: Arc<AtomicBool>) -> Result<Self, String> {
+    pub fn try_acquire(flag: Arc<AtomicBool>) -> Result<Self, String> {
         flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .map_err(|_| "another agent run is already active".to_string())?;
         Ok(Self { flag })
@@ -947,7 +947,7 @@ impl Brain {
         self.run_with_guard(prompt, busy).await
     }
 
-    pub(crate) async fn run_with_guard(
+    pub async fn run_with_guard(
         &self,
         prompt: &str,
         _busy: BusyGuard,

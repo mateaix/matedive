@@ -60,8 +60,10 @@ export type DrawShape =
   | 'ellipse'
   | 'line'
   | 'arrow'
+  | 'step'
   | 'label'
   | 'card'
+  | 'answer'
   | 'text'
   | 'clear'
   | 'erase';
@@ -73,10 +75,12 @@ export interface AnnotationItem {
   from: Point | null;
   to: Point | null;
   element: number | null;
+  step_number?: number | null;
   text: string | null;
   color: string;
   keep: boolean;
   progress: number;
+  opacity?: number;
 }
 
 export interface ConfirmSnapshot {

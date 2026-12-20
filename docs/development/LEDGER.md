@@ -22,8 +22,8 @@
 | **R14** | Final hardening, full adversarial review, regression & distributable macOS `.app`/`.dmg` release | Completed | `b3e2549` |
 | **R15** | Mid-flight dynamic steering, speculative streaming line execution, real `Command::Task` delegation & live macOS `SCStream`/`AXPress` fixes | Completed | `895c68e` |
 | **R16** | Skydive-grade minimalist top-center floating pill HUD & on-overlay clickable Stop/Takeover pill | Completed | `74bd626` |
-| **R17** | Real-time perception depth: own-window exclusion, target-app `sourceRect` cropping & delta-box Live video | Completed | Pending push |
-| **R18** | In-situ tutoring annotations (`Step` badges, `Answer` cards, TTL fade, dismiss) & full Live tool synergy | Planned | — |
+| **R17** | Real-time perception depth: own-window exclusion, target-app `sourceRect` cropping & delta-box Live video | Completed | `89dae8d` |
+| **R18** | In-situ tutoring annotations (`Step` badges, `Answer` cards, TTL fade, dismiss) & full 9-tool Live synergy | Completed | Pending push |
 | **R19** | Native execution reliability, takeover pause/resume UX & early-endpointing voice | Planned | — |
 | **R20** | Dual-benchmark performance shootout, expanded closed-loop E2E, final adversarial audit & release | Planned | — |
 
@@ -629,3 +629,41 @@ Independent reviewer subagent (`R17 Adversarial Reviewer`) audited `dive-vision/
 
 ### Next Round (R18)
 Upgrade in-situ tutoring annotations (`DrawShape::Step` numbered badges, `Answer` cards, TTL auto-fade, click-to-dismiss) and expand Channel 2 Live tool synergy from 5 tools to full Freefall/Skydive parity (`matedive_find`, `matedive_draw`, `matedive_check`, `matedive_task`) with bbox-aware live frame descriptions.
+
+## R18 Execution Log
+
+### Dual-Benchmark Gap Addressed
+- **Freefall gap**: Channel 2 Live sessions previously exposed only 5 tools (`observe`, `act`, `point`, `set_mode`, `stop`), lacking semantic element lookup (`find`), tutoring ink/badges (`draw`), vision predicate checks (`check`), and delegated task control (`task`).
+- **ChatGPT Skydive gap**: Overlay annotations lacked numbered tutoring `Step` badges, glassmorphic `Answer` cards, and automatic TTL fade-out so stale guidance clears smoothly without manual cleanup.
+
+### Completed Capabilities
+- `crates/dive-protocol/src/command.rs`:
+  - Added `DrawShape::{Step, Answer}` and `DrawCommand.step_number: Option<u32>`.
+  - Extended `parse_draw_line` with `step 1..=99`, `answer`/`card` (requiring non-empty quoted text, optional `x y`), `arrow`/`line` 4-arg, `circle` 3-arg radius, `label`/`text` 2-arg, `highlight` → `DrawShape::Highlight`, trailing `keep` via `parse_quoted_with_tail`, negative-origin global coord preservation (removed `.max(0.0)` clamp), and strict rejection of non-positive or partial args.
+- `crates/dive-overlay/src/{board.rs, lib.rs}`:
+  - Added TTL auto-fade (`DEFAULT_ANNOTATION_TTL_S = 8.0`, `ANSWER_ANNOTATION_TTL_S = 14.0`, `ANNOTATION_FADE_OUT_S = 0.6`), `step_number`, `opacity`, `ttl_remaining_s`, solid-rect hit testing for `Step`/`Answer`, and shared answer budget (`Card | Answer`).
+  - Fixed `Erase { element }` `kept_used` budget leak, added internal 512/280-char text truncation, and added `is_visually_animating()` + `step_with_dirty()` to eliminate 60 Hz IPC churn during static TTL holds.
+- `apps/desktop/src/lib/overlayMath.ts` & `apps/desktop/src/components/OverlayStage.tsx`:
+  - Rendered interactive numbered `Step` badges and glassmorphic `Answer`/`Card` tutoring cards with opacity fading, viewport clamping, and dismiss `X`.
+- `crates/dive-live/src/lib.rs`, `crates/dive-runtime/src/{lib.rs, harness.rs, mcp.rs}`, & `apps/desktop/src-tauri/src/{overlay.rs, live.rs, lib.rs}`:
+  - Expanded `live_tool_declarations()` and `LIVE_ALLOWED_TOOLS` from 5 to **9 tools** (added `matedive_find`, `matedive_draw`, `matedive_check`, `matedive_task`); updated both OpenAI Realtime & Gemini Live WS tests.
+  - Added bounded `LiveFindCache` (`MAX_FIND_REFS = 64`, FIFO, bound to `table_id` + `frame_seq`) and quote-safe, fail-closed `resolve_live_line` (`@tN` / `@"label"`).
+  - Fixed double-projection of `#N` global Quartz `AxElement.frame` rects in `project_shot_draw_for_overlay`; used `step_with_dirty` in `spawn_overlay_loop` (50ms silent tick during static TTL holds).
+  - Exported `BusyGuard` & `Brain::run_with_guard`; honored `"kind": "bool"` → `QuestionKind::Predicate` in `SessionMcpHandler::matedive_decide`.
+  - Hardened `matedive_check` (fail-honest on `decider.text_only()`, `<UNTRUSTED_ACTION_DATA>` wrapping), `matedive_task` (policy `allowed_modes` + `extra_deny_substrings`, `BusyGuard` pre-spawn, `session.dispatch` auditing, `pending_confirm` queueing, completion-race handling), and `matedive_act` (2048-byte & newline checks before resolution).
+
+### Test Evidence (R18)
+- `cd apps/desktop && npm test`: **8/8 passed** (Vitest 5.1.2: 5-language 114-key parity + HUD math).
+- `cd apps/desktop && npm run build`: **PASS** (`tsc --noEmit && vite build`, 228 ms; `dist/assets/index-BEN3EgyG.js` 300.84 kB).
+- `cargo run -p xtask -- check`: **PASS** (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `Info.plist` byte parity).
+- `cargo run -p xtask -- verify-schemas`: **PASS** (`schema_spec` 4/4, `governance_spi` 3/3).
+- `cargo test --workspace`: **100/100 passed, 0 failed, 0 ignored** (incl. `dive-protocol` 8/8 + `schema_spec` 4/4, `dive-overlay` 6/6, `dive-live` 4/4, `dive-runtime` 14/14, `matedive-desktop-lib` 5/5, `matedive-e2e` 4/4).
+- `cargo build -p matedive-desktop`: **PASS**.
+- `cargo run -p xtask -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- Read-only reference repo: `git -C /Users/mate/Codes/Open-Source/ai/freefall status --short` returned empty.
+
+### Adversarial Review Summary (R18)
+Independent reviewer subagent (`R18 Adversarial Reviewer`) audited `dive-protocol/src/command.rs`, `dive-overlay/src/{board,lib}.rs`, `dive-live/src/lib.rs`, `src-tauri/src/{overlay,live,lib}.rs`, `overlayMath.ts`, and `OverlayStage.tsx`. Reported **0 P0 / 5 P1 / 7 P2**. Fixed **all 5 P1** (global Quartz double-projection for `#N` rects; fake `0.0` in `matedive_check` + `QuestionKind::Predicate` + untrusted wrapping; `matedive_task` governance `allowed_modes`/`extra_deny_substrings`; `BusyGuard` TOCTOU/`pending_confirm`/audit/completion-race in `matedive_task`; fail-closed `@tN` when `table` is `None`) and **6 P2** (`Erase` `kept_used` leak, `parse_draw_line` validation/caps/`Highlight` mapping, `step_with_dirty` eliminating 60 Hz TTL IPC storm, `matedive_act` size/newline check before resolution, internal `DrawBoard` text truncation, `LiveFindCache` `table_id` binding). Deferred P2: translating `click @t1` element refs in `matedive_act`. Re-ran full verification suite with 100/100 Cargo + 8/8 Vitest passing.
+
+### Next Round (R19)
+Native execution reliability (`AXValue` readback verification & fallback for custom controls), instant user takeover pause/resume UX banner in `HudPill.tsx` (preserving paused prompt/context across 5-language i18n), and wiring `EnergyVAD` + `EarlyTranscriber` into `VoiceController`.

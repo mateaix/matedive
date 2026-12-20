@@ -126,8 +126,9 @@ function drawAnnotation(
   reducedMotion: boolean,
 ) {
   const k = reducedMotion ? 1 : cubicEaseOut(item.progress);
+  const fade = item.opacity ?? 1;
   ctx.save();
-  ctx.globalAlpha = Math.max(0.2, k);
+  ctx.globalAlpha = Math.max(0, Math.min(1, Math.max(0.2, k) * fade));
 
   if ((item.shape === 'box' || item.shape === 'highlight') && item.rect) {
     const { x, y, w, h } = item.rect;
@@ -263,7 +264,9 @@ export function OverlayStage() {
         (cur.buddy.active_anim ||
           cur.buddy.state === 'listening' ||
           cur.buddy.state === 'thinking' ||
-          cur.annotations.some((a) => a.progress < 1));
+          cur.annotations.some(
+            (a) => a.progress < 1 || (!a.keep && (a.opacity ?? 1) < 1),
+          ));
       if (continuous) {
         rafRef.current = window.requestAnimationFrame(render);
       }
@@ -436,7 +439,97 @@ export function OverlayStage() {
       )}
 
       {snap.annotations.map((ann) => {
-        if (!ann.rect || !ann.text) return null;
+        if (!ann.rect) return null;
+        const opacity = ann.opacity ?? 1;
+
+        if (ann.shape === 'step') {
+          const stepPos = clampOverlayPill(
+            ann.rect.x,
+            ann.rect.y,
+            ann.text ? 200 : 56,
+            32,
+            window.innerWidth,
+            window.innerHeight,
+            0,
+            0,
+          );
+          return (
+            <div
+              key={ann.id}
+              onMouseEnter={() => enterInteractive(ann.id)}
+              onMouseLeave={() => leaveInteractive(ann.id)}
+              style={{ left: stepPos.x, top: stepPos.y, opacity }}
+              className="pointer-events-auto fixed flex items-center gap-1.5 rounded-full border border-sky-400/70 bg-slate-950/94 py-0.5 pr-1.5 pl-0.5 text-[11px] font-medium text-slate-100 shadow-xl backdrop-blur"
+            >
+              <span
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-bold text-slate-950"
+                style={{ backgroundColor: ann.color || '#38bdf8' }}
+              >
+                {ann.step_number ?? 1}
+              </span>
+              {ann.text && <span className="max-w-[160px] truncate">{ann.text}</span>}
+              <button
+                type="button"
+                aria-label={t('confirm.cancel')}
+                onClick={() => {
+                  if (isTauriHost()) {
+                    void invoke('overlay_dismiss_annotation', { id: ann.id }).catch(
+                      () => undefined,
+                    );
+                  }
+                  leaveInteractive(ann.id);
+                }}
+                className="rounded-full p-0.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          );
+        }
+
+        if ((ann.shape === 'answer' || ann.shape === 'card') && ann.text) {
+          const cardPos = clampOverlayPill(
+            ann.rect.x,
+            ann.rect.y,
+            340,
+            120,
+            window.innerWidth,
+            window.innerHeight,
+            0,
+            0,
+          );
+          return (
+            <div
+              key={ann.id}
+              onMouseEnter={() => enterInteractive(ann.id)}
+              onMouseLeave={() => leaveInteractive(ann.id)}
+              style={{ left: cardPos.x, top: cardPos.y, opacity }}
+              className="pointer-events-auto fixed flex max-w-[340px] items-start gap-2 rounded-2xl border border-sky-400/50 bg-slate-950/94 p-3 text-xs leading-relaxed text-slate-100 shadow-2xl backdrop-blur-xl"
+            >
+              <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-sky-500 text-[10px] font-bold text-slate-950">
+                M
+              </span>
+              <p className="min-w-0 flex-1 whitespace-pre-wrap break-words">{ann.text}</p>
+              <button
+                type="button"
+                aria-label={t('confirm.cancel')}
+                onClick={() => {
+                  if (isTauriHost()) {
+                    void invoke('overlay_dismiss_annotation', { id: ann.id }).catch(
+                      () => undefined,
+                    );
+                  }
+                  leaveInteractive(ann.id);
+                }}
+                className="shrink-0 rounded-md p-0.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          );
+        }
+
+        if (!ann.text) return null;
         const annPos = clampOverlayPill(
           ann.rect.x,
           ann.rect.y - 24,
@@ -453,7 +546,7 @@ export function OverlayStage() {
             onMouseEnter={() => enterInteractive(ann.id)}
             onMouseLeave={() => leaveInteractive(ann.id)}
             className="pointer-events-auto fixed flex items-center gap-1.5 rounded-md border border-slate-700/80 bg-slate-950/90 px-2 py-0.5 text-[11px] font-medium text-slate-100 shadow"
-            style={{ left: annPos.x, top: annPos.y }}
+            style={{ left: annPos.x, top: annPos.y, opacity }}
           >
             <span className="flex h-3.5 w-3.5 items-center justify-center rounded-sm bg-sky-500 text-[9px] font-bold text-slate-950">
               M

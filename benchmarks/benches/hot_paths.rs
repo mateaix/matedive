@@ -90,6 +90,7 @@ fn bench_overlay_buddy_tick_and_hit_test(c: &mut Criterion) {
                 from: None,
                 to: None,
                 element: None,
+                step_number: None,
                 text: None,
                 color: None,
                 keep: false,

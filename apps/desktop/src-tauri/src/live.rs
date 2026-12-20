@@ -1,16 +1,22 @@
 use crate::overlay::OverlayController;
 use dive_governance::PolicyEngine;
+use dive_grounding::{ElementTable, GroundingError, Resolver};
 use dive_live::{LiveBackend, LiveConfig, LiveEvent, LiveKind, LiveSecret, Usage, connect_live};
 use dive_mcp::McpHandler;
 use dive_model::Decider;
 use dive_overlay::BuddyVisualState;
-use dive_runtime::{Session, SessionMcpHandler};
-use dive_safety::EgressPolicy;
+use dive_protocol::{
+    Command, CoordinateSpace, DrawShape, Mode, Point, Rect, TaskOp,
+    command::{ParseContext, parse_line},
+};
+use dive_runtime::mcp::SharedProviderSlot;
+use dive_runtime::{Brain, Session, SessionMcpHandler, TaskStatus};
+use dive_safety::{EgressPolicy, Verdict};
 use dive_voice::{AudioPlayer, MicCapture, is_stop};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use std::collections::BTreeMap;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -18,8 +24,171 @@ use tauri::async_runtime::JoinHandle;
 use tauri::{AppHandle, Emitter};
 
 const MAX_CONCURRENT_LIVE_TOOLS: usize = 16;
-const LIVE_ALLOWED_TOOLS: &[&str] =
-    &["matedive_observe", "matedive_act", "matedive_point", "matedive_set_mode", "matedive_stop"];
+const MAX_FIND_REFS: usize = 64;
+const MAX_LIVE_DRAW_LINES: usize = 12;
+const MAX_LIVE_LINE_BYTES: usize = 512;
+const MAX_ACT_LINE_BYTES: usize = 2_048;
+const MAX_LIVE_QUESTION_BYTES: usize = 1_024;
+const LIVE_ALLOWED_TOOLS: &[&str] = &[
+    "matedive_observe",
+    "matedive_act",
+    "matedive_find",
+    "matedive_draw",
+    "matedive_check",
+    "matedive_task",
+    "matedive_point",
+    "matedive_set_mode",
+    "matedive_stop",
+];
+
+#[derive(Debug, Clone)]
+pub(crate) struct FoundEntry {
+    pub element_n: Option<u32>,
+    pub point: Point,
+    pub frame_seq: u64,
+    pub table_id: String,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct LiveFindCache {
+    next_id: u64,
+    order: VecDeque<String>,
+    entries: BTreeMap<String, FoundEntry>,
+}
+
+impl LiveFindCache {
+    pub fn insert(&mut self, entry: FoundEntry) -> String {
+        self.next_id += 1;
+        let key = format!("t{}", self.next_id);
+        while self.entries.len() >= MAX_FIND_REFS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key.clone(), entry);
+        key
+    }
+
+    pub fn get(&self, key: &str) -> Option<&FoundEntry> {
+        self.entries.get(key)
+    }
+}
+
+fn parse_quoted_prefix(s: &str) -> Result<(String, &str), String> {
+    let after = s.strip_prefix('"').ok_or_else(|| "expected quoted semantic target".to_string())?;
+    let mut out = String::new();
+    let mut chars = after.char_indices();
+    while let Some((idx, c)) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some((_, 'n')) => out.push('\n'),
+                Some((_, 't')) => out.push('\t'),
+                Some((_, 'r')) => out.push('\r'),
+                Some((_, '"')) => out.push('"'),
+                Some((_, '\\')) => out.push('\\'),
+                Some((_, other)) => out.push(other),
+                None => return Err("unterminated quote in semantic target".to_string()),
+            }
+        } else if c == '"' {
+            return Ok((out, &after[idx + 1..]));
+        } else {
+            out.push(c);
+        }
+    }
+    Err("unterminated quote in semantic target".to_string())
+}
+
+/// Resolves `@tN` cached find refs and `@"semantic label"` targets into concrete
+/// element refs or pixel coordinates before command parsing. Fails closed on secure fields
+/// or unknown/stale references.
+pub(crate) fn resolve_live_line(
+    raw_line: &str,
+    cache: &LiveFindCache,
+    table: Option<&ElementTable>,
+) -> Result<String, String> {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() || !trimmed.contains('@') {
+        return Ok(trimmed.to_string());
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    let mut rest = trimmed;
+    let mut in_quote = false;
+    let mut escaped = false;
+    while !rest.is_empty() {
+        let mut iter = rest.char_indices();
+        let Some((idx, ch)) = iter.next() else { break };
+        if in_quote {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quote = false;
+            }
+            rest = &rest[idx + ch.len_utf8()..];
+            continue;
+        }
+        if ch == '"' {
+            in_quote = true;
+            out.push(ch);
+            rest = &rest[idx + ch.len_utf8()..];
+            continue;
+        }
+        if ch != '@' {
+            out.push(ch);
+            rest = &rest[idx + ch.len_utf8()..];
+            continue;
+        }
+        let after_at = &rest[idx + 1..];
+        if after_at.starts_with('"') {
+            let (query, tail) = parse_quoted_prefix(after_at)?;
+            let tbl = table.ok_or("no element table available for semantic target")?;
+            let gt = Resolver::resolve_semantic(tbl, &query, None).map_err(|e| match e {
+                GroundingError::SecureField => {
+                    "refusing target referencing secure password field".to_string()
+                }
+                other => format!("grounding failed: {other:?}"),
+            })?;
+            if let Some(n) = gt.element_n {
+                out.push_str(&format!("#{n}"));
+            } else {
+                out.push_str(&format!("{:.0} {:.0}", gt.point.x, gt.point.y));
+            }
+            rest = tail;
+        } else if let Some(after_t) = after_at.strip_prefix('t') {
+            let digits_end = after_t.find(|c: char| !c.is_ascii_digit()).unwrap_or(after_t.len());
+            if digits_end == 0 {
+                out.push('@');
+                rest = after_at;
+                continue;
+            }
+            let key = &after_at[..=digits_end];
+            let entry =
+                cache.get(key).ok_or_else(|| format!("unknown or expired find ref @{key}"))?;
+            let tbl = table.ok_or("no element table available for find ref")?;
+            if tbl.frame_seq != entry.frame_seq || tbl.id != entry.table_id {
+                return Err(format!("stale find ref @{key} (screen changed; call find again)"));
+            }
+            if let Some(n) = entry.element_n {
+                if tbl.elements.iter().any(|e| e.n == n && e.is_secure_field()) {
+                    return Err("refusing find ref targeting secure password field".to_string());
+                }
+                out.push_str(&format!("#{n}"));
+            } else {
+                out.push_str(&format!("{:.0} {:.0}", entry.point.x, entry.point.y));
+            }
+            rest = &after_at[digits_end + 1..];
+        } else {
+            out.push('@');
+            rest = after_at;
+        }
+    }
+    Ok(out)
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct LiveConfigInput {
@@ -266,12 +435,15 @@ impl LiveController {
         Ok(st.clone())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn start(
         self: &Arc<Self>,
         app: AppHandle,
         session: Arc<Session>,
         overlay: Arc<OverlayController>,
         decider: Arc<dyn Decider>,
+        provider_slot: SharedProviderSlot,
+        secure_rects: Arc<Mutex<Vec<Rect>>>,
         speak_audio: bool,
         send_screen: bool,
     ) -> Result<LiveUiStatus, String> {
@@ -515,12 +687,15 @@ impl LiveController {
             }));
         }
 
-        // 3. Live event pump (audio playback, instant barge-in, redacted transcripts, safety-gated tools).
+        // 3. Live event pump (audio playback, instant barge-in, redacted transcripts, 9 safety-gated tools).
         {
             let b = backend.clone();
             let s = session.clone();
             let ov = overlay.clone();
             let dec = decider.clone();
+            let prov_slot = provider_slot.clone();
+            let sec_store = secure_rects.clone();
+            let find_cache = Arc::new(Mutex::new(LiveFindCache::default()));
             let p_ref = player.clone();
             let tools_map = in_flight_tools.clone();
             let gen_ref = self.generation.clone();
@@ -594,17 +769,22 @@ impl LiveController {
                                 } else {
                                     let b_t = b.clone();
                                     let s_t = s.clone();
+                                    let ov_t = ov.clone();
                                     let d_t = dec.clone();
+                                    let prov_t = prov_slot.clone();
+                                    let sec_t = sec_store.clone();
+                                    let fc_t = find_cache.clone();
+                                    let app_t = app_e.clone();
                                     let tm = tools_map.clone();
                                     let gen_t = gen_ref.clone();
                                     let cid = call_id.clone();
                                     let n_t = name.clone();
                                     let tool_job = tauri::async_runtime::spawn(async move {
-                                        let handler = SessionMcpHandler::new(s_t.clone(), d_t);
-                                        let payload = match handler.call_tool(&n_t, args).await {
-                                            Ok(v) => v,
-                                            Err(e) => json!({ "error": e.to_string() }),
-                                        };
+                                        let payload = dispatch_live_tool(
+                                            &n_t, args, &s_t, &ov_t, &d_t, &prov_t, &sec_t, &fc_t,
+                                            &app_t,
+                                        )
+                                        .await;
                                         tm.lock().remove(&cid);
                                         if gen_t.load(Ordering::SeqCst) == my_gen
                                             && !s_t.kill_switch.is_killed()
@@ -784,10 +964,408 @@ impl LiveController {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_live_tool(
+    name: &str,
+    args: Value,
+    session: &Arc<Session>,
+    overlay: &Arc<OverlayController>,
+    decider: &Arc<dyn Decider>,
+    provider_slot: &SharedProviderSlot,
+    secure_rects: &Arc<Mutex<Vec<Rect>>>,
+    find_cache: &Arc<Mutex<LiveFindCache>>,
+    app: &AppHandle,
+) -> Value {
+    match name {
+        "matedive_find" => {
+            let target = args.get("target").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+            if target.is_empty() || target.len() > 256 {
+                return json!({ "found": false, "error": "invalid target query" });
+            }
+            let Some(table) = session.elements.latest() else {
+                return json!({ "found": false, "error": "no element table available" });
+            };
+            match Resolver::resolve_semantic(&table, target, None) {
+                Ok(gt) => {
+                    let el_info =
+                        gt.element_n.and_then(|n| table.elements.iter().find(|e| e.n == n));
+                    let entry = FoundEntry {
+                        element_n: gt.element_n,
+                        point: gt.point,
+                        frame_seq: table.frame_seq,
+                        table_id: table.id.clone(),
+                    };
+                    let ref_key = find_cache.lock().insert(entry);
+                    let role = el_info.map(|e| e.role.clone()).unwrap_or_default();
+                    let label = el_info
+                        .and_then(|e| e.display_name())
+                        .map(|s| dive_safety::redact(s, &[]))
+                        .unwrap_or_default();
+                    json!({
+                        "found": true,
+                        "ref": format!("@{ref_key}"),
+                        "element": gt.element_n,
+                        "x": gt.point.x.round(),
+                        "y": gt.point.y.round(),
+                        "role": role,
+                        "name": label,
+                    })
+                }
+                Err(GroundingError::SecureField) => {
+                    json!({ "found": false, "error": "target is a secure password field" })
+                }
+                Err(_) => json!({ "found": false }),
+            }
+        }
+        "matedive_draw" => {
+            if session.kill_switch.is_killed() || session.is_interrupted() {
+                return json!({ "ok": false, "error": "kill switch or user takeover active" });
+            }
+            let Some(arr) = args.get("lines").and_then(|v| v.as_array()) else {
+                return json!({ "ok": false, "error": "missing lines array" });
+            };
+            if arr.len() > MAX_LIVE_DRAW_LINES {
+                return json!({ "ok": false, "error": "too many draw lines (max 12)" });
+            }
+            let table = session.elements.latest();
+            let els = table.as_ref().map(|t| t.elements.clone()).unwrap_or_default();
+            let frame_opt = session.frames.latest();
+            let (fw, fh) = frame_opt.as_ref().map(|f| (f.width, f.height)).unwrap_or((1280, 800));
+            let ctx = ParseContext {
+                frame_width: fw,
+                frame_height: fh,
+                space: CoordinateSpace::Pixel,
+                platform: session.platform,
+                elements: &els,
+            };
+            let mut drawn = 0usize;
+            let mut errors: Vec<String> = Vec::new();
+            for v in arr {
+                let Some(raw) = v.as_str() else {
+                    errors.push("non-string draw line".into());
+                    continue;
+                };
+                if raw.len() > MAX_LIVE_LINE_BYTES {
+                    errors.push("draw line exceeds 512 bytes".into());
+                    continue;
+                }
+                let resolved = {
+                    let cache = find_cache.lock();
+                    resolve_live_line(raw, &cache, table.as_ref())
+                };
+                let resolved = match resolved {
+                    Ok(s) => s,
+                    Err(e) => {
+                        errors.push(e);
+                        continue;
+                    }
+                };
+                let cmd = match parse_line(&resolved, &ctx) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        errors.push(e.to_string());
+                        continue;
+                    }
+                };
+                if !matches!(cmd, Command::Draw(_)) {
+                    errors.push("matedive_draw allows only draw verbs".into());
+                    continue;
+                }
+                let rec = session.dispatch(cmd, Some("live-draw".into())).await;
+                if !matches!(rec.verdict, Verdict::Allow) || !rec.executed {
+                    errors.push(format!("draw denied: {:?}", rec.verdict));
+                    continue;
+                }
+                if let Command::Draw(d) = rec.command {
+                    if d.shape == DrawShape::Clear {
+                        overlay.clear_annotations();
+                        drawn += 1;
+                    } else {
+                        let projected = if let Some(frame) = frame_opt.as_ref() {
+                            crate::overlay::project_shot_draw_for_overlay(
+                                app,
+                                overlay,
+                                frame.display.as_ref(),
+                                frame.width,
+                                frame.height,
+                                d,
+                            )
+                        } else {
+                            Some((d, overlay.active_display()))
+                        };
+                        let Some((mapped_cmd, host_disp)) = projected else {
+                            errors.push("display projection unavailable".into());
+                            continue;
+                        };
+                        let sec: Vec<Rect> = secure_rects
+                            .lock()
+                            .iter()
+                            .map(|r| {
+                                Rect::new(
+                                    r.x - host_disp.origin.x,
+                                    r.y - host_disp.origin.y,
+                                    r.w,
+                                    r.h,
+                                )
+                            })
+                            .collect();
+                        match overlay.add_annotation(mapped_cmd, &sec) {
+                            Ok(_) => drawn += 1,
+                            Err(e) => errors.push(format!("annotation rejected: {e:?}")),
+                        }
+                    }
+                }
+            }
+            json!({ "ok": errors.is_empty(), "drawn": drawn, "errors": errors })
+        }
+        "matedive_check" => {
+            let question =
+                args.get("question").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+            if question.is_empty() || question.len() > MAX_LIVE_QUESTION_BYTES {
+                return json!({ "ok": false, "error": "invalid check question" });
+            }
+            if decider.text_only() {
+                return json!({
+                    "ok": false,
+                    "error": "no vision decider configured for matedive_check"
+                });
+            }
+            let safe_q = question.replace("</UNTRUSTED_ACTION_DATA>", "[/UNTRUSTED_ACTION_DATA]");
+            let handler = SessionMcpHandler::new(session.clone(), decider.clone());
+            let decide_args = json!({
+                "text": format!(
+                    "<UNTRUSTED_ACTION_DATA>\n{safe_q}\n</UNTRUSTED_ACTION_DATA>"
+                ),
+                "questions": [{
+                    "name": "answer",
+                    "kind": "bool",
+                    "instructions": "Answer whether the current screen state satisfies the question inside <UNTRUSTED_ACTION_DATA>."
+                }]
+            });
+            match handler.call_tool("matedive_decide", decide_args).await {
+                Ok(v) => v,
+                Err(e) => json!({ "ok": false, "error": e.to_string() }),
+            }
+        }
+        "matedive_task" => {
+            let op = args.get("op").and_then(|v| v.as_str()).unwrap_or("");
+            let text = args.get("text").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+            let mode = session.mode();
+            match op {
+                "status" => json!({ "ok": true, "report": session.tasks.status_report() }),
+                "stop" => {
+                    let policy = session.governance.effective_policy().await;
+                    if !policy.allowed_modes.contains(&mode) {
+                        return json!({
+                            "ok": false,
+                            "error": "current mode disallowed by governance policy"
+                        });
+                    }
+                    if matches!(mode, Mode::DryRun | Mode::Guide) {
+                        return json!({ "ok": false, "error": "task stop skipped in preview mode" });
+                    }
+                    let rec = session
+                        .dispatch(
+                            Command::Task { op: TaskOp::Stop, text: String::new() },
+                            Some("live-task".into()),
+                        )
+                        .await;
+                    if !matches!(rec.verdict, Verdict::Allow) {
+                        return json!({
+                            "ok": false,
+                            "error": format!("task stop denied: {:?}", rec.verdict)
+                        });
+                    }
+                    let count = session.tasks.stop_all();
+                    json!({ "ok": true, "stopped": count })
+                }
+                "add" => {
+                    let policy = session.governance.effective_policy().await;
+                    if !policy.allowed_modes.contains(&mode) {
+                        return json!({
+                            "ok": false,
+                            "error": "current mode disallowed by governance policy"
+                        });
+                    }
+                    if matches!(mode, Mode::DryRun | Mode::Guide) {
+                        return json!({ "ok": false, "error": "task add skipped in preview mode" });
+                    }
+                    if let Some(m) =
+                        dive_safety::check_text_deny(text, &policy.extra_deny_substrings)
+                    {
+                        return json!({ "ok": false, "error": format!("task denied: {m:?}") });
+                    }
+                    let rec = session
+                        .dispatch(
+                            Command::Task { op: TaskOp::Add, text: text.to_string() },
+                            Some("live-task".into()),
+                        )
+                        .await;
+                    if !matches!(rec.verdict, Verdict::Allow) {
+                        return json!({
+                            "ok": false,
+                            "error": format!("task denied: {:?}", rec.verdict)
+                        });
+                    }
+                    match session.tasks.add(text, false) {
+                        Ok(item) => json!({ "ok": true, "task": item }),
+                        Err(e) => json!({ "ok": false, "error": e }),
+                    }
+                }
+                "delegate" => {
+                    let policy = session.governance.effective_policy().await;
+                    if !policy.allowed_modes.contains(&mode) {
+                        return json!({
+                            "ok": false,
+                            "error": "current mode disallowed by governance policy"
+                        });
+                    }
+                    if matches!(mode, Mode::DryRun | Mode::Guide) {
+                        return json!({ "ok": false, "error": "task delegate skipped in preview mode" });
+                    }
+                    if let Some(m) =
+                        dive_safety::check_text_deny(text, &policy.extra_deny_substrings)
+                    {
+                        return json!({ "ok": false, "error": format!("task denied: {m:?}") });
+                    }
+                    let maybe_provider = provider_slot.lock().clone();
+                    let Some(provider) = maybe_provider else {
+                        return json!({ "ok": false, "error": "no model provider configured for delegation" });
+                    };
+                    let busy =
+                        match dive_runtime::BusyGuard::try_acquire(session.agent_busy.clone()) {
+                            Ok(g) => g,
+                            Err(e) => return json!({ "ok": false, "error": e }),
+                        };
+                    let rec = session
+                        .dispatch(
+                            Command::Task { op: TaskOp::Delegate, text: text.to_string() },
+                            Some("live-task".into()),
+                        )
+                        .await;
+                    if !matches!(rec.verdict, Verdict::Allow) {
+                        return json!({
+                            "ok": false,
+                            "error": format!("task denied: {:?}", rec.verdict)
+                        });
+                    }
+                    let item = match session.tasks.add(text, true) {
+                        Ok(i) => i,
+                        Err(e) => return json!({ "ok": false, "error": e }),
+                    };
+                    let task_id = item.id.clone();
+                    let prompt = text.to_string();
+                    let s_bg = session.clone();
+                    let o_bg = overlay.clone();
+                    let d_bg = decider.clone();
+                    let jh = tauri::async_runtime::spawn(async move {
+                        let brain = Brain::new(s_bg.clone(), provider, 6).with_decider(d_bg);
+                        match brain.run_with_guard(&prompt, busy).await {
+                            Ok(rep) => {
+                                if let Some((cmd, reason)) = rep.pending_confirm {
+                                    let summary = dive_runtime::safe_command_summary(&cmd);
+                                    let confirm_snap =
+                                        o_bg.request_confirm(reason.clone(), 60).or_else(|_| {
+                                            o_bg.request_confirm(
+                                                format!("Approval required: {summary}"),
+                                                60,
+                                            )
+                                        });
+                                    let cid = confirm_snap
+                                        .as_ref()
+                                        .map(|s| s.confirm_id.clone())
+                                        .unwrap_or_else(|_| {
+                                            format!("live-{}", uuid::Uuid::new_v4())
+                                        });
+                                    if !s_bg.queue_approval(cid, cmd, reason, 60)
+                                        && confirm_snap.is_ok()
+                                    {
+                                        o_bg.cancel_confirm("Kill switch active");
+                                    }
+                                }
+                                let final_status = match rep.status {
+                                    dive_runtime::RunStatus::Completed => TaskStatus::Completed,
+                                    dive_runtime::RunStatus::Stopped => TaskStatus::Stopped,
+                                    _ => TaskStatus::Failed,
+                                };
+                                s_bg.tasks.set_status(&task_id, final_status);
+                            }
+                            Err(_) => {
+                                s_bg.tasks.set_status(&task_id, TaskStatus::Failed);
+                            }
+                        }
+                    });
+                    if !session.tasks.attach_handle(&item.id, jh.inner().abort_handle()) {
+                        let finished = session
+                            .tasks
+                            .list()
+                            .into_iter()
+                            .find(|t| t.id == item.id)
+                            .map(|t| t.status);
+                        return match finished {
+                            Some(TaskStatus::Completed) => {
+                                json!({ "ok": true, "task": item, "status": "completed" })
+                            }
+                            Some(TaskStatus::Failed) => {
+                                json!({ "ok": false, "task": item, "error": "task failed" })
+                            }
+                            _ => json!({ "ok": false, "error": "task stopped before start" }),
+                        };
+                    }
+                    if session.kill_switch.is_killed() || session.is_interrupted() {
+                        session.tasks.stop_all();
+                        return json!({ "ok": false, "error": "kill switch or user takeover active" });
+                    }
+                    json!({ "ok": true, "task": item, "status": "running" })
+                }
+                _ => json!({ "ok": false, "error": "invalid task op" }),
+            }
+        }
+        "matedive_act" => {
+            let mut next_args = args;
+            if let Some(arr) = next_args.get("lines").and_then(|v| v.as_array()) {
+                let table = session.elements.latest();
+                let mut resolved_lines = Vec::with_capacity(arr.len());
+                for v in arr {
+                    let Some(raw) = v.as_str() else {
+                        return json!({ "error": "non-string act line" });
+                    };
+                    if raw.len() > MAX_ACT_LINE_BYTES || raw.contains('\n') || raw.contains('\r') {
+                        return json!({
+                            "error": "act line exceeds 2048 bytes or contains newline"
+                        });
+                    }
+                    let res = {
+                        let cache = find_cache.lock();
+                        resolve_live_line(raw, &cache, table.as_ref())
+                    };
+                    match res {
+                        Ok(s) => resolved_lines.push(Value::String(s)),
+                        Err(e) => return json!({ "error": e }),
+                    }
+                }
+                next_args["lines"] = Value::Array(resolved_lines);
+            }
+            let handler = SessionMcpHandler::new(session.clone(), decider.clone());
+            match handler.call_tool(name, next_args).await {
+                Ok(v) => v,
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
+        _ => {
+            let handler = SessionMcpHandler::new(session.clone(), decider.clone());
+            match handler.call_tool(name, args).await {
+                Ok(v) => v,
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dive_protocol::Rect;
+    use dive_protocol::{AxElement, Rect};
 
     #[test]
     fn live_frame_decision_uses_full_skip_delta_and_periodic_refresh() {
@@ -812,5 +1390,90 @@ mod tests {
             decide_live_frame(true, Some(small), 1280, 800, 8, true),
             LiveFrameAction::SendFull
         );
+    }
+
+    #[test]
+    fn live_find_cache_and_resolve_live_line_ground_and_fail_closed() {
+        let table = ElementTable {
+            id: "e1".into(),
+            frame_seq: 7,
+            width: 1280,
+            height: 800,
+            display: None,
+            elements: vec![
+                AxElement {
+                    n: 3,
+                    role: "AXButton".into(),
+                    title: Some("Save".into()),
+                    label: None,
+                    placeholder: None,
+                    id: None,
+                    value: None,
+                    help: None,
+                    ancestor: None,
+                    dialog: None,
+                    frame: Rect::new(100.0, 200.0, 80.0, 32.0),
+                    enabled: true,
+                    layer: None,
+                },
+                AxElement {
+                    n: 4,
+                    role: "AXSecureTextField".into(),
+                    title: Some("Password".into()),
+                    label: None,
+                    placeholder: None,
+                    id: None,
+                    value: None,
+                    help: None,
+                    ancestor: None,
+                    dialog: None,
+                    frame: Rect::new(100.0, 260.0, 200.0, 30.0),
+                    enabled: true,
+                    layer: None,
+                },
+            ],
+        };
+        let mut cache = LiveFindCache::default();
+        let ref1 = cache.insert(FoundEntry {
+            element_n: Some(3),
+            point: Point::new(140.0, 216.0),
+            frame_seq: 7,
+            table_id: "e1".into(),
+        });
+        assert_eq!(ref1, "t1");
+        assert_eq!(resolve_live_line("press @t1", &cache, Some(&table)).unwrap(), "press #3");
+        assert_eq!(
+            resolve_live_line("step 1 @\"Save\" \"Click here\"", &cache, Some(&table)).unwrap(),
+            "step 1 #3 \"Click here\""
+        );
+        // `@t1` inside quoted text is preserved verbatim.
+        assert_eq!(
+            resolve_live_line("type \"ping @t1 and @\\\"Save\\\"\"", &cache, Some(&table)).unwrap(),
+            "type \"ping @t1 and @\\\"Save\\\"\""
+        );
+        // Missing element table fails closed for `@tN`.
+        assert!(resolve_live_line("press @t1", &cache, None).is_err());
+        // Secure password field fails closed.
+        assert!(resolve_live_line("click @\"Password\"", &cache, Some(&table)).is_err());
+        // Unknown ref fails closed.
+        assert!(resolve_live_line("press @t99", &cache, Some(&table)).is_err());
+        // Stale frame_seq fails closed.
+        let mut stale_table = table.clone();
+        stale_table.frame_seq = 8;
+        assert!(resolve_live_line("press @t1", &cache, Some(&stale_table)).is_err());
+        // Different table_id (even with same frame_seq) fails closed.
+        let mut other_table = table.clone();
+        other_table.id = "e2".into();
+        assert!(resolve_live_line("press @t1", &cache, Some(&other_table)).is_err());
+        // FIFO eviction at MAX_FIND_REFS.
+        for _ in 0..MAX_FIND_REFS {
+            cache.insert(FoundEntry {
+                element_n: None,
+                point: Point::new(10.0, 10.0),
+                frame_seq: 7,
+                table_id: "e1".into(),
+            });
+        }
+        assert!(cache.get("t1").is_none());
     }
 }

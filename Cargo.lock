@@ -2931,6 +2931,7 @@ dependencies = [
  "dive-action",
  "dive-capture",
  "dive-governance",
+ "dive-grounding",
  "dive-live",
  "dive-macos",
  "dive-mcp",

@@ -22,8 +22,10 @@ pub enum DrawShape {
     Ellipse,
     Line,
     Arrow,
+    Step,
     Label,
     Card,
+    Answer,
     Text,
     Clear,
     Erase,
@@ -40,6 +42,8 @@ pub struct DrawCommand {
     pub to: Option<Point>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub element: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_number: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -279,34 +283,36 @@ fn parse_f64(tok: Option<&str>, verb: &str) -> Result<f64, LineError> {
     })
 }
 
+fn parse_quoted_with_tail(args: &str) -> Result<(String, &str), LineError> {
+    let trimmed = args.trim();
+    let after_open = trimmed.strip_prefix('"').ok_or(LineError::UnterminatedQuote)?;
+    let mut out = String::new();
+    let mut chars = after_open.char_indices();
+    while let Some((idx, c)) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some((_, 'n')) => out.push('\n'),
+                Some((_, 't')) => out.push('\t'),
+                Some((_, 'r')) => out.push('\r'),
+                Some((_, '"')) => out.push('"'),
+                Some((_, '\\')) => out.push('\\'),
+                Some((_, other)) => out.push(other),
+                None => return Err(LineError::UnterminatedQuote),
+            }
+        } else if c == '"' {
+            return Ok((out, &after_open[idx + 1..]));
+        } else {
+            out.push(c);
+        }
+    }
+    Err(LineError::UnterminatedQuote)
+}
+
 fn extract_quoted_or_rest(args: &str) -> Result<String, LineError> {
     let trimmed = args.trim();
-    if let Some(after_open) = trimmed.strip_prefix('"') {
-        let mut out = String::new();
-        let mut chars = after_open.chars();
-        let mut closed = false;
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some('r') => out.push('\r'),
-                    Some('"') => out.push('"'),
-                    Some('\\') => out.push('\\'),
-                    Some(other) => out.push(other),
-                    None => return Err(LineError::UnterminatedQuote),
-                }
-            } else if c == '"' {
-                closed = true;
-                break;
-            } else {
-                out.push(c);
-            }
-        }
-        if !closed {
-            return Err(LineError::UnterminatedQuote);
-        }
-        if !chars.as_str().trim().is_empty() {
+    if trimmed.starts_with('"') {
+        let (out, tail) = parse_quoted_with_tail(trimmed)?;
+        if !tail.trim().is_empty() {
             return Err(LineError::InvalidArgs {
                 verb: "quote".to_string(),
                 reason: "unexpected trailing text after closing quote".to_string(),
@@ -367,7 +373,6 @@ pub fn parse_line(raw: &str, ctx: &ParseContext<'_>) -> Result<Command, LineErro
         "hotkey" | "key" => "press",
         "speak" => "say",
         "finish" => "done",
-        "highlight" => "box",
         "ink" => return parse_draw_line(rest, ctx),
         other => other,
     };
@@ -563,8 +568,8 @@ pub fn parse_line(raw: &str, ctx: &ParseContext<'_>) -> Result<Command, LineErro
             )?;
             Ok(Command::Point { x: sx, y: sy, element: None })
         }
-        "box" | "circle" | "ellipse" | "line" | "arrow" | "label" | "card" | "text" | "clear"
-        | "erase" => parse_draw_line(&normalized, ctx),
+        "box" | "highlight" | "circle" | "ellipse" | "line" | "arrow" | "step" | "label"
+        | "card" | "answer" | "text" | "clear" | "erase" => parse_draw_line(&normalized, ctx),
         other => Err(LineError::UnknownVerb(other.to_string())),
     }
 }
@@ -575,53 +580,179 @@ fn parse_draw_line(raw: &str, ctx: &ParseContext<'_>) -> Result<Command, LineErr
         None => (raw.trim().to_ascii_lowercase(), ""),
     };
     let shape = match v.as_str() {
-        "box" | "highlight" => DrawShape::Box,
+        "box" => DrawShape::Box,
+        "highlight" => DrawShape::Highlight,
         "circle" => DrawShape::Circle,
         "ellipse" => DrawShape::Ellipse,
         "line" => DrawShape::Line,
         "arrow" => DrawShape::Arrow,
+        "step" => DrawShape::Step,
         "label" => DrawShape::Label,
         "card" => DrawShape::Card,
+        "answer" => DrawShape::Answer,
         "text" => DrawShape::Text,
         "clear" => DrawShape::Clear,
         "erase" => DrawShape::Erase,
         other => return Err(LineError::UnknownVerb(other.to_string())),
     };
-    let (prefix, text) = if let Some(q) = rest.find('"') {
-        (&rest[..q], Some(extract_quoted_or_rest(&rest[q..])?))
-    } else {
-        (rest, None)
-    };
-    let keep = prefix.split_whitespace().any(|t| t == "keep");
-    let toks: Vec<&str> = prefix.split_whitespace().collect();
-    let mut element = None;
-    let mut target_rect = None;
-    if let Some(first) = toks.first()
-        && let Some(n) = parse_element_ref(first)
-    {
-        let el = ctx.validate_element(n)?;
-        element = Some(n);
-        target_rect = Some(el.frame);
-    } else if matches!(shape, DrawShape::Box | DrawShape::Highlight | DrawShape::Circle)
-        && toks.len() >= 4
-    {
-        let (x, y) = ctx.scale_xy(parse_f64(Some(toks[0]), &v)?, parse_f64(Some(toks[1]), &v)?)?;
-        let w = parse_f64(Some(toks[2]), &v)?;
-        let h = parse_f64(Some(toks[3]), &v)?;
-        if !w.is_finite() || !h.is_finite() {
-            return Err(LineError::InvalidArgs {
-                verb: v,
-                reason: "non-finite draw dimensions".to_string(),
-            });
+    let (prefix, text, tail_keep) = if let Some(q) = rest.find('"') {
+        let (quoted, tail) = parse_quoted_with_tail(&rest[q..])?;
+        let mut tail_keep = false;
+        for tok in tail.split_whitespace() {
+            if tok == "keep" {
+                tail_keep = true;
+            } else {
+                return Err(LineError::InvalidArgs {
+                    verb: v,
+                    reason: format!("unexpected trailing token after closing quote: {tok}"),
+                });
+            }
         }
-        target_rect = Some(Rect::new(x, y, w.max(0.0), h.max(0.0)));
+        (&rest[..q], Some(quoted), tail_keep)
+    } else {
+        (rest, None, false)
+    };
+    let keep = tail_keep || prefix.split_whitespace().any(|t| t == "keep");
+    let toks: Vec<&str> = prefix.split_whitespace().filter(|t| *t != "keep").collect();
+    let mut element = None;
+    let mut step_number = None;
+    let mut target_rect = None;
+    let mut from = None;
+    let mut to = None;
+
+    match shape {
+        DrawShape::Step => {
+            let num = toks.first().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| {
+                LineError::InvalidArgs {
+                    verb: v.clone(),
+                    reason: "expected positive step number".to_string(),
+                }
+            })?;
+            if num == 0 || num > 99 {
+                return Err(LineError::InvalidArgs {
+                    verb: v,
+                    reason: "step number must be between 1 and 99".to_string(),
+                });
+            }
+            step_number = Some(num);
+            if let Some(target_tok) = toks.get(1)
+                && let Some(n) = parse_element_ref(target_tok)
+            {
+                let el = ctx.validate_element(n)?;
+                element = Some(n);
+                let c = el.frame.center();
+                target_rect = Some(Rect::new(c.x - 16.0, c.y - 16.0, 32.0, 32.0));
+            } else {
+                let (sx, sy) = ctx.scale_xy(
+                    parse_f64(toks.get(1).copied(), &v)?,
+                    parse_f64(toks.get(2).copied(), &v)?,
+                )?;
+                target_rect = Some(Rect::new(sx - 16.0, sy - 16.0, 32.0, 32.0));
+            }
+        }
+        DrawShape::Answer | DrawShape::Card => {
+            if text.as_deref().is_none_or(|t| t.trim().is_empty()) {
+                return Err(LineError::InvalidArgs {
+                    verb: v,
+                    reason: "answer/card requires non-empty quoted text".to_string(),
+                });
+            }
+            if toks.is_empty() {
+                target_rect = Some(Rect::new(40.0, 96.0, 340.0, 120.0));
+            } else if toks.len() >= 2 {
+                let (sx, sy) =
+                    ctx.scale_xy(parse_f64(Some(toks[0]), &v)?, parse_f64(Some(toks[1]), &v)?)?;
+                target_rect = Some(Rect::new(sx, sy, 340.0, 120.0));
+            } else {
+                return Err(LineError::InvalidArgs {
+                    verb: v,
+                    reason: "expected optional x y coordinates".to_string(),
+                });
+            }
+        }
+        DrawShape::Arrow | DrawShape::Line => {
+            if toks.len() >= 4 {
+                let (x1, y1) =
+                    ctx.scale_xy(parse_f64(Some(toks[0]), &v)?, parse_f64(Some(toks[1]), &v)?)?;
+                let (x2, y2) =
+                    ctx.scale_xy(parse_f64(Some(toks[2]), &v)?, parse_f64(Some(toks[3]), &v)?)?;
+                from = Some(Point::new(x1, y1));
+                to = Some(Point::new(x2, y2));
+                target_rect = Some(Rect::new(
+                    x1.min(x2),
+                    y1.min(y2),
+                    (x2 - x1).abs().max(1.0),
+                    (y2 - y1).abs().max(1.0),
+                ));
+            } else {
+                return Err(LineError::InvalidArgs {
+                    verb: v,
+                    reason: "expected x1 y1 x2 y2".to_string(),
+                });
+            }
+        }
+        _ => {
+            if let Some(first) = toks.first()
+                && let Some(n) = parse_element_ref(first)
+            {
+                let el = ctx.validate_element(n)?;
+                element = Some(n);
+                target_rect = Some(el.frame);
+            } else if shape == DrawShape::Circle && toks.len() == 3 {
+                let (x, y) =
+                    ctx.scale_xy(parse_f64(Some(toks[0]), &v)?, parse_f64(Some(toks[1]), &v)?)?;
+                let raw_r = parse_f64(Some(toks[2]), &v)?;
+                if !raw_r.is_finite() || raw_r <= 0.0 {
+                    return Err(LineError::InvalidArgs {
+                        verb: v,
+                        reason: "circle radius must be finite and positive".to_string(),
+                    });
+                }
+                let r = match ctx.space {
+                    CoordinateSpace::Pixel => raw_r,
+                    CoordinateSpace::Norm1000 => {
+                        raw_r * ctx.frame_width.min(ctx.frame_height) as f64 / 1000.0
+                    }
+                };
+                target_rect = Some(Rect::new((x - r).max(0.0), (y - r).max(0.0), r * 2.0, r * 2.0));
+            } else if matches!(shape, DrawShape::Label | DrawShape::Text) && toks.len() >= 2 {
+                let (x, y) =
+                    ctx.scale_xy(parse_f64(Some(toks[0]), &v)?, parse_f64(Some(toks[1]), &v)?)?;
+                target_rect = Some(Rect::new(x, y, 180.0, 28.0));
+            } else if matches!(
+                shape,
+                DrawShape::Box | DrawShape::Highlight | DrawShape::Circle | DrawShape::Ellipse
+            ) && toks.len() >= 4
+            {
+                let (x, y) =
+                    ctx.scale_xy(parse_f64(Some(toks[0]), &v)?, parse_f64(Some(toks[1]), &v)?)?;
+                let w = parse_f64(Some(toks[2]), &v)?;
+                let h = parse_f64(Some(toks[3]), &v)?;
+                if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+                    return Err(LineError::InvalidArgs {
+                        verb: v,
+                        reason: "draw dimensions must be finite and positive".to_string(),
+                    });
+                }
+                target_rect = Some(Rect::new(x, y, w, h));
+            } else if matches!(
+                shape,
+                DrawShape::Box | DrawShape::Highlight | DrawShape::Circle | DrawShape::Ellipse
+            ) {
+                return Err(LineError::InvalidArgs {
+                    verb: v,
+                    reason: "expected #element or x y w h".to_string(),
+                });
+            }
+        }
     }
     Ok(Command::Draw(DrawCommand {
         shape,
         target_rect,
-        from: None,
-        to: None,
+        from,
+        to,
         element,
+        step_number,
         text,
         color: None,
         keep,
@@ -681,5 +812,61 @@ mod tests {
         assert!(matches!(a[0], Ok(Command::Move { x: 10.0, y: 20.0 })));
         let b = p.finish(true, &ctx);
         assert!(b.is_empty());
+    }
+
+    #[test]
+    fn parses_tutoring_draw_commands_and_rejects_invalid_args() {
+        let els = vec![sample_el(1, true)];
+        let ctx = ParseContext {
+            frame_width: 1280,
+            frame_height: 800,
+            space: CoordinateSpace::Pixel,
+            platform: Platform::Macos,
+            elements: &els,
+        };
+        let step = parse_line("step 2 #1 \"Click Search\"", &ctx).unwrap();
+        assert!(matches!(
+            step,
+            Command::Draw(d) if d.shape == DrawShape::Step && d.step_number == Some(2) && d.element == Some(1)
+        ));
+        assert!(parse_line("step 0 100 100 \"Bad\"", &ctx).is_err());
+
+        let ans = parse_line("answer \"Try Cmd+K\" keep", &ctx).unwrap();
+        assert!(matches!(
+            ans,
+            Command::Draw(d) if d.shape == DrawShape::Answer && d.keep && d.text.as_deref() == Some("Try Cmd+K")
+        ));
+        let ans_no_keep = parse_line("answer \"Just keep reading\"", &ctx).unwrap();
+        assert!(matches!(
+            ans_no_keep,
+            Command::Draw(d) if d.shape == DrawShape::Answer && !d.keep && d.text.as_deref() == Some("Just keep reading")
+        ));
+        assert!(parse_line("answer \"Try Cmd+K\" extra", &ctx).is_err());
+        assert!(parse_line("answer 100 \"Bad partial\"", &ctx).is_err());
+        assert!(parse_line("answer 10 20", &ctx).is_err());
+        assert!(parse_line("card \"Helpful tip\"", &ctx).is_ok());
+        assert!(parse_line("step 100 100 100 \"Too big\"", &ctx).is_err());
+        assert!(parse_line("box 10 20 -50 30", &ctx).is_err());
+        assert!(parse_line("box 10 20", &ctx).is_err());
+        assert!(matches!(
+            parse_line("highlight #1", &ctx),
+            Ok(Command::Draw(d)) if d.shape == DrawShape::Highlight && d.element == Some(1)
+        ));
+        let arrow = parse_line("arrow 10 20 110 120 \"Here\"", &ctx).unwrap();
+        assert!(matches!(
+            arrow,
+            Command::Draw(d) if d.shape == DrawShape::Arrow && d.from == Some(Point::new(10.0, 20.0)) && d.to == Some(Point::new(110.0, 120.0))
+        ));
+        assert!(parse_line("arrow 10 20", &ctx).is_err());
+        let circle = parse_line("circle 200 150 30", &ctx).unwrap();
+        assert!(matches!(
+            circle,
+            Command::Draw(d) if d.shape == DrawShape::Circle && d.target_rect == Some(Rect::new(170.0, 120.0, 60.0, 60.0))
+        ));
+        let label = parse_line("label 50 60 \"Start\"", &ctx).unwrap();
+        assert!(matches!(
+            label,
+            Command::Draw(d) if d.shape == DrawShape::Label && d.text.as_deref() == Some("Start")
+        ));
     }
 }

@@ -7,8 +7,9 @@ pub mod confirm;
 pub mod cursor;
 
 pub use board::{
-    AnnotationItem, DrawBoard, DrawBoardError, DrawBudget, HIT_STROKE_BAND_PT,
-    MAX_ACTIVE_ANNOTATIONS, MAX_KEPT_ANNOTATIONS, asks_for_secret, strip_links,
+    ANNOTATION_FADE_OUT_S, ANSWER_ANNOTATION_TTL_S, AnnotationItem, DEFAULT_ANNOTATION_TTL_S,
+    DrawBoard, DrawBoardError, DrawBudget, HIT_STROKE_BAND_PT, MAX_ACTIVE_ANNOTATIONS,
+    MAX_KEPT_ANNOTATIONS, asks_for_secret, strip_links,
 };
 pub use confirm::{ConfirmGuard, ConfirmSnapshot};
 pub use cursor::{
@@ -56,6 +57,7 @@ mod tests {
             from: None,
             to: None,
             element: None,
+            step_number: None,
             text: Some("请输入您的密码".into()),
             color: None,
             keep: false,
@@ -68,6 +70,7 @@ mod tests {
             from: None,
             to: None,
             element: None,
+            step_number: None,
             text: None,
             color: None,
             keep: false,
@@ -83,6 +86,7 @@ mod tests {
             from: None,
             to: None,
             element: None,
+            step_number: None,
             text: Some("Check [Docs](HTTPS://evil.test)".into()),
             color: None,
             keep: false,
@@ -123,5 +127,182 @@ mod tests {
         // Hover pause is capped at MAX_HOVER_PAUSE (30s) so timeout can never stall forever
         g.set_hovered(true, t0 + Duration::from_secs(10));
         assert!(g.is_expired(t0 + Duration::from_secs(50)));
+    }
+
+    #[test]
+    fn draw_board_step_badges_answer_cards_and_ttl_auto_fade() {
+        let mut board = DrawBoard::new();
+        let step_id = board
+            .add(
+                DrawCommand {
+                    shape: DrawShape::Step,
+                    target_rect: Some(Rect::new(100.0, 100.0, 32.0, 32.0)),
+                    from: None,
+                    to: None,
+                    element: None,
+                    step_number: Some(1),
+                    text: Some("First".into()),
+                    color: None,
+                    keep: false,
+                },
+                &[],
+            )
+            .unwrap();
+        assert_eq!(board.hit_test(Point::new(116.0, 116.0)), Some(step_id.as_str()));
+
+        // Kept annotation never expires.
+        let kept_id = board
+            .add(
+                DrawCommand {
+                    shape: DrawShape::Answer,
+                    target_rect: Some(Rect::new(40.0, 96.0, 300.0, 100.0)),
+                    from: None,
+                    to: None,
+                    element: None,
+                    step_number: None,
+                    text: Some("Answer 1".into()),
+                    color: None,
+                    keep: true,
+                },
+                &[],
+            )
+            .unwrap();
+        assert!(
+            board
+                .add(
+                    DrawCommand {
+                        shape: DrawShape::Answer,
+                        target_rect: Some(Rect::new(40.0, 210.0, 300.0, 100.0)),
+                        from: None,
+                        to: None,
+                        element: None,
+                        step_number: None,
+                        text: Some("Answer 2".into()),
+                        color: None,
+                        keep: false,
+                    },
+                    &[],
+                )
+                .is_ok()
+        );
+        // Max 2 Answer/Card annotations per turn.
+        assert_eq!(
+            board.add(
+                DrawCommand {
+                    shape: DrawShape::Answer,
+                    target_rect: Some(Rect::new(40.0, 320.0, 300.0, 100.0)),
+                    from: None,
+                    to: None,
+                    element: None,
+                    step_number: None,
+                    text: Some("Answer 3".into()),
+                    color: None,
+                    keep: false,
+                },
+                &[],
+            ),
+            Err(DrawBoardError::BudgetExceeded)
+        );
+
+        // Advance 7.7s (154 * 0.05s): step badge should be fading (opacity < 1.0).
+        for _ in 0..154 {
+            assert!(board.step(0.05));
+        }
+        let fading_step = board.items().iter().find(|i| i.id == step_id).unwrap();
+        assert!(fading_step.opacity < 1.0 && fading_step.opacity > 0.0);
+
+        // Advance another 1.0s: step badge expires; kept answer remains at opacity 1.0.
+        for _ in 0..20 {
+            let _ = board.step(0.05);
+        }
+        assert!(board.items().iter().all(|i| i.id != step_id));
+        let kept = board.items().iter().find(|i| i.id == kept_id).unwrap();
+        assert_eq!(kept.opacity, 1.0);
+    }
+
+    #[test]
+    fn draw_board_erase_frees_kept_budget_caps_text_and_skips_static_ttl_dirty() {
+        let mut board = DrawBoard::new();
+        for _ in 0..board::MAX_KEPT_ANNOTATIONS {
+            board.new_turn();
+            board
+                .add(
+                    DrawCommand {
+                        shape: DrawShape::Box,
+                        target_rect: Some(Rect::new(10.0, 10.0, 40.0, 40.0)),
+                        from: None,
+                        to: None,
+                        element: Some(7),
+                        step_number: None,
+                        text: Some("x".repeat(400)),
+                        color: None,
+                        keep: true,
+                    },
+                    &[],
+                )
+                .unwrap();
+        }
+        assert_eq!(board.items()[0].text.as_ref().unwrap().chars().count(), 280);
+        // Erase by element must release all 8 kept slots.
+        board
+            .add(
+                DrawCommand {
+                    shape: DrawShape::Erase,
+                    target_rect: None,
+                    from: None,
+                    to: None,
+                    element: Some(7),
+                    step_number: None,
+                    text: None,
+                    color: None,
+                    keep: false,
+                },
+                &[],
+            )
+            .unwrap();
+        board.new_turn();
+        board
+            .add(
+                DrawCommand {
+                    shape: DrawShape::Answer,
+                    target_rect: Some(Rect::new(10.0, 10.0, 200.0, 80.0)),
+                    from: None,
+                    to: None,
+                    element: None,
+                    step_number: None,
+                    text: Some("a".repeat(700)),
+                    color: None,
+                    keep: true,
+                },
+                &[],
+            )
+            .unwrap();
+        assert_eq!(board.items()[0].text.as_ref().unwrap().chars().count(), 512);
+
+        // Non-kept item: after stroke-in finishes (~0.5s), step_with_dirty reports (true, false)
+        // during static TTL hold, then (true, true) during fade-out.
+        board
+            .add(
+                DrawCommand {
+                    shape: DrawShape::Box,
+                    target_rect: Some(Rect::new(60.0, 60.0, 40.0, 40.0)),
+                    from: None,
+                    to: None,
+                    element: None,
+                    step_number: None,
+                    text: None,
+                    color: None,
+                    keep: false,
+                },
+                &[],
+            )
+            .unwrap();
+        for _ in 0..12 {
+            let _ = board.step_with_dirty(0.05);
+        }
+        let (keep_ticking, dirty) = board.step_with_dirty(0.05);
+        assert!(keep_ticking);
+        assert!(!dirty);
+        assert!(!board.is_visually_animating());
     }
 }

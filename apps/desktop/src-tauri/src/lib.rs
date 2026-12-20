@@ -952,6 +952,7 @@ struct AnnotationInput {
     y: f64,
     w: f64,
     h: f64,
+    step_number: Option<u32>,
     text: Option<String>,
     color: Option<String>,
     keep: Option<bool>,
@@ -979,7 +980,7 @@ fn overlay_add_annotation(
         (None, None, Some(Rect::new(x, y, w.max(0.0), h.max(0.0))))
     };
 
-    let cap = if input.shape == DrawShape::Card { 512 } else { 280 };
+    let cap = if matches!(input.shape, DrawShape::Card | DrawShape::Answer) { 512 } else { 280 };
     let text = input.text.map(|t| t.chars().take(cap).collect());
     let cmd = DrawCommand {
         shape: input.shape,
@@ -987,6 +988,7 @@ fn overlay_add_annotation(
         from,
         to,
         element: None,
+        step_number: input.step_number,
         text,
         color: validate_color(input.color),
         keep: input.keep.unwrap_or(false),
@@ -1256,6 +1258,8 @@ async fn live_start(
             state.session.clone(),
             state.overlay.clone(),
             Arc::new(dive_model::LocalDecider),
+            state.provider.clone(),
+            state.secure_rects.clone(),
             speak_audio,
             send_screen,
         )

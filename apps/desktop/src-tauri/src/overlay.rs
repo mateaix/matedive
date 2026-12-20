@@ -122,12 +122,15 @@ impl OverlayController {
         }
     }
 
-    pub fn step(&self, dt: f64) -> (OverlaySnapshot, bool) {
+    /// Returns `(snapshot, keep_ticking, should_emit)` so `spawn_overlay_loop` can
+    /// tick silently during static TTL holds without spamming 60 Hz IPC events.
+    pub fn step(&self, dt: f64) -> (OverlaySnapshot, bool, bool) {
         let mut s = self.inner.lock();
         let now = Instant::now();
         let buddy = s.buddy.step(dt, None);
-        let board_anim = s.board.step(dt);
+        let (board_keep, board_dirty) = s.board.step_with_dirty(dt);
         let mut confirm_active = false;
+        let mut confirm_expired = false;
         if let Some(c) = &s.confirm {
             if c.is_expired(now) {
                 let id = c.confirm_id.clone();
@@ -135,6 +138,7 @@ impl OverlayController {
                 s.confirm_result = Some((id, false));
                 s.buddy.set_state(BuddyVisualState::Idle);
                 s.buddy.show_bubble("Confirmation timed out (denied)");
+                confirm_expired = true;
             } else {
                 confirm_active = true;
             }
@@ -146,8 +150,10 @@ impl OverlayController {
             annotations: s.board.items().to_vec(),
             confirm,
         };
-        let keep_ticking = snap.visible && (snap.buddy.active_anim || board_anim || confirm_active);
-        (snap, keep_ticking)
+        let keep_ticking = snap.visible && (snap.buddy.active_anim || board_keep || confirm_active);
+        let should_emit =
+            snap.buddy.active_anim || board_dirty || confirm_active || confirm_expired;
+        (snap, keep_ticking, should_emit)
     }
 
     pub fn set_reduced_motion(&self, enabled: bool) {
@@ -466,9 +472,14 @@ pub fn project_shot_draw_for_overlay(
     let host_disp = resolve_host_display(disp)?;
     sync_overlay_display(app, controller, host_disp.clone());
     if let Some(r) = cmd.target_rect {
-        let p1 = mapping.to_global(r.x, r.y);
-        let p2 = mapping.to_global(r.x + r.w, r.y + r.h);
-        let g = Rect::new(p1.x, p1.y, (p2.x - p1.x).max(0.0), (p2.y - p1.y).max(0.0));
+        let g = if cmd.element.is_some() {
+            // Element-grounded target rects come from `AxElement.frame`, already in global Quartz points.
+            r
+        } else {
+            let p1 = mapping.to_global(r.x, r.y);
+            let p2 = mapping.to_global(r.x + r.w, r.y + r.h);
+            Rect::new(p1.x, p1.y, (p2.x - p1.x).max(0.0), (p2.y - p1.y).max(0.0))
+        };
         cmd.target_rect = Some(global_to_local_rect(&host_disp, g));
     }
     if let Some(p) = cmd.from {
@@ -486,16 +497,21 @@ pub fn spawn_overlay_loop(app: AppHandle, controller: Arc<OverlayController>) {
         loop {
             controller.wait_for_wake().await;
             let mut last = Instant::now();
+            let mut first_after_wake = true;
             loop {
                 let now = Instant::now();
                 let dt = now.saturating_duration_since(last).as_secs_f64().clamp(0.001, 0.05);
                 last = now;
-                let (snap, keep_ticking) = controller.step(dt);
-                let _ = app.emit(OVERLAY_EVENT, &snap);
+                let (snap, keep_ticking, should_emit) = controller.step(dt);
+                if first_after_wake || should_emit {
+                    let _ = app.emit(OVERLAY_EVENT, &snap);
+                    first_after_wake = false;
+                }
                 if !keep_ticking {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(16)).await;
+                let sleep_ms = if should_emit { 16 } else { 50 };
+                tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
             }
         }
     });
@@ -520,6 +536,7 @@ mod tests {
             from: None,
             to: None,
             element: None,
+            step_number: None,
             text: Some("Ent\u{200b}er your password".into()),
             color: None,
             keep: false,
@@ -533,6 +550,7 @@ mod tests {
             from: None,
             to: None,
             element: None,
+            step_number: None,
             text: None,
             color: None,
             keep: true,

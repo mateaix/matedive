@@ -459,9 +459,13 @@ impl McpHandler for SessionMcpHandler {
                             "question instructions too long".into(),
                         ));
                     }
+                    let kind = match rq.get("kind").and_then(Value::as_str) {
+                        Some("bool") | Some("predicate") => QuestionKind::Predicate,
+                        _ => QuestionKind::Score { levels: 5 },
+                    };
                     qs.push(Question {
                         name: qname.to_string(),
-                        kind: QuestionKind::Score { levels: 5 },
+                        kind,
                         instructions: inst.to_string(),
                     });
                 }

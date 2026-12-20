@@ -11,7 +11,8 @@ pub mod tasks;
 
 pub use approval::{ApprovalError, ApprovalStore, PendingApproval, PendingApprovalView};
 pub use harness::{
-    Brain, HarnessEvent, HarnessObserver, RunReport, RunStatus, TaskDelegator, safe_command_summary,
+    Brain, BusyGuard, HarnessEvent, HarnessObserver, RunReport, RunStatus, TaskDelegator,
+    safe_command_summary,
 };
 pub use instant::match_instant;
 pub use mcp::{McpTaskRecord, SessionMcpHandler};

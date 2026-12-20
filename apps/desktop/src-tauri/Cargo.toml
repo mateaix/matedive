@@ -18,6 +18,7 @@ dirs.workspace = true
 dive-action.workspace = true
 dive-capture.workspace = true
 dive-governance.workspace = true
+dive-grounding.workspace = true
 dive-live.workspace = true
 dive-mcp.workspace = true
 dive-model.workspace = true

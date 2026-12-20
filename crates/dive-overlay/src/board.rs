@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 pub const MAX_ACTIVE_ANNOTATIONS: usize = 24;
 pub const MAX_KEPT_ANNOTATIONS: usize = 8;
 pub const HIT_STROKE_BAND_PT: f64 = 12.0;
+pub const DEFAULT_ANNOTATION_TTL_S: f64 = 8.0;
+pub const ANSWER_ANNOTATION_TTL_S: f64 = 14.0;
+pub const ANNOTATION_FADE_OUT_S: f64 = 0.6;
 
 /// Rate and count limits for model-drawn annotations.
 #[derive(Debug, Clone)]
@@ -207,10 +210,15 @@ pub struct AnnotationItem {
     pub from: Option<Point>,
     pub to: Option<Point>,
     pub element: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_number: Option<u32>,
     pub text: Option<String>,
     pub color: String,
     pub keep: bool,
     pub progress: f64,
+    pub opacity: f64,
+    #[serde(skip)]
+    pub ttl_remaining_s: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -314,7 +322,18 @@ impl DrawBoard {
         }
         if cmd.shape == DrawShape::Erase {
             if let Some(el) = cmd.element {
-                self.items.retain(|i| i.element != Some(el));
+                let mut removed_kept = 0usize;
+                self.items.retain(|i| {
+                    if i.element == Some(el) {
+                        if i.keep {
+                            removed_kept += 1;
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
+                self.budget.kept_used = self.budget.kept_used.saturating_sub(removed_kept);
             } else if let Some(last) = self.items.pop()
                 && last.keep
                 && self.budget.kept_used > 0
@@ -331,21 +350,29 @@ impl DrawBoard {
         {
             return Err(DrawBoardError::OverlapsSecureField);
         }
+        let is_answer = matches!(cmd.shape, DrawShape::Card | DrawShape::Answer);
+        let max_chars = if is_answer { 512 } else { 280 };
         let clean_text = if let Some(ref raw) = cmd.text {
             if asks_for_secret(raw) {
                 return Err(DrawBoardError::PhishingCopyRejected);
             }
-            Some(strip_links(raw))
+            Some(strip_links(raw).chars().take(max_chars).collect())
         } else {
             None
         };
-        let is_answer = matches!(cmd.shape, DrawShape::Card);
         if !self.budget.try_consume(cmd.keep, is_answer) {
             return Err(DrawBoardError::BudgetExceeded);
         }
         self.next_id += 1;
         let id = format!("ann-{}", self.next_id);
         let rect = normalized_bounds(&cmd);
+        let ttl_remaining_s = if cmd.keep {
+            None
+        } else if is_answer {
+            Some(ANSWER_ANNOTATION_TTL_S)
+        } else {
+            Some(DEFAULT_ANNOTATION_TTL_S)
+        };
         self.items.push(AnnotationItem {
             id: id.clone(),
             shape: cmd.shape,
@@ -353,10 +380,13 @@ impl DrawBoard {
             from: cmd.from,
             to: cmd.to,
             element: cmd.element,
+            step_number: cmd.step_number,
             text: clean_text,
             color: cmd.color.unwrap_or_else(|| "#38bdf8".to_string()),
             keep: cmd.keep,
             progress: 0.0,
+            opacity: 1.0,
+            ttl_remaining_s,
         });
         Ok(id)
     }
@@ -381,17 +411,54 @@ impl DrawBoard {
         self.budget.kept_used = 0;
     }
 
-    /// Advances stroke-in animation progress (cubic ease-out over 0.45s). Returns true if animating.
-    pub fn step(&mut self, dt: f64) -> bool {
+    /// Returns `true` when at least one item is actively fading/drawing in visually.
+    pub fn is_visually_animating(&self) -> bool {
+        self.items.iter().any(|i| {
+            i.progress < 1.0 || i.ttl_remaining_s.is_some_and(|r| r <= ANNOTATION_FADE_OUT_S)
+        })
+    }
+
+    /// Advances stroke-in animation progress (cubic ease-out over 0.45s) and TTL auto-fade.
+    /// Returns `(keep_ticking, visual_changed)` so hosts can tick silently during static TTL holds
+    /// without spamming 60 Hz IPC events.
+    pub fn step_with_dirty(&mut self, dt: f64) -> (bool, bool) {
+        let clamped_dt = if dt.is_finite() { dt.clamp(0.0, 0.05) } else { 0.0 };
+        let prog_step = clamped_dt / 0.45;
         let mut animating = false;
-        let step = if dt.is_finite() { dt.clamp(0.0, 0.05) / 0.45 } else { 0.0 };
+        let mut visual_changed = false;
+        let mut expired_any = false;
         for item in &mut self.items {
             if item.progress < 1.0 {
-                item.progress = (item.progress + step).min(1.0);
+                item.progress = (item.progress + prog_step).min(1.0);
                 animating = true;
+                visual_changed = true;
+            }
+            if let Some(rem) = item.ttl_remaining_s.as_mut() {
+                *rem = (*rem - clamped_dt).max(0.0);
+                if *rem <= 0.0 {
+                    item.opacity = 0.0;
+                    expired_any = true;
+                    visual_changed = true;
+                } else {
+                    if *rem <= ANNOTATION_FADE_OUT_S {
+                        item.opacity = (*rem / ANNOTATION_FADE_OUT_S).clamp(0.0, 1.0);
+                        visual_changed = true;
+                    }
+                    animating = true;
+                }
             }
         }
-        animating
+        if expired_any {
+            self.items.retain(|item| item.ttl_remaining_s.is_none_or(|r| r > 0.0));
+            return (true, true);
+        }
+        (animating, visual_changed)
+    }
+
+    /// Advances stroke-in animation progress (cubic ease-out over 0.45s) and TTL auto-fade.
+    /// Returns `true` if any item is still animating or counting down to expiry (or just expired).
+    pub fn step(&mut self, dt: f64) -> bool {
+        self.step_with_dirty(dt).0
     }
 
     /// Hit-tests interactive regions: solid cards/labels OR a 12pt stroked outline band
@@ -400,7 +467,11 @@ impl DrawBoard {
         let half_band = HIT_STROKE_BAND_PT / 2.0;
         for item in self.items.iter().rev() {
             match item.shape {
-                DrawShape::Card | DrawShape::Label | DrawShape::Text => {
+                DrawShape::Card
+                | DrawShape::Answer
+                | DrawShape::Step
+                | DrawShape::Label
+                | DrawShape::Text => {
                     if let Some(r) = item.rect
                         && r.contains(pt)
                     {

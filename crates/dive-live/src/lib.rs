@@ -92,7 +92,7 @@ pub async fn connect_live(cfg: LiveConfig) -> Result<std::sync::Arc<dyn LiveBack
     }
 }
 
-/// Returns the 5 allowlisted safe tool definitions advertised to live multimodal sessions.
+/// Returns the 9 allowlisted safe tool definitions advertised to live multimodal sessions.
 pub fn live_tool_declarations() -> Vec<serde_json::Value> {
     vec![
         serde_json::json!({
@@ -102,11 +102,50 @@ pub fn live_tool_declarations() -> Vec<serde_json::Value> {
         }),
         serde_json::json!({
             "name": "matedive_act",
-            "description": "Parse and execute validated command lines strictly through SafetyGate.",
+            "description": "Parse and execute validated command lines (supports @\"target\" and @tN refs) strictly through SafetyGate.",
             "parameters": {
                 "type": "object",
                 "properties": { "lines": { "type": "array", "items": { "type": "string" } } },
                 "required": ["lines"]
+            }
+        }),
+        serde_json::json!({
+            "name": "matedive_find",
+            "description": "Locate a visible UI element by semantic label via Accessibility grounding. Returns a ref (t1, t2...) for act/draw, or found=false.",
+            "parameters": {
+                "type": "object",
+                "properties": { "target": { "type": "string" } },
+                "required": ["target"]
+            }
+        }),
+        serde_json::json!({
+            "name": "matedive_draw",
+            "description": "Draw tutoring annotations on screen (circle, box, arrow, step, label, answer, clear) without acting. Supports @\"target\" and @tN refs.",
+            "parameters": {
+                "type": "object",
+                "properties": { "lines": { "type": "array", "items": { "type": "string" } } },
+                "required": ["lines"]
+            }
+        }),
+        serde_json::json!({
+            "name": "matedive_check",
+            "description": "Ask the fast Decider verifier a yes/no question about the current screen (subject to egress/privacy policy).",
+            "parameters": {
+                "type": "object",
+                "properties": { "question": { "type": "string" } },
+                "required": ["question"]
+            }
+        }),
+        serde_json::json!({
+            "name": "matedive_task",
+            "description": "Manage or delegate background planner tasks (delegate runs via Brain while live voice stays open).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "op": { "type": "string", "enum": ["delegate", "add", "status", "stop"] },
+                    "text": { "type": "string" }
+                },
+                "required": ["op"]
             }
         }),
         serde_json::json!({
@@ -266,7 +305,19 @@ mod tests {
         assert_eq!(auth, "Bearer sk-rt-test-1111");
         assert_eq!(beta, "realtime=v1");
         assert!(received[0].contains("session.update"));
-        assert!(received[0].contains("matedive_observe"));
+        for tool in [
+            "matedive_observe",
+            "matedive_act",
+            "matedive_find",
+            "matedive_draw",
+            "matedive_check",
+            "matedive_task",
+            "matedive_point",
+            "matedive_set_mode",
+            "matedive_stop",
+        ] {
+            assert!(received[0].contains(tool), "missing tool {tool} in OpenAI session.update");
+        }
         assert!(received[1].contains("input_audio_buffer.append"));
         assert!(received[2].contains("response.cancel"));
         assert!(received[3].contains("function_call_output"));
@@ -338,6 +389,19 @@ mod tests {
         assert!(!uri.contains("goog-live-7777"));
         assert!(received[0].contains("\"setup\""));
         assert!(received[0].contains("functionDeclarations"));
+        for tool in [
+            "matedive_observe",
+            "matedive_act",
+            "matedive_find",
+            "matedive_draw",
+            "matedive_check",
+            "matedive_task",
+            "matedive_point",
+            "matedive_set_mode",
+            "matedive_stop",
+        ] {
+            assert!(received[0].contains(tool), "missing tool {tool} in Gemini setup");
+        }
         assert!(received[1].contains("image/jpeg"));
         assert!(received[2].contains("clientContent"));
         assert!(received[3].contains("toolResponse"));
