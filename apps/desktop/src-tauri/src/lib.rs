@@ -255,6 +255,15 @@ fn get_hotkey_status(
 }
 
 #[tauri::command]
+fn get_platform_capabilities(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<dive_action::PlatformCapabilities, String> {
+    require_window(&window, "main")?;
+    Ok(state.session.platform_capabilities())
+}
+
+#[tauri::command]
 fn get_macos_permissions(window: WebviewWindow) -> Result<NativePermissions, String> {
     require_window(&window, "main")?;
     #[cfg(target_os = "macos")]
@@ -1865,6 +1874,27 @@ fn toggle_assistant_window(window: WebviewWindow, app: AppHandle) -> Result<(), 
     Ok(())
 }
 
+fn is_pid_alive_os(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        // Conservatively treat unknown non-Unix PIDs as alive until Windows
+        // `OpenProcess` + `GetExitCodeProcess` is wired alongside `GetProcessTimes`.
+        let _ = pid;
+        true
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let audit_path = storage::audit_log_path();
@@ -1873,10 +1903,37 @@ pub fn run() {
     let persisted = storage::load_settings();
     #[cfg(target_os = "macos")]
     let (backends, secure_rects) = dive_macos::mac_backends();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    let (backends, secure_rects) =
+        (dive_windows::windows_backends(), Arc::new(Mutex::new(Vec::new())));
+    #[cfg(target_os = "linux")]
+    let (backends, secure_rects) = (dive_linux::linux_backends(), Arc::new(Mutex::new(Vec::new())));
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     let (backends, secure_rects) = (dive_action::fake_backends(), Arc::new(Mutex::new(Vec::new())));
 
     let session = Arc::new(Session::new(backends, governance));
+    if let Some(journal_dir) = storage::held_journal_dir()
+        && let Some(journal) = dive_runtime::HeldJournal::for_current_process(
+            journal_dir,
+            session.backends.probe.as_ref(),
+        )
+    {
+        session.set_held_journal(journal);
+        let recovered = session.recover_crashed_held_inputs(is_pid_alive_os);
+        let can_pointer = session.platform_capabilities().supports_physical_pointer
+            && session.backends.input.physical_pointer_refusal().is_none();
+        let to_release: Vec<_> =
+            recovered.into_iter().filter(|ev| can_pointer || !ev.uses_pointer()).collect();
+        if !to_release.is_empty()
+            && let Err(err) = session.backends.input.execute(Mode::Drive, &to_release)
+        {
+            eprintln!(
+                "MateDive held-journal recovery warning ({} events): {}",
+                to_release.len(),
+                dive_safety::error_text(&err, &[])
+            );
+        }
+    }
     if let Some(notes_path) = storage::app_notes_path() {
         session.notes.attach_file(notes_path);
     }
@@ -2029,6 +2086,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_runtime_status,
             get_hotkey_status,
+            get_platform_capabilities,
             get_macos_permissions,
             open_macos_privacy_pane,
             list_target_windows,

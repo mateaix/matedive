@@ -1199,6 +1199,8 @@ dependencies = [
  "dive-grounding",
  "dive-protocol",
  "parking_lot 0.13.0",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1248,7 +1250,11 @@ dependencies = [
 name = "dive-linux"
 version = "0.1.0"
 dependencies = [
+ "dive-action",
+ "dive-capture",
  "dive-protocol",
+ "dive-safety",
+ "serde",
 ]
 
 [[package]]
@@ -1426,7 +1432,11 @@ dependencies = [
 name = "dive-windows"
 version = "0.1.0"
 dependencies = [
+ "dive-action",
+ "dive-capture",
  "dive-protocol",
+ "dive-safety",
+ "serde",
 ]
 
 [[package]]
@@ -2936,6 +2946,7 @@ dependencies = [
  "dive-capture",
  "dive-governance",
  "dive-grounding",
+ "dive-linux",
  "dive-live",
  "dive-macos",
  "dive-mcp",
@@ -2946,6 +2957,7 @@ dependencies = [
  "dive-safety",
  "dive-vision",
  "dive-voice",
+ "dive-windows",
  "libc",
  "parking_lot 0.13.0",
  "security-framework",

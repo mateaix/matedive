@@ -99,7 +99,7 @@ export function summarizeDiagnostics(report: DiagnosticReport): DiagnosticCounts
 
 export interface PlatformCapabilityBadge {
   id: 'pointer' | 'background' | 'clipboard' | 'capture' | 'inputTap' | 'activation';
-  label: string;
+  labelKey: string;
   supported: boolean;
 }
 
@@ -137,12 +137,24 @@ export function summarizePlatformCapabilities(
   caps: PlatformCapabilities,
 ): PlatformCapabilityBadge[] {
   return [
-    { id: 'pointer', label: 'Pointer', supported: caps.supports_physical_pointer },
-    { id: 'background', label: 'Background', supported: caps.supports_background_click },
-    { id: 'clipboard', label: 'Clipboard', supported: caps.supports_clipboard_readback },
-    { id: 'capture', label: 'Capture', supported: caps.supports_window_capture },
-    { id: 'inputTap', label: 'InputTap', supported: caps.supports_global_input_tap },
-    { id: 'activation', label: 'Activate', supported: caps.supports_window_activation },
+    { id: 'pointer', labelKey: 'readiness.cap.pointer', supported: caps.supports_physical_pointer },
+    {
+      id: 'background',
+      labelKey: 'readiness.cap.background',
+      supported: caps.supports_background_click,
+    },
+    {
+      id: 'clipboard',
+      labelKey: 'readiness.cap.clipboard',
+      supported: caps.supports_clipboard_readback,
+    },
+    { id: 'capture', labelKey: 'readiness.cap.capture', supported: caps.supports_window_capture },
+    { id: 'inputTap', labelKey: 'readiness.cap.inputTap', supported: caps.supports_global_input_tap },
+    {
+      id: 'activation',
+      labelKey: 'readiness.cap.activation',
+      supported: caps.supports_window_activation,
+    },
   ];
 }
 

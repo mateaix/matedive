@@ -1144,6 +1144,35 @@ Customizable Global Hotkeys — validated shortcut parser + conflict check (no d
 ### Adversarial Review Summary (R32)
 Independent reviewer subagent (`R32 Adversarial Reviewer`) returned **NO-GO** (1 P0, 4 P1, 6 P2). Fixed **P0-1** (`storage.rs` test missing `hotkeys`), **all 4 P1** (P1-1 transactional `save_settings` rollback without mutating `state.settings` early; P1-2 startup `effective_hk` stored instead of invalid config; P1-3 checked rollback status + `active_hotkeys` serialization mutex; P1-4 `e.code` capture fixing macOS `Option+Shift+M`/`K`), and key **P2s** (`Shift`-only chord rejection, platform-aware default toggle, bare `Escape` cancel, disabled inputs while busy, `CmdOrCtrl`/`Key*`/`Digit*`/duplicate-mod display cleanup, early `raw.len() > 64` check, expanded unit tests). Post-fix full verification passed 121/121 Cargo + 10/10 Vitest cleanly.
 
+## Round 46 — Multi-Platform Desktop Host Wiring, `HeldJournal` Sweep & 5-Locale Capability i18n (2026-12-20)
+
+### Scope & Completion
+Closes all queued R45 follow-up items after `1094051` landed cleanly on `main`.
+
+### Completed Capabilities
+- `apps/desktop/src-tauri/src/lib.rs` & `storage.rs`:
+  - Replaced non-macOS `fake_backends()` fallback with explicit OS-gated `dive_windows::windows_backends()` and `dive_linux::linux_backends()`.
+  - Wired `HeldJournal::for_current_process` + startup `recover_crashed_held_inputs(is_pid_alive_os)` (Unix `kill(pid, 0)` + `EPERM` handling; non-Unix conservative `true` until Windows `OpenProcess` lands), splitting pointer vs non-pointer (`KeyUp`) recovery events so keyboard releases run even when `!supports_physical_pointer`, redacting errors via `dive_safety::error_text`.
+  - Added `"main"`-restricted `get_platform_capabilities` Tauri IPC command and removed `#[cfg_attr(not(test), allow(dead_code))]` from `storage::held_journal_dir()`.
+- `apps/desktop/src/components/FloatingAssistant.tsx`, `ReadinessPanel.tsx`, `lib/readiness.ts`, `lib/readiness.test.ts`, & all 5 locale JSONs (`en`, `zh-CN`, `ja`, `es`, `ko`):
+  - Added **7 `readiness.cap.*` keys × 5 locales** (**191 keys total** at 100% key & `{placeholder}` parity).
+  - Switched `PlatformCapabilityBadge` to `labelKey`, localized `ReadinessPanel` capability badges (`aria-label={t('readiness.cap.label')}` + `{t(badge.labelKey)}`), fetched/validated `get_platform_capabilities` in `FloatingAssistant.tsx`, and passed `isMacos={status ? status.platform === 'macos' : undefined}` to `HotkeysPanel`.
+  - Expanded `readiness.test.ts` with `display_server` length/control/bidi checks and `labelKey` assertions.
+- `docs/architecture/{multi-platform-roadmap,freefall-parity-matrix}.md`: synced R46 completion.
+
+### Test Evidence (R46)
+- `cd apps/desktop && npm test`: **22/22 passed** (Vitest 5.1.2, 231 ms; **191 keys × 5 locales** parity).
+- `cd apps/desktop && npm run build`: **PASS** (`tsc --noEmit && vite build`, 172 ms).
+- `cargo run -p xtask -- check`: **PASS** (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `Info.plist` byte parity).
+- `cargo run -p xtask -- verify-schemas`: **PASS** (`schema_spec` 4/4, `governance_spi` 3/3).
+- `cargo test --workspace`: **156/156 passed, 0 failed, 0 ignored** (incl. `matedive-e2e` 5/5).
+- `cargo run -p xtask -- smoke`: **PASS**.
+- `cargo run -p dive-runtime --bin matedive-cli -- doctor`: **PASS** (all 6 checks `[PASS]`).
+- Read-only reference repos: `freefall` and `agent-desktop` both clean.
+
+### Adversarial Review Summary (R46)
+Independent reviewer subagent (`R46 Wrap-Up Adversarial Reviewer`) initially returned **NO-GO** (1 P1, 1 P2, 3 P3). Fixed **P1** (moved `#[cfg_attr(mobile, tauri::mobile_entry_point)]` back onto `pub fn run()`), **P2** (split pointer vs `KeyUp` recovery events in `lib.rs`; deleting journal only after successful execute noted for v0.2), and **all 3 P3s** (non-Unix `is_pid_alive_os` conservatively returns `true`; `HotkeysPanel` `isMacos={status ? ... : undefined}`; `en.json` `"Input tap"`). Re-verified post-fix build & checks cleanly.
+
 ## Round 45 — Desktop Multi-Platform Wiring, Capability-Aware `ReadinessPanel` & A11y Polish (2026-12-20)
 
 ### Scope & Conflict Isolation

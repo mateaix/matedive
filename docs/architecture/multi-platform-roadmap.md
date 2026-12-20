@@ -24,16 +24,18 @@ MateDive preserves its strict acyclic DAG across all platforms:
 | **R42** | Crash Recovery & Chromium AX | `dive-runtime::HeldJournal` + `dive-macos` `classify_renderer_ax_activation` | Crash-safe `(pid, start_time_us)` modifier/drag-origin recovery across restarts; handles macOS Chromium `kAXErrorNotImplemented` + readback debounce on `AXEnhancedUserInterface`. |
 | **R43** | Windows Readiness | `dive-windows`: full `VK_*` table, UIPI integrity gate (`elevation.rs`), Effective DPI enumeration (`display.rs`), WGC/GDI 200ms fallback planner (`capture.rs`), UIA security/role classifier & `WindowsBackends` | 100% cross-host testable pure state machines ready for Win32/UIA/WGC bindings without touching `dive-runtime`. |
 | **R44** | Linux Readiness | `dive-linux`: full X11 keysym + evdev table, `LinuxSessionEnv` (X11/Wayland/Portal consent/compositor grab guard), AT-SPI2 multi-toolkit verifier (GTK4 role-61, Qt `READ_ONLY`, `NoReply` in-flight semantics) & `LinuxBackends` | 100% cross-host testable pure state machines ready for `zbus`/`x11rb`/`reis` bindings without touching `dive-runtime`. |
-| **R45** | Desktop Wiring & A11y | `dive-windows`/`dive-linux` target deps in `src-tauri/Cargo.toml`, `storage::held_journal_dir()`, `diagnostics::private_fs_and_journal`, `PlatformCapabilities` UI helpers + `ReadinessPanel` capability badges, R39 a11y fixes in `HotkeysPanel` & `HistoryAndNotesPanel` | Complete zero-conflict foundation. *(Follow-up queued once concurrent external brand/UI edits in `src-tauri/src/lib.rs`, `FloatingAssistant.tsx`, and `locales/*.json` land: wire `windows_backends()`/`linux_backends()`, `get_platform_capabilities` IPC, and startup `HeldJournal` sweep.)* |
+| **R45** | Desktop Wiring & A11y | `dive-windows`/`dive-linux` target deps in `src-tauri/Cargo.toml`, `storage::held_journal_dir()`, `diagnostics::private_fs_and_delivery`, `PlatformCapabilities` UI helpers + `ReadinessPanel` capability badges, R39 a11y fixes in `HotkeysPanel` & `HistoryAndNotesPanel` | Complete zero-conflict foundation (`bb0d521`). |
+| **R46** | Desktop Wrap-Up & 5-Locale i18n | `lib.rs` OS-gated `windows_backends()`/`linux_backends()`, `HeldJournal` startup attach & stale sweep, `get_platform_capabilities` IPC, `FloatingAssistant.tsx` wiring, **7 `readiness.cap.*` keys × 5 locales** (`191` keys total) | Complete across desktop host, UI, and 5-language i18n. *(Only v0.2 live Win32/UIA/WGC & Linux `zbus`/`x11rb`/`reis` OS bindings remain.)* |
 
-## 3. Completion Status (R40–R45)
+## 3. Completion Status (R40–R46)
 
 - **R40 (`0a7b457`)**: Done & pushed.
 - **R41 (`ab2b762`)**: Done & pushed.
 - **R42 (`4a4ef49`)**: Done & pushed.
 - **R43 (`ddf3ece`)**: Done & pushed.
 - **R44 (`836d09d`)**: Done & pushed.
-- **R45**: Complete across all clean backend/frontend/docs files *(follow-up queued after concurrent external brand/UI edits land: `lib.rs` backend/`get_platform_capabilities`/`HeldJournal` wiring and 5-locale `t(...)` keys for capability badge labels)*.
+- **R45 (`bb0d521`)**: Done & pushed.
+- **R46**: Complete & verified (all R40–R46 foundation & desktop wiring closed).
 
 ## 4. Verification Discipline
 

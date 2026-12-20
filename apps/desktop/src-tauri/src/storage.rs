@@ -146,8 +146,7 @@ pub fn run_history_path() -> Option<PathBuf> {
     data_dir().map(|d| d.join("run_history.json"))
 }
 
-/// Directory for crash-safe `HeldJournal` records; wired in `lib.rs` once concurrent branding edits land.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Directory for crash-safe `HeldJournal` records.
 pub fn held_journal_dir() -> Option<PathBuf> {
     data_dir().map(|d| d.join("held_journal"))
 }

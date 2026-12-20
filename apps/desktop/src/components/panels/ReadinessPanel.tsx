@@ -182,26 +182,29 @@ export function ReadinessPanel({
           )}
 
           {capabilities && (
-            <div className="flex flex-wrap gap-1" aria-label="Platform capabilities">
+            <div className="flex flex-wrap gap-1" aria-label={t('readiness.cap.label')}>
               <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[9px] text-sky-200">
                 {capabilities.display_server
                   ? `${capabilities.platform}:${capabilities.display_server}`
                   : capabilities.platform}
               </span>
-              {summarizePlatformCapabilities(capabilities).map((badge) => (
-                <span
-                  key={badge.id}
-                  aria-label={`${badge.label}: ${badge.supported ? t('readiness.ready') : t('readiness.setupNeeded')}`}
-                  className={`rounded border px-1.5 py-0.5 font-mono text-[9px] ${
-                    badge.supported
-                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
-                      : 'border-slate-800 bg-slate-950/60 text-slate-500'
-                  }`}
-                >
-                  <span aria-hidden="true">{badge.supported ? '✓ ' : '– '}</span>
-                  {badge.label}
-                </span>
-              ))}
+              {summarizePlatformCapabilities(capabilities).map((badge) => {
+                const label = t(badge.labelKey);
+                return (
+                  <span
+                    key={badge.id}
+                    aria-label={`${label}: ${badge.supported ? t('readiness.ready') : t('readiness.setupNeeded')}`}
+                    className={`rounded border px-1.5 py-0.5 font-mono text-[9px] ${
+                      badge.supported
+                        ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                        : 'border-slate-800 bg-slate-950/60 text-slate-500'
+                    }`}
+                  >
+                    <span aria-hidden="true">{badge.supported ? '✓ ' : '– '}</span>
+                    {label}
+                  </span>
+                );
+              })}
             </div>
           )}
 

@@ -133,6 +133,9 @@ describe('readiness helpers', () => {
       false,
     );
     expect(isPlatformCapabilities({ ...linuxWayland, display_server: 123 })).toBe(false);
+    expect(isPlatformCapabilities({ ...linuxWayland, display_server: 'x'.repeat(65) })).toBe(false);
+    expect(isPlatformCapabilities({ ...linuxWayland, display_server: 'wayland\n0' })).toBe(false);
+    expect(isPlatformCapabilities({ ...linuxWayland, display_server: 'x11\u202e' })).toBe(false);
     expect(isPlatformCapabilities(null)).toBe(false);
 
     const badges = summarizePlatformCapabilities({
@@ -145,13 +148,13 @@ describe('readiness helpers', () => {
       supports_global_input_tap: true,
       display_server: 'quartz',
     });
-    expect(badges.map((b) => [b.id, b.supported])).toEqual([
-      ['pointer', true],
-      ['background', true],
-      ['clipboard', true],
-      ['capture', true],
-      ['inputTap', true],
-      ['activation', false],
+    expect(badges.map((b) => [b.id, b.labelKey, b.supported])).toEqual([
+      ['pointer', 'readiness.cap.pointer', true],
+      ['background', 'readiness.cap.background', true],
+      ['clipboard', 'readiness.cap.clipboard', true],
+      ['capture', 'readiness.cap.capture', true],
+      ['inputTap', 'readiness.cap.inputTap', true],
+      ['activation', 'readiness.cap.activation', false],
     ]);
   });
 });

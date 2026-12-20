@@ -16,6 +16,7 @@ import {
   type BuddyVisualState,
   type HudLayoutMode,
 } from '../lib/overlayMath';
+import { isPlatformCapabilities } from '../lib/readiness';
 import type {
   AgentRunResult,
   AppNote,
@@ -29,6 +30,7 @@ import type {
   MacPermissions,
   McpStartInfo,
   ObserveSummary,
+  PlatformCapabilities,
   ProviderKind,
   ProviderStatus,
   RunHistoryEntry,
@@ -105,6 +107,7 @@ export function FloatingAssistant() {
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
   const [history, setHistory] = useState<RunHistoryEntry[]>([]);
   const [appNotes, setAppNotes] = useState<Record<string, AppNote[]>>({});
+  const [capabilities, setCapabilities] = useState<PlatformCapabilities | null>(null);
 
   const talkHeldRef = useRef(false);
   const talkStoppingRef = useRef(false);
@@ -158,7 +161,7 @@ export function FloatingAssistant() {
   const refresh = useCallback(async () => {
     if (!isTauriHost()) return;
     try {
-      const [s, hk, a, p, w, pv, vs, lv, cp, tk, rh, an] = await Promise.all([
+      const [s, hk, a, p, w, pv, vs, lv, cp, tk, rh, an, caps] = await Promise.all([
         invoke<RuntimeStatus>('get_runtime_status'),
         invoke<HotkeyStatus>('get_hotkey_status'),
         invoke<AuditEvent[]>('get_recent_audits', { limit: 6 }),
@@ -171,6 +174,7 @@ export function FloatingAssistant() {
         invoke<TaskSummary[]>('get_session_tasks'),
         invoke<RunHistoryEntry[]>('get_run_history'),
         invoke<Record<string, AppNote[]>>('get_app_notes'),
+        invoke<unknown>('get_platform_capabilities'),
       ]);
       statusRef.current = s;
       setStatus(s);
@@ -185,6 +189,7 @@ export function FloatingAssistant() {
       setTasks(tk.slice().reverse());
       setHistory(rh);
       setAppNotes(an);
+      setCapabilities(isPlatformCapabilities(caps) ? caps : null);
       // Do not clobber open unsaved config forms on background status refreshes.
       if (!liveOpenRef.current) {
         setLiveKind(lv.kind);
@@ -880,6 +885,7 @@ export function FloatingAssistant() {
           perms={perms}
           isMacos={status?.platform === 'macos'}
           keepLocal={Boolean(status?.keep_local)}
+          capabilities={capabilities}
           onRefresh={() => void refresh()}
           onOpenPrivacy={openPrivacy}
           t={t}
@@ -1005,6 +1011,7 @@ export function FloatingAssistant() {
           hotkeys={hotkeys}
           audits={audits}
           auditCount={status?.audit_count ?? 0}
+          isMacos={status ? status.platform === 'macos' : undefined}
           onSave={async (next) => {
             if (!isTauriHost()) return;
             const updated = await invoke<HotkeyStatus>('update_hotkeys', next);
