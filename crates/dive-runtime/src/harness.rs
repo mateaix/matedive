@@ -118,7 +118,7 @@ pub fn safe_command_summary(cmd: &Command) -> String {
     }
 }
 
-fn needs_decider_check(cmd: &Command) -> bool {
+pub(crate) fn needs_decider_check(cmd: &Command) -> bool {
     if !cmd.is_mutating() {
         return false;
     }
@@ -131,7 +131,7 @@ fn needs_decider_check(cmd: &Command) -> bool {
     }
 }
 
-fn decider_prompt_text(cmd: &Command) -> String {
+pub(crate) fn decider_prompt_text(cmd: &Command) -> String {
     match cmd {
         Command::Type { text } | Command::ElementType { text, .. } => text.clone(),
         Command::Open { target } => format!("open {target}"),

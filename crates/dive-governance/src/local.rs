@@ -11,10 +11,13 @@ use chrono::Utc;
 use dive_protocol::{Mode, Platform};
 use dive_safety::GateConfig;
 use parking_lot::Mutex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::broadcast;
+
+pub const MAX_IN_MEMORY_AUDITS: usize = 5_000;
+pub const MAX_REMOTE_TASKS: usize = 64;
 
 /// Monotonically merges a remote `PolicyBundle` onto a local baseline.
 ///
@@ -46,8 +49,15 @@ pub fn merge_policy(local: &PolicyBundle, remote: &PolicyBundle) -> PolicyBundle
         }
     }
 
+    let policy_id = {
+        let base = local.policy_id.split('+').next().unwrap_or(&local.policy_id);
+        let base_trunc: String = base.chars().take(60).collect();
+        let rem_trunc: String = remote.policy_id.chars().take(60).collect();
+        format!("{base_trunc}+{rem_trunc}")
+    };
+
     PolicyBundle {
-        policy_id: format!("{}+{}", local.policy_id, remote.policy_id),
+        policy_id,
         version: local.version.max(remote.version).max(1),
         allowed_modes,
         allowed_providers,
@@ -113,6 +123,7 @@ pub struct LocalGovernance {
     identity: IdentityContext,
     policy: Mutex<PolicyBundle>,
     events: Mutex<Vec<AuditEvent>>,
+    remote_tasks: Mutex<VecDeque<RemoteTaskEnvelope>>,
     audit_path: Option<PathBuf>,
     bus: GovernanceEventBus,
 }
@@ -159,6 +170,7 @@ impl LocalGovernance {
             identity,
             policy: Mutex::new(policy),
             events: Mutex::new(Vec::new()),
+            remote_tasks: Mutex::new(VecDeque::new()),
             audit_path,
             bus: GovernanceEventBus::default(),
         }
@@ -174,6 +186,27 @@ impl LocalGovernance {
 
     pub fn subject_id(&self) -> String {
         self.identity.subject_id.clone()
+    }
+
+    /// Enqueues a remote control-plane task into a bounded FIFO queue.
+    pub fn enqueue_task(&self, task: RemoteTaskEnvelope) -> Result<(), GovernanceError> {
+        if task.task_id.trim().is_empty()
+            || task.task_id.len() > 128
+            || task.issuer.trim().is_empty()
+            || task.issuer.len() > 128
+            || task.correlation_id.as_ref().is_some_and(|c| c.len() > 128)
+            || task.prompt.trim().is_empty()
+            || task.prompt.len() > 8_192
+        {
+            return Err(GovernanceError::PolicyDenied("invalid remote task envelope".to_string()));
+        }
+        let mut q = self.remote_tasks.lock();
+        if q.len() >= MAX_REMOTE_TASKS {
+            return Err(GovernanceError::PolicyDenied("remote task queue full".to_string()));
+        }
+        q.push_back(task.clone());
+        self.bus.publish(GovernanceEvent::RemoteTaskReceived(task));
+        Ok(())
     }
 }
 
@@ -208,8 +241,15 @@ impl PolicyEngine for LocalGovernance {
         remote: PolicyBundle,
     ) -> Result<PolicyBundle, GovernanceError> {
         if remote.policy_id.trim().is_empty()
+            || remote.policy_id.len() > 128
             || remote.version < 1
             || remote.max_actions_per_minute < 1
+            || remote.extra_deny_substrings.len() > 256
+            || remote.extra_deny_substrings.iter().any(|s| s.len() > 256)
+            || remote
+                .allowed_providers
+                .as_ref()
+                .is_some_and(|ps| ps.len() > 64 || ps.iter().any(|p| p.len() > 128))
         {
             return Err(GovernanceError::PolicyDenied(
                 "invalid remote policy bundle metadata".to_string(),
@@ -218,6 +258,11 @@ impl PolicyEngine for LocalGovernance {
         let merged = {
             let mut p = self.policy.lock();
             let next = merge_policy(&p, &remote);
+            if next.extra_deny_substrings.len() > 512 {
+                return Err(GovernanceError::PolicyDenied(
+                    "merged deny substring limit exceeded".to_string(),
+                ));
+            }
             *p = next.clone();
             next
         };
@@ -229,7 +274,7 @@ impl PolicyEngine for LocalGovernance {
 #[async_trait]
 impl RemoteTaskIngress for LocalGovernance {
     async fn next_task(&self) -> Option<RemoteTaskEnvelope> {
-        None
+        self.remote_tasks.lock().pop_front()
     }
 }
 
@@ -256,7 +301,14 @@ impl ApprovalBroker for LocalGovernance {
 #[async_trait]
 impl AuditSink for LocalGovernance {
     async fn record(&self, event: AuditEvent) -> Result<(), GovernanceError> {
-        self.events.lock().push(event.clone());
+        {
+            let mut events = self.events.lock();
+            if events.len() >= MAX_IN_MEMORY_AUDITS {
+                let drop_n = events.len() + 1 - MAX_IN_MEMORY_AUDITS;
+                events.drain(..drop_n);
+            }
+            events.push(event.clone());
+        }
         self.bus.publish(GovernanceEvent::AuditRecorded(event.clone()));
         if let Some(path) = &self.audit_path {
             if let Some(parent) = path.parent() {

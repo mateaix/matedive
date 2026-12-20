@@ -180,7 +180,7 @@ pub struct LiveActivity {
 
 /// Strictly-typed events sent from OS/desktop client to the Rust Harness.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[serde(tag = "type", deny_unknown_fields)]
 pub enum ClientEvent {
     #[serde(rename = "session.create")]
     SessionCreate {
@@ -274,7 +274,7 @@ pub enum ClientEvent {
 
 /// Strictly-typed events sent from the Rust Harness to OS/desktop client.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[serde(tag = "type", deny_unknown_fields)]
 pub enum BrainEvent {
     #[serde(rename = "session.created")]
     SessionCreated {

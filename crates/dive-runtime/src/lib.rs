@@ -4,6 +4,7 @@
 pub mod approval;
 pub mod harness;
 pub mod instant;
+pub mod mcp;
 pub mod prompt;
 pub mod session;
 
@@ -12,5 +13,6 @@ pub use harness::{
     Brain, HarnessEvent, HarnessObserver, RunReport, RunStatus, safe_command_summary,
 };
 pub use instant::match_instant;
+pub use mcp::{McpTaskRecord, SessionMcpHandler};
 pub use prompt::build_system_prompt;
 pub use session::{RuntimeStatus, Session};

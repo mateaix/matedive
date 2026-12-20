@@ -134,3 +134,23 @@ fn locale_normalization_matches_five_languages() {
     assert_eq!(Locale::normalize("ko-KR"), Some(Locale::Ko));
     assert_eq!(Locale::normalize("fr-FR"), None);
 }
+
+#[test]
+fn rejects_unknown_fields_on_wire_events() {
+    let bad_client = json!({
+        "type": "confirm.reply",
+        "confirm_id": "c1",
+        "approved": true,
+        "unexpected_bypass": true
+    });
+    assert!(serde_json::from_value::<ClientEvent>(bad_client).is_err());
+
+    let bad_brain = json!({
+        "type": "confirm.request",
+        "confirm_id": "c1",
+        "summary": "ok",
+        "countdown_s": 30,
+        "extra_field": "nope"
+    });
+    assert!(serde_json::from_value::<BrainEvent>(bad_brain).is_err());
+}

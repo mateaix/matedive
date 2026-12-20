@@ -11,8 +11,8 @@
 | **R3** | Native macOS perception & execution: ScreenCaptureKit + watchdog, ChangeGate, `AXUIElement` tree, window detection, `CGEvent` / `CGEventPostToPid` (fields 91/92), `CGEventTap` | Completed | `55bad3a` |
 | **R4** | Rust Agent Harness: real cloud/local model HTTP/SSE adapters (OpenAI, Anthropic, Gemini, Ollama/OpenAI-compat), `Decider`, streaming planning, execution, verification, recovery | Completed | `76a9113` |
 | **R5** | Real-time multimodal interaction: `cpal` mic capture, streaming STT/TTS, barge-in, OpenAI Realtime / Gemini Live | Completed | `b877bd6` |
-| **R6** | Security & operating modes: full Dry-run/Guide/Background/Drive enforcement, permission flows, approval UI, privacy guard, emergency stop | Completed | Pending push |
-| **R7** | Governance interfaces & extensions: local governance endpoints, `rmcp` MCP server (9 tools), versioned protocol hardening | Pending | — |
+| **R6** | Security & operating modes: full Dry-run/Guide/Background/Drive enforcement, permission flows, approval UI, privacy guard, emergency stop | Completed | `d592429` |
+| **R7** | Governance interfaces & extensions: local governance endpoints, `dive-mcp` MCP server (9 tools), versioned protocol hardening | Completed | Pending push |
 | **R8** | Comprehensive acceptance & release: real desktop E2E (FixtureApp), benchmarks, independent adversarial review, regression, macOS packaging | Pending | — |
 
 ## Architectural Decision Log (ADR)
@@ -245,3 +245,37 @@ Independent reviewer subagent (`R6 Adversarial Reviewer`) audited `dive-safety`,
 - Match `allowed_providers` prefix (`provider:model` vs bare `provider`) cleanly in `EgressPolicy`.
 - Refresh `FloatingAssistant.tsx` status on overlay state transitions and disable Approve/Cancel buttons while reply is in flight.
 - Wire `Ctrl+Shift+M` global hotkey directly to `VoiceController`.
+
+## R7 Execution Log
+
+### Completed Capabilities
+- `dive-mcp`:
+  - `lib.rs`: SHA-256 `constant_time_eq` (no length-leak early return), 9 `McpToolDef`s with strict `inputSchema` (`additionalProperties: false`), `McpHandler` trait, `McpToolError`.
+  - `server.rs`: JSON-RPC 2.0 `handle_jsonrpc`/`handle_jsonrpc_line` (strict object & `jsonrpc == "2.0"` check before notification suppression, sanitized error messages), loopback-only `axum` HTTP server (`build_mcp_router`, `spawn_mcp_http`) enforcing `>= 32` printable ASCII bearer token, strict `Host` (DNS-rebinding block) & all-`Origin` loopback checks, auth-before-JSON-parse via raw `Bytes`, 256 KiB body cap, opaque `Debug` config.
+- `dive-governance`:
+  - `spi.rs` & `local.rs`: added `GovernanceEvent::RemoteTaskReceived`, bounded in-memory audit ring (`MAX_IN_MEMORY_AUDITS = 5_000`), bounded remote task queue (`MAX_REMOTE_TASKS = 64`, `enqueue_task`/`next_task` with field length caps), capped `policy_id` (`<= 128` chars), `extra_deny_substrings` (`<= 256`/bundle, `<= 256` B each, `<= 512` merged), and `allowed_providers` (`<= 64` items, `<= 128` B each).
+  - `server.rs`: loopback-only REST API (`/v1/governance/{health,device,policy,audits,tasks}`), `GovernanceServerConfig` (opaque `Debug`, `>= 32` printable ASCII bearer token & HMAC secret), `compute_hmac_signature`/`verify_hmac_signature` (HMAC-SHA256 `±300s` using overflow-safe `abs_diff`, strict 64-char ASCII hex), bounded TTL replay cache (`MAX_REPLAY_ENTRIES = 2048`), strict `Host`/all-`Origin`/single-space `Bearer`/duplicate-header rejection, sanitized 400 error responses.
+- `dive-runtime`:
+  - `mcp.rs`: `SessionMcpHandler` wiring all 9 MCP tools strictly through `Session`, `SafetyGate`, `Governance`, and `Decider`; enforces kill switch, `allowed_providers`, `keep_local`, `egress.blocked` audit, and `CaptureScope::Private` image suppression in `matedive_decide`; direct single-line `parse_line` validation (`<= 2048` B, no `\n`/`\r`) in `matedive_act`; `VecDeque` FIFO task eviction; instant-command `dispatch_with_escalation` reusing `crate::harness::{needs_decider_check, decider_prompt_text}`; surfaces `observe_once` errors.
+  - `bin/matedive-cli.rs`: added `matedive-cli mcp --stdio | --http <addr>` with hard-capped stdio byte reader (`MAX_MCP_BODY_BYTES + 2`, draining to `\n`, emitting JSON-RPC `-32600`).
+- `dive-protocol` & `dive-safety`:
+  - `dive-protocol/src/wire.rs`: added `#[serde(deny_unknown_fields)]` on `ClientEvent` and `BrainEvent` enums + regression test `rejects_unknown_fields_on_wire_events`.
+  - `dive-protocol/src/links.rs`: checked `-`, `/`, `\`, `~`, `.` against both raw trimmed and NFKC-folded app names.
+  - `dive-safety/src/gate.rs`: enforced `check_text_deny` on `DrawCommand.text` inside `SafetyGate::evaluate`.
+
+### Test Evidence (R7)
+- `cd apps/desktop && npm test`: **6/6 passed** (Vitest 5.1.2: 5-language 84-key parity + overlay math).
+- `cd apps/desktop && npm run build`: **PASS** (`tsc --noEmit && vite build`, 222 ms; `dist/assets/index-zpojKMnw.js` 274.22 kB).
+- `cargo fmt --all -- --check`: **PASS**.
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings).
+- `cargo test --workspace`: **72/72 passed, 0 failed** (incl. `dive-governance` 3/3 with HMAC `i64::MIN`/replay/DNS-rebinding/task-queue tests, `dive-mcp` 2/2 with auth-before-JSON-parse/`Host`/`Origin` tests, `dive-protocol` 7/7 + `schema_spec` 4/4 with `deny_unknown_fields` wire enforcement, `dive-runtime` 6/6 with `matedive_act` newline & draw-deny + `matedive_decide` `allowed_providers: Some([])` deny + `egress.blocked` audit, `dive-safety` 13/13, `dive-model` 9/9, `dive-voice` 5/5, `dive-live` 4/4, `dive-macos` 6/6).
+- `cargo build -p matedive-desktop`: **PASS**.
+- `cargo run -p dive-runtime --bin matedive-cli -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- `cargo run -p dive-runtime --bin matedive-cli -- plan --fake --prompt "inspect screen and summarize"`: **PASS** (`status=Completed instant=false turns=1 cmds=2`).
+- `printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | cargo run -p dive-runtime --bin matedive-cli -- mcp --stdio`: **PASS** (returned all 9 tools with `inputSchema`).
+
+### Adversarial Review Summary (R7)
+Independent reviewer subagent (`R7 Adversarial Reviewer`) audited `dive-mcp`, `dive-governance`, `dive-runtime/{mcp,bin/matedive-cli}.rs`, `dive-protocol/{wire,links}.rs`, and `dive-safety/src/gate.rs`. Fixed all **2 P0 + 7 P1 + P2** findings (`matedive_decide` kill-switch/`allowed_providers`/`Private` frame/`egress.blocked` audit, HMAC `abs_diff` overflow & bounded TTL replay cache, hard-capped stdio reader, `Host` DNS-rebinding & strict all-`Origin` validation, raw-`Bytes` auth-before-JSON-parse in `mcp_post`, bounded `policy_id`/`extra_deny_substrings`/`allowed_providers`/task caps, single-line `parse_line` in `matedive_act`, `DrawCommand.text` hard-deny in `SafetyGate`, `>= 32`-char `hmac_secret` validation, `VecDeque` FIFO task eviction, strict single-space `Bearer`, duplicate header rejection, `jsonrpc == "2.0"` pre-notification check, NFKC-folded app-name check, sanitized errors, and `#[serde(deny_unknown_fields)]` on `ClientEvent`/`BrainEvent`). All fixes covered by regression tests and re-verified green.
+
+### Next Round Plan (R8)
+Comprehensive acceptance & release: real desktop E2E scenarios (FixtureApp), Criterion performance benchmarks (`benchmarks/`), macOS packaging/entitlements/CSP audit (`packaging/macos/`, `tauri.conf.json`), open P2 triage, final independent adversarial review, regression, and `v0.1.0` readiness commit/push.

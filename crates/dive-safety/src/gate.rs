@@ -221,6 +221,14 @@ impl SafetyGate {
                 }
                 Verdict::Allow
             }
+            Command::Draw(d) => {
+                if let Some(text) = d.text.as_deref()
+                    && let Some(m) = check_text_deny(text, &cfg.extra_deny_substrings)
+                {
+                    return deny_match_to_verdict(m);
+                }
+                Verdict::Allow
+            }
             _ => {
                 if cmd.is_mutating() && cfg.require_confirm_for_all_mutations {
                     Verdict::Confirm {

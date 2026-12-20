@@ -7,12 +7,14 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+async-trait.workspace = true
 chrono.workspace = true
 clap.workspace = true
 dive-action.workspace = true
 dive-capture.workspace = true
 dive-governance.workspace = true
 dive-grounding.workspace = true
+dive-mcp.workspace = true
 dive-model.workspace = true
 dive-protocol.workspace = true
 dive-safety.workspace = true
@@ -26,9 +28,6 @@ uuid.workspace = true
 [[bin]]
 name = "matedive-cli"
 path = "src/bin/matedive-cli.rs"
-
-[dev-dependencies]
-async-trait.workspace = true
 
 [lints]
 workspace = true

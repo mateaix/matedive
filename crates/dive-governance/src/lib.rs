@@ -5,10 +5,17 @@
 //! can never weaken or bypass `dive-safety`.
 
 pub mod local;
+pub mod server;
 pub mod spi;
 pub mod types;
 
-pub use local::{GovernanceEventBus, LocalGovernance, merge_policy};
+pub use local::{
+    GovernanceEventBus, LocalGovernance, MAX_IN_MEMORY_AUDITS, MAX_REMOTE_TASKS, merge_policy,
+};
+pub use server::{
+    GovernanceServerConfig, HMAC_REPLAY_WINDOW_SECS, MAX_GOV_BODY_BYTES, build_governance_router,
+    compute_hmac_signature, spawn_governance_http, verify_hmac_signature,
+};
 pub use spi::{
     ApprovalBroker, AuditSink, DeviceRegistry, GovernanceError, GovernanceEvent, IdentityProvider,
     PolicyEngine, RemoteTaskIngress,

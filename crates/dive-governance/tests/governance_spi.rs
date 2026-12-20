@@ -83,3 +83,199 @@ async fn audit_event_matches_schema() {
     gov.record(ev.clone()).await.unwrap();
     assert_eq!(gov.recent(5).await, vec![ev]);
 }
+
+#[tokio::test]
+async fn governance_http_enforces_auth_origin_hmac_and_monotonic_policy() {
+    use chrono::Utc;
+    use dive_governance::{
+        GovernanceServerConfig, RemoteTaskIngress, compute_hmac_signature, spawn_governance_http,
+    };
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::Arc;
+
+    let gov = Arc::new(LocalGovernance::default());
+    let token = "gov-bearer-token-0123456789abcdef".to_string();
+    let hmac_secret = "gov-hmac-secret-9876543210abcdef".to_string();
+
+    // Weak HMAC secret must be rejected
+    assert!(
+        spawn_governance_http(
+            GovernanceServerConfig {
+                bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                bearer_token: token.clone(),
+                hmac_secret: Some("short-secret".into()),
+            },
+            gov.clone()
+        )
+        .await
+        .is_err()
+    );
+
+    // i64::MIN timestamp must never panic/overflow
+    assert!(!dive_governance::verify_hmac_signature(
+        &hmac_secret,
+        i64::MIN,
+        b"{}",
+        &"0".repeat(64),
+        Utc::now().timestamp()
+    ));
+
+    // Non-loopback bind must be rejected
+    assert!(
+        spawn_governance_http(
+            GovernanceServerConfig {
+                bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                bearer_token: token.clone(),
+                hmac_secret: Some(hmac_secret.clone()),
+            },
+            gov.clone()
+        )
+        .await
+        .is_err()
+    );
+
+    let (addr, handle) = spawn_governance_http(
+        GovernanceServerConfig {
+            bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            bearer_token: token.clone(),
+            hmac_secret: Some(hmac_secret.clone()),
+        },
+        gov.clone(),
+    )
+    .await
+    .unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base = format!("http://{addr}/v1/governance");
+
+    // 401 without bearer token
+    assert_eq!(
+        client.get(format!("{base}/device")).send().await.unwrap().status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+
+    // 403 on DNS-rebinding Host header
+    assert_eq!(
+        client
+            .get(format!("{base}/device"))
+            .bearer_auth(&token)
+            .header("Host", "evil.example.com")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
+
+    // 403 on cross-origin Origin header
+    assert_eq!(
+        client
+            .get(format!("{base}/device"))
+            .bearer_auth(&token)
+            .header("Origin", "https://evil.example.com")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
+
+    // 200 GET /device
+    let dev_resp = client.get(format!("{base}/device")).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(dev_resp.status(), reqwest::StatusCode::OK);
+
+    // POST /policy with expired HMAC timestamp -> 401
+    let strict_body = serde_json::to_vec(&PolicyBundle {
+        policy_id: "remote-strict".into(),
+        version: 2,
+        allowed_modes: vec![Mode::DryRun, Mode::Guide],
+        allowed_providers: None,
+        extra_deny_substrings: vec!["danger-bin".into()],
+        require_confirm_for_all_mutations: true,
+        allow_drive_mode: false,
+        max_actions_per_minute: 20,
+    })
+    .unwrap();
+    let old_ts = Utc::now().timestamp() - 900;
+    let old_sig = compute_hmac_signature(&hmac_secret, old_ts, &strict_body);
+    assert_eq!(
+        client
+            .post(format!("{base}/policy"))
+            .bearer_auth(&token)
+            .header("Content-Type", "application/json")
+            .header("X-MateDive-Timestamp", old_ts.to_string())
+            .header("X-MateDive-Signature", old_sig)
+            .body(strict_body.clone())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+
+    // POST /policy with valid HMAC -> 200 and tightens monotonically
+    let now_ts = Utc::now().timestamp();
+    let good_sig = compute_hmac_signature(&hmac_secret, now_ts, &strict_body);
+    let merged: PolicyBundle = client
+        .post(format!("{base}/policy"))
+        .bearer_auth(&token)
+        .header("Content-Type", "application/json")
+        .header("X-MateDive-Timestamp", now_ts.to_string())
+        .header("X-MateDive-Signature", good_sig.clone())
+        .body(strict_body.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!merged.allow_drive_mode);
+    assert_eq!(merged.max_actions_per_minute, 20);
+    assert!(merged.policy_id.len() <= 128);
+
+    // Replaying the exact same signed POST within ±300s must fail with 401
+    assert_eq!(
+        client
+            .post(format!("{base}/policy"))
+            .bearer_auth(&token)
+            .header("Content-Type", "application/json")
+            .header("X-MateDive-Timestamp", now_ts.to_string())
+            .header("X-MateDive-Signature", good_sig)
+            .body(strict_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+
+    // POST /tasks with valid HMAC -> 202 and queued into next_task()
+    let task_body = serde_json::to_vec(&json!({
+        "task_id": "t-100",
+        "prompt": "inspect status",
+        "requested_mode": "dry-run",
+        "issuer": "mategovern",
+        "created_at": Utc::now().to_rfc3339(),
+        "correlation_id": "corr-1"
+    }))
+    .unwrap();
+    let task_sig = compute_hmac_signature(&hmac_secret, now_ts, &task_body);
+    let task_resp = client
+        .post(format!("{base}/tasks"))
+        .bearer_auth(&token)
+        .header("Content-Type", "application/json")
+        .header("X-MateDive-Timestamp", now_ts.to_string())
+        .header("X-MateDive-Signature", task_sig)
+        .body(task_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(task_resp.status(), reqwest::StatusCode::ACCEPTED);
+    assert_eq!(gov.next_task().await.unwrap().task_id, "t-100");
+
+    // GET /audits -> 200
+    let audits_resp =
+        client.get(format!("{base}/audits?limit=10")).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(audits_resp.status(), reqwest::StatusCode::OK);
+
+    handle.abort();
+}

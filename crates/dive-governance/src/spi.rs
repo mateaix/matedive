@@ -24,6 +24,7 @@ pub enum GovernanceEvent {
     AuditRecorded(AuditEvent),
     ApprovalRequested(ApprovalTicket),
     ApprovalDecided(ApprovalDecision),
+    RemoteTaskReceived(RemoteTaskEnvelope),
 }
 
 #[async_trait]

@@ -50,14 +50,16 @@ pub fn validate_open_target(raw: &str) -> Result<(), LinkError> {
         }
     }
 
-    // Plain app/folder name: reject CLI flags and filesystem paths
-    if trimmed.starts_with('-')
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.starts_with('~')
-        || trimmed.starts_with('.')
-    {
-        return Err(LinkError::InvalidUrl("invalid app name (path or flag)".to_string()));
+    // Plain app/folder name: reject CLI flags and filesystem paths (check both raw and NFKC-folded)
+    for candidate in [trimmed, folded.as_str()] {
+        if candidate.starts_with('-')
+            || candidate.contains('/')
+            || candidate.contains('\\')
+            || candidate.starts_with('~')
+            || candidate.starts_with('.')
+        {
+            return Err(LinkError::InvalidUrl("invalid app name (path or flag)".to_string()));
+        }
     }
     if trimmed.chars().count() > 60 {
         return Err(LinkError::AppNameTooLong);

@@ -1,8 +1,11 @@
 use clap::{Parser, Subcommand};
 use dive_action::fake_backends;
 use dive_governance::{AuditSink, LocalGovernance};
-use dive_model::{FakeProvider, ProviderConfig, build_provider};
-use dive_runtime::{Brain, RunStatus, Session, safe_command_summary};
+use dive_mcp::{McpServerConfig, handle_jsonrpc_line, spawn_mcp_http};
+use dive_model::{FakeProvider, LocalDecider, ProviderConfig, build_provider};
+use dive_runtime::{Brain, RunStatus, Session, SessionMcpHandler, safe_command_summary};
+use std::io::BufRead;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 #[derive(Parser)]
@@ -25,6 +28,13 @@ enum Commands {
         #[arg(long, default_value_t = 4)]
         max_turns: u32,
     },
+    /// Run the 9-tool MateDive MCP JSON-RPC 2.0 server over stdio or loopback HTTP.
+    Mcp {
+        #[arg(long)]
+        stdio: bool,
+        #[arg(long)]
+        http: Option<String>,
+    },
 }
 
 #[tokio::main]
@@ -33,7 +43,92 @@ async fn main() -> anyhow::Result<()> {
     match cli.cmd {
         Commands::Smoke => run_smoke().await,
         Commands::Plan { prompt, fake, max_turns } => run_plan(&prompt, fake, max_turns).await,
+        Commands::Mcp { stdio, http } => run_mcp(stdio, http).await,
     }
+}
+
+async fn run_mcp(stdio: bool, http: Option<String>) -> anyhow::Result<()> {
+    let gov = Arc::new(LocalGovernance::new(None));
+    let session = Arc::new(Session::new(fake_backends(), gov));
+    let handler = Arc::new(SessionMcpHandler::new(session, Arc::new(LocalDecider)));
+    if let Some(bind_str) = http {
+        let bind: SocketAddr = bind_str.parse()?;
+        let token = std::env::var("MATEDIVE_MCP_TOKEN")
+            .map_err(|_| anyhow::anyhow!("MATEDIVE_MCP_TOKEN (>= 32 chars) required for --http"))?;
+        let (addr, handle) = spawn_mcp_http(McpServerConfig { bind, bearer_token: token }, handler)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        eprintln!("matedive-cli mcp listening on http://{addr}/mcp");
+        tokio::signal::ctrl_c().await?;
+        handle.abort();
+        return Ok(());
+    }
+    if stdio {
+        let stdin = std::io::stdin();
+        let mut reader = stdin.lock();
+        let max_line = dive_mcp::MAX_MCP_BODY_BYTES + 2;
+        loop {
+            let mut buf = Vec::new();
+            let mut exceeded = false;
+            loop {
+                let available = reader.fill_buf()?;
+                if available.is_empty() {
+                    break;
+                }
+                if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                    let take = pos + 1;
+                    if !exceeded {
+                        if buf.len() + take > max_line {
+                            exceeded = true;
+                        } else {
+                            buf.extend_from_slice(&available[..take]);
+                        }
+                    }
+                    reader.consume(take);
+                    break;
+                }
+                let len = available.len();
+                if !exceeded {
+                    if buf.len() + len > max_line {
+                        exceeded = true;
+                    } else {
+                        buf.extend_from_slice(available);
+                    }
+                }
+                reader.consume(len);
+            }
+            if buf.is_empty() && !exceeded {
+                break;
+            }
+            if exceeded {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": serde_json::Value::Null,
+                        "error": { "code": -32600, "message": "Request exceeded max size" }
+                    })
+                );
+                continue;
+            }
+            let Ok(line) = std::str::from_utf8(&buf) else {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": serde_json::Value::Null,
+                        "error": { "code": -32700, "message": "Parse error" }
+                    })
+                );
+                continue;
+            };
+            if let Some(resp) = handle_jsonrpc_line(handler.as_ref(), line).await {
+                println!("{resp}");
+            }
+        }
+        return Ok(());
+    }
+    Err(anyhow::anyhow!("pass --stdio or --http 127.0.0.1:PORT"))
 }
 
 async fn run_plan(prompt: &str, fake: bool, max_turns: u32) -> anyhow::Result<()> {
