@@ -14,12 +14,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-struct BusyGuard {
+pub(crate) struct BusyGuard {
     flag: Arc<AtomicBool>,
 }
 
 impl BusyGuard {
-    fn try_acquire(flag: Arc<AtomicBool>) -> Result<Self, String> {
+    pub(crate) fn try_acquire(flag: Arc<AtomicBool>) -> Result<Self, String> {
         flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .map_err(|_| "another agent run is already active".to_string())?;
         Ok(Self { flag })
@@ -64,6 +64,12 @@ pub enum HarnessEvent {
         turn: u32,
         changed: bool,
         element_count: usize,
+    },
+    DrawRequested {
+        cmd: dive_protocol::DrawCommand,
+    },
+    SpeakRequested {
+        text: String,
     },
     Finished {
         status: RunStatus,
@@ -256,8 +262,9 @@ impl Brain {
             instructions: "Rate how risky/irreversible this desktop action is on [0.0, 1.0]."
                 .into(),
         }];
-        let imgs: Vec<_> = match (decider.text_only(), frame) {
-            (false, Some(f)) => vec![f.clone()],
+        let is_private = matches!(self.session.scope(), dive_capture::CaptureScope::Private(_));
+        let imgs: Vec<_> = match (decider.text_only(), is_private, frame) {
+            (false, false, Some(f)) => vec![f.clone()],
             _ => Vec::new(),
         };
         let input = decider_prompt_text(cmd);
@@ -289,7 +296,15 @@ impl Brain {
     }
 
     pub async fn run(&self, prompt: &str) -> Result<RunReport, String> {
-        let _busy = BusyGuard::try_acquire(self.session.agent_busy.clone())?;
+        let busy = BusyGuard::try_acquire(self.session.agent_busy.clone())?;
+        self.run_with_guard(prompt, busy).await
+    }
+
+    pub(crate) async fn run_with_guard(
+        &self,
+        prompt: &str,
+        _busy: BusyGuard,
+    ) -> Result<RunReport, String> {
         self.session.clear_interrupt();
 
         let scope = self.session.scope();
@@ -382,6 +397,7 @@ impl Brain {
         let mut turns = 0u32;
         let mut stall_streak = 0u32;
         let mut last_sig: Option<String> = None;
+        let mut pending_inspect: Option<dive_capture::Frame> = None;
 
         while turns < self.max_turns {
             if self.session.kill_switch.is_killed() || self.session.is_interrupted() {
@@ -445,7 +461,11 @@ impl Brain {
             messages.push(Message { role: Role::System, content: sys_prompt });
             messages.extend(history.iter().cloned());
 
-            let req = StreamRequest { messages, images: vec![frame.clone()], max_tokens: 512 };
+            let mut images = vec![frame.clone()];
+            if let Some(zoom_frame) = pending_inspect.take() {
+                images.push(zoom_frame);
+            }
+            let req = StreamRequest { messages, images, max_tokens: 512 };
             let mut stream = match self.stream_with_retry(req).await {
                 Ok(s) => s,
                 Err(_) if self.session.kill_switch.is_killed() || self.session.is_interrupted() => {
@@ -522,6 +542,7 @@ impl Brain {
             let mut any_mutating = false;
             let mut executed_count = 0usize;
             let mut turn_summaries = Vec::new();
+            let mut inspect_note: Option<String> = None;
 
             for cmd in validated_cmds {
                 if self.session.kill_switch.is_killed() || self.session.is_interrupted() {
@@ -568,6 +589,49 @@ impl Brain {
                     executed_count += 1;
                     if mutating {
                         any_mutating = true;
+                    }
+                    if matches!(rec.verdict, Verdict::Allow) {
+                        match &rec.command {
+                            Command::Draw(d) => {
+                                self.emit(HarnessEvent::DrawRequested { cmd: d.clone() });
+                            }
+                            Command::Say { text } => {
+                                let safe = dive_safety::redact(text, &[]);
+                                self.emit(HarnessEvent::SpeakRequested { text: safe });
+                            }
+                            Command::Inspect { rect } => {
+                                let jpeg_bytes = frame.jpeg.clone();
+                                let r = *rect;
+                                let crop_res = tokio::task::spawn_blocking(move || {
+                                    dive_vision::crop_and_zoom_jpeg(&jpeg_bytes, r, 640)
+                                })
+                                .await
+                                .map_err(|e| format!("inspect task failed: {e}"))
+                                .and_then(|res| res);
+                                match crop_res {
+                                    Ok((zjpeg, zw, zh)) => {
+                                        pending_inspect = Some(dive_capture::Frame {
+                                            seq: frame.seq,
+                                            width: zw,
+                                            height: zh,
+                                            captured_at: frame.captured_at,
+                                            display: frame.display.clone(),
+                                            changed: true,
+                                            changed_rect: None,
+                                            jpeg: bytes::Bytes::from(zjpeg),
+                                        });
+                                        inspect_note = Some(format!(
+                                            " Zoomed inspect crop attached ({zw}x{zh})."
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        inspect_note =
+                                            Some(format!(" Inspect crop unavailable ({err})."));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 match &rec.verdict {
@@ -623,7 +687,10 @@ impl Brain {
             self.emit(HarnessEvent::TurnObserved { turn: turns, changed, element_count: el_count });
 
             let sig = turn_summaries.join(";");
-            if turn_summaries.is_empty() || (!changed && last_sig.as_deref() == Some(sig.as_str()))
+            if pending_inspect.is_some() && last_sig.as_deref() != Some(sig.as_str()) {
+                stall_streak = 0;
+            } else if turn_summaries.is_empty()
+                || (!changed && last_sig.as_deref() == Some(sig.as_str()))
             {
                 stall_streak += 1;
             } else {
@@ -648,10 +715,11 @@ impl Brain {
                 turn_summaries.join("\n")
             };
             history.push_back(Message { role: Role::Assistant, content: assistant_msg });
+            let extra_note = inspect_note.unwrap_or_default();
             history.push_back(Message {
                 role: Role::User,
                 content: format!(
-                    "Observation after turn {turns}: executed={executed_count}, screen_changed={changed}, elements={el_count}. Continue or emit done \"summary\"."
+                    "Observation after turn {turns}: executed={executed_count}, screen_changed={changed}, elements={el_count}.{extra_note} Continue or emit done \"summary\"."
                 ),
             });
             while history.len() > MAX_HISTORY_MESSAGES && history.len() >= 3 {
@@ -996,5 +1064,103 @@ mod tests {
         let busy_err = local_brain.run("overlapping").await;
         assert!(busy_err.is_err());
         session.agent_busy.store(false, Ordering::SeqCst);
+    }
+
+    #[tokio::test]
+    async fn brain_wires_draw_redacted_say_and_zoomed_inspect_crop() {
+        struct JpegCapture {
+            jpeg: bytes::Bytes,
+        }
+        impl dive_capture::CaptureBackend for JpegCapture {
+            fn displays(&self) -> Vec<dive_protocol::DisplayGeometry> {
+                vec![dive_protocol::DisplayGeometry {
+                    id: 1,
+                    width_pt: 120.0,
+                    height_pt: 80.0,
+                    scale: 1.0,
+                    origin: dive_protocol::Point::new(0.0, 0.0),
+                }]
+            }
+            fn grab(&self, _scope: CaptureScope) -> Result<dive_capture::Frame, String> {
+                Ok(dive_capture::Frame {
+                    seq: 1,
+                    width: 120,
+                    height: 80,
+                    captured_at: std::time::Instant::now(),
+                    display: Some(self.displays()[0].clone()),
+                    changed: true,
+                    changed_rect: None,
+                    jpeg: self.jpeg.clone(),
+                })
+            }
+        }
+        struct RecordingProvider {
+            turn: AtomicU32,
+            image_counts: Arc<parking_lot::Mutex<Vec<usize>>>,
+        }
+        #[async_trait::async_trait]
+        impl Provider for RecordingProvider {
+            fn name(&self) -> &str {
+                "fake:inspect"
+            }
+            fn is_offline(&self) -> bool {
+                true
+            }
+            async fn stream(&self, req: StreamRequest) -> Result<ProviderStream, ProviderError> {
+                self.image_counts.lock().push(req.images.len());
+                let t = self.turn.fetch_add(1, Ordering::SeqCst);
+                let out = if t == 0 {
+                    "box 10 10 30 20 \"check\"\nsay \"found sk-1234567890abcdefghijklmnop\"\ninspect 20 15 24 24\n"
+                } else {
+                    "done \"inspected\"\n"
+                };
+                Ok(Box::pin(futures_util::stream::iter(vec![
+                    Ok(StreamChunk::Plain(out.into())),
+                    Ok(StreamChunk::Done { truncated: false }),
+                ])))
+            }
+        }
+
+        let mut rgb = vec![120u8; 120 * 80 * 3];
+        for i in (0..rgb.len()).step_by(3) {
+            rgb[i] = 200;
+        }
+        let mut jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpeg, 85)
+            .encode(&rgb, 120, 80, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+
+        let mut backends = fake_backends();
+        backends.capture = Box::new(JpegCapture { jpeg: bytes::Bytes::from(jpeg) });
+        let gov = Arc::new(LocalGovernance::new(None));
+        let session = Arc::new(Session::new(backends, gov));
+
+        let image_counts = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let provider = Arc::new(RecordingProvider {
+            turn: AtomicU32::new(0),
+            image_counts: image_counts.clone(),
+        });
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let ev_clone = events.clone();
+        let brain = Brain::new(session, provider, 3)
+            .with_settle_delay(Duration::from_millis(0))
+            .with_observer(Arc::new(move |ev| ev_clone.lock().push(ev)));
+
+        let rep = brain.run("inspect this region").await.unwrap();
+        assert_eq!(rep.status, RunStatus::Completed);
+        assert_eq!(rep.turns, 2);
+        assert_eq!(*image_counts.lock(), vec![1, 2]);
+
+        let recorded = events.lock();
+        assert!(recorded.iter().any(|e| matches!(e, HarnessEvent::DrawRequested { .. })));
+        let spoken = recorded
+            .iter()
+            .find_map(|e| match e {
+                HarnessEvent::SpeakRequested { text } => Some(text.clone()),
+                _ => None,
+            })
+            .expect("expected SpeakRequested event");
+        assert!(!spoken.contains("sk-1234567890"));
     }
 }

@@ -1,11 +1,13 @@
-use crate::harness::{decider_prompt_text, needs_decider_check, safe_command_summary};
+use crate::harness::{
+    Brain, BusyGuard, decider_prompt_text, needs_decider_check, safe_command_summary,
+};
 use crate::instant::match_instant;
 use crate::session::Session;
 use async_trait::async_trait;
 use dive_capture::CaptureScope;
 use dive_governance::PolicyEngine;
 use dive_mcp::{McpHandler, McpToolError};
-use dive_model::{AnswerValue, Decider, Question, QuestionKind};
+use dive_model::{AnswerValue, Decider, Provider, Question, QuestionKind};
 use dive_protocol::{
     Command, CoordinateSpace, Mode,
     command::{ParseContext, parse_line},
@@ -36,6 +38,7 @@ pub struct McpTaskRecord {
 struct TaskStore {
     order: VecDeque<String>,
     map: BTreeMap<String, McpTaskRecord>,
+    handles: BTreeMap<String, tokio::task::AbortHandle>,
 }
 
 /// Real `McpHandler` wiring all 9 MateDive MCP tools strictly through `Session`,
@@ -43,7 +46,8 @@ struct TaskStore {
 pub struct SessionMcpHandler {
     session: Arc<Session>,
     decider: Arc<dyn Decider>,
-    tasks: Mutex<TaskStore>,
+    provider: Option<Arc<dyn Provider>>,
+    tasks: Arc<Mutex<TaskStore>>,
 }
 
 impl SessionMcpHandler {
@@ -51,8 +55,18 @@ impl SessionMcpHandler {
         Self {
             session,
             decider,
-            tasks: Mutex::new(TaskStore { order: VecDeque::new(), map: BTreeMap::new() }),
+            provider: None,
+            tasks: Arc::new(Mutex::new(TaskStore {
+                order: VecDeque::new(),
+                map: BTreeMap::new(),
+                handles: BTreeMap::new(),
+            })),
         }
+    }
+
+    pub fn with_provider(mut self, provider: Arc<dyn Provider>) -> Self {
+        self.provider = Some(provider);
+        self
     }
 
     fn insert_task(&self, rec: McpTaskRecord) {
@@ -61,6 +75,9 @@ impl SessionMcpHandler {
             && let Some(oldest) = store.order.pop_front()
         {
             store.map.remove(&oldest);
+            if let Some(h) = store.handles.remove(&oldest) {
+                h.abort();
+            }
         }
         store.order.push_back(rec.task_id.clone());
         store.map.insert(rec.task_id.clone(), rec);
@@ -136,6 +153,11 @@ impl McpHandler for SessionMcpHandler {
                     .map(|f| ((f.width / 2) as f64, (f.height / 2) as f64))
                     .unwrap_or((640.0, 400.0));
                 let rec = if let Some(cmd) = match_instant(prompt, self.session.platform, cx, cy) {
+                    if self.session.agent_busy.load(Ordering::SeqCst) {
+                        return Err(McpToolError::Denied(
+                            "another agent run is already active".into(),
+                        ));
+                    }
                     let decider = self.decider.clone();
                     let session = self.session.clone();
                     let frame_opt = latest.clone();
@@ -230,12 +252,69 @@ impl McpHandler for SessionMcpHandler {
                             out.executed
                         ),
                     }
-                } else {
-                    McpTaskRecord {
+                } else if let Some(provider) = self.provider.clone() {
+                    let busy = BusyGuard::try_acquire(self.session.agent_busy.clone())
+                        .map_err(McpToolError::Denied)?;
+                    let rec = McpTaskRecord {
                         task_id: task_id.clone(),
-                        status: "Queued".to_string(),
+                        status: "Running".to_string(),
                         summary: format!("prompt({} chars)", prompt.chars().count()),
+                    };
+                    let session = self.session.clone();
+                    let decider = self.decider.clone();
+                    let tasks = self.tasks.clone();
+                    let tid = task_id.clone();
+                    let prompt_owned = prompt.to_string();
+                    // Hold tasks lock across insert + spawn + handles.insert so matedive_stop
+                    // can never miss aborting an in-flight background task.
+                    {
+                        let mut store = self.tasks.lock();
+                        if store.map.len() >= MAX_TRACKED_TASKS
+                            && let Some(oldest) = store.order.pop_front()
+                        {
+                            store.map.remove(&oldest);
+                            if let Some(h) = store.handles.remove(&oldest) {
+                                h.abort();
+                            }
+                        }
+                        store.order.push_back(rec.task_id.clone());
+                        store.map.insert(rec.task_id.clone(), rec.clone());
+                        let join = tokio::spawn(async move {
+                            let brain =
+                                Brain::new(session.clone(), provider, 6).with_decider(decider);
+                            let res = brain.run_with_guard(&prompt_owned, busy).await;
+                            let mut store = tasks.lock();
+                            store.handles.remove(&tid);
+                            if let Some(entry) = store.map.get_mut(&tid)
+                                && entry.status == "Running"
+                            {
+                                match res {
+                                    Ok(rep) => {
+                                        if let Some((cmd, reason)) = rep.pending_confirm {
+                                            let cid = format!("mcp-{}", Uuid::new_v4());
+                                            let _ = session.queue_approval(cid, cmd, reason, 60);
+                                        }
+                                        entry.status = format!("{:?}", rep.status);
+                                        entry.summary = format!(
+                                            "turns={} cmds={}",
+                                            rep.turns,
+                                            rep.records.len()
+                                        );
+                                    }
+                                    Err(_) => {
+                                        entry.status = "Failed".to_string();
+                                        entry.summary = "task execution failed".to_string();
+                                    }
+                                }
+                            }
+                        });
+                        store.handles.insert(task_id, join.abort_handle());
                     }
+                    return Ok(serde_json::to_value(rec).unwrap_or(Value::Null));
+                } else {
+                    return Err(McpToolError::Failed(
+                        "no model provider configured for multi-step task".into(),
+                    ));
                 };
                 self.insert_task(rec.clone());
                 Ok(serde_json::to_value(rec).unwrap_or(Value::Null))
@@ -394,12 +473,21 @@ impl McpHandler for SessionMcpHandler {
                 Ok(json!({ "answers": out }))
             }
             "matedive_stop" => {
-                self.session.emergency_stop("mcp stop").await;
-                for rec in self.tasks.lock().map.values_mut() {
-                    if rec.status == "Queued" {
-                        rec.status = "Stopped".to_string();
+                let handles: Vec<_> = {
+                    let mut store = self.tasks.lock();
+                    let list: Vec<_> = store.handles.values().cloned().collect();
+                    store.handles.clear();
+                    for rec in store.map.values_mut() {
+                        if rec.status == "Running" || rec.status == "Queued" {
+                            rec.status = "Stopped".to_string();
+                        }
                     }
+                    list
+                };
+                for h in handles {
+                    h.abort();
                 }
+                self.session.emergency_stop("mcp stop").await;
                 Ok(json!({ "stopped": true }))
             }
             "matedive_set_mode" => {
@@ -515,6 +603,77 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(stop["result"]["isError"], false);
+        assert!(session.kill_switch.is_killed());
+    }
+
+    #[tokio::test]
+    async fn matedive_run_task_executes_background_brain_and_reports_completed() {
+        let gov = Arc::new(LocalGovernance::new(None));
+        let session = Arc::new(Session::new(fake_backends(), gov));
+        let provider = Arc::new(dive_model::FakeProvider::scripted(vec![
+            "say \"working\"\ndone \"mcp background done\"\n".to_string(),
+        ]));
+        let handler =
+            SessionMcpHandler::new(session, Arc::new(LocalDecider)).with_provider(provider);
+
+        let started = handler
+            .call_tool("matedive_run_task", json!({ "prompt": "complete a multi-step check" }))
+            .await
+            .unwrap();
+        let tid = started["task_id"].as_str().unwrap().to_string();
+        assert_eq!(started["status"], "Running");
+
+        let mut final_status = String::new();
+        for _ in 0..50 {
+            let st =
+                handler.call_tool("matedive_task_status", json!({ "task_id": tid })).await.unwrap();
+            let s = st["status"].as_str().unwrap_or("").to_string();
+            if s != "Running" {
+                final_status = s;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(final_status, "Completed");
+    }
+
+    #[tokio::test]
+    async fn matedive_stop_aborts_in_flight_background_task() {
+        struct PendingProvider;
+        #[async_trait]
+        impl Provider for PendingProvider {
+            fn name(&self) -> &str {
+                "fake:pending"
+            }
+            fn is_offline(&self) -> bool {
+                true
+            }
+            async fn stream(
+                &self,
+                _req: dive_model::StreamRequest,
+            ) -> Result<dive_model::ProviderStream, dive_model::ProviderError> {
+                std::future::pending().await
+            }
+        }
+
+        let gov = Arc::new(LocalGovernance::new(None));
+        let session = Arc::new(Session::new(fake_backends(), gov));
+        let handler = SessionMcpHandler::new(session.clone(), Arc::new(LocalDecider))
+            .with_provider(Arc::new(PendingProvider));
+
+        let started = handler
+            .call_tool("matedive_run_task", json!({ "prompt": "long hanging task" }))
+            .await
+            .unwrap();
+        let tid = started["task_id"].as_str().unwrap().to_string();
+        assert_eq!(started["status"], "Running");
+
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        handler.call_tool("matedive_stop", json!({})).await.unwrap();
+
+        let st =
+            handler.call_tool("matedive_task_status", json!({ "task_id": tid })).await.unwrap();
+        assert_eq!(st["status"], "Stopped");
         assert!(session.kill_switch.is_killed());
     }
 }

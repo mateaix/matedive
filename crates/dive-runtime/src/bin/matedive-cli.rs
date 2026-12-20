@@ -50,7 +50,18 @@ async fn main() -> anyhow::Result<()> {
 async fn run_mcp(stdio: bool, http: Option<String>) -> anyhow::Result<()> {
     let gov = Arc::new(LocalGovernance::new(None));
     let session = Arc::new(Session::new(fake_backends(), gov));
-    let handler = Arc::new(SessionMcpHandler::new(session, Arc::new(LocalDecider)));
+    let mut mcp_handler = SessionMcpHandler::new(session, Arc::new(LocalDecider));
+    if let Some(cfg) = ProviderConfig::from_env() {
+        match build_provider(cfg) {
+            Ok(provider) => {
+                mcp_handler = mcp_handler.with_provider(provider);
+            }
+            Err(err) => {
+                eprintln!("matedive-cli mcp provider disabled: {err}");
+            }
+        }
+    }
+    let handler = Arc::new(mcp_handler);
     if let Some(bind_str) = http {
         let bind: SocketAddr = bind_str.parse()?;
         let token = std::env::var("MATEDIVE_MCP_TOKEN")

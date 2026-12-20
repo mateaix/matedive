@@ -13,7 +13,13 @@
 | **R5** | Real-time multimodal interaction: `cpal` mic capture, streaming STT/TTS, barge-in, OpenAI Realtime / Gemini Live | Completed | `b877bd6` |
 | **R6** | Security & operating modes: full Dry-run/Guide/Background/Drive enforcement, permission flows, approval UI, privacy guard, emergency stop | Completed | `d592429` |
 | **R7** | Governance interfaces & extensions: local governance endpoints, `dive-mcp` MCP server (9 tools), versioned protocol hardening | Completed | `cf33143` |
-| **R8** | Comprehensive acceptance & release: real E2E suite (`tests/e2e`), Criterion benchmarks (`benchmarks/`), macOS `.app` packaging & CSP hardening, independent final adversarial review, regression | Completed | Pending push |
+| **R8** | Comprehensive acceptance & release: real E2E suite (`tests/e2e`), Criterion benchmarks (`benchmarks/`), macOS `.app` packaging & CSP hardening, independent final adversarial review, regression | Completed | `71e561f` |
+| **R9** | Desktop main-loop full wiring: `Brain` ↔ `OverlayController`/TTS/`4x` `Inspect` crop, global `Ctrl+Shift+M` real voice capture, async background `matedive_run_task` | Completed | Pending push |
+| **R10** | Channel 2 Live Multimodal integration: wire `OpenAIRealtimeClient` & `GeminiLiveClient` into desktop & `Session` with barge-in and tool calls | Pending | — |
+| **R11** | Persistence, Keychain & control-plane hosting: `keyring` secret storage, persisted settings/audit JSONL, desktop-hosted loopback MCP/Governance + `RemoteTaskIngress` consumer | Pending | — |
+| **R12** | macOS capture & multi-display depth: persistent `SCStream` + quiet-stream watchdog, multi-display overlays, `dive-grounding::Resolver` wired into `Brain` | Pending | — |
+| **R13** | Real macOS `FixtureApp` GUI E2E & UI modularization: real window/AX/background-input/password-mask/takeover E2E, split `FloatingAssistant.tsx` | Pending | — |
+| **R14** | Final hardening, full adversarial review, regression & distributable macOS `.app`/`.dmg` release | Pending | — |
 
 ## Architectural Decision Log (ADR)
 
@@ -322,3 +328,28 @@ Independent reviewer subagent (`R8 Final Adversarial Reviewer`) audited `tests/e
 - Unify `overlay_reply_confirm` return type into a small struct `{ executed, preview }` (currently returns `executed` for real approvals and `approved` for previews) and defer `BuddyVisualState::Done` until after `resolve_approval` confirms execution.
 - Add an `xtask` check verifying `apps/desktop/src-tauri/Info.plist` and `packaging/macos/Info.plist` stay byte-identical; add optional Architecture summary bullets to `README.{ja,es,ko}.md`.
 - Avoid overwriting unsaved form edits when `overlay://snapshot` triggers `refresh()`.
+
+## R9 Execution Log
+
+### Completed Capabilities
+- `dive-vision` (`src/lib.rs`): added `crop_and_zoom_jpeg` (anti-decompression-bomb `image::Limits` + header RGB8 memory check, `16..=8192` `max_edge`, strict out-of-bounds rejection, uniform aspect-ratio-preserving scale up to `4x`, `u16::try_from`, quality-82 JPEG encode) + unit test.
+- `dive-runtime`:
+  - `harness.rs`: added `HarnessEvent::{DrawRequested, SpeakRequested}` (redacted via `dive_safety::redact`), `pub(crate) BusyGuard` & `run_with_guard`, `spawn_blocking` `Command::Inspect` zoomed crop attachment for Turn `N+1` with error note and repeat-signature `stall_streak` guard, and `CaptureScope::Private` screenshot suppression in `Brain::check_decider`.
+  - `mcp.rs`: added `SessionMcpHandler::with_provider`, atomic `BusyGuard` acquisition before spawn, lock-held `insert + spawn + handles.insert` lifecycle eliminating stop/evict/fast-complete races, `abort()` on eviction and `matedive_stop`, instant-command `agent_busy` rejection, and `pending_confirm` queueing. Added 2 tests (`matedive_run_task_executes_background_brain_and_reports_completed`, `matedive_stop_aborts_in_flight_background_task`).
+  - `bin/matedive-cli.rs`: wired env-configured `Provider` into `SessionMcpHandler` with stderr warning on invalid config.
+- `apps/desktop`:
+  - `src-tauri/src/lib.rs`: added `AppState::hotkey_talking` (reset in both `emergency_stop` and `MacInputTap` `KillAll`), extracted `projected_secure_rects`, wired `DrawRequested` (with `kill_switch`/`is_interrupted` guards and `DrawShape::Erase` routed to `DrawBoard`) and `SpeakRequested` (re-checked inside `spawn_blocking`), and blocked `set_target_window` while `agent_busy`.
+  - `src-tauri/src/hotkeys.rs`: wired `Ctrl+Shift+M` directly to `VoiceController` (`start_listening` / `stop_and_transcribe` with `compare_exchange` repeat filter, fast-release leak guard, `kill_switch` & supersession checks, stop-word `emergency_stop`, and `voice://transcript`/`voice://error` emission).
+  - `src/components/FloatingAssistant.tsx`: added StrictMode-safe `voice://transcript` and `voice://error` listeners using `handleRunRef` and `tRef` (no listener churn on locale change).
+
+### Test Evidence (R9)
+- `cd apps/desktop && npm test`: **6/6 passed** (Vitest 5.1.2: 5-language 84-key parity + overlay math).
+- `cd apps/desktop && npm run build`: **PASS** (`tsc --noEmit && vite build`, 425 ms; `dist/assets/index-DvnsNmXD.js` 275.12 kB).
+- `cargo fmt --all -- --check`: **PASS**.
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings).
+- `cargo test --workspace`: **79/79 passed, 0 failed** (incl. `dive-vision` 2/2, `dive-runtime` 9/9 with zoomed-inspect/redacted-say/draw & async MCP task/stop-abort tests, `matedive-e2e` 3/3).
+- `cargo build -p matedive-desktop`: **PASS**.
+- `cargo run -p dive-runtime --bin matedive-cli -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+
+### Adversarial Review Summary (R9)
+Independent reviewer subagent (`R9 Adversarial Reviewer`) audited all 7 R9 files and reported **0 P0 / 6 P1 / 9 P2**. Fixed all **6 P1** findings (`agent_busy` TOCTOU via pre-spawn `BusyGuard`, atomic `AbortHandle` insert/evict/stop lifecycle, `Private` screenshot suppression in `Brain::check_decider`, fast-release mic leak & `kill_switch` guards in `hotkeys.rs`, `DrawRequested` `kill_switch`/interrupt guards & `Erase` routing, and uniform aspect-ratio-preserving zoom in `crop_and_zoom_jpeg`) plus key P2s (`hotkey_talking` reset in `KillAll`, `SpeakRequested` re-check inside `spawn_blocking`, header RGB8 memory check + `into_rgb8()` + `u16::try_from` + out-of-bounds reject, `spawn_blocking` `Inspect` + repeat-signature stall guard, `set_target_window` `agent_busy` guard, stderr warning on bad MCP provider env, and `tRef` in `FloatingAssistant.tsx`). All post-review regression checks passed cleanly.

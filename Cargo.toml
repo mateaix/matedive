@@ -68,6 +68,7 @@ uuid = { version = "1.29.3", features = ["v4", "serde"] }
 chrono = { version = "0.4.46", features = ["serde"] }
 clap = { version = "4.6.10", features = ["derive"] }
 jpeg-encoder = "0.7.1"
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 libc = "0.2.192"
 sha2 = "0.11.3"
 hmac = "0.13.0"

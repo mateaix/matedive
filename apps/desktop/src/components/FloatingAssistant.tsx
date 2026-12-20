@@ -150,6 +150,11 @@ export function FloatingAssistant() {
   const talkStoppingRef = useRef(false);
   const prevVisualStateRef = useRef<BuddyVisualState>('idle');
   const replyingApprovalRef = useRef(false);
+  const handleRunRef = useRef<(text: string) => Promise<void>>(async () => {});
+  const tRef = useRef(t);
+  useEffect(() => {
+    tRef.current = t;
+  }, [t]);
   const [replyingApproval, setReplyingApproval] = useState(false);
 
   const refresh = useCallback(async () => {
@@ -187,6 +192,36 @@ export function FloatingAssistant() {
   useEffect(() => {
     prevVisualStateRef.current = visualState;
   }, [visualState]);
+
+  useEffect(() => {
+    if (!isTauriHost()) return;
+    let cancelled = false;
+    let unlistenTr: (() => void) | undefined;
+    let unlistenErr: (() => void) | undefined;
+    void listen<TranscriptResult>('voice://transcript', (ev) => {
+      if (cancelled) return;
+      const tr = ev.payload;
+      if (!tr.cancelled && !tr.silence && !tr.stopped && tr.transcript.trim()) {
+        setPrompt(tr.transcript);
+        void handleRunRef.current(tr.transcript);
+      }
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenTr = fn;
+    });
+    void listen<string>('voice://error', (ev) => {
+      if (cancelled) return;
+      setOutput(tRef.current('command.error', { error: String(ev.payload) }));
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenErr = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlistenTr?.();
+      unlistenErr?.();
+    };
+  }, []);
 
   useEffect(() => {
     void refresh();
@@ -288,6 +323,10 @@ export function FloatingAssistant() {
       setVisualState('error');
     }
   };
+
+  useEffect(() => {
+    handleRunRef.current = handleRun;
+  });
 
   const handleSaveProvider = async () => {
     if (!isTauriHost()) return;

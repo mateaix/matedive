@@ -1,7 +1,8 @@
 use crate::{AppState, emergency_stop, tray::toggle_assistant};
 use dive_overlay::BuddyVisualState;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager};
+use std::sync::atomic::Ordering;
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -46,10 +47,75 @@ pub fn register_hotkeys(app: &AppHandle) -> HotkeyStatus {
         let state = app.state::<AppState>();
         match ev.state {
             ShortcutState::Pressed => {
-                state.overlay.set_state(BuddyVisualState::Listening, None);
+                if state.session.kill_switch.is_killed() {
+                    return;
+                }
+                if state
+                    .hotkey_talking
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    return;
+                }
+                let app_handle = app.clone();
+                let voice = state.voice.clone();
+                let overlay = state.overlay.clone();
+                let talking = state.hotkey_talking.clone();
+                tauri::async_runtime::spawn_blocking(move || match voice.start_listening() {
+                    Ok(()) => {
+                        if !talking.load(Ordering::SeqCst)
+                            || app_handle.state::<AppState>().session.kill_switch.is_killed()
+                        {
+                            voice.stop_all();
+                            overlay.end_listening();
+                            return;
+                        }
+                        overlay.set_state(BuddyVisualState::Listening, Some("Listening...".into()));
+                    }
+                    Err(err) => {
+                        talking.store(false, Ordering::SeqCst);
+                        overlay.set_state(BuddyVisualState::Error, Some("Mic error".into()));
+                        let _ = app_handle.emit_to("main", "voice://error", err);
+                    }
+                });
             }
             ShortcutState::Released => {
+                if !state.hotkey_talking.swap(false, Ordering::SeqCst) {
+                    return;
+                }
                 state.overlay.end_listening();
+                let app_handle = app.clone();
+                let voice = state.voice.clone();
+                let overlay = state.overlay.clone();
+                let talking = state.hotkey_talking.clone();
+                let keep_local = state.session.keep_local();
+                tauri::async_runtime::spawn(async move {
+                    let res = voice.stop_and_transcribe(keep_local).await;
+                    if talking.load(Ordering::SeqCst)
+                        || app_handle.state::<AppState>().session.kill_switch.is_killed()
+                    {
+                        return;
+                    }
+                    match res {
+                        Ok(tr) if tr.cancelled || tr.silence => {
+                            overlay.set_state(BuddyVisualState::Idle, None);
+                        }
+                        Ok(tr) if tr.stopped => {
+                            emergency_stop(&app_handle, "voice hotkey stop word");
+                        }
+                        Ok(tr) => {
+                            overlay.set_state(
+                                BuddyVisualState::Thinking,
+                                Some("Voice command".into()),
+                            );
+                            let _ = app_handle.emit_to("main", "voice://transcript", &tr);
+                        }
+                        Err(err) => {
+                            overlay.set_state(BuddyVisualState::Error, Some("Voice error".into()));
+                            let _ = app_handle.emit_to("main", "voice://error", err);
+                        }
+                    }
+                });
             }
         }
     }) {

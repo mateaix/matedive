@@ -88,8 +88,28 @@ pub struct AppState {
     pub provider_cfg: Mutex<Option<ProviderConfig>>,
     pub provider: Mutex<Option<Arc<dyn Provider>>>,
     pub voice: Arc<VoiceController>,
+    pub hotkey_talking: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(target_os = "macos")]
     pub _event_tap: Mutex<Option<dive_macos::MacInputTap>>,
+}
+
+pub(crate) fn projected_secure_rects(
+    session: &Session,
+    secure_rects: &Mutex<Vec<Rect>>,
+) -> Vec<Rect> {
+    let disp_origin = session
+        .backends
+        .capture
+        .displays()
+        .into_iter()
+        .next()
+        .map(|d| d.origin)
+        .unwrap_or(Point::new(0.0, 0.0));
+    secure_rects
+        .lock()
+        .iter()
+        .map(|r| Rect::new(r.x - disp_origin.x, r.y - disp_origin.y, r.w, r.h))
+        .collect()
 }
 
 fn require_window(win: &WebviewWindow, expected: &str) -> Result<(), String> {
@@ -193,6 +213,9 @@ fn set_target_window(
     pid: Option<u32>,
 ) -> Result<(), String> {
     require_window(&window, "main")?;
+    if state.session.agent_busy.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("cannot switch target window while agent is busy".to_string());
+    }
     let scope = match pid {
         None => CaptureScope::FullScreen,
         Some(p) => {
@@ -292,6 +315,7 @@ fn set_drive_consent(
 /// Runs `emergency_stop_sync` strictly once on the caller thread, then spawns ONLY the async audit write.
 pub fn emergency_stop(app: &AppHandle, reason: &str) {
     let state = app.state::<AppState>();
+    state.hotkey_talking.store(false, std::sync::atomic::Ordering::SeqCst);
     state.session.emergency_stop_sync(reason);
     state.voice.stop_all();
     state.overlay.cancel_confirm("Emergency stop");
@@ -501,6 +525,9 @@ async fn run_agent_prompt(
     };
 
     let overlay = state.overlay.clone();
+    let obs_voice = state.voice.clone();
+    let obs_session = state.session.clone();
+    let obs_secure = state.secure_rects.clone();
     let observer: dive_runtime::HarnessObserver = Arc::new(move |ev| match ev {
         HarnessEvent::Status { status, .. } => {
             overlay.set_state(BuddyVisualState::Working, Some(status.to_string()));
@@ -526,6 +553,31 @@ async fn run_agent_prompt(
                 BuddyVisualState::Working,
                 Some(format!("turn {turn} changed={changed}")),
             );
+        }
+        HarnessEvent::DrawRequested { cmd } => {
+            if obs_session.kill_switch.is_killed() || obs_session.is_interrupted() {
+                return;
+            }
+            if cmd.shape == DrawShape::Clear {
+                overlay.clear_annotations();
+            } else {
+                let sec = projected_secure_rects(&obs_session, &obs_secure);
+                let _ = overlay.add_annotation(cmd, &sec);
+            }
+        }
+        HarnessEvent::SpeakRequested { text } => {
+            if !obs_session.kill_switch.is_killed()
+                && !obs_session.is_interrupted()
+                && !text.trim().is_empty()
+            {
+                let v = obs_voice.clone();
+                let s = obs_session.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if !s.kill_switch.is_killed() && !s.is_interrupted() {
+                        let _ = v.speak(&text);
+                    }
+                });
+            }
         }
         HarnessEvent::Finished { status, .. } => {
             let visual = match status {
@@ -703,21 +755,7 @@ fn overlay_add_annotation(
         color: validate_color(input.color),
         keep: input.keep.unwrap_or(false),
     };
-    let disp_origin = state
-        .session
-        .backends
-        .capture
-        .displays()
-        .into_iter()
-        .next()
-        .map(|d| d.origin)
-        .unwrap_or(Point::new(0.0, 0.0));
-    let secure_rects: Vec<Rect> = state
-        .secure_rects
-        .lock()
-        .iter()
-        .map(|r| Rect::new(r.x - disp_origin.x, r.y - disp_origin.y, r.w, r.h))
-        .collect();
+    let secure_rects = projected_secure_rects(&state.session, &state.secure_rects);
     state.overlay.add_annotation(cmd, &secure_rects).map_err(|e| format!("{e:?}"))
 }
 
@@ -921,6 +959,7 @@ pub fn run() {
             provider_cfg: Mutex::new(init_cfg),
             provider: Mutex::new(init_provider),
             voice: voice.clone(),
+            hotkey_talking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(target_os = "macos")]
             _event_tap: Mutex::new(None),
         })
@@ -955,6 +994,7 @@ pub fn run() {
                         let sess2 = sess.clone();
                         let _ = h2.run_on_main_thread(move || {
                             let st = h3.state::<AppState>();
+                            st.hotkey_talking.store(false, std::sync::atomic::Ordering::SeqCst);
                             st.voice.stop_all();
                             st.overlay.cancel_confirm("Emergency stop (Esc ×2)");
                             st.overlay.clear_annotations();

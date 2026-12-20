@@ -96,6 +96,90 @@ pub fn inspect_zoom_factor(rect: Rect) -> f64 {
     (640.0 / long_edge).clamp(1.0, 4.0)
 }
 
+const MAX_INSPECT_JPEG_BYTES: usize = 16 * 1024 * 1024;
+const MAX_INSPECT_IMAGE_DIM: u32 = 8_192;
+const MAX_INSPECT_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
+
+/// Decodes a JPEG frame with anti-decompression-bomb limits, crops a padded region around `rect`,
+/// zooms it up to 4x (capped to `max_edge`), and re-encodes as RGB JPEG (quality 82).
+pub fn crop_and_zoom_jpeg(
+    jpeg: &[u8],
+    rect: Rect,
+    max_edge: u32,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.w.is_finite()
+        || !rect.h.is_finite()
+        || rect.w <= 0.0
+        || rect.h <= 0.0
+    {
+        return Err("invalid inspect rectangle".to_string());
+    }
+    if !(16..=MAX_INSPECT_IMAGE_DIM).contains(&max_edge) {
+        return Err("max_edge must be within 16..=8192".to_string());
+    }
+    if jpeg.is_empty() || jpeg.len() > MAX_INSPECT_JPEG_BYTES {
+        return Err("JPEG payload empty or exceeds size limit".to_string());
+    }
+
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_INSPECT_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_INSPECT_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_INSPECT_DECODE_ALLOC);
+
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(jpeg), image::ImageFormat::Jpeg);
+    reader.limits(limits.clone());
+    let (src_w, src_h) =
+        reader.into_dimensions().map_err(|e| format!("JPEG header read failed: {e}"))?;
+    let rgb_bytes = (src_w as u64).checked_mul(src_h as u64).and_then(|n| n.checked_mul(3));
+    if src_w == 0
+        || src_h == 0
+        || src_w > MAX_INSPECT_IMAGE_DIM
+        || src_h > MAX_INSPECT_IMAGE_DIM
+        || rgb_bytes.is_none_or(|b| b > MAX_INSPECT_DECODE_ALLOC)
+    {
+        return Err("JPEG dimensions exceed RGB8 memory limit".to_string());
+    }
+
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(jpeg), image::ImageFormat::Jpeg);
+    reader.limits(limits.clone());
+    let img = reader.decode().map_err(|e| format!("JPEG decode failed: {e}"))?.into_rgb8();
+
+    let crop = padded_crop(rect, 12.0, img.width(), img.height());
+    if crop.w <= 0.0
+        || crop.h <= 0.0
+        || crop.x >= img.width() as f64
+        || crop.y >= img.height() as f64
+    {
+        return Err("inspect crop outside image bounds".to_string());
+    }
+    let x0 = crop.x.floor() as u32;
+    let y0 = crop.y.floor() as u32;
+    let cw = (crop.w.ceil() as u32).clamp(1, img.width() - x0);
+    let ch = (crop.h.ceil() as u32).clamp(1, img.height() - y0);
+    let cropped = image::imageops::crop_imm(&img, x0, y0, cw, ch).to_image();
+
+    // Uniform aspect-ratio-preserving scale: upscale up to 4x when smaller than max_edge,
+    // or downscale proportionally when larger than max_edge.
+    let long = cw.max(ch) as f64;
+    let scale = (max_edge as f64 / long).min(4.0);
+    let zw = ((cw as f64 * scale).round() as u32).clamp(1, max_edge);
+    let zh = ((ch as f64 * scale).round() as u32).clamp(1, max_edge);
+    let resized = image::imageops::resize(&cropped, zw, zh, image::imageops::FilterType::Triangle);
+
+    let zw_u16 = u16::try_from(zw).map_err(|_| "zoom width exceeds u16".to_string())?;
+    let zh_u16 = u16::try_from(zh).map_err(|_| "zoom height exceeds u16".to_string())?;
+    let mut out = Vec::new();
+    let encoder = jpeg_encoder::Encoder::new(&mut out, 82);
+    encoder
+        .encode(resized.as_raw(), zw_u16, zh_u16, jpeg_encoder::ColorType::Rgb)
+        .map_err(|e| format!("JPEG encode failed: {e}"))?;
+    Ok((out, zw, zh))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,5 +201,35 @@ mod tests {
         }
         assert!(guard.check_rgb(&rgb, 40, 40, &[Rect::new(20.0, 20.0, 10.0, 10.0)]).is_err());
         assert!(guard.is_tripped());
+    }
+
+    #[test]
+    fn crop_and_zoom_jpeg_produces_zoomed_valid_jpeg() {
+        let mut src = vec![0u8; 120 * 80 * 3];
+        for y in 0..80 {
+            for x in 0..120 {
+                let i = (y * 120 + x) * 3;
+                src[i] = (x * 2) as u8;
+                src[i + 1] = (y * 3) as u8;
+                src[i + 2] = 180;
+            }
+        }
+        let mut jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpeg, 85)
+            .encode(&src, 120, 80, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+
+        let (out, zw, zh) =
+            crop_and_zoom_jpeg(&jpeg, Rect::new(30.0, 20.0, 20.0, 20.0), 640).unwrap();
+        assert!(!out.is_empty());
+        assert!(zw > 20 && zw <= 640);
+        assert!(zh > 20 && zh <= 640);
+        let decoded = image::load_from_memory_with_format(&out, image::ImageFormat::Jpeg).unwrap();
+        assert_eq!(decoded.width(), zw);
+        assert_eq!(decoded.height(), zh);
+
+        // Reject invalid rects & empty payload
+        assert!(crop_and_zoom_jpeg(&[], Rect::new(0.0, 0.0, 10.0, 10.0), 640).is_err());
+        assert!(crop_and_zoom_jpeg(&jpeg, Rect::new(f64::NAN, 0.0, 10.0, 10.0), 640).is_err());
     }
 }
