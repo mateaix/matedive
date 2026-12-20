@@ -403,6 +403,33 @@ fn is_stale_backend_error(verdict: &Verdict) -> bool {
     lower.contains("stale") || lower.contains("unknown element") || lower.contains("drifted")
 }
 
+fn is_ax_set_value_empty_mismatch_error(verdict: &Verdict) -> bool {
+    let Verdict::Deny { reason } = verdict else {
+        return false;
+    };
+    if !reason.starts_with("backend error:") {
+        return false;
+    }
+    let lower = reason.to_ascii_lowercase();
+    lower.contains("axsetvalue did not persist") && lower.contains("got 0 chars)")
+}
+
+fn is_ax_set_value_ambiguous_mismatch_error(verdict: &Verdict) -> bool {
+    let Verdict::Deny { reason } = verdict else {
+        return false;
+    };
+    if !reason.starts_with("backend error:") {
+        return false;
+    }
+    let lower = reason.to_ascii_lowercase();
+    (lower.contains("axsetvalue did not persist") && !lower.contains("got 0 chars)"))
+        || lower.contains("axsetvalue readback unavailable")
+}
+
+fn is_text_entry_ax_role(role: &str) -> bool {
+    matches!(role, "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox")
+}
+
 /// Rust Agent Harness orchestrating Channel 1 (instant commands), Channel 3 (streaming
 /// multimodal planner loop with transient retries, Decider escalation, verification,
 /// and stall/repeat detection), and privacy-safe lifecycle events.
@@ -674,14 +701,20 @@ impl Brain {
             )
             .await;
 
-        // One-shot stale-element recovery through Tier 2 AX matching and full re-gating.
+        // One-shot bounded recovery (at most 1 retry per command, mutually exclusive branches).
+        // Branch A: stale-element recovery through Tier 2 AX matching and full re-gating.
         if !rec.executed
             && is_stale_backend_error(&rec.verdict)
-            && let Some(snap) = stale_snapshot
+            && let Some(ref snap) = stale_snapshot
+            && !self.session.kill_switch.is_killed()
+            && !self.session.is_interrupted()
             && !self.session.steering.has_pending()
             && self.session.observe_once(state.scope).is_ok()
+            && !self.session.kill_switch.is_killed()
+            && !self.session.is_interrupted()
+            && !self.session.steering.has_pending()
             && let Some(refreshed) = self.session.elements.latest()
-            && let Ok(gt) = Resolver::resolve_stale_recovery(&snap, &refreshed)
+            && let Ok(gt) = Resolver::resolve_stale_recovery(snap, &refreshed)
             && let Some(new_n) = gt.element_n
         {
             let retry_cmd = match &rec.command {
@@ -710,6 +743,100 @@ impl Brain {
                     )
                     .await;
             }
+        } else if !rec.executed
+            // Branch B: AXSetValue readback/settle mismatch fallback via focus + keystrokes.
+            // Strictly limited to Mode::Drive AND provably empty readback (`got 0 chars`) so
+            // Background/Guide/DryRun never hijack focus and partial writes never duplicate text.
+            && self.session.mode() == Mode::Drive
+            && is_ax_set_value_empty_mismatch_error(&rec.verdict)
+            && let Command::ElementType { text: orig_text, .. } = rec.command.clone()
+            && !orig_text.is_empty()
+            && let Some(snap) = stale_snapshot
+            && !snap.is_secure_field()
+            && is_text_entry_ax_role(&snap.role)
+            && !self.session.kill_switch.is_killed()
+            && !self.session.is_interrupted()
+            && !self.session.steering.has_pending()
+            && self.session.observe_once(state.scope).is_ok()
+            && self.session.mode() == Mode::Drive
+            && !self.session.kill_switch.is_killed()
+            && !self.session.is_interrupted()
+            && !self.session.steering.has_pending()
+            && let Some(refreshed) = self.session.elements.latest()
+        {
+            // Verify target identity strictly against `snap` (id/role/display_name/context) so a
+            // different re-indexed AXTextField landing at `#orig_n` is never focused or typed into.
+            if let Ok(gt) = Resolver::resolve_stale_recovery(&snap, &refreshed)
+                && let Some(target_n) = gt.element_n
+                && let Some(live_el) = refreshed.elements.iter().find(|e| e.n == target_n)
+                && live_el.enabled
+                && !live_el.is_secure_field()
+                && live_el.role == snap.role
+                && !refreshed
+                    .elements
+                    .iter()
+                    .any(|s| s.is_secure_field() && s.frame.contains(live_el.frame.center()))
+                && !self
+                    .session
+                    .backends
+                    .ax
+                    .secure_rects(state.scope)
+                    .iter()
+                    .any(|r| r.contains(live_el.frame.center()))
+            {
+                let retry_frame =
+                    self.session.frames.latest().unwrap_or_else(|| state.frame.clone());
+                let focus_rec = self
+                    .session
+                    .dispatch_with_escalation(
+                        Command::ElementFocus { n: target_n },
+                        Some(format!("turn-{}-focus-fallback", state.turns)),
+                        Some(|c: &Command| {
+                            let c = c.clone();
+                            let f = retry_frame.clone();
+                            async move { self.check_decider(&c, Some(&f)).await }
+                        }),
+                    )
+                    .await;
+                if matches!(focus_rec.verdict, Verdict::Confirm { .. }) {
+                    summary = safe_command_summary(&focus_rec.command);
+                    target = focus_rec.command.target_point();
+                    rec = focus_rec;
+                } else if focus_rec.executed
+                    && matches!(focus_rec.verdict, Verdict::Allow)
+                    && self.session.mode() == Mode::Drive
+                    && !self.session.kill_switch.is_killed()
+                    && !self.session.is_interrupted()
+                    && !self.session.steering.has_pending()
+                {
+                    let type_rec = self
+                        .session
+                        .dispatch_with_escalation(
+                            Command::Type { text: orig_text },
+                            Some(format!("turn-{}-type-fallback", state.turns)),
+                            Some(|c: &Command| {
+                                let c = c.clone();
+                                let f = retry_frame.clone();
+                                async move { self.check_decider(&c, Some(&f)).await }
+                            }),
+                        )
+                        .await;
+                    summary = safe_command_summary(&type_rec.command);
+                    target = type_rec.command.target_point();
+                    rec = type_rec;
+                    if rec.executed {
+                        state.turn_notes.push(
+                            "AXSetValue readback reported 0 chars; retried once via focus + keystroke fallback."
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        } else if !rec.executed && is_ax_set_value_ambiguous_mismatch_error(&rec.verdict) {
+            state.turn_notes.push(
+                "AXSetValue readback ambiguous; skipped keystroke fallback to avoid duplicate input."
+                    .to_string(),
+            );
         }
 
         self.emit(HarnessEvent::CommandEvaluated {
@@ -2545,5 +2672,293 @@ mod tests {
         assert!(session.steer("after kill").is_err());
         session.steering.clear();
         assert!(!session.steering.has_pending());
+    }
+
+    #[tokio::test]
+    async fn ax_set_value_mismatch_recovers_once_only_in_drive_and_respects_safety() {
+        use dive_action::{AccessibilityBackend, InputBackend, PlannedEvent};
+        use dive_protocol::ObservedVia;
+
+        #[derive(Clone, Default)]
+        struct Counters {
+            observes: u32,
+            el_types: u32,
+            el_focuses: u32,
+            key_types: u32,
+            typed_len: usize,
+        }
+
+        struct MismatchAx {
+            counts: Arc<parking_lot::Mutex<Counters>>,
+            flip_secure_on_refresh: Arc<std::sync::atomic::AtomicBool>,
+            overlap_secure_rect_on_refresh: Arc<std::sync::atomic::AtomicBool>,
+            swap_identity_on_refresh: Arc<std::sync::atomic::AtomicBool>,
+            err_msg: &'static str,
+            interrupt_on_type: Arc<std::sync::atomic::AtomicBool>,
+            session_slot: Arc<parking_lot::Mutex<Option<Arc<Session>>>>,
+        }
+        impl AccessibilityBackend for MismatchAx {
+            fn elements(&self, _scope: CaptureScope) -> Vec<AxElement> {
+                let mut c = self.counts.lock();
+                c.observes += 1;
+                let refreshed = c.observes >= 2;
+                let secure = refreshed && self.flip_secure_on_refresh.load(Ordering::SeqCst);
+                let swapped = refreshed && self.swap_identity_on_refresh.load(Ordering::SeqCst);
+                vec![AxElement {
+                    n: 1,
+                    role: if secure { "AXSecureTextField".into() } else { "AXTextField".into() },
+                    title: Some(if swapped { "API Key".into() } else { "Search".into() }),
+                    label: None,
+                    placeholder: None,
+                    id: Some(if swapped { "api-key".into() } else { "search-box".into() }),
+                    value: None,
+                    help: None,
+                    ancestor: None,
+                    dialog: None,
+                    frame: dive_protocol::Rect::new(100.0, 100.0, 200.0, 32.0),
+                    enabled: true,
+                    layer: None,
+                }]
+            }
+            fn secure_rects(&self, _scope: CaptureScope) -> Vec<dive_protocol::Rect> {
+                if self.counts.lock().observes >= 2
+                    && self.overlap_secure_rect_on_refresh.load(Ordering::SeqCst)
+                {
+                    vec![dive_protocol::Rect::new(90.0, 90.0, 240.0, 60.0)]
+                } else {
+                    Vec::new()
+                }
+            }
+            fn perform_press(&self, _n: u32) -> Result<(), String> {
+                Ok(())
+            }
+            fn perform_focus(&self, n: u32) -> Result<(), String> {
+                assert_eq!(n, 1);
+                self.counts.lock().el_focuses += 1;
+                Ok(())
+            }
+            fn perform_type(&self, _n: u32, _text: &str) -> Result<(), String> {
+                self.counts.lock().el_types += 1;
+                if self.interrupt_on_type.load(Ordering::SeqCst)
+                    && let Some(s) = self.session_slot.lock().as_ref()
+                {
+                    s.trigger_user_takeover();
+                }
+                Err(self.err_msg.into())
+            }
+        }
+
+        struct MismatchInput {
+            ax: Arc<MismatchAx>,
+            fail_key_type: bool,
+        }
+        impl InputBackend for MismatchInput {
+            fn execute(&self, _mode: Mode, events: &[PlannedEvent]) -> Result<ObservedVia, String> {
+                for ev in events {
+                    match ev {
+                        PlannedEvent::ElementType { n, text, .. } => {
+                            self.ax.perform_type(*n, text.as_str())?
+                        }
+                        PlannedEvent::ElementFocus { n } => self.ax.perform_focus(*n)?,
+                        PlannedEvent::TypeChunk { text, .. } => {
+                            let mut c = self.ax.counts.lock();
+                            c.key_types += 1;
+                            c.typed_len += text.char_count();
+                            if self.fail_key_type {
+                                return Err("keystroke backend failed".into());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(ObservedVia::AxValue)
+            }
+            fn release_all(&self, _held: &mut dive_action::HeldState) {}
+        }
+
+        struct AxFwd(Arc<MismatchAx>);
+        impl AccessibilityBackend for AxFwd {
+            fn elements(&self, s: CaptureScope) -> Vec<AxElement> {
+                self.0.elements(s)
+            }
+            fn secure_rects(&self, s: CaptureScope) -> Vec<dive_protocol::Rect> {
+                self.0.secure_rects(s)
+            }
+            fn perform_press(&self, n: u32) -> Result<(), String> {
+                self.0.perform_press(n)
+            }
+            fn perform_focus(&self, n: u32) -> Result<(), String> {
+                self.0.perform_focus(n)
+            }
+            fn perform_type(&self, n: u32, text: &str) -> Result<(), String> {
+                self.0.perform_type(n, text)
+            }
+        }
+
+        struct ScriptProv(&'static str);
+        #[async_trait::async_trait]
+        impl Provider for ScriptProv {
+            fn name(&self) -> &str {
+                "local:script"
+            }
+            fn is_offline(&self) -> bool {
+                true
+            }
+            async fn stream(&self, _req: StreamRequest) -> Result<ProviderStream, ProviderError> {
+                Ok(Box::pin(futures_util::stream::iter(vec![
+                    Ok(StreamChunk::Plain(self.0.into())),
+                    Ok(StreamChunk::Done { truncated: false }),
+                ])))
+            }
+        }
+
+        const ERR_EMPTY: &str =
+            "AXSetValue did not persist after 200ms settle (expected 5 chars, got 0 chars)";
+        const ERR_PARTIAL: &str =
+            "AXSetValue did not persist after 200ms settle (expected 5 chars, got 3 chars)";
+        const ERR_UNAVAIL: &str = "AXSetValue readback unavailable after 200ms settle";
+
+        #[derive(Default)]
+        struct CaseOpts {
+            flip_secure: bool,
+            overlap_secure_rect: bool,
+            swap_identity: bool,
+            interrupt_on_type: bool,
+            fail_key_type: bool,
+            err_msg: &'static str,
+        }
+
+        let run_case = |mode: Mode, opts: CaseOpts, script: &'static str| async move {
+            let counts = Arc::new(parking_lot::Mutex::new(Counters::default()));
+            let session_slot = Arc::new(parking_lot::Mutex::new(None));
+            let ax = Arc::new(MismatchAx {
+                counts: counts.clone(),
+                flip_secure_on_refresh: Arc::new(std::sync::atomic::AtomicBool::new(
+                    opts.flip_secure,
+                )),
+                overlap_secure_rect_on_refresh: Arc::new(std::sync::atomic::AtomicBool::new(
+                    opts.overlap_secure_rect,
+                )),
+                swap_identity_on_refresh: Arc::new(std::sync::atomic::AtomicBool::new(
+                    opts.swap_identity,
+                )),
+                err_msg: if opts.err_msg.is_empty() { ERR_EMPTY } else { opts.err_msg },
+                interrupt_on_type: Arc::new(std::sync::atomic::AtomicBool::new(
+                    opts.interrupt_on_type,
+                )),
+                session_slot: session_slot.clone(),
+            });
+            let mut backends = fake_backends();
+            backends.ax = Box::new(AxFwd(ax.clone()));
+            backends.input = Box::new(MismatchInput { ax, fail_key_type: opts.fail_key_type });
+            let gov = Arc::new(LocalGovernance::new(None));
+            let session = Arc::new(Session::new(backends, gov.clone()));
+            *session_slot.lock() = Some(session.clone());
+            if mode == Mode::Drive {
+                session.set_drive_consent(true);
+            }
+            session.set_mode(mode).await.unwrap();
+            let summaries = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+            let sum_cb = summaries.clone();
+            let brain = Brain::new(session, Arc::new(ScriptProv(script)), 1)
+                .with_settle_delay(Duration::from_millis(0))
+                .with_observer(Arc::new(move |ev| {
+                    if let HarnessEvent::CommandEvaluated { summary, .. } = ev {
+                        sum_cb.lock().push(summary);
+                    }
+                }));
+            let res = brain.run("type query").await;
+            let c = counts.lock().clone();
+            let s = summaries.lock().clone();
+            let audits = dive_governance::AuditSink::recent(gov.as_ref(), 50).await;
+            (res, c, s, audits)
+        };
+
+        // 1. Mode::Drive recovers once when readback reports 0 chars, without leaking typed text.
+        let (res, c, summaries, audits) =
+            run_case(Mode::Drive, CaseOpts::default(), "type #1 \"hello\"\ndone \"ok\"\n").await;
+        assert_eq!(res.unwrap().status, RunStatus::Completed);
+        assert_eq!(c.el_types, 1);
+        assert_eq!(c.el_focuses, 1);
+        assert_eq!(c.key_types, 1);
+        assert_eq!(c.typed_len, 5);
+        assert!(summaries.iter().all(|s| !s.contains("hello")));
+        assert!(audits.iter().all(|a| !a.summary.contains("hello")));
+
+        // 2. Partial write / unavailable readback skip keystroke fallback (no duplicate text).
+        for err_msg in [ERR_PARTIAL, ERR_UNAVAIL] {
+            let (_r, c_amb, _, _) = run_case(
+                Mode::Drive,
+                CaseOpts { err_msg, ..CaseOpts::default() },
+                "type #1 \"hello\"\ndone \"ok\"\n",
+            )
+            .await;
+            assert_eq!(c_amb.el_types, 1);
+            assert_eq!(c_amb.el_focuses, 0);
+            assert_eq!(c_amb.key_types, 0);
+        }
+
+        // 3. Background, Guide, and DryRun NEVER hijack focus or fall back to keystrokes.
+        for mode in [Mode::Background, Mode::Guide, Mode::DryRun] {
+            let (_r, c_m, _, _) =
+                run_case(mode, CaseOpts::default(), "type #1 \"hello\"\ndone \"ok\"\n").await;
+            assert_eq!(c_m.el_focuses, 0, "mode={mode:?} must not focus");
+            assert_eq!(c_m.key_types, 0, "mode={mode:?} must not key-type");
+        }
+
+        // 4. Target flipping to AXSecureTextField or overlapping secure_rects() fails closed.
+        let (_r_sec, c_sec, _, _) = run_case(
+            Mode::Drive,
+            CaseOpts { flip_secure: true, ..CaseOpts::default() },
+            "type #1 \"hello\"\ndone \"ok\"\n",
+        )
+        .await;
+        assert_eq!(c_sec.el_types, 1);
+        assert_eq!(c_sec.el_focuses, 0);
+        assert_eq!(c_sec.key_types, 0);
+
+        let (_r_rect, c_rect, _, _) = run_case(
+            Mode::Drive,
+            CaseOpts { overlap_secure_rect: true, ..CaseOpts::default() },
+            "type #1 \"hello\"\ndone \"ok\"\n",
+        )
+        .await;
+        assert_eq!(c_rect.el_types, 1);
+        assert_eq!(c_rect.el_focuses, 0);
+        assert_eq!(c_rect.key_types, 0);
+
+        // 5. Different AXTextField re-indexed at #1 ("API Key" vs "Search") fails closed.
+        let (_r_swap, c_swap, _, _) = run_case(
+            Mode::Drive,
+            CaseOpts { swap_identity: true, ..CaseOpts::default() },
+            "type #1 \"hello\"\ndone \"ok\"\n",
+        )
+        .await;
+        assert_eq!(c_swap.el_types, 1);
+        assert_eq!(c_swap.el_focuses, 0);
+        assert_eq!(c_swap.key_types, 0);
+
+        // 6. User interrupt during ElementType aborts before re-observe, focus, or keystroke.
+        let (_r_int, c_int, _, _) = run_case(
+            Mode::Drive,
+            CaseOpts { interrupt_on_type: true, ..CaseOpts::default() },
+            "type #1 \"hello\"\ndone \"ok\"\n",
+        )
+        .await;
+        assert_eq!(c_int.observes, 1);
+        assert_eq!(c_int.el_types, 1);
+        assert_eq!(c_int.el_focuses, 0);
+        assert_eq!(c_int.key_types, 0);
+
+        // 7. Bounded 1-retry limit: when fallback keystroke also fails, stops immediately.
+        let (_r_lim, c_lim, _, _) = run_case(
+            Mode::Drive,
+            CaseOpts { fail_key_type: true, ..CaseOpts::default() },
+            "type #1 \"hello\"\ndone \"ok\"\n",
+        )
+        .await;
+        assert_eq!(c_lim.el_types, 1);
+        assert_eq!(c_lim.el_focuses, 1);
+        assert_eq!(c_lim.key_types, 1);
     }
 }

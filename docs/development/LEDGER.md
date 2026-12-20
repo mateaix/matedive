@@ -982,3 +982,37 @@ Independent reviewer subagent (`R27 Adversarial Reviewer`) initially returned **
 
 ### Next Round (R28)
 `Brain` bounded 1-retry recovery for stale targets & `AXSetValue` readback/settle mismatches in `Mode::Drive` (respecting `kill_switch`/`is_interrupted`/`steering`, never hijacking focus in `Background`/`Guide`/`DryRun`).
+
+## R28 Execution Log
+
+### Dual-Benchmark Gap Addressed
+- **Desktop reliability gap**: In Electron/Chromium/AppKit apps, `AXSetValue` occasionally returns `rc == 0` while readback remains empty (`got 0 chars`). Previously `Brain` only recovered from stale handles and failed immediately on `AXSetValue` settle mismatches.
+- **Safety gap caught by adversarial review**: `SafetyGate::evaluate` lacked a `Command::ElementFocus` secure/sensitive guard, and `dive-macos::ax::perform_focus` passed `forbid_secure: false`.
+
+### Completed Capabilities
+- `crates/dive-runtime/src/harness.rs`:
+  - Added `kill_switch`, `is_interrupted`, and `steering` guards before and after `observe_once` on both stale-target recovery (Branch A) and `AXSetValue` recovery (Branch B), keeping both mutually exclusive (at most 1 retry per command).
+  - Split `is_ax_set_value_empty_mismatch_error` (`got 0 chars)`, provably empty — safe to retry once via `ElementFocus` + `Command::Type`) vs `is_ax_set_value_ambiguous_mismatch_error` (partial write or unavailable readback — fail closed with static note to prevent duplicate/corrupted input).
+  - Restricted Branch B strictly to `Mode::Drive`, non-empty `orig_text`, `is_text_entry_ax_role`, identity verification strictly via `Resolver::resolve_stale_recovery(&snap, &refreshed)` (no self-comparison at `orig_n`), and dual secure-field exclusion against both `refreshed.elements` and `self.session.backends.ax.secure_rects(state.scope)`.
+  - Routed both `ElementFocus` and `Command::Type` strictly through `dispatch_with_escalation`, surfacing `Verdict::Confirm` if `ElementFocus` requires confirmation and checking `mode == Mode::Drive` / `kill_switch` / `is_interrupted` / `steering` between steps.
+  - Added 7-case `ax_set_value_mismatch_recovers_once_only_in_drive_and_respects_safety` test (empty Drive recovery with zero raw text in summaries & `AuditSink::recent`, partial/unavailable readback skip, `Background`/`Guide`/`DryRun` refusal, secure flip & `secure_rects()` overlap, swapped identity at `#1`, user interrupt abort, bounded 1-retry limit).
+- `crates/dive-safety/src/gate.rs`:
+  - Added `Command::ElementFocus { n }` arm denying `AXSecureTextField`, requiring `Confirm` on `is_sensitive_field(name)` (e.g. `"API Key"`), and honoring `require_confirm_for_all_mutations`.
+  - Added `element_focus_denies_secure_field_and_confirms_sensitive_field` test.
+- `crates/dive-macos/src/ax.rs`:
+  - Hardened `MacAccessibility::perform_focus` to reject `snap.is_secure_field()` and pass `forbid_secure: true` into `ax_ffi::verify_not_stale`.
+
+### Test Evidence (R28)
+- `cargo fmt --all -- --check`: **PASS**.
+- `cargo run -p xtask -- check`: **PASS** (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `Info.plist` byte parity).
+- `cargo run -p xtask -- verify-schemas`: **PASS** (`schema_spec` 4/4, `governance_spi` 3/3).
+- `cargo test --workspace`: **115/115 passed, 0 failed, 0 ignored** (incl. `dive-runtime` 18/18, `dive-safety` 14/14, `matedive-e2e` 5/5 in 2.71s).
+- `cargo build -p matedive-desktop`: **PASS**.
+- `cargo run -p xtask -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- Read-only reference repo: `git -C /Users/mate/Codes/Open-Source/ai/freefall status --short` returned empty.
+
+### Adversarial Review Summary (R28)
+Independent reviewer subagent (`R28 Adversarial Reviewer`) initially returned **NO-GO** (2 P0 compile errors, 4 P1, 3 P2). Fixed **all 2 P0** (compile fixes + `Option::or_else` + `ref snap`) and **all 4 P1** findings (P1-1 replaced self-comparison with `Resolver::resolve_stale_recovery(&snap, &refreshed)`; P1-2 added `SafetyGate` `Command::ElementFocus` secure/sensitive guard + `perform_focus` `forbid_secure: true`; P1-3 added `secure_rects()` overlap check for macOS; P1-4 restricted keystroke fallback strictly to provably empty `got 0 chars)` readbacks so partial writes/unavailable readbacks never duplicate input) plus expanded the unit test suite across all 7 scenarios. Post-fix full verification passed 115/115 tests cleanly.
+
+### Next Round (R29)
+`dive-safety` adversarial de-obfuscation & redaction hardening (`$IFS`, `$'\x..'`, `base64 -d | sh`, split-line `curl|sh`, `password=`/`pwd:`/`secret=` redaction, full adversarial test matrix).

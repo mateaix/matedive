@@ -201,6 +201,26 @@ impl SafetyGate {
                 }
                 Verdict::Allow
             }
+            Command::ElementFocus { n } => {
+                if let Some(el) = ctx.elements.iter().find(|e| e.n == *n) {
+                    if el.is_secure_field() {
+                        return Verdict::Deny {
+                            reason: "refusing to focus secure password field".to_string(),
+                        };
+                    }
+                    if let Some(name) = el.display_name()
+                        && is_sensitive_field(name)
+                    {
+                        return Verdict::Confirm {
+                            reason: format!("sensitive field target: {name}"),
+                        };
+                    }
+                }
+                if cfg.require_confirm_for_all_mutations {
+                    return Verdict::Confirm { reason: format!("policy confirm: focus #{n}") };
+                }
+                Verdict::Allow
+            }
             Command::ElementPress { n } => {
                 if let Some(el) = ctx.elements.iter().find(|e| e.n == *n) {
                     if el.is_secure_field() {
@@ -452,5 +472,69 @@ mod tests {
             gate.evaluate(&Command::ElementPress { n: 2 }, &ctx(Mode::DryRun, &els), &cfg),
             Verdict::Allow
         );
+    }
+
+    #[test]
+    fn element_focus_denies_secure_field_and_confirms_sensitive_field() {
+        let gate = SafetyGate::new();
+        let cfg = GateConfig::default();
+        let els = vec![
+            AxElement {
+                n: 1,
+                role: "AXSecureTextField".into(),
+                title: Some("Password".into()),
+                label: None,
+                placeholder: None,
+                id: None,
+                value: None,
+                help: None,
+                ancestor: None,
+                dialog: None,
+                frame: Rect::new(0.0, 0.0, 120.0, 24.0),
+                enabled: true,
+                layer: None,
+            },
+            AxElement {
+                n: 2,
+                role: "AXTextField".into(),
+                title: Some("API Key".into()),
+                label: None,
+                placeholder: None,
+                id: None,
+                value: None,
+                help: None,
+                ancestor: None,
+                dialog: None,
+                frame: Rect::new(0.0, 30.0, 120.0, 24.0),
+                enabled: true,
+                layer: None,
+            },
+            AxElement {
+                n: 3,
+                role: "AXTextField".into(),
+                title: Some("Search".into()),
+                label: None,
+                placeholder: None,
+                id: None,
+                value: None,
+                help: None,
+                ancestor: None,
+                dialog: None,
+                frame: Rect::new(0.0, 60.0, 120.0, 24.0),
+                enabled: true,
+                layer: None,
+            },
+        ];
+        let mut c = ctx(Mode::Drive, &els);
+        c.drive_consent = true;
+        assert!(matches!(
+            gate.evaluate(&Command::ElementFocus { n: 1 }, &c, &cfg),
+            Verdict::Deny { .. }
+        ));
+        assert!(matches!(
+            gate.evaluate(&Command::ElementFocus { n: 2 }, &c, &cfg),
+            Verdict::Confirm { .. }
+        ));
+        assert_eq!(gate.evaluate(&Command::ElementFocus { n: 3 }, &c, &cfg), Verdict::Allow);
     }
 }

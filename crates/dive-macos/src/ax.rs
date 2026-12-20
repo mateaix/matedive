@@ -132,8 +132,11 @@ impl AccessibilityBackend for MacAccessibility {
         #[cfg(target_os = "macos")]
         {
             let snap = self.snapshots.lock().get(&n).cloned().ok_or("unknown element")?;
+            if snap.is_secure_field() {
+                return Err("refusing to focus secure field".to_string());
+            }
             let handle = self.handles.lock().get(&n).cloned().ok_or("stale element handle")?;
-            ax_ffi::verify_not_stale(&snap, &handle, false)?;
+            ax_ffi::verify_not_stale(&snap, &handle, true)?;
             ax_ffi::set_focused(&handle, true)
         }
         #[cfg(not(target_os = "macos"))]
