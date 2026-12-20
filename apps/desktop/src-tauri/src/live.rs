@@ -144,7 +144,20 @@ impl LiveController {
         self.status.lock().clone()
     }
 
+    /// Hydrates saved Live configuration into memory without rewriting macOS Keychain.
+    pub fn hydrate_config(&self, input: LiveConfigInput) -> Result<LiveUiStatus, String> {
+        self.apply_config(input, false)
+    }
+
     pub fn set_config(&self, input: LiveConfigInput) -> Result<LiveUiStatus, String> {
+        self.apply_config(input, true)
+    }
+
+    fn apply_config(
+        &self,
+        input: LiveConfigInput,
+        persist_secret: bool,
+    ) -> Result<LiveUiStatus, String> {
         if self.active.lock().is_some() {
             return Err("stop the active live session before changing configuration".to_string());
         }
@@ -153,7 +166,8 @@ impl LiveController {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| input.kind.default_ws_url());
+            .unwrap_or_else(|| input.kind.default_ws_url())
+            .to_string();
 
         let mut cfg_guard = self.cfg.lock();
         // Preserve prior API key strictly when BOTH kind AND effective WS URL match.
@@ -164,7 +178,7 @@ impl LiveController {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| prev.kind.default_ws_url());
-            if prev.kind == input.kind && prev_url == effective_url {
+            if prev.kind == input.kind && prev_url == effective_url.as_str() {
                 prev.api_key.clone()
             } else {
                 None
@@ -185,6 +199,22 @@ impl LiveController {
         let valid_model = cfg.validate_model_name().map_err(|e| e.to_string())?;
         let valid_url = cfg.validate_ws_url().map_err(|e| e.to_string())?;
         let has_key = cfg.api_key.as_ref().is_some_and(|k| !k.is_empty());
+        if persist_secret {
+            let host_changed = cfg_guard.as_ref().is_some_and(|prev| {
+                let prev_url = prev
+                    .url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| prev.kind.default_ws_url());
+                prev.kind != input.kind || prev_url != effective_url
+            });
+            if let Some(k) = cfg.api_key.as_ref().filter(|k| !k.is_empty()) {
+                let _ = crate::storage::set_secret(crate::storage::SecretSlot::Live, k.expose());
+            } else if host_changed {
+                crate::storage::delete_secret(crate::storage::SecretSlot::Live);
+            }
+        }
         *cfg_guard = Some(cfg);
         drop(cfg_guard);
 

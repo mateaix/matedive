@@ -188,6 +188,11 @@ impl LocalGovernance {
         self.identity.subject_id.clone()
     }
 
+    /// Clears all queued remote control-plane tasks (called on emergency stop).
+    pub fn clear_queued_tasks(&self) {
+        self.remote_tasks.lock().clear();
+    }
+
     /// Enqueues a remote control-plane task into a bounded FIFO queue.
     pub fn enqueue_task(&self, task: RemoteTaskEnvelope) -> Result<(), GovernanceError> {
         if task.task_id.trim().is_empty()
@@ -311,20 +316,74 @@ impl AuditSink for LocalGovernance {
         }
         self.bus.publish(GovernanceEvent::AuditRecorded(event.clone()));
         if let Some(path) = &self.audit_path {
-            if let Some(parent) = path.parent() {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                #[cfg(unix)]
+                if let Ok(meta) = tokio::fs::symlink_metadata(parent).await
+                    && (meta.file_type().is_symlink() || !meta.is_dir())
+                {
+                    return Err(GovernanceError::AuditError(
+                        "refusing to use symlink or non-directory audit log parent".to_string(),
+                    ));
+                }
                 tokio::fs::create_dir_all(parent)
                     .await
                     .map_err(|e| GovernanceError::AuditError(e.to_string()))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let meta = tokio::fs::symlink_metadata(parent)
+                        .await
+                        .map_err(|e| GovernanceError::AuditError(e.to_string()))?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(GovernanceError::AuditError(
+                            "refusing to use symlink or non-directory audit log parent".to_string(),
+                        ));
+                    }
+                    let mode = meta.permissions().mode() & 0o777;
+                    if mode != 0o700 {
+                        tokio::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                            .await
+                            .map_err(|e| GovernanceError::AuditError(e.to_string()))?;
+                    }
+                }
+            }
+            #[cfg(unix)]
+            if let Ok(meta) = tokio::fs::symlink_metadata(path).await
+                && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+            {
+                return Err(GovernanceError::AuditError(
+                    "refusing to append audit log to symlink or non-regular file".to_string(),
+                ));
             }
             let mut line = serde_json::to_string(&event)
                 .map_err(|e| GovernanceError::AuditError(e.to_string()))?;
             line.push('\n');
-            let mut f = tokio::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .await
-                .map_err(|e| GovernanceError::AuditError(e.to_string()))?;
+            let mut opts = tokio::fs::OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(unix)]
+            {
+                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut f =
+                opts.open(path).await.map_err(|e| GovernanceError::AuditError(e.to_string()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let meta =
+                    f.metadata().await.map_err(|e| GovernanceError::AuditError(e.to_string()))?;
+                if !meta.file_type().is_file() {
+                    return Err(GovernanceError::AuditError(
+                        "refusing to append audit log to non-regular file".to_string(),
+                    ));
+                }
+                if meta.permissions().mode() & 0o777 != 0o600 {
+                    f.set_permissions(std::fs::Permissions::from_mode(0o600))
+                        .await
+                        .map_err(|e| GovernanceError::AuditError(e.to_string()))?;
+                }
+            }
             f.write_all(line.as_bytes())
                 .await
                 .map_err(|e| GovernanceError::AuditError(e.to_string()))?;
@@ -336,5 +395,72 @@ impl AuditSink for LocalGovernance {
         let events = self.events.lock();
         let start = events.len().saturating_sub(limit);
         events[start..].to_vec()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn persists_audit_jsonl_with_0600_and_clears_remote_tasks() {
+        let dir = std::env::temp_dir().join(format!("matedive-audit-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("audit.jsonl");
+        let gov = LocalGovernance::new(Some(path.clone()));
+
+        let ev = AuditEvent {
+            event_id: "e1".into(),
+            timestamp: Utc::now().to_rfc3339(),
+            device_id: gov.device_id(),
+            subject_id: gov.subject_id(),
+            event_type: "command.evaluated".into(),
+            mode: Mode::DryRun,
+            verdict: crate::types::AuditVerdict::Allow,
+            summary: "scroll down".into(),
+            correlation_id: None,
+        };
+        gov.record(ev).await.unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains("\"scroll down\""));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        gov.enqueue_task(RemoteTaskEnvelope {
+            task_id: "t1".into(),
+            prompt: "hello".into(),
+            requested_mode: Mode::DryRun,
+            issuer: "test".into(),
+            created_at: Utc::now().to_rfc3339(),
+            correlation_id: None,
+        })
+        .unwrap();
+        gov.clear_queued_tasks();
+        assert!(gov.next_task().await.is_none());
+
+        // Symlink audit target must fail closed.
+        let sym = dir.join("sym.jsonl");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&path, &sym).unwrap();
+            let sym_gov = LocalGovernance::new(Some(sym));
+            let ev2 = AuditEvent {
+                event_id: "e2".into(),
+                timestamp: Utc::now().to_rfc3339(),
+                device_id: sym_gov.device_id(),
+                subject_id: sym_gov.subject_id(),
+                event_type: "command.evaluated".into(),
+                mode: Mode::DryRun,
+                verdict: crate::types::AuditVerdict::Allow,
+                summary: "blocked".into(),
+                correlation_id: None,
+            };
+            assert!(sym_gov.record(ev2).await.is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

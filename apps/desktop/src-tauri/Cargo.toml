@@ -13,6 +13,8 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build.workspace = true
 
 [dependencies]
+chrono.workspace = true
+dirs.workspace = true
 dive-action.workspace = true
 dive-capture.workspace = true
 dive-governance.workspace = true
@@ -35,6 +37,7 @@ uuid.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 dive-macos.workspace = true
+security-framework = "3.7.0"
 
 [lints]
 workspace = true

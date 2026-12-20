@@ -1224,6 +1224,7 @@ dependencies = [
  "hex",
  "hmac",
  "jsonschema",
+ "libc",
  "parking_lot 0.13.0",
  "reqwest",
  "serde",
@@ -2920,6 +2921,8 @@ dependencies = [
 name = "matedive-desktop"
 version = "0.1.0"
 dependencies = [
+ "chrono",
+ "dirs",
  "dive-action",
  "dive-capture",
  "dive-governance",
@@ -2933,6 +2936,7 @@ dependencies = [
  "dive-safety",
  "dive-voice",
  "parking_lot 0.13.0",
+ "security-framework",
  "serde",
  "serde_json",
  "tauri",

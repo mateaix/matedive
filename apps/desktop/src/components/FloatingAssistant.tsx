@@ -143,6 +143,26 @@ interface LiveTranscriptEvent {
   is_final: boolean;
 }
 
+interface ControlPlaneStatus {
+  mcp_running: boolean;
+  mcp_addr: string | null;
+  gov_running: boolean;
+  gov_addr: string | null;
+  audit_path: string | null;
+  remote_tasks_handled: number;
+}
+
+interface McpStartInfo {
+  addr: string;
+  bearer_token: string;
+}
+
+interface GovStartInfo {
+  addr: string;
+  bearer_token: string;
+  hmac_secret: string;
+}
+
 const MODES: Array<{ id: string; labelKey: string }> = [
   { id: 'dry-run', labelKey: 'mode.dryRun' },
   { id: 'guide', labelKey: 'mode.guide' },
@@ -184,11 +204,16 @@ export function FloatingAssistant() {
   const [liveSendScreen, setLiveSendScreen] = useState(true);
   const [liveSpeakAudio, setLiveSpeakAudio] = useState(true);
   const [liveTranscripts, setLiveTranscripts] = useState<LiveTranscriptEvent[]>([]);
+  const [controlStatus, setControlStatus] = useState<ControlPlaneStatus | null>(null);
+  const [mcpOnceToken, setMcpOnceToken] = useState<McpStartInfo | null>(null);
+  const [govOnceToken, setGovOnceToken] = useState<GovStartInfo | null>(null);
   const talkHeldRef = useRef(false);
   const talkStoppingRef = useRef(false);
   const prevVisualStateRef = useRef<BuddyVisualState>('idle');
   const replyingApprovalRef = useRef(false);
   const liveBusyRef = useRef(false);
+  const mcpBusyRef = useRef(false);
+  const govBusyRef = useRef(false);
   const liveOpenRef = useRef(false);
   const handleRunRef = useRef<(text: string) => Promise<void>>(async () => {});
   const tRef = useRef(t);
@@ -200,7 +225,7 @@ export function FloatingAssistant() {
   const refresh = useCallback(async () => {
     if (!isTauriHost()) return;
     try {
-      const [s, hk, a, p, w, pv, vs, lv] = await Promise.all([
+      const [s, hk, a, p, w, pv, vs, lv, cp] = await Promise.all([
         invoke<RuntimeStatus>('get_runtime_status'),
         invoke<HotkeyStatus>('get_hotkey_status'),
         invoke<AuditEvent[]>('get_recent_audits', { limit: 6 }),
@@ -209,6 +234,7 @@ export function FloatingAssistant() {
         invoke<ProviderStatus | null>('get_provider_config'),
         invoke<VoiceStatus>('get_voice_status'),
         invoke<LiveUiStatus>('get_live_status'),
+        invoke<ControlPlaneStatus>('get_control_plane_status'),
       ]);
       setStatus(s);
       setHotkeys(hk);
@@ -218,6 +244,7 @@ export function FloatingAssistant() {
       setProviderStatus(pv);
       setVoiceStatus(vs);
       setLiveStatus(lv);
+      setControlStatus(cp);
       if (!liveOpenRef.current) {
         setLiveKind(lv.kind);
         setLiveModel(lv.model);
@@ -348,6 +375,46 @@ export function FloatingAssistant() {
       await invoke('live_interrupt');
     } catch (err) {
       setOutput(t('command.error', { error: String(err) }));
+    }
+  };
+
+  const handleToggleMcp = async () => {
+    if (!isTauriHost() || mcpBusyRef.current) return;
+    mcpBusyRef.current = true;
+    try {
+      if (controlStatus?.mcp_running) {
+        const next = await invoke<ControlPlaneStatus>('stop_mcp_server');
+        setControlStatus(next);
+        setMcpOnceToken(null);
+      } else {
+        const info = await invoke<McpStartInfo>('start_mcp_server', { port: null });
+        setMcpOnceToken(info);
+        await refresh();
+      }
+    } catch (err) {
+      setOutput(t('command.error', { error: String(err) }));
+    } finally {
+      mcpBusyRef.current = false;
+    }
+  };
+
+  const handleToggleGov = async () => {
+    if (!isTauriHost() || govBusyRef.current) return;
+    govBusyRef.current = true;
+    try {
+      if (controlStatus?.gov_running) {
+        const next = await invoke<ControlPlaneStatus>('stop_governance_server');
+        setControlStatus(next);
+        setGovOnceToken(null);
+      } else {
+        const info = await invoke<GovStartInfo>('start_governance_server', { port: null });
+        setGovOnceToken(info);
+        await refresh();
+      }
+    } catch (err) {
+      setOutput(t('command.error', { error: String(err) }));
+    } finally {
+      govBusyRef.current = false;
     }
   };
 
@@ -1306,6 +1373,94 @@ export function FloatingAssistant() {
           {liveStatus?.last_error && (
             <p className="mt-1.5 font-mono text-[10px] text-rose-300">{liveStatus.last_error}</p>
           )}
+        </section>
+
+        {/* Local Control Plane (MCP & Governance) */}
+        <section className="rounded-xl border border-slate-800/80 bg-slate-900/70 p-3 text-[11px]">
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <h2 className="font-medium text-slate-200">{t('control.title')}</h2>
+            {controlStatus?.audit_path && (
+              <span className="truncate text-[9px] text-emerald-400">{t('control.auditFile')}</span>
+            )}
+          </div>
+          <div className="space-y-1.5 text-[10px]">
+            <div className="flex items-center justify-between gap-2 rounded-md border border-slate-800 bg-slate-950/60 px-2 py-1.5">
+              <div className="min-w-0 truncate">
+                <span className="font-medium text-slate-200">{t('control.mcp')}</span>{' '}
+                <span className="font-mono text-slate-400">
+                  {controlStatus?.mcp_running && controlStatus.mcp_addr
+                    ? `${t('control.running')} ${controlStatus.mcp_addr}`
+                    : t('control.stopped')}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleToggleMcp()}
+                className={`shrink-0 rounded border px-2 py-0.5 font-medium ${
+                  controlStatus?.mcp_running
+                    ? 'border-rose-500/40 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25'
+                    : 'border-sky-500/40 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
+                }`}
+              >
+                {controlStatus?.mcp_running ? t('control.stop') : t('control.start')}
+              </button>
+            </div>
+            {mcpOnceToken && (
+              <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-2 font-mono text-[9px] text-amber-100">
+                <div className="mb-1 flex items-center justify-between">
+                  <span>{t('control.tokenOnce')}</span>
+                  <button
+                    type="button"
+                    onClick={() => setMcpOnceToken(null)}
+                    className="rounded border border-amber-400/40 px-1.5 py-0.5 text-amber-200"
+                  >
+                    {t('control.dismissToken')}
+                  </button>
+                </div>
+                <p className="break-all">http://{mcpOnceToken.addr}/mcp</p>
+                <p className="mt-0.5 break-all">Bearer {mcpOnceToken.bearer_token}</p>
+              </div>
+            )}
+
+            <div className="flex items-center justify-between gap-2 rounded-md border border-slate-800 bg-slate-950/60 px-2 py-1.5">
+              <div className="min-w-0 truncate">
+                <span className="font-medium text-slate-200">{t('control.governance')}</span>{' '}
+                <span className="font-mono text-slate-400">
+                  {controlStatus?.gov_running && controlStatus.gov_addr
+                    ? `${t('control.running')} ${controlStatus.gov_addr}`
+                    : t('control.stopped')}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleToggleGov()}
+                className={`shrink-0 rounded border px-2 py-0.5 font-medium ${
+                  controlStatus?.gov_running
+                    ? 'border-rose-500/40 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25'
+                    : 'border-sky-500/40 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
+                }`}
+              >
+                {controlStatus?.gov_running ? t('control.stop') : t('control.start')}
+              </button>
+            </div>
+            {govOnceToken && (
+              <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-2 font-mono text-[9px] text-amber-100">
+                <div className="mb-1 flex items-center justify-between">
+                  <span>{t('control.tokenOnce')}</span>
+                  <button
+                    type="button"
+                    onClick={() => setGovOnceToken(null)}
+                    className="rounded border border-amber-400/40 px-1.5 py-0.5 text-amber-200"
+                  >
+                    {t('control.dismissToken')}
+                  </button>
+                </div>
+                <p className="break-all">http://{govOnceToken.addr}/v1/governance</p>
+                <p className="mt-0.5 break-all">Bearer {govOnceToken.bearer_token}</p>
+                <p className="mt-0.5 break-all">HMAC {govOnceToken.hmac_secret}</p>
+              </div>
+            )}
+          </div>
         </section>
 
         {/* Global Hotkeys & Audit Feed */}

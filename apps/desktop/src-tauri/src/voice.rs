@@ -102,9 +102,22 @@ impl VoiceController {
         }
     }
 
+    /// Hydrates saved STT configuration into memory without rewriting macOS Keychain.
+    pub fn hydrate_stt_config(&self, input: SttConfigInput) -> Result<VoiceStatus, String> {
+        self.apply_stt_config(input, false)
+    }
+
     /// Saves STT configuration while preserving any prior API key strictly when
     /// `effective_base_url` matches (prevents cross-host credential reuse).
     pub fn set_stt_config(&self, input: SttConfigInput) -> Result<VoiceStatus, String> {
+        self.apply_stt_config(input, true)
+    }
+
+    fn apply_stt_config(
+        &self,
+        input: SttConfigInput,
+        persist_secret: bool,
+    ) -> Result<VoiceStatus, String> {
         let model = input.model.trim().to_string();
         if model.is_empty() || model.len() > 128 {
             return Err("STT model name must be 1..=128 characters".to_string());
@@ -114,11 +127,12 @@ impl VoiceController {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("https://api.openai.com/v1");
+            .unwrap_or("https://api.openai.com/v1")
+            .to_string();
 
         let mut stt_guard = self.stt.lock();
         let existing_key = stt_guard.as_ref().and_then(|prev| {
-            if prev.cfg.effective_base_url() == new_effective_base {
+            if prev.cfg.effective_base_url() == new_effective_base.as_str() {
                 prev.cfg.api_key.clone()
             } else {
                 None
@@ -136,6 +150,16 @@ impl VoiceController {
             timeout_secs: 60,
         };
         let provider = OpenAISttProvider::new(cfg.clone()).map_err(|e| e.to_string())?;
+        if persist_secret {
+            let host_changed = stt_guard
+                .as_ref()
+                .is_some_and(|prev| prev.cfg.effective_base_url() != new_effective_base);
+            if let Some(k) = cfg.api_key.as_ref().filter(|k| !k.is_empty()) {
+                let _ = crate::storage::set_secret(crate::storage::SecretSlot::Stt, k.expose());
+            } else if host_changed {
+                crate::storage::delete_secret(crate::storage::SecretSlot::Stt);
+            }
+        }
         *stt_guard = Some(SttHolder { cfg, provider: Arc::new(provider) });
         drop(stt_guard);
         Ok(self.status())

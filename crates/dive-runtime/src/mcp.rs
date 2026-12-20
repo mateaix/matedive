@@ -41,12 +41,15 @@ struct TaskStore {
     handles: BTreeMap<String, tokio::task::AbortHandle>,
 }
 
+pub type SharedProviderSlot = Arc<Mutex<Option<Arc<dyn Provider>>>>;
+
 /// Real `McpHandler` wiring all 9 MateDive MCP tools strictly through `Session`,
 /// `SafetyGate`, `Governance`, and `EgressPolicy` (zero safety bypasses).
 pub struct SessionMcpHandler {
     session: Arc<Session>,
     decider: Arc<dyn Decider>,
     provider: Option<Arc<dyn Provider>>,
+    provider_slot: Option<SharedProviderSlot>,
     tasks: Arc<Mutex<TaskStore>>,
 }
 
@@ -56,6 +59,7 @@ impl SessionMcpHandler {
             session,
             decider,
             provider: None,
+            provider_slot: None,
             tasks: Arc::new(Mutex::new(TaskStore {
                 order: VecDeque::new(),
                 map: BTreeMap::new(),
@@ -67,6 +71,20 @@ impl SessionMcpHandler {
     pub fn with_provider(mut self, provider: Arc<dyn Provider>) -> Self {
         self.provider = Some(provider);
         self
+    }
+
+    pub fn with_shared_provider(mut self, slot: SharedProviderSlot) -> Self {
+        self.provider_slot = Some(slot);
+        self
+    }
+
+    fn current_provider(&self) -> Option<Arc<dyn Provider>> {
+        if let Some(slot) = &self.provider_slot
+            && let Some(p) = slot.lock().clone()
+        {
+            return Some(p);
+        }
+        self.provider.clone()
     }
 
     fn insert_task(&self, rec: McpTaskRecord) {
@@ -252,7 +270,7 @@ impl McpHandler for SessionMcpHandler {
                             out.executed
                         ),
                     }
-                } else if let Some(provider) = self.provider.clone() {
+                } else if let Some(provider) = self.current_provider() {
                     let busy = BusyGuard::try_acquire(self.session.agent_busy.clone())
                         .map_err(McpToolError::Denied)?;
                     let rec = McpTaskRecord {

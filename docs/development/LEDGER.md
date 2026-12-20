@@ -15,8 +15,8 @@
 | **R7** | Governance interfaces & extensions: local governance endpoints, `dive-mcp` MCP server (9 tools), versioned protocol hardening | Completed | `cf33143` |
 | **R8** | Comprehensive acceptance & release: real E2E suite (`tests/e2e`), Criterion benchmarks (`benchmarks/`), macOS `.app` packaging & CSP hardening, independent final adversarial review, regression | Completed | `71e561f` |
 | **R9** | Desktop main-loop full wiring: `Brain` ↔ `OverlayController`/TTS/`4x` `Inspect` crop, global `Ctrl+Shift+M` real voice capture, async background `matedive_run_task` | Completed | `50d6b6f` |
-| **R10** | Channel 2 Live Multimodal integration: wire `OpenAIRealtimeBackend` & `GeminiLiveBackend` into desktop & `Session` with barge-in and safety-gated tools | Completed | Pending push |
-| **R11** | Persistence, Keychain & control-plane hosting: `keyring` secret storage, persisted settings/audit JSONL, desktop-hosted loopback MCP/Governance + `RemoteTaskIngress` consumer | Pending | — |
+| **R10** | Channel 2 Live Multimodal integration: wire `OpenAIRealtimeBackend` & `GeminiLiveBackend` into desktop & `Session` with barge-in and safety-gated tools | Completed | `e227d2a` |
+| **R11** | Persistence, Keychain & control-plane hosting: OS Keychain secret storage, atomic settings/audit JSONL, desktop-hosted loopback MCP/Governance + `RemoteTaskIngress` consumer | Completed | Pending push |
 | **R12** | macOS capture & multi-display depth: persistent `SCStream` + quiet-stream watchdog, multi-display overlays, `dive-grounding::Resolver` wired into `Brain` | Pending | — |
 | **R13** | Real macOS `FixtureApp` GUI E2E & UI modularization: real window/AX/background-input/password-mask/takeover E2E, split `FloatingAssistant.tsx` | Pending | — |
 | **R14** | Final hardening, full adversarial review, regression & distributable macOS `.app`/`.dmg` release | Pending | — |
@@ -378,3 +378,26 @@ Independent reviewer subagent (`R9 Adversarial Reviewer`) audited all 7 R9 files
 
 ### Adversarial Review Summary (R10)
 Independent reviewer subagent (`R10 Adversarial Reviewer`) audited `dive-live`, `src-tauri/{live,lib}.rs`, `FloatingAssistant.tsx`, and all 5 locale JSONs. Reported **0 P0 / 4 P1 / 8 P2**. Fixed all **4 P1** findings (mid-session `keep_local`/`allowed_providers` enforcement across post-handshake, mic pump, `send_text`, and `set_keep_local`; publish-before-spawn eliminating zombie `connected: true`; active live secret redaction on transcripts/errors + Unicode whitespace in `scrub_live_secret`; duplicate `call_id` abort + stale tool-result guard + `matedive_stop` emergency stop) plus key P2s (`shutdown_sync`, `response.done` emitting both `Usage` and `TurnComplete`, 250ms `close()` timeout, scope-matched screen pump, `set_config` blocked while connected, `connect_live` error generation guard, and Live UI hygiene). All post-review regression checks passed cleanly.
+
+## R11 Execution Log
+
+### Completed Capabilities
+- `dive-governance` (`Cargo.toml`, `src/local.rs`): added `clear_queued_tasks()`, `libc` (`O_NOFOLLOW`) on Unix, and hardened JSONL audit persistence (`0o700` non-symlink parent dir check, `O_NOFOLLOW` + regular-file verification, `0o600` enforced on new and pre-existing `audit.jsonl`) + unit test `persists_audit_jsonl_with_0600_and_clears_remote_tasks`.
+- `dive-runtime` (`src/mcp.rs`): added `pub type SharedProviderSlot = Arc<Mutex<Option<Arc<dyn Provider>>>>`, `with_shared_provider`, and `current_provider` so desktop-hosted MCP shares the live provider slot cleanly.
+- `apps/desktop/src-tauri`:
+  - `src/storage.rs`: added macOS Keychain secret store (`SecretSlot::{Provider, Stt, Live}` via `security-framework 3.7.0`, service `"dev.matedive.desktop"`), `PersistedSettings` (`#[serde(deny_unknown_fields)]`, zero secrets/consent), atomic `save_settings_to` (`0o700` non-symlink dir, `0o600` temp file + `sync_all` + `rename`), `load_settings_from`, and unit test `settings_round_trip_permissions_and_rejects_secrets_or_symlinks`.
+  - `src/servers.rs`: added `ControlPlaneManager` (`mcp_lock`/`gov_lock` async mutexes + `mcp_gen`/`gov_gen` generation guards preventing zombie servers), CSPRNG bearer/HMAC token generation (`2× UUIDv4`), strict `127.0.0.1` bind (`0` or `>= 1024`), and `RemoteTaskIngress` consumer enforcing `requested_mode == session.mode()`, explicit `allow_drive_mode`, rejecting when local approval pending or `agent_busy`, routing instant commands through `Brain::run` / `SessionMcpHandler` with `LocalDecider` escalation, incrementing `remote_tasks_handled` only on `Ok`, and auditing `remote_task.rejected` on error.
+  - `src/{voice,live,lib}.rs`: added `hydrate_stt_config`/`hydrate_config` avoiding redundant Keychain writes on startup, switched all 3 secret slots to OS Keychain, wired `LocalGovernance::new(audit_path)`, persisted settings on locale/keep_local/provider/STT/live updates, called `clear_queued_tasks()` on `emergency_stop` and directly on `CGEventTap` `KillAll`, and exposed 5 `"main"`-restricted commands (`get_control_plane_status`, `start_mcp_server`, `stop_mcp_server`, `start_governance_server`, `stop_governance_server`).
+- `apps/desktop/src`: added Local Control Plane card in `FloatingAssistant.tsx` (MCP & Governance Start/Stop, one-time token/HMAC display with Dismiss, audit JSONL indicator, `mcpBusyRef`/`govBusyRef` guards) and 10 new `control.*` keys across all 5 locales (**106 keys × 5 languages** at 100% parity); updated `provider.apiKey`, `voice.sttApiKey`, and `live.apiKey` copy across all 5 languages to accurately reflect OS Keychain storage.
+
+### Test Evidence (R11)
+- `cd apps/desktop && npm test`: **6/6 passed** (Vitest 5.1.2: 5-language 106-key parity + overlay math).
+- `cd apps/desktop && npm run build`: **PASS** (`tsc --noEmit && vite build`, 1.38 s; `dist/assets/index-BM8zcnrM.js` 289.05 kB).
+- `cargo fmt --all -- --check`: **PASS**.
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings).
+- `cargo test --workspace`: **81/81 passed, 0 failed** (incl. `dive-governance` 1/1 unit + 3/3 SPI, `matedive-desktop-lib` 2/2, `matedive-e2e` 3/3, `dive-runtime` 9/9).
+- `cargo build -p matedive-desktop`: **PASS**.
+- `cargo run -p dive-runtime --bin matedive-cli -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+
+### Adversarial Review Summary (R11)
+Independent reviewer subagent (`R11 Adversarial Reviewer`) audited `storage.rs`, `servers.rs`, `local.rs`, `mcp.rs`, `lib.rs`, `voice.rs`, `live.rs`, `FloatingAssistant.tsx`, and the 5 locale JSONs. Reported **0 P0 / 4 P1 / 7 P2**. Fixed all **4 P1** findings plus P2-1 (`O_NOFOLLOW`, `0o700` parent dir, regular-file check, pre-existing `0o600` enforcement in `local.rs`), P2-2, P2-4, P2-5, P2-6 (Keychain copy parity in all 5 locales), and P2-7. All post-review regression checks passed cleanly.

@@ -1,6 +1,8 @@
 mod hotkeys;
 mod live;
 mod overlay;
+mod servers;
+mod storage;
 mod tray;
 mod voice;
 
@@ -17,7 +19,9 @@ use live::{LiveConfigInput, LiveController, LiveUiStatus};
 use overlay::{OverlayController, OverlaySnapshot, reset_click_through};
 use parking_lot::Mutex;
 use serde::Serialize;
+use servers::{ControlPlaneManager, ControlPlaneStatus, GovStartInfo, McpStartInfo};
 use std::sync::Arc;
+use storage::{PersistedLive, PersistedProvider, PersistedSettings, PersistedStt, SecretSlot};
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 use tauri_plugin_opener::OpenerExt;
 use voice::{SttConfigInput, TranscriptResult, VoiceController, VoiceStatus};
@@ -88,9 +92,11 @@ pub struct AppState {
     pub secure_rects: Arc<Mutex<Vec<Rect>>>,
     pub target_scope: Mutex<CaptureScope>,
     pub provider_cfg: Mutex<Option<ProviderConfig>>,
-    pub provider: Mutex<Option<Arc<dyn Provider>>>,
+    pub provider: Arc<Mutex<Option<Arc<dyn Provider>>>>,
     pub voice: Arc<VoiceController>,
     pub live: Arc<LiveController>,
+    pub servers: Arc<ControlPlaneManager>,
+    pub settings: Mutex<PersistedSettings>,
     pub hotkey_talking: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(target_os = "macos")]
     pub _event_tap: Mutex<Option<dive_macos::MacInputTap>>,
@@ -281,6 +287,11 @@ fn set_locale(
     let parsed =
         Locale::normalize(&locale).ok_or_else(|| format!("unsupported locale: {locale}"))?;
     state.session.set_locale(parsed);
+    {
+        let mut s = state.settings.lock();
+        s.locale = Some(parsed);
+        let _ = storage::save_settings(&s);
+    }
     Ok(parsed)
 }
 
@@ -320,6 +331,7 @@ pub fn emergency_stop(app: &AppHandle, reason: &str) {
     let state = app.state::<AppState>();
     state.hotkey_talking.store(false, std::sync::atomic::Ordering::SeqCst);
     state.session.emergency_stop_sync(reason);
+    state.session.governance.clear_queued_tasks();
     state.live.stop_sync();
     state.voice.stop_all();
     state.overlay.cancel_confirm("Emergency stop");
@@ -363,6 +375,11 @@ fn set_keep_local(
     state.session.set_keep_local(enabled);
     if enabled {
         state.live.stop_if_non_loopback();
+    }
+    {
+        let mut s = state.settings.lock();
+        s.keep_local = enabled;
+        let _ = storage::save_settings(&s);
     }
     Ok(state.session.keep_local())
 }
@@ -440,11 +457,12 @@ fn set_provider_config(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| input.kind.default_base_url());
+        .unwrap_or_else(|| input.kind.default_base_url())
+        .to_string();
     // Preserve an existing API key ONLY when both provider kind AND effective base URL match,
     // preventing accidental cross-host credential reuse.
     let existing_key = state.provider_cfg.lock().as_ref().and_then(|prev| {
-        if prev.kind == input.kind && prev.effective_base_url() == new_effective_base {
+        if prev.kind == input.kind && prev.effective_base_url() == new_effective_base.as_str() {
             prev.api_key.clone()
         } else {
             None
@@ -463,6 +481,14 @@ fn set_provider_config(
         coordinate_space: None,
     };
     let provider = build_provider(cfg.clone()).map_err(|e| e.to_string())?;
+    let host_changed = state.provider_cfg.lock().as_ref().is_some_and(|prev| {
+        prev.kind != cfg.kind || prev.effective_base_url() != new_effective_base
+    });
+    if let Some(k) = cfg.api_key.as_ref().filter(|k| !k.is_empty()) {
+        let _ = storage::set_secret(SecretSlot::Provider, k.expose());
+    } else if host_changed {
+        storage::delete_secret(SecretSlot::Provider);
+    }
     let status = ProviderStatus {
         kind: cfg.kind,
         model: cfg.model.clone(),
@@ -470,6 +496,15 @@ fn set_provider_config(
         has_api_key: cfg.api_key.as_ref().is_some_and(|k| !k.is_empty()),
         coordinate_space: cfg.effective_coordinate_space(),
     };
+    {
+        let mut s = state.settings.lock();
+        s.provider = Some(PersistedProvider {
+            kind: cfg.kind,
+            model: cfg.model.clone(),
+            base_url: cfg.base_url.clone(),
+        });
+        let _ = storage::save_settings(&s);
+    }
     *state.provider_cfg.lock() = Some(cfg);
     *state.provider.lock() = Some(provider);
     Ok(status)
@@ -876,7 +911,17 @@ fn set_stt_config(
     input: SttConfigInput,
 ) -> Result<VoiceStatus, String> {
     require_window(&window, "main")?;
-    state.voice.set_stt_config(input)
+    let persisted = PersistedStt {
+        model: input.model.trim().to_string(),
+        base_url: input.base_url.clone().filter(|s| !s.trim().is_empty()),
+    };
+    let status = state.voice.set_stt_config(input)?;
+    {
+        let mut s = state.settings.lock();
+        s.stt = Some(persisted);
+        let _ = storage::save_settings(&s);
+    }
+    Ok(status)
 }
 
 #[tauri::command]
@@ -949,7 +994,19 @@ fn set_live_config(
     input: LiveConfigInput,
 ) -> Result<LiveUiStatus, String> {
     require_window(&window, "main")?;
-    state.live.set_config(input)
+    let persisted = PersistedLive {
+        kind: input.kind,
+        model: input.model.trim().to_string(),
+        url: input.url.clone().filter(|s| !s.trim().is_empty()),
+        voice: input.voice.clone().filter(|s| !s.trim().is_empty()),
+    };
+    let status = state.live.set_config(input)?;
+    {
+        let mut s = state.settings.lock();
+        s.live = Some(persisted);
+        let _ = storage::save_settings(&s);
+    }
+    Ok(status)
 }
 
 #[tauri::command]
@@ -1001,6 +1058,63 @@ async fn live_interrupt(window: WebviewWindow, state: State<'_, AppState>) -> Re
 }
 
 #[tauri::command]
+fn get_control_plane_status(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<ControlPlaneStatus, String> {
+    require_window(&window, "main")?;
+    Ok(state.servers.status())
+}
+
+#[tauri::command]
+async fn start_mcp_server(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    port: Option<u16>,
+) -> Result<McpStartInfo, String> {
+    require_window(&window, "main")?;
+    state.servers.start_mcp(port, state.session.clone(), state.provider.clone()).await
+}
+
+#[tauri::command]
+fn stop_mcp_server(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<ControlPlaneStatus, String> {
+    require_window(&window, "main")?;
+    Ok(state.servers.stop_mcp())
+}
+
+#[tauri::command]
+async fn start_governance_server(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    port: Option<u16>,
+) -> Result<GovStartInfo, String> {
+    require_window(&window, "main")?;
+    state
+        .servers
+        .start_governance(
+            app,
+            port,
+            state.session.clone(),
+            state.overlay.clone(),
+            state.provider.clone(),
+        )
+        .await
+}
+
+#[tauri::command]
+fn stop_governance_server(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<ControlPlaneStatus, String> {
+    require_window(&window, "main")?;
+    Ok(state.servers.stop_governance())
+}
+
+#[tauri::command]
 fn toggle_assistant_window(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
     require_window(&window, "main")?;
     tray::toggle_assistant(&app);
@@ -1009,18 +1123,56 @@ fn toggle_assistant_window(window: WebviewWindow, app: AppHandle) -> Result<(), 
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let governance = Arc::new(LocalGovernance::new(None));
+    let audit_path = storage::audit_log_path();
+    let audit_path_str = audit_path.as_ref().map(|p| p.display().to_string());
+    let governance = Arc::new(LocalGovernance::new(audit_path));
+    let persisted = storage::load_settings();
     #[cfg(target_os = "macos")]
     let (backends, secure_rects) = dive_macos::mac_backends();
     #[cfg(not(target_os = "macos"))]
     let (backends, secure_rects) = (dive_action::fake_backends(), Arc::new(Mutex::new(Vec::new())));
 
     let session = Arc::new(Session::new(backends, governance));
+    if let Some(loc) = persisted.locale {
+        session.set_locale(loc);
+    }
+    session.set_keep_local(persisted.keep_local);
+
     let overlay = Arc::new(OverlayController::new());
     let voice = Arc::new(VoiceController::new());
+    if let Some(ps) = &persisted.stt {
+        let key = storage::get_secret(SecretSlot::Stt);
+        let _ = voice.hydrate_stt_config(SttConfigInput {
+            model: ps.model.clone(),
+            base_url: ps.base_url.clone(),
+            api_key: key,
+        });
+    }
     let live = Arc::new(LiveController::new());
-    let init_cfg = ProviderConfig::from_env();
-    let init_provider = init_cfg.clone().and_then(|c| build_provider(c).ok());
+    if let Some(pl) = &persisted.live {
+        let key = storage::get_secret(SecretSlot::Live);
+        let _ = live.hydrate_config(LiveConfigInput {
+            kind: pl.kind,
+            model: pl.model.clone(),
+            url: pl.url.clone(),
+            api_key: key,
+            voice: pl.voice.clone(),
+        });
+    }
+    let init_cfg = persisted
+        .provider
+        .as_ref()
+        .map(|pp| ProviderConfig {
+            kind: pp.kind,
+            model: pp.model.clone(),
+            base_url: pp.base_url.clone(),
+            api_key: storage::get_secret(SecretSlot::Provider).map(RedactedSecret::new),
+            timeout_secs: 90,
+            coordinate_space: None,
+        })
+        .or_else(ProviderConfig::from_env);
+    let init_provider = Arc::new(Mutex::new(init_cfg.clone().and_then(|c| build_provider(c).ok())));
+    let servers = Arc::new(ControlPlaneManager::new(audit_path_str));
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -1032,9 +1184,11 @@ pub fn run() {
             secure_rects,
             target_scope: Mutex::new(CaptureScope::FullScreen),
             provider_cfg: Mutex::new(init_cfg),
-            provider: Mutex::new(init_provider),
+            provider: init_provider,
             voice: voice.clone(),
             live: live.clone(),
+            servers,
+            settings: Mutex::new(persisted),
             hotkey_talking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(target_os = "macos")]
             _event_tap: Mutex::new(None),
@@ -1066,6 +1220,7 @@ pub fn run() {
                         // Trip kill switch & release inputs IMMEDIATELY on the tap thread so a hung
                         // main thread can never delay emergency stop.
                         sess.emergency_stop_sync("Esc pressed twice");
+                        sess.governance.clear_queued_tasks();
                         let h3 = h2.clone();
                         let sess2 = sess.clone();
                         let _ = h2.run_on_main_thread(move || {
@@ -1138,6 +1293,11 @@ pub fn run() {
             live_stop,
             live_send_text,
             live_interrupt,
+            get_control_plane_status,
+            start_mcp_server,
+            stop_mcp_server,
+            start_governance_server,
+            stop_governance_server,
             get_overlay_snapshot,
             overlay_set_reduced_motion,
             overlay_fly_to,
