@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="192" height="192" viewBox="0 0 192 192" role="img" aria-label="MateDive — active">
+  <defs>
+    <linearGradient id="aqua" x1="0" y1="0" x2=".7" y2="1">
+      <stop stop-color="#b5fff4" />
+      <stop offset=".27" stop-color="#43f4ed" />
+      <stop offset=".7" stop-color="#1bcce9" />
+      <stop offset="1" stop-color="#3182ff" />
+    </linearGradient>
+    <filter id="shadow" x="-.4" y="-.4" width="1.8" height="1.9">
+      <feDropShadow dx="0" dy="9" stdDeviation="9" flood-color="#07182a" flood-opacity=".35" />
+    </filter>
+    <path id="mark" d="M47 54 C41 52 38 58 43 64 L68 89 C77 98 79 112 85 126 C88 133 92 138 96 140 C100 138 104 133 107 126 C113 112 115 98 124 89 L149 64 C154 58 151 52 145 54 L110 69 C101 73 91 73 82 69 Z" />
+    <linearGradient id="edge" x2=".7" y2="1">
+      <stop stop-color="#b0d3e1" />
+      <stop offset=".35" stop-color="#456278" />
+      <stop offset=".7" stop-color="#102b42" />
+      <stop offset="1" stop-color="#668aa1" />
+    </linearGradient>
+  </defs>
+  <g filter="url(#shadow)">
+    <rect x="14" y="14" width="164" height="164" rx="39" fill="url(#edge)" />
+    <rect x="16" y="16" width="160" height="160" rx="37" fill="#0b1725" />
+    <rect x="22" y="22" width="148" height="148" rx="32" fill="none" stroke="#b8eeff" stroke-opacity=".12" stroke-width=".7" />
+    <use href="#mark" fill="url(#aqua)" />
+    <path d="M47 57 L82 73 Q96 80 110 73 L145 57" fill="none" stroke="#d5ffff" stroke-width="1.2" stroke-linecap="round" opacity=".95" />
+    <path d="M86 159 h20" stroke="#71f4ef" stroke-width="2" stroke-linecap="round" />
+  </g>
+</svg>

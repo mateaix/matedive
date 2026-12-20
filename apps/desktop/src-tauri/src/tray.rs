@@ -1,18 +1,40 @@
-use crate::AppState;
+use crate::{AppState, branding};
 use dive_overlay::BuddyVisualState;
 use dive_protocol::Mode;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager};
 
-pub fn toggle_assistant(app: &AppHandle) {
+pub fn show_assistant(app: &AppHandle) -> tauri::Result<()> {
     if let Some(win) = app.get_webview_window("main") {
-        if win.is_visible().unwrap_or(false) {
-            let _ = win.hide();
-        } else {
-            let _ = win.show();
-            let _ = win.set_focus();
+        win.unminimize()?;
+        win.show()?;
+        win.set_focus()?;
+        branding::sync(app);
+    }
+    Ok(())
+}
+
+pub fn hide_assistant(app: &AppHandle) -> tauri::Result<()> {
+    if let Some(win) = app.get_webview_window("main") {
+        win.hide()?;
+        branding::sync(app);
+    }
+    Ok(())
+}
+
+pub fn toggle_assistant(app: &AppHandle) {
+    let result = if let Some(win) = app.get_webview_window("main") {
+        match (win.is_visible(), win.is_minimized()) {
+            (Ok(true), Ok(false)) => hide_assistant(app),
+            (Ok(_), Ok(_)) => show_assistant(app),
+            (Err(err), _) | (_, Err(err)) => Err(err),
         }
+    } else {
+        Ok(())
+    };
+    if let Err(err) = result {
+        eprintln!("MateDive assistant visibility warning: {err}");
     }
 }
 
@@ -50,13 +72,11 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         ],
     )?;
 
-    let mut builder = TrayIconBuilder::with_id("matedive-tray")
+    let builder = TrayIconBuilder::with_id("matedive-tray")
         .tooltip("MateDive")
+        .icon_templated(branding::tray_icon())
         .menu(&menu)
         .show_menu_on_left_click(false);
-    if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
-    }
 
     builder
         .on_tray_icon_event(|tray, event| {

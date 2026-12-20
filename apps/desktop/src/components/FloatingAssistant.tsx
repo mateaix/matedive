@@ -2,15 +2,12 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
-  Activity,
   ArrowUpRight,
   Eraser,
   Globe,
   MousePointerClick,
   ShieldAlert,
-  ShieldCheck,
   Square,
-  Terminal,
 } from 'lucide-react';
 import { useI18n, type LocaleCode } from '../i18n';
 import {
@@ -42,6 +39,11 @@ import type {
   WindowInfo,
 } from '../lib/types';
 import { HudPill } from './HudPill';
+import { ControlDeck } from './deck/ControlDeck';
+import { IntentOverview } from './deck/IntentOverview';
+import { ModeControls } from './deck/ModeControls';
+import { SessionActivity } from './deck/SessionActivity';
+import { interactionState } from '../lib/interactionState';
 import { ApprovalBanner } from './panels/ApprovalBanner';
 import { ControlPlanePanel } from './panels/ControlPlanePanel';
 import { HistoryAndNotesPanel } from './panels/HistoryAndNotesPanel';
@@ -68,7 +70,6 @@ export function FloatingAssistant() {
   const [attached, setAttached] = useState(false);
   const [prompt, setPrompt] = useState('');
   const [output, setOutput] = useState('');
-  const [listening, setListening] = useState(false);
   const [visualState, setVisualState] = useState<BuddyVisualState>('idle');
   const [perms, setPerms] = useState<MacPermissions | null>(null);
   const [windows, setWindows] = useState<WindowInfo[]>([]);
@@ -100,6 +101,7 @@ export function FloatingAssistant() {
   const [replyingApproval, setReplyingApproval] = useState(false);
   const [takeoverBusy, setTakeoverBusy] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const firstConnectionRef = useRef(true);
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
   const [history, setHistory] = useState<RunHistoryEntry[]>([]);
   const [appNotes, setAppNotes] = useState<Record<string, AppNote[]>>({});
@@ -198,10 +200,35 @@ export function FloatingAssistant() {
         setProviderBaseUrl(pv.base_url);
       }
       setAttached(true);
+      if (firstConnectionRef.current) {
+        firstConnectionRef.current = false;
+        if (s.platform === 'macos' && (!p.accessibility || !p.screen_recording)) setExpanded(true);
+      }
     } catch {
       setAttached(false);
     }
   }, []);
+
+  const refreshMicrophone = useCallback(async () => {
+    if (!isTauriHost()) return;
+    try {
+      const [voice, live] = await Promise.all([
+        invoke<VoiceStatus>('get_voice_status'),
+        invoke<LiveUiStatus>('get_live_status'),
+      ]);
+      setVoiceStatus(voice);
+      setLiveStatus(live);
+    } catch {
+      // Never report a microphone as off because a status query failed.
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!attached || !(voiceStatus?.listening || liveStatus?.mic_streaming || visualState === 'listening')) return;
+    // Covers external hotkey cancellation / emergency stop, independent of local pointer state.
+    const timer = window.setInterval(() => void refreshMicrophone(), 400);
+    return () => window.clearInterval(timer);
+  }, [attached, voiceStatus?.listening, liveStatus?.mic_streaming, visualState, refreshMicrophone]);
 
   useEffect(() => {
     if (!isTauriHost()) return;
@@ -280,6 +307,7 @@ export function FloatingAssistant() {
         if (
           confirmCleared ||
           (next === 'working' && prev !== 'working') ||
+          (next === 'listening' && prev !== 'listening') ||
           ((prev === 'working' || prev === 'listening') &&
             (next === 'done' || next === 'error' || next === 'idle')) ||
           (next === 'waiting-for-user' && prev !== 'waiting-for-user') ||
@@ -447,8 +475,7 @@ export function FloatingAssistant() {
     const trimmed = textToRun.trim();
     if (!trimmed) return;
     if (!isTauriHost()) {
-      setVisualState('working');
-      setOutput(`preview: ${trimmed}`);
+      setOutput(t('status.browserPreview'));
       return;
     }
     if (statusRef.current?.agent_busy) {
@@ -524,8 +551,7 @@ export function FloatingAssistant() {
 
   const handleTalk = async (active: boolean) => {
     if (!isTauriHost()) {
-      setListening(active);
-      setVisualState(active ? 'listening' : 'idle');
+      setOutput(t('status.browserPreview'));
       return;
     }
     if (active) {
@@ -538,15 +564,15 @@ export function FloatingAssistant() {
           talkStoppingRef.current = true;
           await invoke<TranscriptResult>('voice_stop_and_transcribe').catch(() => undefined);
           talkStoppingRef.current = false;
-          setListening(false);
+          void refreshMicrophone();
           setVisualState('idle');
           return;
         }
-        setListening(true);
+        await refreshMicrophone();
         setVisualState('listening');
       } catch (err) {
         talkHeldRef.current = false;
-        setListening(false);
+        void refreshMicrophone();
         setVisualState('error');
         setOutput(t('command.error', { error: String(err) }));
       }
@@ -554,7 +580,7 @@ export function FloatingAssistant() {
       if (!talkHeldRef.current || talkStoppingRef.current) return;
       talkHeldRef.current = false;
       talkStoppingRef.current = true;
-      setListening(false);
+      void refreshMicrophone();
       try {
         const res = await invoke<TranscriptResult>('voice_stop_and_transcribe');
         if (res.cancelled) return;
@@ -574,6 +600,7 @@ export function FloatingAssistant() {
         setVisualState('error');
       } finally {
         talkStoppingRef.current = false;
+        void refreshMicrophone();
       }
     }
   };
@@ -748,24 +775,28 @@ export function FloatingAssistant() {
     await refresh();
   };
 
+  const microphoneOn = attached && Boolean(voiceStatus?.listening || liveStatus?.mic_streaming);
+  const uiState = interactionState(attached, status, microphoneOn);
+  const targetLabel = windows.find((w) => String(w.pid) === targetPid)?.owner_name ?? t('deck.targetNone');
+
   const currentModeDef = MODES.find((m) => m.id === (status?.mode ?? 'dry-run')) ?? MODES[0];
 
   return (
     <main
-      className={`flex h-screen flex-col gap-2 text-slate-100 ${
+      className={`assistant-shell flex h-screen flex-col gap-2 text-slate-100 ${
         expanded || status?.pending_approval || status?.user_interrupted
           ? 'p-2'
           : 'justify-center px-2 py-2'
       }`}
     >
       <HudPill
-        visualState={visualState}
         modeLabel={t(currentModeDef.labelKey)}
         liveConnected={Boolean(liveStatus?.connected)}
         agentBusy={Boolean(status?.agent_busy)}
         killed={Boolean(status?.killed)}
-        listening={listening}
-        attached={attached}
+        listening={microphoneOn}
+        stateLabel={t(`deck.state.${uiState}`)}
+        disabled={!attached || !status || Boolean(status.killed || status.pending_approval || status.user_interrupted)}
         expanded={expanded}
         prompt={prompt}
         setPrompt={setPrompt}
@@ -773,11 +804,10 @@ export function FloatingAssistant() {
         onTalk={(active) => void handleTalk(active)}
         onToggleKill={() => void toggleKill()}
         onToggleExpand={() => setExpanded((prev) => !prev)}
-        onHide={() => void invoke('toggle_assistant_window').catch(() => undefined)}
         t={t}
       />
 
-      {!expanded && (status?.pending_approval || status?.user_interrupted) && (
+      {(status?.pending_approval || status?.user_interrupted) && (
         <div
           className={`min-h-0 flex-1 overflow-y-auto rounded-2xl border bg-slate-950/94 p-2 shadow-2xl backdrop-blur-xl [&>div]:mt-0 ${
             status?.pending_approval ? 'border-amber-400/50' : 'border-sky-400/50'
@@ -805,13 +835,8 @@ export function FloatingAssistant() {
       )}
 
       {expanded && (
-        <div className="flex flex-1 flex-col gap-3 overflow-y-auto rounded-2xl border border-slate-700/70 bg-slate-950/92 p-3 shadow-2xl backdrop-blur-xl">
-          <div className="flex items-center justify-between gap-2 border-b border-slate-800/80 pb-2">
-            <div>
-              <h1 className="text-xs font-semibold tracking-tight text-white">{t('brand.name')}</h1>
-              <p className="text-[10px] text-slate-400">{t('brand.tagline')}</p>
-            </div>
-            <label className="flex items-center gap-1 rounded-md border border-slate-800 bg-slate-900 px-1.5 py-1 text-[11px]">
+        <ControlDeck
+          localeControl={<label className="flex items-center gap-1 rounded-md border border-slate-800 bg-slate-900 px-1.5 py-1 text-[11px]">
               <Globe className="h-3.5 w-3.5 text-sky-400" />
               <span className="sr-only">{t('locale.label')}</span>
               <select
@@ -825,129 +850,171 @@ export function FloatingAssistant() {
                   </option>
                 ))}
               </select>
-            </label>
-          </div>
-
-          <section className="rounded-xl border border-slate-800/80 bg-slate-900/70 p-3">
-            <div className="mb-2 flex items-center justify-between gap-2">
-              <span className="flex items-center gap-1.5 text-xs font-medium text-slate-200">
-                <Activity className="h-3.5 w-3.5 text-emerald-400" />
-                {attached ? t('status.connected') : t('status.browserPreview')}
-              </span>
-              <span className="font-mono text-[10px] text-slate-400">
-                {status?.killed ? t('status.killed') : t('status.ok')}
-              </span>
-            </div>
-            <div className="grid grid-cols-4 gap-1.5">
-              {MODES.map((m) => {
-                const active = (status?.mode ?? 'dry-run') === m.id;
-                const locked = m.id === 'drive' && !status?.drive_consent;
-                return (
-                  <button
-                    type="button"
-                    key={m.id}
-                    disabled={locked}
-                    title={locked ? t('mode.driveLocked') : undefined}
-                    onClick={() => void handleMode(m.id)}
-                    className={`rounded-md border px-1.5 py-1 text-[11px] transition ${
-                      active
-                        ? 'border-sky-400 bg-sky-500/20 text-sky-200'
-                        : 'border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700 hover:text-slate-200 disabled:opacity-45'
-                    }`}
-                  >
-                    {t(m.labelKey)}
-                  </button>
-                );
-              })}
-            </div>
-            <label className="mt-2 flex cursor-pointer items-center justify-between text-[11px] text-slate-400">
-              <span className="flex items-center gap-1.5">
-                <ShieldCheck className="h-3.5 w-3.5 text-sky-400" />
-                {t('mode.driveConsent')}
-              </span>
-              <input
-                type="checkbox"
-                checked={Boolean(status?.drive_consent)}
-                onChange={(e) => void handleConsent(e.target.checked)}
-                className="accent-sky-500"
-              />
-            </label>
-            <label className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-slate-300">
-              <span>{t('security.keepLocal')}</span>
-              <input
-                type="checkbox"
-                checked={Boolean(status?.keep_local)}
-                onChange={(e) => void handleKeepLocal(e.target.checked)}
-                className="accent-emerald-500"
-              />
-            </label>
-            {status?.agent_busy && (
-              <p className="mt-1.5 font-mono text-[10px] text-sky-300">
-                {t('security.agentBusy')}
-              </p>
-            )}
-            {status?.user_interrupted && !status?.pending_approval && (
-              <TakeoverBanner
-                preview={status.paused_prompt_preview}
-                hasPausedTask={status.has_paused_task}
-                busy={takeoverBusy}
-                killed={status.killed}
+            </label>}
+          state={uiState}
+          microphoneOn={microphoneOn}
+          attached={attached}
+          keepLocal={Boolean(status?.keep_local)}
+          onHide={isTauriHost() ? () => void invoke('toggle_assistant_window').catch(() => undefined) : undefined}
+          t={t}
+          session={
+            <>
+              <IntentOverview
+                target={targetLabel}
+                output={output}
+                onDraft={(text) => {
+                  setPrompt(text);
+                  document.getElementById('matedive-intent')?.focus();
+                }}
                 t={t}
-                onResume={() => void handleResumeTakeover()}
-                onDismiss={() => void handleDismissTakeover()}
               />
-            )}
-            {status?.pending_approval && (
-              <ApprovalBanner
-                pending={status.pending_approval}
-                replying={replyingApproval}
+              <ModeControls
+                status={status}
+                attached={attached}
+                onMode={(mode) => void handleMode(mode)}
+                onConsent={(allow) => void handleConsent(allow)}
+                onKeepLocal={(enabled) => void handleKeepLocal(enabled)}
                 t={t}
-                onReply={(id, ok) => void handleReplyApproval(id, ok)}
               />
-            )}
-          </section>
-
-          <section className="rounded-xl border border-slate-800/80 bg-slate-900/70 p-3">
-            <div className="flex flex-wrap gap-1">
-              {['scroll down', 'zoom in', 'undo'].map((chip) => (
-                <button
-                  key={chip}
-                  type="button"
-                  onClick={() => {
-                    setPrompt(chip);
-                    void handleRun(chip);
-                  }}
-                  className="rounded border border-slate-800 bg-slate-950/70 px-2 py-0.5 font-mono text-[10px] text-slate-300 hover:border-slate-600"
-                >
-                  {chip}
-                </button>
-              ))}
-            </div>
-            <p className="mt-2 flex items-center gap-1.5 truncate font-mono text-[11px] text-slate-400">
-              <Terminal className="h-3 w-3 shrink-0" />
-              <span className="truncate">{output || t('command.resultIdle')}</span>
-            </p>
-          </section>
-
-          <section className="rounded-xl border border-slate-800/80 bg-slate-900/70 p-3 text-[11px]">
-            <h2 className="mb-1.5 font-medium text-slate-200">
-              {t('hud.tasksTitle')} ({tasks.length})
-            </h2>
-            {tasks.length === 0 ? (
-              <p className="text-[10px] text-slate-500">{t('hud.tasksEmpty')}</p>
-            ) : (
-              <ul className="space-y-1 font-mono text-[10px] text-slate-300">
-                {tasks.slice(0, 6).map((task) => (
-                  <li key={task.id} className="flex items-center justify-between gap-2 truncate">
-                    <span className="truncate">{task.summary}</span>
-                    <span className="shrink-0 uppercase text-sky-400">{task.status}</span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </section>
-
-        <section className="rounded-xl border border-slate-800/80 bg-slate-900/70 p-3">
+              <ReadinessPanel
+          perms={perms}
+          isMacos={status?.platform === 'macos'}
+          keepLocal={Boolean(status?.keep_local)}
+          onRefresh={() => void refresh()}
+          onOpenPrivacy={openPrivacy}
+          t={t}
+        />
+            </>
+          }
+          activity={
+            <>
+              <SessionActivity tasks={tasks} output={output} t={t} />
+              <HistoryAndNotesPanel
+          history={history}
+          notes={appNotes}
+          disabled={!status || status.agent_busy || status.killed}
+          onRerun={(text) => void handleRun(text)}
+          onClearHistory={() => {
+            if (!isTauriHost()) return;
+            void invoke('clear_run_history')
+              .then(() => refresh())
+              .catch((err) => setOutput(t('command.error', { error: String(err) })));
+          }}
+          onClearNotes={(appKey) => {
+            if (!isTauriHost()) return;
+            void invoke('clear_app_notes', { appKey: appKey ?? null })
+              .then(() => refresh())
+              .catch((err) => setOutput(t('command.error', { error: String(err) })));
+          }}
+          onRefresh={() => void refresh()}
+          t={t}
+        />
+            </>
+          }
+          settings={
+            <div className="deck-settings">
+              <p className="deck-help">{t('deck.settingsHint')}</p>
+              <ProviderPanel
+          open={providerOpen}
+          onToggleOpen={() => {
+            const next = !providerOpenRef.current;
+            providerOpenRef.current = next;
+            if (!next) setProviderApiKey('');
+            setProviderOpen(next);
+          }}
+          status={providerStatus}
+          kind={providerKind}
+          setKind={setProviderKind}
+          model={providerModel}
+          setModel={setProviderModel}
+          baseUrl={providerBaseUrl}
+          setBaseUrl={setProviderBaseUrl}
+          apiKey={providerApiKey}
+          setApiKey={setProviderApiKey}
+          onSave={() => void handleSaveProvider()}
+          t={t}
+        />
+<VoicePanel
+          open={voiceOpen}
+          onToggleOpen={() => {
+            const next = !voiceOpenRef.current;
+            voiceOpenRef.current = next;
+            if (!next) setSttApiKey('');
+            setVoiceOpen(next);
+          }}
+          status={voiceStatus}
+          sttModel={sttModel}
+          setSttModel={setSttModel}
+          sttBaseUrl={sttBaseUrl}
+          setSttBaseUrl={setSttBaseUrl}
+          sttApiKey={sttApiKey}
+          setSttApiKey={setSttApiKey}
+          onSave={() => void handleSaveStt()}
+          onStopSpeaking={() => void handleStopSpeaking()}
+          t={t}
+        />
+<LivePanel
+          open={liveOpen}
+          onToggleOpen={() => {
+            const next = !liveOpenRef.current;
+            liveOpenRef.current = next;
+            if (!next) setLiveApiKey('');
+            setLiveOpen(next);
+          }}
+          status={liveStatus}
+          kind={liveKind}
+          setKind={setLiveKind}
+          model={liveModel}
+          setModel={setLiveModel}
+          url={liveUrl}
+          setUrl={setLiveUrl}
+          apiKey={liveApiKey}
+          setApiKey={setLiveApiKey}
+          sendScreen={liveSendScreen}
+          setSendScreen={setLiveSendScreen}
+          speakAudio={liveSpeakAudio}
+          setSpeakAudio={setLiveSpeakAudio}
+          transcripts={liveTranscripts}
+          onToggleLive={() => void handleToggleLive()}
+          onInterrupt={() => void handleLiveInterrupt()}
+          onSave={() => void handleSaveLiveConfig()}
+          t={t}
+        />
+<PermissionsAndTargetPanel
+          perms={perms}
+          windows={windows}
+          targetPid={targetPid}
+          observeInfo={observeInfo}
+          onRefresh={() => void refresh()}
+          onOpenPrivacy={openPrivacy}
+          onTargetChange={(v) => void handleTargetChange(v)}
+          onObserve={() => void handleObserve()}
+          t={t}
+        />
+<ControlPlanePanel
+          status={controlStatus}
+          mcpOnceToken={mcpOnceToken}
+          govOnceToken={govOnceToken}
+          onDismissMcpToken={() => setMcpOnceToken(null)}
+          onDismissGovToken={() => setGovOnceToken(null)}
+          onToggleMcp={() => void handleToggleMcp()}
+          onToggleGov={() => void handleToggleGov()}
+          t={t}
+        />
+<HotkeysPanel
+          hotkeys={hotkeys}
+          audits={audits}
+          auditCount={status?.audit_count ?? 0}
+          onSave={async (next) => {
+            if (!isTauriHost()) return;
+            const updated = await invoke<HotkeyStatus>('update_hotkeys', next);
+            setHotkeys(updated);
+            setOutput(t('hotkey.saved'));
+          }}
+          t={t}
+        />
+              <details className="deck-tools"><summary>{t('overlay.title')}</summary>
+                      <section className="rounded-xl border border-slate-800/80 bg-slate-900/70 p-3">
           <h2 className="mb-2 text-xs font-medium text-slate-200">{t('overlay.title')}</h2>
           <div className="grid grid-cols-2 gap-1.5 text-[11px]">
             <button
@@ -993,141 +1060,10 @@ export function FloatingAssistant() {
           </div>
         </section>
 
-        <ProviderPanel
-          open={providerOpen}
-          onToggleOpen={() => {
-            const next = !providerOpenRef.current;
-            providerOpenRef.current = next;
-            if (!next) setProviderApiKey('');
-            setProviderOpen(next);
-          }}
-          status={providerStatus}
-          kind={providerKind}
-          setKind={setProviderKind}
-          model={providerModel}
-          setModel={setProviderModel}
-          baseUrl={providerBaseUrl}
-          setBaseUrl={setProviderBaseUrl}
-          apiKey={providerApiKey}
-          setApiKey={setProviderApiKey}
-          onSave={() => void handleSaveProvider()}
-          t={t}
+              </details>
+            </div>
+          }
         />
-
-        <VoicePanel
-          open={voiceOpen}
-          onToggleOpen={() => {
-            const next = !voiceOpenRef.current;
-            voiceOpenRef.current = next;
-            if (!next) setSttApiKey('');
-            setVoiceOpen(next);
-          }}
-          status={voiceStatus}
-          sttModel={sttModel}
-          setSttModel={setSttModel}
-          sttBaseUrl={sttBaseUrl}
-          setSttBaseUrl={setSttBaseUrl}
-          sttApiKey={sttApiKey}
-          setSttApiKey={setSttApiKey}
-          onSave={() => void handleSaveStt()}
-          onStopSpeaking={() => void handleStopSpeaking()}
-          t={t}
-        />
-
-        <ReadinessPanel
-          perms={perms}
-          isMacos={status?.platform === 'macos'}
-          keepLocal={Boolean(status?.keep_local)}
-          onRefresh={() => void refresh()}
-          onOpenPrivacy={openPrivacy}
-          t={t}
-        />
-
-        <PermissionsAndTargetPanel
-          perms={perms}
-          windows={windows}
-          targetPid={targetPid}
-          observeInfo={observeInfo}
-          onRefresh={() => void refresh()}
-          onOpenPrivacy={openPrivacy}
-          onTargetChange={(v) => void handleTargetChange(v)}
-          onObserve={() => void handleObserve()}
-          t={t}
-        />
-
-        <LivePanel
-          open={liveOpen}
-          onToggleOpen={() => {
-            const next = !liveOpenRef.current;
-            liveOpenRef.current = next;
-            if (!next) setLiveApiKey('');
-            setLiveOpen(next);
-          }}
-          status={liveStatus}
-          kind={liveKind}
-          setKind={setLiveKind}
-          model={liveModel}
-          setModel={setLiveModel}
-          url={liveUrl}
-          setUrl={setLiveUrl}
-          apiKey={liveApiKey}
-          setApiKey={setLiveApiKey}
-          sendScreen={liveSendScreen}
-          setSendScreen={setLiveSendScreen}
-          speakAudio={liveSpeakAudio}
-          setSpeakAudio={setLiveSpeakAudio}
-          transcripts={liveTranscripts}
-          onToggleLive={() => void handleToggleLive()}
-          onInterrupt={() => void handleLiveInterrupt()}
-          onSave={() => void handleSaveLiveConfig()}
-          t={t}
-        />
-
-        <ControlPlanePanel
-          status={controlStatus}
-          mcpOnceToken={mcpOnceToken}
-          govOnceToken={govOnceToken}
-          onDismissMcpToken={() => setMcpOnceToken(null)}
-          onDismissGovToken={() => setGovOnceToken(null)}
-          onToggleMcp={() => void handleToggleMcp()}
-          onToggleGov={() => void handleToggleGov()}
-          t={t}
-        />
-
-        <HistoryAndNotesPanel
-          history={history}
-          notes={appNotes}
-          disabled={!status || status.agent_busy || status.killed}
-          onRerun={(text) => void handleRun(text)}
-          onClearHistory={() => {
-            if (!isTauriHost()) return;
-            void invoke('clear_run_history')
-              .then(() => refresh())
-              .catch((err) => setOutput(t('command.error', { error: String(err) })));
-          }}
-          onClearNotes={(appKey) => {
-            if (!isTauriHost()) return;
-            void invoke('clear_app_notes', { appKey: appKey ?? null })
-              .then(() => refresh())
-              .catch((err) => setOutput(t('command.error', { error: String(err) })));
-          }}
-          onRefresh={() => void refresh()}
-          t={t}
-        />
-
-        <HotkeysPanel
-          hotkeys={hotkeys}
-          audits={audits}
-          auditCount={status?.audit_count ?? 0}
-          onSave={async (next) => {
-            if (!isTauriHost()) return;
-            const updated = await invoke<HotkeyStatus>('update_hotkeys', next);
-            setHotkeys(updated);
-            setOutput(t('hotkey.saved'));
-          }}
-          t={t}
-        />
-        </div>
       )}
     </main>
   );

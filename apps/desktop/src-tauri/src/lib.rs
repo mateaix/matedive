@@ -1,3 +1,4 @@
+mod branding;
 mod hotkeys;
 mod live;
 mod overlay;
@@ -1946,8 +1947,9 @@ pub fn run() {
         })
         .setup(move |app| {
             #[cfg(target_os = "macos")]
-            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            app.set_activation_policy(tauri::ActivationPolicy::Regular);
 
+            app.manage(branding::BrandState::default());
             let handle = app.handle().clone();
             position_hud_top_center(&handle, 480.0, 76.0);
             overlay::configure_overlay_window(&handle, &overlay);
@@ -2086,8 +2088,30 @@ pub fn run() {
             set_hud_layout,
             toggle_assistant_window
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running MateDive desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building MateDive desktop")
+        .run(|app, event| match event {
+            tauri::RunEvent::Ready => branding::sync(app),
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => {
+                if let Err(err) = tray::show_assistant(app) {
+                    eprintln!("MateDive reopen warning: {err}");
+                }
+            }
+            tauri::RunEvent::WindowEvent { label, event, .. } if label == "main" => match event {
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    if let Err(err) = tray::hide_assistant(app) {
+                        eprintln!("MateDive hide warning: {err}");
+                    }
+                }
+                tauri::WindowEvent::Focused(_) | tauri::WindowEvent::Resized(_) => {
+                    branding::sync(app);
+                }
+                _ => {}
+            },
+            _ => {}
+        });
 }
 
 #[cfg(test)]

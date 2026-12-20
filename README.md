@@ -1,5 +1,7 @@
 # MateDive
 
+<p><img src="assets/brand/matedive-logo.svg" alt="MateDive" width="332" height="80" /></p>
+
 **English** · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Español](README.es.md) · [한국어](README.ko.md)
 
 **MateDive** is a Rust-native, cross-platform, model-agnostic real-time Computer Use Agent built with **Rust (Edition 2024, Cargo Resolver 3) + Tauri 2 + React 19 + TypeScript + Vite + Tailwind CSS 4**.

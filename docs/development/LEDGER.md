@@ -1582,3 +1582,10 @@ executed build/test evidence as independently run.
 Only this identity/interface change is committed here. Other parallel runtime,
 storage, Windows/Linux, and lockfile edits are preserved and excluded. No Git
 identity changes or AI authorship trailers are added.
+
+### Final interface refinement
+The resting surface now has one borderless field, no visible status/mode strip,
+and conditional send. Width is bounded at 576px including outer spacing. The
+new canvas silhouette preserves the previous companion’s `(3, 3)` pointer hotspot;
+listening rings and thinking accents follow its new center. The final frontend
+build and all 21 Vitest tests were rerun after that alignment change.

@@ -347,3 +347,33 @@ mod tests {
         assert_eq!(local_rect, Rect::new(920.0, 100.0, 200.0, 100.0));
     }
 }
+
+/// Sets the running application's Dock image from bundled multi-resolution ICNS data.
+/// AppKit chooses a native 1x/2x representation; the artwork is never blurred in code.
+/// Must be called on the main thread. This only changes presentation, not permissions.
+#[cfg(target_os = "macos")]
+pub fn set_dock_icon(icns: &[u8]) -> Result<(), String> {
+    use objc2::{AllocAnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+
+    let mtm = MainThreadMarker::new().ok_or("Dock icon update must run on the main thread")?;
+    let data = NSData::with_bytes(icns);
+    let image = NSImage::initWithData(NSImage::alloc(), &data).ok_or("Invalid Dock icon data")?;
+    let app = NSApplication::sharedApplication(mtm);
+    // SAFETY: validated main-thread access and a live, AppKit-decoded image.
+    unsafe { app.setApplicationIconImage(Some(&image)) };
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod dock_icon_tests {
+    #[test]
+    fn dock_icon_refuses_appkit_access_from_worker_thread() {
+        let error = std::thread::spawn(|| super::set_dock_icon(b"not-an-image"))
+            .join()
+            .expect("worker panicked")
+            .expect_err("background AppKit access must be refused");
+        assert!(error.contains("main thread"));
+    }
+}

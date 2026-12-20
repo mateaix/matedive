@@ -82,3 +82,9 @@ MateDive supports the exact 5 locales standardized in `mateone`: `en` (`English`
 - Protocol layer: `dive_protocol::Locale` with prefix normalization (`zh`/`ja`/`ko`/`es`/`en`).
 - Desktop UI layer: `apps/desktop/src/i18n/` (`translate.ts`, `index.tsx`, `locales/*.json`), synced to Rust via `set_locale` and tested for 100% key parity in Vitest.
 - Docs: Root `README.md`, `README.zh-CN.md`, `README.ja.md`, `README.es.md`, `README.ko.md`.
+
+## 6. Desktop identity and intent controls
+
+Approved Dive Core concept 03, native Dock visibility state, sharp SVG/Retina assets,
+componentized intent controls, safety precedence, and reproduction instructions:
+[Desktop identity and intent controls](desktop-identity-and-controls.md).

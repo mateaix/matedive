@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { OctagonX, X } from 'lucide-react';
 import { useI18n } from '../i18n';
+import { DIVE_MARK_PATH } from '../lib/brandGeometry';
 import {
   clampOverlayPill,
   computeChordToastPosition,
@@ -35,7 +36,7 @@ const INITIAL_SNAPSHOT: OverlaySnapshot = {
   chord_toast: null,
 };
 
-function drawDropCursor(
+function drawDiveCursor(
   ctx: CanvasRenderingContext2D,
   snap: OverlaySnapshot['buddy'],
   timeSec: number,
@@ -74,7 +75,7 @@ function drawDropCursor(
         ctx.strokeStyle = color;
         ctx.lineWidth = 2;
         ctx.beginPath();
-        ctx.arc(snap.pos.x + 12, snap.pos.y + 12, r, 0, Math.PI * 2);
+        ctx.arc(snap.pos.x + 3, snap.pos.y - 7, r, 0, Math.PI * 2);
         ctx.stroke();
         ctx.restore();
       }
@@ -91,32 +92,35 @@ function drawDropCursor(
   ctx.rotate((snap.tilt_deg * Math.PI) / 180);
   ctx.scale(totalScale, totalScale);
 
-  ctx.shadowColor = color;
-  ctx.shadowBlur = snap.state === 'idle' ? 10 : 18;
-  ctx.fillStyle = color;
-  ctx.strokeStyle = '#ffffff';
-  ctx.lineWidth = 1.6;
-  ctx.beginPath();
-  ctx.moveTo(3, 3);
-  ctx.bezierCurveTo(10, 3, 25, 10, 25, 18);
-  ctx.arc(16, 18, 9, 0, Math.PI * 1.15);
-  ctx.bezierCurveTo(6, 22, 3, 10, 3, 3);
-  ctx.closePath();
-  ctx.fill();
-  ctx.stroke();
-
+  // Same silhouette as the Dock/HUD artwork, drawn at the display's native DPR.
+  // Blur must stay zero even while working, listening, or animating.
   ctx.shadowBlur = 0;
-  ctx.fillStyle = 'rgba(255,255,255,0.45)';
-  ctx.beginPath();
-  ctx.ellipse(13, 12, 3.2, 2.0, -0.5, 0, Math.PI * 2);
-  ctx.fill();
+  ctx.save();
+  // Put the new downward tip at the old companion's (3, 3) hotspot, so the
+  // brand change cannot make the indicated target drift from the action point.
+  ctx.translate(3, 3);
+  ctx.scale(28 / 120, 28 / 120);
+  ctx.translate(-96, -140);
+  const fill = ctx.createLinearGradient(47, 54, 106, 140);
+  const alert = snap.state === 'error' || snap.state === 'holding' || snap.state === 'waiting-for-user';
+  fill.addColorStop(0, alert ? color : snap.state === 'idle' ? '#b4d3de' : '#b5fff4');
+  fill.addColorStop(0.35, alert ? color : snap.state === 'idle' ? '#5d91a4' : '#43f4ed');
+  fill.addColorStop(1, alert ? color : snap.state === 'idle' ? '#22475e' : '#3182ff');
+  ctx.fillStyle = fill;
+  ctx.strokeStyle = '#071726';
+  ctx.lineWidth = 3.5;
+  ctx.lineJoin = 'round';
+  const mark = new Path2D(DIVE_MARK_PATH);
+  ctx.stroke(mark);
+  ctx.fill(mark);
+  ctx.restore();
 
   if (snap.state === 'thinking' && !reducedMotion) {
     const phase = (timeSec % 1.1) / 1.1;
-    ctx.strokeStyle = 'rgba(255,255,255,0.85)';
-    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#d5ffff';
+    ctx.lineWidth = 1.5;
     ctx.beginPath();
-    ctx.arc(15.5, 17, 6.5, phase * Math.PI * 2, phase * Math.PI * 2 + 1.4);
+    ctx.arc(3, -7, 5, phase * Math.PI * 2, phase * Math.PI * 2 + 1.4);
     ctx.stroke();
   }
 
@@ -256,7 +260,7 @@ export function OverlayStage() {
             for (const item of cur.annotations) {
               drawAnnotation(ctx, item, reducedMotion);
             }
-            drawDropCursor(ctx, cur.buddy, tsMs / 1000, reducedMotion);
+            drawDiveCursor(ctx, cur.buddy, tsMs / 1000, reducedMotion);
           }
         }
       }

@@ -1,5 +1,7 @@
 # MateDive
 
+<p><img src="assets/brand/matedive-logo.svg" alt="MateDive" width="332" height="80" /></p>
+
 [English](README.md) · **简体中文** · [日本語](README.ja.md) · [Español](README.es.md) · [한국어](README.ko.md)
 
 **MateDive** 是一个基于 **Rust（Edition 2024，Cargo Resolver 3）+ Tauri 2 + React 19 + TypeScript + Vite + Tailwind CSS 4** 构建的跨平台、模型无关的实时 Computer Use Agent。

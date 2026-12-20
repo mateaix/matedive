@@ -1,5 +1,7 @@
 # MateDive
 
+<p><img src="assets/brand/matedive-logo.svg" alt="MateDive" width="332" height="80" /></p>
+
 [English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · **Español** · [한국어](README.ko.md)
 
 **MateDive** es un agente de uso de computadora en tiempo real, multiplataforma, nativo en **Rust (Edition 2024, Cargo Resolver 3) + Tauri 2 + React 19 + TypeScript + Vite + Tailwind CSS 4** e independiente del modelo.

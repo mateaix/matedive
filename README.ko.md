@@ -1,5 +1,7 @@
 # MateDive
 
+<p><img src="assets/brand/matedive-logo.svg" alt="MateDive" width="332" height="80" /></p>
+
 [English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Español](README.es.md) · **한국어**
 
 **MateDive**는 **Rust (Edition 2024, Cargo Resolver 3) + Tauri 2 + React 19 + TypeScript + Vite + Tailwind CSS 4**로 구축된 크로스 플랫폼, 모델 독립적 실시간 Computer Use Agent입니다.
