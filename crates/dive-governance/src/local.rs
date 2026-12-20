@@ -7,17 +7,237 @@ use crate::types::{
     IdentitySource, PolicyBundle, RemoteTaskEnvelope,
 };
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use dive_protocol::{Mode, Platform};
 use dive_safety::GateConfig;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, VecDeque};
-use std::path::PathBuf;
-use tokio::io::AsyncWriteExt;
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use tokio::sync::broadcast;
 
 pub const MAX_IN_MEMORY_AUDITS: usize = 5_000;
 pub const MAX_REMOTE_TASKS: usize = 64;
+pub const MAX_REMOTE_TASK_TTL_SECS: i64 = 86_400;
+pub const DEFAULT_MAX_AUDIT_BYTES: u64 = 5 * 1024 * 1024;
+
+fn parse_rfc3339_strict(raw: &str, field: &str) -> Result<DateTime<Utc>, GovernanceError> {
+    if raw.is_empty()
+        || raw.len() > 64
+        || raw.trim() != raw
+        || raw.chars().any(char::is_control)
+        || raw.len() < 20
+        || !matches!(raw.as_bytes().get(10), Some(b'T' | b't'))
+        || (raw.as_bytes().get(16) == Some(&b':') && raw.as_bytes().get(17..19) == Some(b"60"))
+    {
+        return Err(GovernanceError::PolicyDenied(format!("invalid remote task {field}")));
+    }
+    DateTime::parse_from_rfc3339(raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|_| GovernanceError::PolicyDenied(format!("invalid remote task {field}")))
+}
+
+/// Returns `true` when `task.expires_at` is present and either malformed or `<= now`.
+pub fn is_task_expired(task: &RemoteTaskEnvelope, now: DateTime<Utc>) -> bool {
+    match task.expires_at.as_deref() {
+        None => false,
+        Some(raw) => !parse_rfc3339_strict(raw, "expires_at").is_ok_and(|exp| exp > now),
+    }
+}
+
+fn rotated_audit_path(path: &Path) -> Result<PathBuf, GovernanceError> {
+    let file_name = path.file_name().filter(|n| !n.is_empty()).ok_or_else(|| {
+        GovernanceError::AuditError("audit log path missing filename".to_string())
+    })?;
+    let mut name: OsString = file_name.to_os_string();
+    name.push(".1");
+    if name.len() > 255 {
+        return Err(GovernanceError::AuditError(
+            "rotated audit log filename exceeds platform limit".to_string(),
+        ));
+    }
+    Ok(match path.parent() {
+        Some(parent) => parent.join(name),
+        None => PathBuf::from(name),
+    })
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn persist_audit_line(path: &Path, line: &[u8], max_bytes: u64) -> Result<(), GovernanceError> {
+    let parent_opt = path.parent().filter(|p| !p.as_os_str().is_empty());
+    #[cfg(unix)]
+    let parent_dir_file: Option<std::fs::File>;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        // SAFETY: geteuid takes no arguments and cannot fail or cause UB.
+        let euid = unsafe { libc::geteuid() };
+        parent_dir_file = if let Some(parent) = parent_opt {
+            match std::fs::symlink_metadata(parent) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(GovernanceError::AuditError(
+                            "refusing to use symlink or non-directory audit log parent".to_string(),
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| GovernanceError::AuditError(e.to_string()))?;
+                }
+                Err(e) => return Err(GovernanceError::AuditError(e.to_string())),
+            }
+            let dir_f = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(parent)
+                .map_err(|e| GovernanceError::AuditError(e.to_string()))?;
+            let meta = dir_f.metadata().map_err(|e| GovernanceError::AuditError(e.to_string()))?;
+            if !meta.is_dir() {
+                return Err(GovernanceError::AuditError(
+                    "refusing to use non-directory audit log parent".to_string(),
+                ));
+            }
+            if meta.uid() != euid {
+                return Err(GovernanceError::AuditError(
+                    "refusing to use audit log parent owned by another user".to_string(),
+                ));
+            }
+            if meta.permissions().mode() & 0o777 != 0o700 {
+                dir_f
+                    .set_permissions(std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| GovernanceError::AuditError(e.to_string()))?;
+            }
+            Some(dir_f)
+        } else {
+            None
+        };
+    }
+    #[cfg(not(unix))]
+    if let Some(parent) = parent_opt {
+        std::fs::create_dir_all(parent).map_err(|e| GovernanceError::AuditError(e.to_string()))?;
+    }
+
+    let existing_len = match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(GovernanceError::AuditError(
+                    "refusing to append audit log to symlink or non-regular file".to_string(),
+                ));
+            }
+            Some(meta.len())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(GovernanceError::AuditError(e.to_string())),
+    };
+
+    if let Some(len) = existing_len
+        && len > 0
+        && len.saturating_add(line.len() as u64) > max_bytes
+    {
+        let backup = rotated_audit_path(path)?;
+        match std::fs::symlink_metadata(&backup) {
+            Ok(bmeta) => {
+                if bmeta.file_type().is_symlink() || !bmeta.file_type().is_file() {
+                    return Err(GovernanceError::AuditError(
+                        "refusing to rotate audit log over symlink or non-regular backup"
+                            .to_string(),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(GovernanceError::AuditError(e.to_string())),
+        }
+        #[cfg(unix)]
+        let _cur_guard = {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+            // SAFETY: geteuid takes no arguments and cannot fail or cause UB.
+            let euid = unsafe { libc::geteuid() };
+            let cur = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)
+                .map_err(|e| GovernanceError::AuditError(e.to_string()))?;
+            let cur_meta =
+                cur.metadata().map_err(|e| GovernanceError::AuditError(e.to_string()))?;
+            if !cur_meta.file_type().is_file() {
+                return Err(GovernanceError::AuditError(
+                    "refusing to rotate non-regular audit log file".to_string(),
+                ));
+            }
+            if cur_meta.nlink() != 1 {
+                return Err(GovernanceError::AuditError(
+                    "refusing to rotate hardlinked audit log file".to_string(),
+                ));
+            }
+            if cur_meta.uid() != euid {
+                return Err(GovernanceError::AuditError(
+                    "refusing to rotate audit log file owned by another user".to_string(),
+                ));
+            }
+            if cur_meta.permissions().mode() & 0o777 != 0o600 {
+                cur.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| GovernanceError::AuditError(e.to_string()))?;
+            }
+            cur
+        };
+        std::fs::rename(path, &backup).map_err(|e| GovernanceError::AuditError(e.to_string()))?;
+        #[cfg(unix)]
+        if let Some(ref dir_f) = parent_dir_file {
+            let _ = dir_f.sync_all();
+        }
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut f = opts.open(path).map_err(|e| GovernanceError::AuditError(e.to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: geteuid takes no arguments and cannot fail or cause UB.
+        let euid = unsafe { libc::geteuid() };
+        let meta = f.metadata().map_err(|e| GovernanceError::AuditError(e.to_string()))?;
+        if !meta.file_type().is_file() {
+            return Err(GovernanceError::AuditError(
+                "refusing to append audit log to non-regular file".to_string(),
+            ));
+        }
+        if meta.nlink() != 1 {
+            return Err(GovernanceError::AuditError(
+                "refusing to append audit log to hardlinked file".to_string(),
+            ));
+        }
+        if meta.uid() != euid {
+            return Err(GovernanceError::AuditError(
+                "refusing to append audit log file owned by another user".to_string(),
+            ));
+        }
+        if meta.permissions().mode() & 0o777 != 0o600 {
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| GovernanceError::AuditError(e.to_string()))?;
+        }
+    }
+    f.write_all(line).map_err(|e| GovernanceError::AuditError(e.to_string()))?;
+    f.flush().map_err(|e| GovernanceError::AuditError(e.to_string()))?;
+    f.sync_data().map_err(|e| GovernanceError::AuditError(e.to_string()))?;
+    Ok(())
+}
 
 /// Monotonically merges a remote `PolicyBundle` onto a local baseline.
 ///
@@ -29,8 +249,12 @@ pub const MAX_REMOTE_TASKS: usize = 64;
 /// - `allow_drive_mode`: AND'd (`false` wins)
 /// - `max_actions_per_minute`: minimum (clamped to `>= 1`)
 pub fn merge_policy(local: &PolicyBundle, remote: &PolicyBundle) -> PolicyBundle {
-    let allowed_modes: Vec<Mode> =
-        local.allowed_modes.iter().copied().filter(|m| remote.allowed_modes.contains(m)).collect();
+    let mut allowed_modes: Vec<Mode> = Vec::new();
+    for &m in &local.allowed_modes {
+        if remote.allowed_modes.contains(&m) && !allowed_modes.contains(&m) {
+            allowed_modes.push(m);
+        }
+    }
 
     let allowed_providers: Option<Vec<String>> =
         match (&local.allowed_providers, &remote.allowed_providers) {
@@ -42,17 +266,21 @@ pub fn merge_policy(local: &PolicyBundle, remote: &PolicyBundle) -> PolicyBundle
             ),
         };
 
-    let mut extra_deny_substrings = local.extra_deny_substrings.clone();
-    for item in &remote.extra_deny_substrings {
-        if !extra_deny_substrings.iter().any(|x| x.eq_ignore_ascii_case(item)) {
-            extra_deny_substrings.push(item.clone());
+    let mut extra_deny_substrings = Vec::new();
+    for item in local.extra_deny_substrings.iter().chain(remote.extra_deny_substrings.iter()) {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !extra_deny_substrings.iter().any(|x: &String| x.eq_ignore_ascii_case(trimmed)) {
+            extra_deny_substrings.push(trimmed.to_string());
         }
     }
 
     let policy_id = {
         let base = local.policy_id.split('+').next().unwrap_or(&local.policy_id);
-        let base_trunc: String = base.chars().take(60).collect();
-        let rem_trunc: String = remote.policy_id.chars().take(60).collect();
+        let base_trunc = truncate_utf8(base, 60);
+        let rem_trunc = truncate_utf8(&remote.policy_id, 60);
         format!("{base_trunc}+{rem_trunc}")
     };
 
@@ -125,6 +353,8 @@ pub struct LocalGovernance {
     events: Mutex<Vec<AuditEvent>>,
     remote_tasks: Mutex<VecDeque<RemoteTaskEnvelope>>,
     audit_path: Option<PathBuf>,
+    max_audit_bytes: u64,
+    audit_file_lock: tokio::sync::Mutex<()>,
     bus: GovernanceEventBus,
 }
 
@@ -172,8 +402,15 @@ impl LocalGovernance {
             events: Mutex::new(Vec::new()),
             remote_tasks: Mutex::new(VecDeque::new()),
             audit_path,
+            max_audit_bytes: DEFAULT_MAX_AUDIT_BYTES,
+            audit_file_lock: tokio::sync::Mutex::new(()),
             bus: GovernanceEventBus::default(),
         }
+    }
+
+    pub fn with_max_audit_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_audit_bytes = max_bytes.max(1);
+        self
     }
 
     pub fn bus(&self) -> GovernanceEventBus {
@@ -205,7 +442,26 @@ impl LocalGovernance {
         {
             return Err(GovernanceError::PolicyDenied("invalid remote task envelope".to_string()));
         }
+        let now = Utc::now();
+        let created_at = parse_rfc3339_strict(&task.created_at, "created_at")?;
+        if let Some(ref raw_exp) = task.expires_at {
+            let exp = parse_rfc3339_strict(raw_exp, "expires_at")?;
+            if exp <= now {
+                return Err(GovernanceError::PolicyDenied("remote task expired".to_string()));
+            }
+            if exp <= created_at {
+                return Err(GovernanceError::PolicyDenied(
+                    "remote task expires_at must be after created_at".to_string(),
+                ));
+            }
+            if exp > now + chrono::Duration::seconds(MAX_REMOTE_TASK_TTL_SECS) {
+                return Err(GovernanceError::PolicyDenied(
+                    "remote task TTL exceeds maximum allowed window".to_string(),
+                ));
+            }
+        }
         let mut q = self.remote_tasks.lock();
+        q.retain(|t| !is_task_expired(t, now));
         if q.len() >= MAX_REMOTE_TASKS {
             return Err(GovernanceError::PolicyDenied("remote task queue full".to_string()));
         }
@@ -248,6 +504,7 @@ impl PolicyEngine for LocalGovernance {
         if remote.policy_id.trim().is_empty()
             || remote.policy_id.len() > 128
             || remote.version < 1
+            || remote.allowed_modes.len() > 16
             || remote.max_actions_per_minute < 1
             || remote.extra_deny_substrings.len() > 256
             || remote.extra_deny_substrings.iter().any(|s| s.len() > 256)
@@ -260,18 +517,36 @@ impl PolicyEngine for LocalGovernance {
                 "invalid remote policy bundle metadata".to_string(),
             ));
         }
-        let merged = {
+        let (merged, changed) = {
             let mut p = self.policy.lock();
+            if remote.version < p.version {
+                return Err(GovernanceError::PolicyDenied(
+                    "policy version rollback rejected".to_string(),
+                ));
+            }
             let next = merge_policy(&p, &remote);
             if next.extra_deny_substrings.len() > 512 {
                 return Err(GovernanceError::PolicyDenied(
                     "merged deny substring limit exceeded".to_string(),
                 ));
             }
-            *p = next.clone();
-            next
+            let effective_changed = next.version != p.version
+                || next.allowed_modes != p.allowed_modes
+                || next.allowed_providers != p.allowed_providers
+                || next.extra_deny_substrings != p.extra_deny_substrings
+                || next.require_confirm_for_all_mutations != p.require_confirm_for_all_mutations
+                || next.allow_drive_mode != p.allow_drive_mode
+                || next.max_actions_per_minute != p.max_actions_per_minute;
+            if effective_changed {
+                *p = next.clone();
+                (next, true)
+            } else {
+                (p.clone(), false)
+            }
         };
-        self.bus.publish(GovernanceEvent::PolicyUpdated(merged.clone()));
+        if changed {
+            self.bus.publish(GovernanceEvent::PolicyUpdated(merged.clone()));
+        }
         Ok(merged)
     }
 }
@@ -279,7 +554,15 @@ impl PolicyEngine for LocalGovernance {
 #[async_trait]
 impl RemoteTaskIngress for LocalGovernance {
     async fn next_task(&self) -> Option<RemoteTaskEnvelope> {
-        self.remote_tasks.lock().pop_front()
+        let now = Utc::now();
+        let mut q = self.remote_tasks.lock();
+        while let Some(task) = q.pop_front() {
+            if is_task_expired(&task, now) {
+                continue;
+            }
+            return Some(task);
+        }
+        None
     }
 }
 
@@ -306,6 +589,18 @@ impl ApprovalBroker for LocalGovernance {
 #[async_trait]
 impl AuditSink for LocalGovernance {
     async fn record(&self, event: AuditEvent) -> Result<(), GovernanceError> {
+        let _file_guard = self.audit_file_lock.lock().await;
+        if let Some(path) = self.audit_path.clone() {
+            let mut line = serde_json::to_string(&event)
+                .map_err(|e| GovernanceError::AuditError(e.to_string()))?;
+            line.push('\n');
+            let max_bytes = self.max_audit_bytes;
+            tokio::task::spawn_blocking(move || {
+                persist_audit_line(&path, line.as_bytes(), max_bytes)
+            })
+            .await
+            .map_err(|e| GovernanceError::AuditError(e.to_string()))??;
+        }
         {
             let mut events = self.events.lock();
             if events.len() >= MAX_IN_MEMORY_AUDITS {
@@ -314,81 +609,7 @@ impl AuditSink for LocalGovernance {
             }
             events.push(event.clone());
         }
-        self.bus.publish(GovernanceEvent::AuditRecorded(event.clone()));
-        if let Some(path) = &self.audit_path {
-            if let Some(parent) = path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                #[cfg(unix)]
-                if let Ok(meta) = tokio::fs::symlink_metadata(parent).await
-                    && (meta.file_type().is_symlink() || !meta.is_dir())
-                {
-                    return Err(GovernanceError::AuditError(
-                        "refusing to use symlink or non-directory audit log parent".to_string(),
-                    ));
-                }
-                tokio::fs::create_dir_all(parent)
-                    .await
-                    .map_err(|e| GovernanceError::AuditError(e.to_string()))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let meta = tokio::fs::symlink_metadata(parent)
-                        .await
-                        .map_err(|e| GovernanceError::AuditError(e.to_string()))?;
-                    if meta.file_type().is_symlink() || !meta.is_dir() {
-                        return Err(GovernanceError::AuditError(
-                            "refusing to use symlink or non-directory audit log parent".to_string(),
-                        ));
-                    }
-                    let mode = meta.permissions().mode() & 0o777;
-                    if mode != 0o700 {
-                        tokio::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-                            .await
-                            .map_err(|e| GovernanceError::AuditError(e.to_string()))?;
-                    }
-                }
-            }
-            #[cfg(unix)]
-            if let Ok(meta) = tokio::fs::symlink_metadata(path).await
-                && (meta.file_type().is_symlink() || !meta.file_type().is_file())
-            {
-                return Err(GovernanceError::AuditError(
-                    "refusing to append audit log to symlink or non-regular file".to_string(),
-                ));
-            }
-            let mut line = serde_json::to_string(&event)
-                .map_err(|e| GovernanceError::AuditError(e.to_string()))?;
-            line.push('\n');
-            let mut opts = tokio::fs::OpenOptions::new();
-            opts.create(true).append(true);
-            #[cfg(unix)]
-            {
-                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-            }
-            let mut f =
-                opts.open(path).await.map_err(|e| GovernanceError::AuditError(e.to_string()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let meta =
-                    f.metadata().await.map_err(|e| GovernanceError::AuditError(e.to_string()))?;
-                if !meta.file_type().is_file() {
-                    return Err(GovernanceError::AuditError(
-                        "refusing to append audit log to non-regular file".to_string(),
-                    ));
-                }
-                if meta.permissions().mode() & 0o777 != 0o600 {
-                    f.set_permissions(std::fs::Permissions::from_mode(0o600))
-                        .await
-                        .map_err(|e| GovernanceError::AuditError(e.to_string()))?;
-                }
-            }
-            f.write_all(line.as_bytes())
-                .await
-                .map_err(|e| GovernanceError::AuditError(e.to_string()))?;
-            f.flush().await.map_err(|e| GovernanceError::AuditError(e.to_string()))?;
-        }
+        self.bus.publish(GovernanceEvent::AuditRecorded(event));
         Ok(())
     }
 
@@ -437,6 +658,7 @@ mod tests {
             issuer: "test".into(),
             created_at: Utc::now().to_rfc3339(),
             correlation_id: None,
+            expires_at: None,
         })
         .unwrap();
         gov.clear_queued_tasks();
@@ -463,5 +685,252 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_audit_event(gov: &LocalGovernance, id: &str, summary: &str) -> AuditEvent {
+        AuditEvent {
+            event_id: id.into(),
+            timestamp: Utc::now().to_rfc3339(),
+            device_id: gov.device_id(),
+            subject_id: gov.subject_id(),
+            event_type: "command.evaluated".into(),
+            mode: Mode::DryRun,
+            verdict: crate::types::AuditVerdict::Allow,
+            summary: summary.into(),
+            correlation_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_log_rotates_with_0600_and_rejects_symlink_backup() {
+        let dir = std::env::temp_dir().join(format!("matedive-audit-rot-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("audit.jsonl");
+        let backup = rotated_audit_path(&path).unwrap();
+        let gov = LocalGovernance::new(Some(path.clone())).with_max_audit_bytes(220);
+
+        gov.record(make_audit_event(&gov, "e1", "first event summary payload")).await.unwrap();
+        assert!(path.exists());
+        assert!(!backup.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Deliberately loosen permissions to verify rotation tightens back to 0o600.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        // Second event exceeds 220 bytes and must rotate e1 -> audit.jsonl.1.
+        gov.record(make_audit_event(&gov, "e2", "second event summary payload")).await.unwrap();
+        assert!(backup.exists());
+        assert!(std::fs::read_to_string(&backup).unwrap().contains("\"e1\""));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("\"e2\""));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        // Replace backup with symlink — rotation must fail closed without polluting recent().
+        #[cfg(unix)]
+        {
+            let target = dir.join("victim.txt");
+            std::fs::write(&target, "preserve-me").unwrap();
+            std::fs::remove_file(&backup).unwrap();
+            std::os::unix::fs::symlink(&target, &backup).unwrap();
+            let before = gov.recent(10).await.len();
+            assert!(gov.record(make_audit_event(&gov, "e3", "third event payload")).await.is_err());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "preserve-me");
+            assert_eq!(gov.recent(10).await.len(), before);
+
+            // Hardlink target must fail closed as well.
+            std::fs::remove_file(&backup).unwrap();
+            let hl_dir =
+                std::env::temp_dir().join(format!("matedive-audit-hl-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&hl_dir).unwrap();
+            let hl_path = hl_dir.join("audit.jsonl");
+            let victim = hl_dir.join("victim.jsonl");
+            std::fs::write(&victim, "original").unwrap();
+            std::fs::hard_link(&victim, &hl_path).unwrap();
+            let hl_gov = LocalGovernance::new(Some(hl_path));
+            assert!(hl_gov.record(make_audit_event(&hl_gov, "e4", "hl")).await.is_err());
+            let _ = std::fs::remove_dir_all(&hl_dir);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_audit_records_rotate_safely_without_corruption() {
+        let dir =
+            std::env::temp_dir().join(format!("matedive-audit-conc-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("audit.jsonl");
+        let backup = rotated_audit_path(&path).unwrap();
+        let gov =
+            std::sync::Arc::new(LocalGovernance::new(Some(path.clone())).with_max_audit_bytes(600));
+        let mut handles = Vec::new();
+        for i in 0..16 {
+            let g = gov.clone();
+            handles.push(tokio::spawn(async move {
+                g.record(make_audit_event(&g, &format!("c{i}"), "concurrent payload")).await
+            }));
+        }
+        for h in handles {
+            h.await.unwrap().unwrap();
+        }
+        assert!(backup.exists(), "expected rotation backup to be created");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        for p in [path, backup] {
+            for line in std::fs::read_to_string(&p).unwrap().lines() {
+                let parsed: AuditEvent = serde_json::from_str(line).unwrap();
+                assert!(parsed.event_id.starts_with('c'));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn remote_task_expiry_enforced_on_enqueue_and_dequeue() {
+        let gov = LocalGovernance::default();
+        let now = Utc::now();
+
+        for bad_exp in [
+            (now - chrono::Duration::seconds(5)).to_rfc3339(),
+            "not-a-timestamp".into(),
+            "2026-12-20 20:00:00Z".into(),
+            "2026-12-20T23:59:60Z".into(),
+            (now + chrono::Duration::seconds(MAX_REMOTE_TASK_TTL_SECS + 60)).to_rfc3339(),
+        ] {
+            assert!(
+                gov.enqueue_task(RemoteTaskEnvelope {
+                    task_id: "bad-exp".into(),
+                    prompt: "nope".into(),
+                    requested_mode: Mode::DryRun,
+                    issuer: "test".into(),
+                    created_at: now.to_rfc3339(),
+                    correlation_id: None,
+                    expires_at: Some(bad_exp.clone()),
+                })
+                .is_err(),
+                "expected rejection for expires_at={bad_exp}"
+            );
+        }
+
+        // expires_at <= created_at rejected
+        assert!(
+            gov.enqueue_task(RemoteTaskEnvelope {
+                task_id: "inverted".into(),
+                prompt: "nope".into(),
+                requested_mode: Mode::DryRun,
+                issuer: "test".into(),
+                created_at: (now + chrono::Duration::seconds(30)).to_rfc3339(),
+                correlation_id: None,
+                expires_at: Some((now + chrono::Duration::seconds(10)).to_rfc3339()),
+            })
+            .is_err()
+        );
+
+        // Fill queue with MAX_REMOTE_TASKS short-TTL tasks, let them expire, then verify new enqueue succeeds.
+        for i in 0..MAX_REMOTE_TASKS {
+            gov.enqueue_task(RemoteTaskEnvelope {
+                task_id: format!("ttl-{i}"),
+                prompt: "ephemeral".into(),
+                requested_mode: Mode::DryRun,
+                issuer: "test".into(),
+                created_at: now.to_rfc3339(),
+                correlation_id: None,
+                expires_at: Some((now + chrono::Duration::milliseconds(80)).to_rfc3339()),
+            })
+            .unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(140)).await;
+        gov.enqueue_task(RemoteTaskEnvelope {
+            task_id: "live".into(),
+            prompt: "keep me".into(),
+            requested_mode: Mode::DryRun,
+            issuer: "test".into(),
+            created_at: Utc::now().to_rfc3339(),
+            correlation_id: None,
+            expires_at: Some((Utc::now() + chrono::Duration::seconds(60)).to_rfc3339()),
+        })
+        .unwrap();
+
+        let next = gov.next_task().await.unwrap();
+        assert_eq!(next.task_id, "live");
+        assert!(gov.next_task().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn policy_version_rollback_rejected_and_same_version_tightens() {
+        let gov = LocalGovernance::default();
+        let v3 = PolicyBundle {
+            policy_id: "corp-v3".into(),
+            version: 3,
+            allowed_modes: vec![Mode::DryRun, Mode::Guide],
+            allowed_providers: None,
+            extra_deny_substrings: vec!["blocked-a".into(), " ".into(), "BLOCKED-A ".into()],
+            require_confirm_for_all_mutations: false,
+            allow_drive_mode: false,
+            max_actions_per_minute: 60,
+        };
+        let applied = gov.apply_remote_policy(v3).await.unwrap();
+        assert_eq!(applied.version, 3);
+        assert_eq!(applied.extra_deny_substrings, vec!["blocked-a".to_string()]);
+
+        let v2_rollback = PolicyBundle {
+            policy_id: "corp-v2".into(),
+            version: 2,
+            allowed_modes: vec![Mode::DryRun],
+            allowed_providers: None,
+            extra_deny_substrings: vec!["blocked-b".into()],
+            require_confirm_for_all_mutations: true,
+            allow_drive_mode: false,
+            max_actions_per_minute: 10,
+        };
+        assert!(gov.apply_remote_policy(v2_rollback).await.is_err());
+        let cur = gov.effective_policy().await;
+        assert_eq!(cur.version, 3);
+        assert_eq!(cur.max_actions_per_minute, 60);
+
+        // No-op looser same-version bundle does not alter policy or emit PolicyUpdated.
+        let mut rx = gov.bus().subscribe();
+        let v3_noop = PolicyBundle {
+            policy_id: "corp-v3-noop".into(),
+            version: 3,
+            allowed_modes: vec![Mode::DryRun, Mode::Guide, Mode::Drive],
+            allowed_providers: None,
+            extra_deny_substrings: vec!["blocked-a".into()],
+            require_confirm_for_all_mutations: false,
+            allow_drive_mode: true,
+            max_actions_per_minute: 120,
+        };
+        let noop_res = gov.apply_remote_policy(v3_noop).await.unwrap();
+        assert_eq!(noop_res.policy_id, applied.policy_id);
+        assert!(rx.try_recv().is_err());
+
+        // Same version with tighter rules is accepted and monotonically tightens.
+        let v3_tighter = PolicyBundle {
+            policy_id: "corp-v3b".into(),
+            version: 3,
+            allowed_modes: vec![Mode::DryRun],
+            allowed_providers: None,
+            extra_deny_substrings: vec!["blocked-c".into()],
+            require_confirm_for_all_mutations: true,
+            allow_drive_mode: true,
+            max_actions_per_minute: 15,
+        };
+        let merged = gov.apply_remote_policy(v3_tighter).await.unwrap();
+        assert_eq!(merged.version, 3);
+        assert!(!merged.allow_drive_mode);
+        assert!(merged.require_confirm_for_all_mutations);
+        assert_eq!(merged.max_actions_per_minute, 15);
+        assert!(merged.extra_deny_substrings.contains(&"blocked-a".to_string()));
+        assert!(merged.extra_deny_substrings.contains(&"blocked-c".to_string()));
     }
 }

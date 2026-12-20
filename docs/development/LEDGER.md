@@ -1144,5 +1144,36 @@ Customizable Global Hotkeys — validated shortcut parser + conflict check (no d
 ### Adversarial Review Summary (R32)
 Independent reviewer subagent (`R32 Adversarial Reviewer`) returned **NO-GO** (1 P0, 4 P1, 6 P2). Fixed **P0-1** (`storage.rs` test missing `hotkeys`), **all 4 P1** (P1-1 transactional `save_settings` rollback without mutating `state.settings` early; P1-2 startup `effective_hk` stored instead of invalid config; P1-3 checked rollback status + `active_hotkeys` serialization mutex; P1-4 `e.code` capture fixing macOS `Option+Shift+M`/`K`), and key **P2s** (`Shift`-only chord rejection, platform-aware default toggle, bare `Escape` cancel, disabled inputs while busy, `CmdOrCtrl`/`Key*`/`Digit*`/duplicate-mod display cleanup, early `raw.len() > 64` check, expanded unit tests). Post-fix full verification passed 121/121 Cargo + 10/10 Vitest cleanly.
 
-### Next Round (R33)
-`dive-governance` enterprise hardening — `audit.jsonl` size-capped rotation (`0o600` non-symlink `O_NOFOLLOW`), `RemoteTaskEnvelope` TTL/expiry enforcement (`expires_at`), and monotonic policy version enforcement.
+### Next Round (R34)
+Safe bounded macOS `NSPasteboard` readback for `Command::Copy` (max `4096` bytes UTF-8 safe, `dive_safety::redact` + control/bidi strip, fail-closed when focused AX element is secure; wired into `Brain` `turn_notes`).
+
+## Round 33 — `dive-governance` Enterprise Hardening (2026-12-20)
+
+### Benchmark Gap & Target
+Freefall is single-user local-only without an enterprise control plane; MateDive's `dive-governance` SPI must harden audit persistence, remote task lifetimes, and policy versioning so future Java/Spring Boot control planes (MateGovern / MateHive / MateOne) cannot exhaust disk, replay stale tasks, or roll back safety policies.
+
+### Completed Capabilities
+- `crates/dive-governance/src/types.rs` & `protocols/governance-spi.v1.json`:
+  - Added optional `#[serde(default, skip_serializing_if = "Option::is_none")] pub expires_at: Option<String>` on `RemoteTaskEnvelope` (wire-compatible with pre-R33 v1 receivers when omitted).
+  - Updated `protocols/governance-spi.v1.json` `$defs.RemoteTaskEnvelope.properties.expires_at` with `anyOf: [null, { type: "string", minLength: 20, maxLength: 64, format: "date-time" }]`.
+- `crates/dive-governance/src/local.rs`:
+  - Added `DEFAULT_MAX_AUDIT_BYTES` (`5 MiB`), `with_max_audit_bytes()`, `audit_file_lock: tokio::sync::Mutex<()>`, and synchronous `persist_audit_line()` executed inside `tokio::task::spawn_blocking` before committing to `self.events` / `self.bus` (preventing split-brain, ordering inversion, and cancellation mid-rotation).
+  - Hardened Unix filesystem ops with `O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK` + fd-based `fchmod 0o700` on `parent`, `O_NOFOLLOW | O_NONBLOCK` + `nlink() == 1` + `uid() == geteuid()` + `fchmod 0o600` on current & fresh audit files, `_cur_guard` kept alive across `rename` + `parent_dir.sync_all()`, `f.sync_data()`, explicit `NotFound` error matching, and filename validation (`rotated_audit_path`).
+  - Added `parse_rfc3339_strict()` (rejecting empty, `> 64`, whitespace, control chars, `' '` separator, `:60` leap seconds), `MAX_REMOTE_TASK_TTL_SECS` (`86_400s`), `is_task_expired()`, queue-full expired eviction before `MAX_REMOTE_TASKS` check in `enqueue_task()`, and expired/malformed skipping in `next_task()`.
+  - Enforced monotonic policy version check (`remote.version < p.version` rejected) in `apply_remote_policy()`, trimmed/skipped empty `extra_deny_substrings` and deduplicated/capped `allowed_modes` in `merge_policy()`, UTF-8 byte-bounded `policy_id` truncation (`truncate_utf8`), and suppressed no-op `PolicyUpdated` events/id rewrites when effective rules are unchanged.
+- `apps/desktop/src-tauri/src/servers.rs`:
+  - Re-checked `dive_governance::local::is_task_expired(&task, chrono::Utc::now())` inside `handle_remote_task()` right before execution.
+- Tests (`local.rs` + `tests/governance_spi.rs`):
+  - Added 4 unit tests: `audit_log_rotates_with_0600_and_rejects_symlink_backup` (incl. `0o700` dir, `0o644 -> 0o600` rotation tightening, symlink backup, `recent()` unchanged on error, hardlink rejection), `concurrent_audit_records_rotate_safely_without_corruption` (16 concurrent writers verifying backup existence, `0o600`, valid JSONL), `remote_task_expiry_enforced_on_enqueue_and_dequeue` (incl. malformed/space/leap-second/over-TTL/inverted timestamps + 64-task queue-full eviction), and `policy_version_rollback_rejected_and_same_version_tightens` (incl. whitespace dedup & no-op event suppression).
+  - Extended `governance_http_enforces_auth_origin_hmac_and_monotonic_policy` with HTTP rollback 400 + unchanged `GET /policy`, schema-valid `POST /tasks` with and without `expires_at` (verifying `skip_serializing_if` omission), and expired `POST /tasks` 400 error assertions.
+
+### Test Evidence (R33)
+- `cargo fmt --all -- --check`: **PASS**.
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS**.
+- `cargo run -p xtask -- verify-schemas`: **PASS** (`schema_spec` 4/4, `governance_spi` 3/3).
+- `cargo test --workspace`: **125/125 passed, 0 failed, 0 ignored** (`dive-governance` 5/5 unit + 3/3 SPI, `matedive-e2e` 5/5 in 0.84s).
+- `cargo run -p dive-runtime --bin matedive-cli -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- Read-only reference repo: `git -C /Users/mate/Codes/Open-Source/ai/freefall status -s` returned empty.
+
+### Adversarial Review Summary (R33)
+Independent reviewer subagent (`R33 Adversarial Reviewer`) found **0 P0, 4 P1, 4 P2, 5 P3**. Fixed **all 4 P1** (P1-1 `O_NONBLOCK` FIFO deadlock prevention; P1-2 fd-based `fchmod 0o700`, `nlink()==1` & `uid()==geteuid()`, `_cur_guard` across `rename`, explicit `NotFound` matching; P1-3 `spawn_blocking` persist before `events`/`bus` commit; P1-4 expired task eviction before queue-full check), **all 4 P2** (P2-1 `sync_data()` + parent `sync_all()`; P2-2 strict RFC3339 + `created_at`/max-TTL + pre-run `is_task_expired()` in `servers.rs`; P2-3 trimmed deny dedup, `allowed_modes` dedup/cap, no-op `PolicyUpdated` suppression; P2-4 `skip_serializing_if = "Option::is_none"` + schema `date-time` bounds), and **key P3s** (`rotated_audit_path` filename/len check, UTF-8 byte-bounded `truncate_utf8`, expanded tests). Post-fix full regression passed **125/125 Cargo**.

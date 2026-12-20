@@ -58,6 +58,8 @@ pub struct RemoteTaskEnvelope {
     pub issuer: String,
     pub created_at: String,
     pub correlation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

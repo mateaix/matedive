@@ -275,6 +275,10 @@ async fn handle_remote_task(
         audit_remote_reject(session, &task.task_id, "Drive mode disallowed by policy").await;
         return;
     }
+    if dive_governance::local::is_task_expired(&task, chrono::Utc::now()) {
+        audit_remote_reject(session, &task.task_id, "remote task expired").await;
+        return;
+    }
     if session.approvals.peek_view(Instant::now()).is_some() {
         audit_remote_reject(session, &task.task_id, "local approval already pending").await;
         return;

@@ -248,16 +248,55 @@ async fn governance_http_enforces_auth_origin_hmac_and_monotonic_policy() {
         reqwest::StatusCode::UNAUTHORIZED
     );
 
-    // POST /tasks with valid HMAC -> 202 and queued into next_task()
-    let task_body = serde_json::to_vec(&json!({
+    // POST /policy with lower version (rollback) -> 400 and effective policy unchanged
+    let rollback_body = serde_json::to_vec(&PolicyBundle {
+        policy_id: "remote-rollback".into(),
+        version: 1,
+        allowed_modes: vec![Mode::DryRun],
+        allowed_providers: None,
+        extra_deny_substrings: vec![],
+        require_confirm_for_all_mutations: true,
+        allow_drive_mode: false,
+        max_actions_per_minute: 5,
+    })
+    .unwrap();
+    let rollback_sig = compute_hmac_signature(&hmac_secret, now_ts, &rollback_body);
+    let rollback_resp = client
+        .post(format!("{base}/policy"))
+        .bearer_auth(&token)
+        .header("Content-Type", "application/json")
+        .header("X-MateDive-Timestamp", now_ts.to_string())
+        .header("X-MateDive-Signature", rollback_sig)
+        .body(rollback_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rollback_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let rollback_err: Value = rollback_resp.json().await.unwrap();
+    assert_eq!(rollback_err["error"], "invalid policy bundle");
+    let cur_policy: PolicyBundle = client
+        .get(format!("{base}/policy"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cur_policy.version, 2);
+
+    // POST /tasks with valid HMAC and future expires_at -> 202 and queued into next_task()
+    let task_val = json!({
         "task_id": "t-100",
         "prompt": "inspect status",
         "requested_mode": "dry-run",
         "issuer": "mategovern",
         "created_at": Utc::now().to_rfc3339(),
-        "correlation_id": "corr-1"
-    }))
-    .unwrap();
+        "correlation_id": "corr-1",
+        "expires_at": (Utc::now() + chrono::Duration::seconds(60)).to_rfc3339()
+    });
+    validate_def("RemoteTaskEnvelope", &task_val);
+    let task_body = serde_json::to_vec(&task_val).unwrap();
     let task_sig = compute_hmac_signature(&hmac_secret, now_ts, &task_body);
     let task_resp = client
         .post(format!("{base}/tasks"))
@@ -271,6 +310,64 @@ async fn governance_http_enforces_auth_origin_hmac_and_monotonic_policy() {
         .unwrap();
     assert_eq!(task_resp.status(), reqwest::StatusCode::ACCEPTED);
     assert_eq!(gov.next_task().await.unwrap().task_id, "t-100");
+
+    // POST /tasks without expires_at remains wire- and schema-valid (backwards-compatible v1)
+    let legacy_task_val = json!({
+        "task_id": "t-101",
+        "prompt": "legacy envelope",
+        "requested_mode": "dry-run",
+        "issuer": "mategovern",
+        "created_at": Utc::now().to_rfc3339(),
+        "correlation_id": null
+    });
+    validate_def("RemoteTaskEnvelope", &legacy_task_val);
+    let legacy_body = serde_json::to_vec(&legacy_task_val).unwrap();
+    let legacy_sig = compute_hmac_signature(&hmac_secret, now_ts, &legacy_body);
+    let legacy_resp = client
+        .post(format!("{base}/tasks"))
+        .bearer_auth(&token)
+        .header("Content-Type", "application/json")
+        .header("X-MateDive-Timestamp", now_ts.to_string())
+        .header("X-MateDive-Signature", legacy_sig)
+        .body(legacy_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(legacy_resp.status(), reqwest::StatusCode::ACCEPTED);
+    let dequeued_legacy = gov.next_task().await.unwrap();
+    assert_eq!(dequeued_legacy.task_id, "t-101");
+    assert!(
+        !serde_json::to_value(&dequeued_legacy)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("expires_at")
+    );
+
+    // POST /tasks with expired expires_at -> 400 ("task rejected")
+    let expired_task_body = serde_json::to_vec(&json!({
+        "task_id": "t-expired",
+        "prompt": "too late",
+        "requested_mode": "dry-run",
+        "issuer": "mategovern",
+        "created_at": Utc::now().to_rfc3339(),
+        "expires_at": (Utc::now() - chrono::Duration::seconds(10)).to_rfc3339()
+    }))
+    .unwrap();
+    let expired_sig = compute_hmac_signature(&hmac_secret, now_ts, &expired_task_body);
+    let expired_resp = client
+        .post(format!("{base}/tasks"))
+        .bearer_auth(&token)
+        .header("Content-Type", "application/json")
+        .header("X-MateDive-Timestamp", now_ts.to_string())
+        .header("X-MateDive-Signature", expired_sig)
+        .body(expired_task_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expired_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let expired_err: Value = expired_resp.json().await.unwrap();
+    assert_eq!(expired_err["error"], "task rejected");
 
     // GET /audits -> 200
     let audits_resp =
