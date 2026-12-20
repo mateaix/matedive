@@ -27,8 +27,8 @@
 | **R19** | Native execution reliability, takeover pause/resume UX & VAD silence-trimming voice pipeline | Completed | `07e2267` |
 | **R20** | Expanded closed-loop E2E, Criterion benchmarks, whole-repo audit & `.app`/`.dmg` release | Completed | `55e04a0` |
 | **R21** | Bbox-tagged delta-box Live video & Live `click @tN` coordinate-verb grounding parity | Completed | `89c8f98` |
-| **R22** | Speculative voice pre-transcription (`EarlyTranscriber`) & live mic level feedback | Completed | Pending push |
-| **R23** | Benchmark expansion, 5-language docs parity sync, final audit & release refresh | Planned | — |
+| **R22** | Speculative voice pre-transcription (`EarlyTranscriber`) & live mic level feedback | Completed | `34e90ee` |
+| **R23** | Benchmark expansion (11 hot paths), 5-language docs parity sync, final audit & release refresh | Completed | Pending push |
 
 ## Architectural Decision Log (ADR)
 
@@ -810,3 +810,46 @@ Independent reviewer subagent (`R22 Adversarial Reviewer`) audited `dive-voice/s
 
 ### Next Round (R23)
 Expand Criterion benchmarks to 11 hot paths (`voice_vad_trim_3s_pcm`, `overlay_board_ttl_step_24items`), sync `docs/architecture/freefall-parity-matrix.md` and all 5 root READMEs with verified R15–R23 capabilities and measured latencies, run independent `R23 Final Adversarial Reviewer`, and refresh macOS `.app`/`.dmg` release bundle.
+
+## R23 Execution Log
+
+### Completed Capabilities
+- `benchmarks/Cargo.toml` & `benchmarks/benches/hot_paths.rs`:
+  - Added `dive-voice` dependency and 2 new real Criterion `0.8.2` benchmarks (`voice_vad_trim_3s_pcm` over 3.0s 16 kHz multi-clause PCM16-LE and `overlay_board_ttl_step_24items` over 24 active `DrawShape::Step` annotations), bringing total hot-path benchmarks to **11**.
+- `docs/architecture/freefall-parity-matrix.md` & all 5 root READMEs (`README.md`, `README.zh-CN.md`, `README.ja.md`, `README.es.md`, `README.ko.md`):
+  - Synced verified R15–R22 capabilities (speculative streaming execution, mid-flight `SteeringQueue`, `TaskManager`/`TaskDelegator`, `Command::Task` `SafetyGate`, top-center floating pill HUD + stationary Stop pill, own-window exclusion + `sourceRect` crop, atomic bbox-tagged delta-box Live video, **9 safety-gated Live tools**, tutoring `Step`/`Answer` TTL auto-fade, `AXValue` readback & `-25206` fallback, takeover pause/resume UX, `EarlyTranscriber` + live RMS mic-level metering, **119-key 5-language i18n**, **5 E2E tests**, **11 benchmarks**, and `.app`/`.dmg` build command).
+- **R23 Final Audit P2 Fixes**:
+  - `README.ja.md`: fixed `原生` → `ネイティブ`.
+  - `apps/desktop/src-tauri/src/voice.rs`: guarded `spec_task.take()`/`early.reset()` with `generation == my_gen` across policy-denial and fallback paths and re-checked `policy.allowed_providers` + `check_egress_with_offline` immediately before fallback full STT.
+
+### Test, Benchmark & Release Evidence (R23)
+- `cd apps/desktop && npm test`: **8/8 passed** (Vitest 5.1.2: 5-language 119-key parity + HUD math).
+- `cd apps/desktop && npm run build`: **PASS** (`tsc --noEmit && vite build`, 200 ms; `dist/assets/index-B2LKxLyd.js` 304.87 kB).
+- `cargo run -p xtask -- check`: **PASS** (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `Info.plist` byte parity).
+- `cargo run -p xtask -- verify-schemas`: **PASS** (`schema_spec` 4/4, `governance_spi` 3/3).
+- `cargo test --workspace`: **107/107 passed, 0 failed, 0 ignored** (incl. `matedive-e2e` **5/5**).
+- `cargo run -p xtask -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- `cargo run -p xtask -- bench` (Criterion `0.8.2`, `--quick`, arm64 release — **11 benchmarks**):
+  - `protocol_parse_line`: **630.50 ns** `[630.01 ns .. 632.45 ns]`
+  - `safety_gate_evaluate_and_deny`: **3.9104 µs** `[3.8896 µs .. 3.9156 µs]`
+  - `capture_change_gate_and_mask_1280x800`: **104.05 µs** `[103.69 µs .. 105.48 µs]`
+  - `overlay_buddy_tick_and_hit_test`: **95.228 ns** `[94.843 ns .. 96.771 ns]` (under concurrent review load)
+  - `crypto_mcp_token_and_gov_hmac`: **381.74 ns** `[381.17 ns .. 384.02 ns]`
+  - `steering_queue_push_drain`: **40.464 ns** `[39.958 ns .. 40.591 ns]`
+  - `semantic_grounding_resolve_20ax`: **4.9427 µs** `[4.9380 µs .. 4.9615 µs]`
+  - `task_manager_add_list_64cap`: **9.3077 µs** `[9.2262 µs .. 9.6337 µs]`
+  - `vision_diff_box_crop_1280x800`: **2.9728 ms** `[2.9371 ms .. 2.9817 ms]`
+  - `voice_vad_trim_3s_pcm`: **54.695 µs** `[54.021 µs .. 54.864 µs]`
+  - `overlay_board_ttl_step_24items`: **69.270 ns** `[66.092 ns .. 70.064 ns]` (amortized rebuild every ~453 ticks on TTL expiry)
+- `cd apps/desktop && cargo tauri build --bundles app,dmg`: **PASS**:
+  - `target/release/bundle/macos/MateDive.app` (`Mach-O 64-bit executable arm64`)
+  - `target/release/bundle/dmg/MateDive_0.1.0_aarch64.dmg` (`5.9M`)
+- Read-only reference repo: `git -C /Users/mate/Codes/Open-Source/ai/freefall status --short` returned empty.
+
+### Adversarial Review Summary (R23)
+Independent reviewer subagent (`R23 Final Adversarial Reviewer`) audited `55e04a0..HEAD` (R21–R22) plus R23 benchmarks, parity matrix, and all 5 root READMEs, returning **Verdict: Go (0 P0 / 0 P1 / 4 P2)**. Fixed 3 P2s (`README.ja.md` typo, `voice.rs` narrow generation TOCTOU, `voice.rs` `allowed_providers` re-check before fallback STT) and documented the 4th (periodic TTL rebuild amortization in `overlay_board_ttl_step_24items`). Full regression + `.app`/`.dmg` refresh passed cleanly.
+
+### Known Remaining Gaps (Post-R23)
+- Live macOS `FixtureApp` GUI E2E requires an unlocked WindowServer session (`CGSSessionScreenIsLocked = 0`); when locked, `acceptance.rs` detects and reports `screen_locked=true` honestly.
+- `OpenAIRealtimeBackend` remains on full frames (`supports_delta_crop() == false`); delta-box crop tagging is active on `GeminiLiveBackend`.
+- Windows & Linux native capture/AX/input backends remain stubbed behind traits (`dive-windows`, `dive-linux`) for post-v0.1.0 implementation.

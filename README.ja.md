@@ -8,7 +8,7 @@
 
 ## 現在のステータス
 
-**v0.1.0 リリース準備完了**（macOS 優先、Windows/Linux アダプタ予約）。3 層 fail-closed グラウンディング付きストリーミング Agent Harness、常駐 `SCStream` キャプチャ＋静黙ストリーム監視、マルチディスプレイオーバーレイ、全二重ライブマルチモーダル（OpenAI Realtime / Gemini Live）、macOS キーチェーン＋設定・監査 JSONL 永続化、デスクトップホスト型ループバック MCP（9 ツール）と HMAC ガバナンス REST API（`RemoteTaskIngress`）、モジュール化 React 19 UI（106 キー・5 言語）、macOS ネイティブ `FixtureApp` E2E（`tests/e2e`）、Criterion ベンチマーク（`benchmarks/`）を備えています。詳細は [docs/development/LEDGER.md](docs/development/LEDGER.md) を参照してください。
+**v0.1.0 リリース準備完了**（macOS 優先、Windows/Linux アダプタ予約）。投機的ストリーミング実行・実行中 `SteeringQueue` 指示追加・`TaskManager`/`TaskDelegator`・3 層 fail-closed グラウンディング（`AXValue` 読み戻し検証 & `-25206` フォールバック）付き Agent Harness、自ウィンドウ除外・対象 `sourceRect` クロップ対応の常駐 `SCStream` キャプチャ＋静黙ストリーム監視、`Step`/`Answer` TTL 自動フェード注釈・固定停止ピル・操作引き継ぎ再開バナー付きマルチディスプレイオーバーレイ、全二重ライブマルチモーダル（OpenAI Realtime / Gemini Live・**9 ツール**・bbox 付き差分動画）、`EarlyTranscriber` 投機的 STT＋リアルタイム RMS マイクレベル、macOS キーチェーン＋設定・監査 JSONL 永続化、ループバック MCP（9 ツール）と HMAC ガバナンス REST API、ミニマル上部フローティングピル HUD（**119 キー・5 言語**）、5 件の E2E（macOS ネイティブ `FixtureApp` 含む）、11 件の Criterion ベンチマークを備えています。詳細は [docs/development/LEDGER.md](docs/development/LEDGER.md) を参照してください。
 
 ## クイックスタート
 
@@ -21,7 +21,7 @@ cargo run -p dive-runtime --bin matedive-cli -- smoke
 cargo run -p xtask -- e2e
 cargo run -p xtask -- bench
 printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | cargo run -p dive-runtime --bin matedive-cli -- mcp --stdio
-cd apps/desktop && cargo tauri build --bundles app
+cd apps/desktop && cargo tauri build --bundles app,dmg
 ```
 
 ## ライセンス

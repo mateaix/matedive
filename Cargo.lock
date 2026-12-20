@@ -2919,6 +2919,7 @@ dependencies = [
  "dive-runtime",
  "dive-safety",
  "dive-vision",
+ "dive-voice",
  "jpeg-encoder",
 ]
 

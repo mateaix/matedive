@@ -11,6 +11,7 @@ use dive_protocol::{
 use dive_runtime::{SteeringQueue, TaskManager};
 use dive_safety::{GateConfig, GateContext, SafetyGate, check_text_deny};
 use dive_vision::diff_box_crop_jpeg;
+use dive_voice::trim_silence_with_vad;
 use std::hint::black_box;
 
 fn bench_protocol_parse_line(c: &mut Criterion) {
@@ -219,6 +220,71 @@ fn bench_vision_diff_box_crop_jpeg(c: &mut Criterion) {
     });
 }
 
+fn bench_voice_vad_trim_3s_pcm(c: &mut Criterion) {
+    let rate = 16_000usize;
+    let tone = |ms: usize| -> Vec<u8> {
+        let count = (rate * ms) / 1000;
+        let mut out = Vec::with_capacity(count * 2);
+        for i in 0..count {
+            let v = ((i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin() * 0.5 * 32767.0)
+                as i16;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+    let mut pcm = vec![0u8; rate * 2]; // 1.0s leading silence
+    pcm.extend_from_slice(&tone(300));
+    pcm.extend_from_slice(&vec![0u8; (rate * 7 / 10) * 2]); // 700ms pause
+    pcm.extend_from_slice(&tone(300));
+    pcm.extend_from_slice(&vec![0u8; (rate * 7 / 10) * 2]); // 700ms trailing silence
+    c.bench_function("voice_vad_trim_3s_pcm", |b| {
+        b.iter(|| {
+            black_box(trim_silence_with_vad(black_box(&pcm), rate as u32));
+        });
+    });
+}
+
+fn make_24_step_board() -> DrawBoard {
+    let mut board = DrawBoard::new();
+    for i in 0..24 {
+        if i % 12 == 0 {
+            board.new_turn();
+        }
+        board
+            .add(
+                DrawCommand {
+                    shape: DrawShape::Step,
+                    target_rect: Some(Rect::new(20.0 + (i as f64) * 30.0, 100.0, 32.0, 32.0)),
+                    from: None,
+                    to: None,
+                    element: None,
+                    step_number: Some((i % 99) as u32 + 1),
+                    text: Some("Step".into()),
+                    color: None,
+                    keep: false,
+                },
+                &[],
+            )
+            .unwrap();
+    }
+    for _ in 0..15 {
+        let _ = board.step_with_dirty(0.05);
+    }
+    board
+}
+
+fn bench_overlay_board_ttl_step_24items(c: &mut Criterion) {
+    let mut board = make_24_step_board();
+    c.bench_function("overlay_board_ttl_step_24items", |b| {
+        b.iter(|| {
+            if board.items().len() < 24 {
+                board = make_24_step_board();
+            }
+            black_box(board.step_with_dirty(black_box(0.016)));
+        });
+    });
+}
+
 criterion_group!(
     benches,
     bench_protocol_parse_line,
@@ -230,5 +296,7 @@ criterion_group!(
     bench_semantic_grounding_resolve,
     bench_task_manager_add_list,
     bench_vision_diff_box_crop_jpeg,
+    bench_voice_vad_trim_3s_pcm,
+    bench_overlay_board_ttl_step_24items,
 );
 criterion_main!(benches);

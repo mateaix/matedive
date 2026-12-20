@@ -419,10 +419,12 @@ impl VoiceController {
                 .iter()
                 .any(|p| dive_safety::EgressPolicy::provider_matches(p, &provider_name))
         {
-            if let Some(st) = self.spec_task.lock().take() {
-                st.abort();
+            if self.generation.load(Ordering::SeqCst) == my_gen {
+                if let Some(st) = self.spec_task.lock().take() {
+                    st.abort();
+                }
+                self.early.lock().reset();
             }
-            self.early.lock().reset();
             session.record_egress_blocked(&provider_name, "disallowed by allowed_providers").await;
             return Err("STT provider disallowed by governance policy".to_string());
         }
@@ -454,7 +456,9 @@ impl VoiceController {
             return cancelled(raw_ms, sent_ms, vad_end_reason);
         }
         if let Some(cleaned) = cached {
-            self.early.lock().reset();
+            if self.generation.load(Ordering::SeqCst) == my_gen {
+                self.early.lock().reset();
+            }
             if cleaned.is_empty() {
                 return Ok(TranscriptResult {
                     transcript: String::new(),
@@ -479,13 +483,29 @@ impl VoiceController {
                 speculative_hit: true,
             });
         }
-        self.early.lock().reset();
-        // Re-check egress immediately before sending the fallback full transcription.
+        if self.generation.load(Ordering::SeqCst) == my_gen {
+            self.early.lock().reset();
+        } else {
+            return cancelled(raw_ms, sent_ms, vad_end_reason);
+        }
+        // Re-check egress & governance allowlist immediately before fallback full transcription.
         if let Err(reason) =
             session.check_egress_with_offline(&provider_name, Some(&endpoint), provider.is_local())
         {
             session.record_egress_blocked(&provider_name, &reason).await;
             return Err(format!("STT blocked by privacy policy: {reason}"));
+        }
+        let policy_fb = dive_governance::PolicyEngine::effective_policy(&*session.governance).await;
+        if let Some(allowed) = &policy_fb.allowed_providers
+            && !allowed
+                .iter()
+                .any(|p| dive_safety::EgressPolicy::provider_matches(p, &provider_name))
+        {
+            session.record_egress_blocked(&provider_name, "disallowed by allowed_providers").await;
+            return Err("STT provider disallowed by governance policy".to_string());
+        }
+        if self.generation.load(Ordering::SeqCst) != my_gen {
+            return cancelled(raw_ms, sent_ms, vad_end_reason);
         }
         let raw = provider
             .transcribe(&trimmed_audio, DEFAULT_CAPTURE_RATE)

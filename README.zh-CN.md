@@ -8,7 +8,7 @@
 
 ## 当前状态
 
-**v0.1.0 发布就绪**（macOS 优先，预留 Windows/Linux 适配接口）。已交付流式 Agent Harness 与三层 fail-closed 定位器、常驻 `SCStream` 采集与静默流看门狗、多屏悬浮覆盖层、全双工实时多模态（OpenAI Realtime / Gemini Live）、macOS 钥匙串密钥与原子化设置/审计 JSONL 持久化、桌面托管环回 MCP（9 工具）与 HMAC 治理 REST API（`RemoteTaskIngress`）、模块化 React 19 界面（106 键 5 语言）、macOS 原生 `FixtureApp` E2E（`tests/e2e`）及 Criterion 性能基准（`benchmarks/`）。详见 [docs/development/LEDGER.md](docs/development/LEDGER.md)。
+**v0.1.0 发布就绪**（macOS 优先，预留 Windows/Linux 适配接口）。已交付流式 Agent Harness（支持推测式首行执行、运行中 `SteeringQueue` 动态转向、`TaskManager`/`TaskDelegator` 与三层 fail-closed 定位、`AXValue` 回读校验与 `-25206` 回退）、常驻 `SCStream` 采集（自身窗口排除、目标窗口 `sourceRect` 裁剪与静默流看门狗）、多屏悬浮覆盖层（`Step`/`Answer` 教学标注与 TTL 自动淡出、固定停止胶囊与接管暂停/恢复横幅）、全双工实时多模态（OpenAI Realtime / Gemini Live、**9 个安全工具**与带 bbox 坐标提示的局部增量视频）、`EarlyTranscriber` 推测式语音转写与实时 RMS 麦克风电平反馈、macOS 钥匙串密钥与原子化设置/审计 JSONL 持久化、桌面托管环回 MCP（9 工具）与 HMAC 治理 REST API（`RemoteTaskIngress`）、极简顶部悬浮胶囊 HUD（**119 键 5 语言**）、5 项 E2E（含 macOS 原生 `FixtureApp`）及 11 项 Criterion 性能基准（`benchmarks/`）。详见 [docs/development/LEDGER.md](docs/development/LEDGER.md)。
 
 ## 工程结构
 
@@ -28,7 +28,7 @@ cargo run -p dive-runtime --bin matedive-cli -- smoke
 cargo run -p xtask -- e2e
 cargo run -p xtask -- bench
 printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | cargo run -p dive-runtime --bin matedive-cli -- mcp --stdio
-cd apps/desktop && cargo tauri build --bundles app
+cd apps/desktop && cargo tauri build --bundles app,dmg
 ```
 
 ## 开源协议

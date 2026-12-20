@@ -8,7 +8,7 @@ It delivers a local-first execution plane inspired by OpenAI Skydive and Freefal
 
 ## Status
 
-**v0.1.0 Release Ready** (macOS-first, Windows/Linux adapter traits reserved). Includes the real HTTP/SSE Agent Harness with 3-tier fail-closed AX/semantic/visual grounding, persistent `SCStream` capture with quiet-stream watchdog, multi-display overlays, full-duplex Live Multimodal (OpenAI Realtime & Gemini Live), macOS Keychain secret storage & atomic settings/audit JSONL persistence, desktop-hosted loopback MCP (9 tools) & HMAC-signed governance REST API (`RemoteTaskIngress`), modular React 19 UI with 106-key 5-language i18n, real macOS Cocoa `FixtureApp` E2E (`tests/e2e`), and Criterion benchmarks (`benchmarks/`). See [docs/development/LEDGER.md](docs/development/LEDGER.md) for test evidence and benchmark timings.
+**v0.1.0 Release Ready** (macOS-first, Windows/Linux adapter traits reserved). Includes the real HTTP/SSE Agent Harness with speculative streaming execution, mid-flight `SteeringQueue`, `TaskManager`/`TaskDelegator`, 3-tier fail-closed AX/semantic/visual grounding (`AXValue` readback verification & `-25206` fallback), persistent `SCStream` capture with own-window exclusion & target-app `sourceRect` cropping, quiet-stream watchdog, multi-display overlays with tutoring `Step`/`Answer` TTL auto-fade, stationary Stop pill & takeover pause/resume UX, full-duplex Live Multimodal (OpenAI Realtime & Gemini Live, **9 safety-gated tools**, atomic bbox-tagged delta-box video), `EarlyTranscriber` speculative STT with multi-clause VAD trim & live RMS mic-level metering, macOS Keychain secret storage & atomic settings/audit JSONL persistence, desktop-hosted loopback MCP (9 tools) & HMAC-signed governance REST API (`RemoteTaskIngress`), minimalist top-center floating pill HUD with **119-key 5-language i18n**, 5-test E2E suite incl. real macOS Cocoa `FixtureApp` (`tests/e2e`), and 11 Criterion benchmarks (`benchmarks/`). See [docs/development/LEDGER.md](docs/development/LEDGER.md) for test evidence and benchmark timings.
 
 ## Architecture
 
@@ -44,8 +44,8 @@ cargo run -p xtask -- e2e
 cargo run -p xtask -- bench
 printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | cargo run -p dive-runtime --bin matedive-cli -- mcp --stdio
 
-# 4. Build macOS desktop .app bundle
-cd apps/desktop && cargo tauri build --bundles app
+# 4. Build macOS desktop .app and .dmg bundles
+cd apps/desktop && cargo tauri build --bundles app,dmg
 ```
 
 ## License
