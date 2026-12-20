@@ -1144,6 +1144,34 @@ Customizable Global Hotkeys — validated shortcut parser + conflict check (no d
 ### Adversarial Review Summary (R32)
 Independent reviewer subagent (`R32 Adversarial Reviewer`) returned **NO-GO** (1 P0, 4 P1, 6 P2). Fixed **P0-1** (`storage.rs` test missing `hotkeys`), **all 4 P1** (P1-1 transactional `save_settings` rollback without mutating `state.settings` early; P1-2 startup `effective_hk` stored instead of invalid config; P1-3 checked rollback status + `active_hotkeys` serialization mutex; P1-4 `e.code` capture fixing macOS `Option+Shift+M`/`K`), and key **P2s** (`Shift`-only chord rejection, platform-aware default toggle, bare `Escape` cancel, disabled inputs while busy, `CmdOrCtrl`/`Key*`/`Digit*`/duplicate-mod display cleanup, early `raw.len() > 64` check, expanded unit tests). Post-fix full verification passed 121/121 Cargo + 10/10 Vitest cleanly.
 
+## Round 40 — Multi-Platform Roadmap + `PlatformCapabilities` & `DeliveryPhase` Contract (2026-12-20)
+
+### Benchmark Gap & Target
+Architectural comparison against `agent-desktop` (Apache-2.0, clean-room MIT design only; zero copied code) identified two foundational gaps in MateDive's action contract: (1) backends lacked truthful session capability descriptors and pre-flight physical pointer refusal (needed for Wayland/restricted sessions), and (2) text write verification lacked a shared cross-platform `DeliveryPhase` (`BeforeSend`/`InFlight`) and secure-safe before/after effect reducer.
+
+### Completed Capabilities
+- `docs/architecture/multi-platform-roadmap.md`: clean-room MIT R40–R45 roadmap and crate DAG placement.
+- `crates/dive-action/Cargo.toml` & `src/lib.rs`:
+  - Added `PlatformCapabilities` (static OS-session capability flags, distinct from live permission grants) with `conservative(platform)` default.
+  - Added `DeliveryPhase` (`BeforeSend`, `InFlight`), `DeliveryOutcome` (`Verified`, `DeliveredUnverified`, `NotDelivered`), and pure reducer `judge_text_write_effect(requested, before, after, is_secure)` (normalizing CRLF and bare `\r` to `\n`, never inspecting/trusting readback on secure fields).
+  - Added `PlannedEvent::uses_pointer()`, default `InputBackend::capabilities()` / `physical_pointer_refusal()`, and `FakeInput::set_capabilities` / `set_pointer_refusal`.
+  - Added `serde_json` (`[dev-dependencies]`) round-trip & edge-case tests (`capabilities_pointer_flag_and_delivery_outcome_reducer_work`).
+- `crates/dive-macos/src/input.rs`: implemented `MacInput::capabilities()` reporting truthful macOS capabilities (`supports_window_activation: false` since no window-activation API is wired yet).
+- `crates/dive-runtime/src/session.rs` & `harness.rs`:
+  - Added `Session::platform_capabilities()` and `pointer_refusal_for_command()` running **before** rate-limit consumption and `Allow` audit logging in both `resolve_approval` and `dispatch_with_escalation` (failing closed on both `physical_pointer_refusal()` and `!capabilities().supports_physical_pointer`, preserving `correlation_id`, redacting refusal text via `dive_safety::error_text`).
+  - Handled `Command::Release { target: ReleaseTarget::All }` when `mouse_pressed_at.is_some()` by releasing held keys only (`release_keys_only_if_release_all`) while refusing pointer events.
+  - Updated `PassThroughInput` test mock in `harness.rs` to declare `capabilities()`, and expanded `pointer_refusal_blocks_pointer_commands_preflight_without_mutating_state`.
+
+### Test Evidence (R40)
+- `cargo fmt --all -- --check`: **PASS**.
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS**.
+- `cargo test --workspace`: **143/143 passed, 0 failed, 0 ignored** (incl. `dive-action` 4/4, `dive-runtime` 23/23, `dive-macos` 15/15, `matedive-e2e` 5/5).
+- `cargo run -p dive-runtime --bin matedive-cli -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- Read-only reference repos: `freefall` and `agent-desktop` both clean.
+
+### Adversarial Review Summary (R40)
+Independent reviewer subagent (`R40 Adversarial Reviewer`) initially returned **NO-GO** (2 P1, 3 P2, 4 P3). Fixed **all 2 P1** (`MacInput::capabilities()` `supports_window_activation: false`; `Release { All }` key-safe handling when mouse held), **all 3 P2** (bare `\r` normalization in `judge_text_write_effect`; pre-flight refusal moved before rate-limit & `Allow` audit; fail-closed `!supports_physical_pointer` check), and **key P3s** (real `serde_json` round-trip test, doc comment clarifications, expanded `session.rs` assertions). Post-fix full regression passed **143/143 Cargo** cleanly.
+
 ## Round 39 — Grand Final Audit, Benchmarks, Docs/5-Language README Sync & Release Bundle (2026-12-20)
 
 ### Scope & Completion

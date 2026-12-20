@@ -574,6 +574,25 @@ impl Session {
             });
         }
 
+        if let Some(reason) = self.pointer_refusal_for_command(&pending.command, current_mode) {
+            self.release_keys_only_if_release_all(&pending.command, current_mode);
+            let err_verdict = Verdict::Deny { reason };
+            self.record_typed_audit(
+                "command.approval_denied",
+                &pending.command,
+                current_mode,
+                &err_verdict,
+                Some(confirm_id.to_string()),
+            )
+            .await;
+            return Ok(DispatchRecord {
+                command: pending.command,
+                verdict: err_verdict,
+                executed: false,
+                via: None,
+            });
+        }
+
         if pending.command.is_mutating()
             && !self.check_and_record_rate_limit(policy.max_actions_per_minute)
         {
@@ -724,6 +743,61 @@ impl Session {
 
     pub fn mode(&self) -> Mode {
         *self.mode.lock()
+    }
+
+    /// Returns truthful capabilities for the active platform input backend.
+    pub fn platform_capabilities(&self) -> dive_action::PlatformCapabilities {
+        self.backends.input.capabilities()
+    }
+
+    /// Pure pre-flight check (`DeliveryPhase::BeforeSend`) refusing pointer commands when
+    /// the platform backend reports no physical pointer delivery is possible.
+    fn pointer_refusal_for_command(&self, cmd: &Command, mode: Mode) -> Option<String> {
+        if !matches!(mode, Mode::Background | Mode::Drive) {
+            return None;
+        }
+        let needs_pointer = matches!(
+            cmd,
+            Command::Move { .. }
+                | Command::Click { .. }
+                | Command::DoubleClick { .. }
+                | Command::Drag { .. }
+                | Command::Scroll { .. }
+                | Command::Hold { target: dive_protocol::command::HoldTarget::Mouse }
+                | Command::Release { target: dive_protocol::command::ReleaseTarget::Mouse }
+        ) || (matches!(
+            cmd,
+            Command::Release { target: dive_protocol::command::ReleaseTarget::All }
+        ) && self.held.lock().mouse_pressed_at.is_some());
+        if !needs_pointer {
+            return None;
+        }
+        if let Some(raw) = self.backends.input.physical_pointer_refusal() {
+            let clean = dive_safety::error_text(&raw, &[]);
+            return Some(format!("physical pointer unavailable (before_send): {clean}"));
+        }
+        if !self.backends.input.capabilities().supports_physical_pointer {
+            return Some("physical pointer unsupported on this platform (before_send)".to_string());
+        }
+        None
+    }
+
+    /// When `Release { All }` cannot emit pointer events due to `physical_pointer_refusal()`,
+    /// still release any held keyboard keys so modifiers are never stranded.
+    fn release_keys_only_if_release_all(&self, cmd: &Command, mode: Mode) {
+        if !matches!(cmd, Command::Release { target: dive_protocol::command::ReleaseTarget::All }) {
+            return;
+        }
+        let mut key_ups = Vec::new();
+        {
+            let mut held = self.held.lock();
+            while let Some(key) = held.held_keys.pop() {
+                key_ups.push(dive_action::PlannedEvent::KeyUp { key });
+            }
+        }
+        if !key_ups.is_empty() {
+            let _ = self.backends.input.execute(mode, &key_ups);
+        }
     }
 
     pub fn locale(&self) -> Locale {
@@ -905,6 +979,16 @@ impl Session {
             verdict = tightened;
         }
 
+        // Pre-flight BeforeSend pointer refusal runs BEFORE rate-limit consumption and Allow audit.
+        let verdict = if matches!(verdict, Verdict::Allow)
+            && let Some(reason) = self.pointer_refusal_for_command(&cmd, mode)
+        {
+            self.release_keys_only_if_release_all(&cmd, mode);
+            Verdict::Deny { reason }
+        } else {
+            verdict
+        };
+
         let verdict = if matches!(verdict, Verdict::Allow)
             && cmd.is_mutating()
             && !self.check_and_record_rate_limit(policy.max_actions_per_minute)
@@ -1079,5 +1163,120 @@ mod tests {
         assert!(!st2.user_interrupted);
         assert!(!st2.has_paused_task);
         assert!(st2.paused_prompt_preview.is_none());
+    }
+
+    #[tokio::test]
+    async fn pointer_refusal_blocks_pointer_commands_preflight_without_mutating_state() {
+        use dive_action::{Backends, FakeAccessibility, FakeCapture, FakeInput, FakeProbe};
+        let input = FakeInput::default();
+        input.set_pointer_refusal(Some("portal consent sk-1234567890abcdefghijklmnop".to_string()));
+        let backends = Backends {
+            capture: Box::new(FakeCapture::default()),
+            ax: Box::new(FakeAccessibility::default()),
+            input: Box::new(input),
+            probe: Box::new(FakeProbe),
+        };
+        let gov = Arc::new(LocalGovernance::new(None));
+        let session = Session::new(backends, gov.clone());
+
+        // DryRun never triggers physical pointer refusal.
+        let dry_click = session
+            .dispatch(
+                Command::Click {
+                    x: 200.0,
+                    y: 150.0,
+                    button: dive_protocol::MouseButton::Left,
+                    count: 1,
+                },
+                None,
+            )
+            .await;
+        assert!(dry_click.executed);
+
+        session.set_drive_consent(true);
+        session.set_mode(Mode::Drive).await.unwrap();
+
+        let before_events = gov.recent(50).await.len();
+        let prev_ptr = *session.pointer.lock();
+        let rec = session
+            .dispatch(
+                Command::Click {
+                    x: 200.0,
+                    y: 150.0,
+                    button: dive_protocol::MouseButton::Left,
+                    count: 1,
+                },
+                Some("corr-1".to_string()),
+            )
+            .await;
+        assert!(!rec.executed);
+        match &rec.verdict {
+            Verdict::Deny { reason } => {
+                assert!(reason.contains("before_send"));
+                assert!(!reason.contains("sk-1234567890"));
+            }
+            other => panic!("expected Deny, got {other:?}"),
+        }
+        assert_eq!(*session.pointer.lock(), prev_ptr);
+        // Exactly 1 new audit event (no spurious Allow before Deny) with preserved correlation_id.
+        let events = gov.recent(50).await;
+        assert_eq!(events.len(), before_events + 1);
+        assert_eq!(events.last().unwrap().correlation_id.as_deref(), Some("corr-1"));
+
+        // Release { All } with mouse held + key held refuses pointer events while releasing keys.
+        {
+            let mut held = session.held.lock();
+            held.mouse_pressed_at = Some(dive_protocol::Point::new(10.0, 20.0));
+            held.held_keys.push("shift".to_string());
+        }
+        let rel = session
+            .dispatch(Command::Release { target: dive_protocol::command::ReleaseTarget::All }, None)
+            .await;
+        assert!(!rel.executed);
+        assert!(
+            matches!(rel.verdict, Verdict::Deny { ref reason } if reason.contains("before_send"))
+        );
+        assert!(session.held.lock().held_keys.is_empty());
+        assert!(session.held.lock().mouse_pressed_at.is_some());
+
+        // Non-pointer commands still proceed normally.
+        let wait_rec = session.dispatch(Command::Wait { ms: 1 }, None).await;
+        assert!(wait_rec.executed);
+
+        // Conservative capabilities (supports_physical_pointer = false) also fail closed.
+        let cons_input = FakeInput::default();
+        cons_input.set_capabilities(dive_action::PlatformCapabilities::conservative(
+            dive_protocol::Platform::Linux,
+        ));
+        let cons_session = Session::new(
+            Backends {
+                capture: Box::new(FakeCapture::default()),
+                ax: Box::new(FakeAccessibility::default()),
+                input: Box::new(cons_input),
+                probe: Box::new(FakeProbe),
+            },
+            Arc::new(LocalGovernance::new(None)),
+        );
+        cons_session.set_drive_consent(true);
+        cons_session.set_mode(Mode::Drive).await.unwrap();
+        let cons_rec = cons_session
+            .dispatch(
+                Command::Click {
+                    x: 1.0,
+                    y: 2.0,
+                    button: dive_protocol::MouseButton::Left,
+                    count: 1,
+                },
+                None,
+            )
+            .await;
+        assert!(!cons_rec.executed);
+        assert!(matches!(
+            cons_rec.verdict,
+            Verdict::Deny { ref reason } if reason.contains("unsupported")
+        ));
+
+        // Capabilities are exposed truthfully.
+        assert!(session.platform_capabilities().supports_physical_pointer);
     }
 }

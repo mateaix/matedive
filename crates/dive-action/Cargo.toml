@@ -11,6 +11,10 @@ dive-capture.workspace = true
 dive-grounding.workspace = true
 dive-protocol.workspace = true
 parking_lot.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
 
 [lints]
 workspace = true

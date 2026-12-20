@@ -2244,6 +2244,9 @@ mod tests {
             ax: Arc<GroundingAx>,
         }
         impl dive_action::InputBackend for PassThroughInput {
+            fn capabilities(&self) -> dive_action::PlatformCapabilities {
+                dive_action::FakeInput::default().capabilities()
+            }
             fn execute(
                 &self,
                 mode: Mode,

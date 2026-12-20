@@ -2,9 +2,11 @@ use crate::ax::MacAccessibility;
 use crate::permissions::check_permissions;
 use crate::process::MacProcessProbe;
 use crate::windows::{list_onscreen_windows, occluding_owner_at_point, window_id_at_point};
-use dive_action::{AccessibilityBackend, HeldState, InputBackend, PlannedEvent, ProcessProbe};
+use dive_action::{
+    AccessibilityBackend, HeldState, InputBackend, PlannedEvent, PlatformCapabilities, ProcessProbe,
+};
 use dive_capture::CaptureScope;
-use dive_protocol::{Mode, MouseButton, ObservedVia, Point};
+use dive_protocol::{Mode, MouseButton, ObservedVia, Platform, Point};
 use dive_safety::EVENT_TAG;
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -28,6 +30,21 @@ impl MacInput {
 impl InputBackend for MacInput {
     fn set_target(&self, scope: CaptureScope) {
         *self.target.lock() = scope;
+    }
+
+    fn capabilities(&self) -> PlatformCapabilities {
+        let is_macos = cfg!(target_os = "macos");
+        PlatformCapabilities {
+            platform: Platform::Macos,
+            supports_background_click: is_macos,
+            // No NSRunningApplication/window-activation implementation exists yet on macOS.
+            supports_window_activation: false,
+            supports_physical_pointer: is_macos,
+            supports_clipboard_readback: is_macos,
+            supports_global_input_tap: is_macos,
+            supports_window_capture: is_macos,
+            display_server: if is_macos { Some("quartz".to_string()) } else { None },
+        }
     }
 
     fn execute(&self, mode: Mode, events: &[PlannedEvent]) -> Result<ObservedVia, String> {

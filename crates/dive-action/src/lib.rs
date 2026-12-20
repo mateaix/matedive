@@ -4,12 +4,100 @@
 
 use dive_capture::{CaptureBackend, CaptureScope, Frame};
 use dive_protocol::{
-    AxElement, Command, DisplayGeometry, KeyCombo, Mode, MouseButton, ObservedVia, Point, Rect,
+    AxElement, Command, DisplayGeometry, KeyCombo, Mode, MouseButton, ObservedVia, Platform, Point,
+    Rect,
     command::{HoldTarget, ReleaseTarget},
 };
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::time::Instant;
+
+/// Truthful static OS-session capability descriptor reported by the active platform input backend.
+/// Describes platform/session support rather than live runtime permission grants (e.g. macOS TCC).
+/// Allows `dive-runtime` and desktop UI to adapt cleanly without hardcoding OS checks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformCapabilities {
+    pub platform: Platform,
+    pub supports_background_click: bool,
+    pub supports_window_activation: bool,
+    pub supports_physical_pointer: bool,
+    pub supports_clipboard_readback: bool,
+    pub supports_global_input_tap: bool,
+    pub supports_window_capture: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_server: Option<String>,
+}
+
+impl PlatformCapabilities {
+    /// Conservative fail-closed default for a platform whose live OS backends are unavailable.
+    pub fn conservative(platform: Platform) -> Self {
+        Self {
+            platform,
+            supports_background_click: false,
+            supports_window_activation: false,
+            supports_physical_pointer: false,
+            supports_clipboard_readback: false,
+            supports_global_input_tap: false,
+            supports_window_capture: false,
+            display_server: None,
+        }
+    }
+}
+
+/// Phase at which a transport or backend failure occurred.
+/// Callers may only retry automatically on `BeforeSend`; `InFlight` actions may already
+/// have landed on the target process queue and must never be blindly re-sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryPhase {
+    BeforeSend,
+    InFlight,
+}
+
+/// Unified post-action verification outcome across AX / UIA / AT-SPI2 backends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryOutcome {
+    /// Live readback matched the requested value after normalization.
+    Verified,
+    /// Write was sent (or skipped readback for secrecy), so effect could not be proven.
+    DeliveredUnverified,
+    /// Write provably had no effect (post-value matched pre-value and differed from requested).
+    NotDelivered,
+}
+
+fn normalize_newlines(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Pure reducer judging a text write solely from before/after live readbacks.
+/// For secure/password fields (`is_secure == true`), readback is never inspected or trusted.
+pub fn judge_text_write_effect(
+    requested: &str,
+    before: Option<&str>,
+    after: Option<&str>,
+    is_secure: bool,
+) -> DeliveryOutcome {
+    if is_secure {
+        return DeliveryOutcome::DeliveredUnverified;
+    }
+    let Some(after_raw) = after else {
+        return DeliveryOutcome::DeliveredUnverified;
+    };
+    let req_norm = normalize_newlines(requested);
+    let after_norm = normalize_newlines(after_raw);
+    if after_norm == req_norm {
+        return DeliveryOutcome::Verified;
+    }
+    if let Some(before_raw) = before {
+        let before_norm = normalize_newlines(before_raw);
+        if after_norm == before_norm && before_norm != req_norm {
+            return DeliveryOutcome::NotDelivered;
+        }
+    }
+    DeliveryOutcome::DeliveredUnverified
+}
 
 pub const UTF16_CHUNK_LIMIT: usize = 20;
 pub const DRAG_STEPS: usize = 8;
@@ -67,6 +155,20 @@ pub enum PlannedEvent {
     OpenTarget { target: String },
     WaitMs { ms: u64 },
     Noop,
+}
+
+impl PlannedEvent {
+    /// Returns true if this event requires physical or synthesized pointer delivery.
+    pub fn uses_pointer(&self) -> bool {
+        matches!(
+            self,
+            PlannedEvent::Move { .. }
+                | PlannedEvent::MouseDown { .. }
+                | PlannedEvent::MouseDrag { .. }
+                | PlannedEvent::MouseUp { .. }
+                | PlannedEvent::Scroll { .. }
+        )
+    }
 }
 
 impl fmt::Display for PlannedEvent {
@@ -257,6 +359,18 @@ pub trait AccessibilityBackend: Send + Sync {
 
 pub trait InputBackend: Send + Sync {
     fn set_target(&self, _scope: CaptureScope) {}
+
+    /// Reports the truthful capabilities of this backend in the current OS session.
+    fn capabilities(&self) -> PlatformCapabilities {
+        PlatformCapabilities::conservative(Platform::current())
+    }
+
+    /// Pre-flight refusal reason when physical pointer delivery cannot occur in this session
+    /// (for example, an unconsented Wayland RemoteDesktop/EIS session).
+    fn physical_pointer_refusal(&self) -> Option<String> {
+        None
+    }
+
     fn execute(&self, mode: Mode, events: &[PlannedEvent]) -> Result<ObservedVia, String>;
     fn release_all(&self, held: &mut HeldState);
 
@@ -423,11 +537,27 @@ impl AccessibilityBackend for FakeAccessibility {
 pub struct FakeInput {
     pub recorded: Mutex<Vec<PlannedEvent>>,
     clipboard: Mutex<Result<Option<String>, String>>,
+    capabilities: Mutex<PlatformCapabilities>,
+    pointer_refusal: Mutex<Option<String>>,
 }
 
 impl Default for FakeInput {
     fn default() -> Self {
-        Self { recorded: Mutex::new(Vec::new()), clipboard: Mutex::new(Ok(None)) }
+        Self {
+            recorded: Mutex::new(Vec::new()),
+            clipboard: Mutex::new(Ok(None)),
+            capabilities: Mutex::new(PlatformCapabilities {
+                platform: Platform::current(),
+                supports_background_click: true,
+                supports_window_activation: true,
+                supports_physical_pointer: true,
+                supports_clipboard_readback: true,
+                supports_global_input_tap: false,
+                supports_window_capture: true,
+                display_server: Some("fake".to_string()),
+            }),
+            pointer_refusal: Mutex::new(None),
+        }
     }
 }
 
@@ -439,9 +569,25 @@ impl FakeInput {
     pub fn set_clipboard_error(&self, err: String) {
         *self.clipboard.lock() = Err(err);
     }
+
+    pub fn set_capabilities(&self, caps: PlatformCapabilities) {
+        *self.capabilities.lock() = caps;
+    }
+
+    pub fn set_pointer_refusal(&self, reason: Option<String>) {
+        *self.pointer_refusal.lock() = reason;
+    }
 }
 
 impl InputBackend for FakeInput {
+    fn capabilities(&self) -> PlatformCapabilities {
+        self.capabilities.lock().clone()
+    }
+
+    fn physical_pointer_refusal(&self) -> Option<String> {
+        self.pointer_refusal.lock().clone()
+    }
+
     fn execute(&self, mode: Mode, events: &[PlannedEvent]) -> Result<ObservedVia, String> {
         if mode == Mode::DryRun {
             return Ok(ObservedVia::DryRun);
@@ -544,5 +690,79 @@ mod tests {
         assert!(ax.perform_press(2).is_ok());
         assert!(ax.perform_type(1, "hello").is_ok());
         assert_eq!(ax.elements(CaptureScope::FullScreen)[0].value.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn capabilities_pointer_flag_and_delivery_outcome_reducer_work() {
+        let caps = PlatformCapabilities::conservative(Platform::Linux);
+        assert_eq!(caps.platform, Platform::Linux);
+        assert!(!caps.supports_physical_pointer);
+        assert!(!caps.supports_window_activation);
+
+        let fake = FakeInput::default();
+        assert!(fake.capabilities().supports_physical_pointer);
+        assert!(fake.physical_pointer_refusal().is_none());
+        fake.set_pointer_refusal(Some("portal consent pending".to_string()));
+        assert_eq!(fake.physical_pointer_refusal().as_deref(), Some("portal consent pending"));
+
+        assert!(PlannedEvent::Move { x: 1.0, y: 2.0 }.uses_pointer());
+        assert!(
+            PlannedEvent::MouseDown { x: 1.0, y: 2.0, button: MouseButton::Left }.uses_pointer()
+        );
+        assert!(
+            PlannedEvent::MouseDrag { x: 1.0, y: 2.0, button: MouseButton::Left }.uses_pointer()
+        );
+        assert!(PlannedEvent::MouseUp { x: 1.0, y: 2.0, button: MouseButton::Left }.uses_pointer());
+        assert!(PlannedEvent::Scroll { x: 1.0, y: 2.0, dx_lines: 0, dy_lines: 1 }.uses_pointer());
+        assert!(!PlannedEvent::WaitMs { ms: 10 }.uses_pointer());
+        assert!(!PlannedEvent::ElementPress { n: 1 }.uses_pointer());
+
+        // DeliveryPhase variants round-trip through serde_json cleanly.
+        let before_json = serde_json::to_string(&DeliveryPhase::BeforeSend).unwrap();
+        let inflight_json = serde_json::to_string(&DeliveryPhase::InFlight).unwrap();
+        assert_eq!(before_json, "\"before_send\"");
+        assert_eq!(inflight_json, "\"in_flight\"");
+        assert_eq!(
+            serde_json::from_str::<DeliveryPhase>(&before_json).unwrap(),
+            DeliveryPhase::BeforeSend
+        );
+        assert_eq!(
+            serde_json::from_str::<DeliveryPhase>(&inflight_json).unwrap(),
+            DeliveryPhase::InFlight
+        );
+
+        // Secure fields never rely on readback even if values match.
+        assert_eq!(
+            judge_text_write_effect("secret", Some("old"), Some("secret"), true),
+            DeliveryOutcome::DeliveredUnverified
+        );
+        // CRLF and bare CR -> LF normalized exact match verifies.
+        assert_eq!(
+            judge_text_write_effect("line1\nline2", Some(""), Some("line1\r\nline2"), false),
+            DeliveryOutcome::Verified
+        );
+        assert_eq!(
+            judge_text_write_effect("line1\nline2", Some(""), Some("line1\rline2"), false),
+            DeliveryOutcome::Verified
+        );
+        // Already equal to requested verifies (not NotDelivered).
+        assert_eq!(
+            judge_text_write_effect("same", Some("same"), Some("same"), false),
+            DeliveryOutcome::Verified
+        );
+        // Unchanged value that differs from request proves write ignored.
+        assert_eq!(
+            judge_text_write_effect("new", Some("old"), Some("old"), false),
+            DeliveryOutcome::NotDelivered
+        );
+        // Partial / transformed mutation or missing readback stays DeliveredUnverified.
+        assert_eq!(
+            judge_text_write_effect("abc", Some("old"), Some("ab"), false),
+            DeliveryOutcome::DeliveredUnverified
+        );
+        assert_eq!(
+            judge_text_write_effect("abc", Some("old"), None, false),
+            DeliveryOutcome::DeliveredUnverified
+        );
     }
 }
