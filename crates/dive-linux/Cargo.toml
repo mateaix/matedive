@@ -6,7 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+dive-action.workspace = true
+dive-capture.workspace = true
 dive-protocol.workspace = true
+dive-safety.workspace = true
+serde.workspace = true
 
 [lints]
 workspace = true

@@ -1144,6 +1144,26 @@ Customizable Global Hotkeys — validated shortcut parser + conflict check (no d
 ### Adversarial Review Summary (R32)
 Independent reviewer subagent (`R32 Adversarial Reviewer`) returned **NO-GO** (1 P0, 4 P1, 6 P2). Fixed **P0-1** (`storage.rs` test missing `hotkeys`), **all 4 P1** (P1-1 transactional `save_settings` rollback without mutating `state.settings` early; P1-2 startup `effective_hk` stored instead of invalid config; P1-3 checked rollback status + `active_hotkeys` serialization mutex; P1-4 `e.code` capture fixing macOS `Option+Shift+M`/`K`), and key **P2s** (`Shift`-only chord rejection, platform-aware default toggle, bare `Escape` cancel, disabled inputs while busy, `CmdOrCtrl`/`Key*`/`Digit*`/duplicate-mod display cleanup, early `raw.len() > 64` check, expanded unit tests). Post-fix full verification passed 121/121 Cargo + 10/10 Vitest cleanly.
 
+## Round 44 — `dive-linux` Deep Cross-Platform Readiness (2026-12-20)
+
+### Benchmark Gap & Target
+Clean-room MIT Linux adapter foundation informed by `agent-desktop`'s architectural lessons (X11/Wayland/Portal session policy, compositor root-window grab guard, AT-SPI2 multi-toolkit role/write verification), fully cross-host testable on macOS with zero Linux-only crates and truthful fail-closed `LinuxBackends`.
+
+### Completed Capabilities
+- `crates/dive-linux/Cargo.toml`: aligned DAG with `dive-macos` / `dive-windows` (`dive-protocol`, `dive-capture`, `dive-action`, `dive-safety`, `serde`; zero unused deps, zero Linux-only crates).
+- `crates/dive-linux/src/keys.rs`: complete X11 `keysym` table (`a..z`, `A..Z`, `0..9`, `f1..f20`, punctuation, `capslock`, `insert`, `printscreen`, `help`, navigation, modifiers) and Linux `evdev_keycode` (`input-event-codes.h`) table ready for Wayland EIS (`libei`) / `uinput`.
+- `crates/dive-linux/src/session.rs`: `LinuxSessionEnv` (Wayland precedence, `XDG_SESSION_TYPE=wayland` respected even in XWayland-only shells, fail-closed `compositing: true` default in `from_env()`), truthful `capabilities()` (`supports_window_activation: false` on Wayland), `pointer_refusal()` when Portal consent absent, and `validate_x11_fullscreen_grab(compositing)`.
+- `crates/dive-linux/src/atspi.rs` & `lib.rs`: `ATSPI_ROLE_PASSWORD_TEXT` (`40`), `ATSPI_ROLE_TEXT` (`61`), `ATSPI_ROLE_ENTRY` (`79`), `is_atspi_secure` (checking raw role 40, password state, and `dive_safety::is_sensitive_field` across any role), conservative `suppress_atspi_readback_echo` (roles 61 & 79), `is_atspi_writable(editable, read_only)`, exhaustive `classify_atspi_write_outcome` (`BeforeSend` without error / `InFlight` errors fail closed as `DeliveredUnverified`), and honest fail-closed `LinuxBackends` (`linux_backends()`).
+
+### Test Evidence (R44)
+- `cargo fmt -p dive-linux && cargo clippy -p dive-linux --all-targets -- -D warnings`: **PASS**.
+- `cargo test -p dive-linux`: **4/4 passed, 0 failed, 0 ignored**.
+- `cargo run -p dive-runtime --bin matedive-cli -- smoke`: **PASS**.
+- Read-only reference repos: `freefall` and `agent-desktop` both clean.
+
+### Adversarial Review Summary (R44)
+Independent reviewer subagent (`R44 Adversarial Reviewer`) initially returned **NO-GO** (0 P0, 2 P1, 2 P2, 3 P3). Fixed **both P1** (P1-1 corrected `ATSPI_ROLE_TEXT = 61` / `ATSPI_ROLE_ENTRY = 79` and suppressed echo on both; P1-2 exhaustive `classify_atspi_write_outcome` failing closed on `(BeforeSend, None)` and empty error strings) and **both P2** (P2-3 `compositing: true` fail-closed default in `from_env()`; P2-4 `XDG_SESSION_TYPE="wayland"` honored even when only `DISPLAY` is set). Post-fix checks passed cleanly.
+
 ## Round 43 — `dive-windows` Deep Cross-Platform Readiness (2026-12-20)
 
 ### Benchmark Gap & Target
@@ -1489,3 +1509,76 @@ Freefall is single-user local-only without an enterprise control plane; MateDive
 
 ### Adversarial Review Summary (R33)
 Independent reviewer subagent (`R33 Adversarial Reviewer`) found **0 P0, 4 P1, 4 P2, 5 P3**. Fixed **all 4 P1** (P1-1 `O_NONBLOCK` FIFO deadlock prevention; P1-2 fd-based `fchmod 0o700`, `nlink()==1` & `uid()==geteuid()`, `_cur_guard` across `rename`, explicit `NotFound` matching; P1-3 `spawn_blocking` persist before `events`/`bus` commit; P1-4 expired task eviction before queue-full check), **all 4 P2** (P2-1 `sync_data()` + parent `sync_all()`; P2-2 strict RFC3339 + `created_at`/max-TTL + pre-run `is_task_expired()` in `servers.rs`; P2-3 trimmed deny dedup, `allowed_modes` dedup/cap, no-op `PolicyUpdated` suppression; P2-4 `skip_serializing_if = "Option::is_none"` + schema `date-time` bounds), and **key P3s** (`rotated_audit_path` filename/len check, UTF-8 byte-bounded `truncate_utf8`, expanded tests). Post-fix full regression passed **125/125 Cargo**.
+
+## Desktop Identity & Minimal Intent Controls — Approved Concept 03 (2026-12-20)
+
+### Source and design
+- Read-only comparison: Freefall `FreefallClient/UI/BuddyViews.swift` (DropShape,
+  layered fills/glow) and `FreefallApp/main.swift` (`applicationShouldHandleReopen`).
+  No reference repository files were edited.
+- User approved original Dive Core concept 03, then requested componentized,
+  intent-first controls and a further reduction of the always-visible surface.
+  Architecture: `docs/architecture/desktop-identity-and-controls.md`.
+
+### Delivered
+- Canonical titanium-idle / obsidian-cyan-active SVGs, monochrome mark, adaptive
+  wordmark; replaced README identity in all five languages, favicon, HUD, canvas
+  companion, native tray, and packaged desktop icons.
+- Deterministic `scripts/generate-brand.py`: 36 derived files; direct SVG rendering
+  at every native size, 16–1024px ICNS 1x/Retina, 16–256px ICO, generated canvas path.
+  Active silhouette has no blur/bloom; external tile shadow only.
+- Native icon ownership follows main-window visibility and minimization, never
+  mere loss of focus or microphone state. Regular macOS Dock entry, main-thread
+  AppKit ICNS replacement, close-to-hide and Dock reopen restore. Windows/Linux
+  window/tray paths remain conditionally compiled. No new arbitrary icon IPC.
+- Minimal one-line HUD: vector identity, borderless intent field, push-to-talk,
+  always-available native emergency stop, controls; send only for nonempty drafts.
+  Status/mode and hide moved to the componentized Workspace / Activity / Settings
+  deck. Draft suggestions never execute. Approval/takeover is independent of tabs.
+- Five locale bundles retain exact 184-key + placeholder parity. Real microphone
+  state replaces local optimistic indicators; active audio is refreshed every
+  400ms. Browser-only mode disables execution/voice instead of claiming fake work.
+
+### Executed evidence
+- `cd apps/desktop && npm run build`: PASS (TypeScript + Vite production bundle).
+- `cd apps/desktop && npm test`: PASS, **21/21**, 5 files, zero skipped.
+- `cargo fmt --all -- --check`: PASS.
+- `cargo clippy --workspace --all-targets -- -D warnings`: PASS.
+- `cargo test --workspace`: PASS, **153 passed, 0 failed, 0 ignored**, including
+  the main-thread Dock guard and 5 E2E tests. During the first run, concurrent
+  Windows backend edits briefly caused doctest unresolved imports; the complete
+  rerun after those dependencies were written passed. No tests were skipped or
+  changed to hide that failure.
+- `cargo run -p dive-runtime --bin matedive-cli -- smoke`: PASS, exact output:
+  `matedive-cli smoke OK | instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`.
+- `python3 scripts/generate-brand.py --check`: PASS, all 36 derived files match.
+- Native AppKit `NSImage` / `NSBitmapImageRep` decoding: PASS for both ICNS states,
+  all native 16/32/64/128/256/512/1024 representations and PNG dimensions/alpha.
+- Actual localhost browser checks: 480×640 and 380×640 layouts, Chinese locale,
+  draft-only suggestions, disabled offline actions, ArrowRight/End tab navigation,
+  no horizontal bar overflow or browser console errors. Verified minimal HUD at
+  default wide viewport, including conditional send. Captured actual screenshots
+  outside the repository (not fabricated design mockups).
+- `npm run tauri -- build --bundles app`: PASS, optimized **14.20 MiB** bundle at
+  `target/release/bundle/macos/MateDive.app`; `LSUIElement=false`, `icon.icns`.
+  Applied local ad-hoc bundle signing with existing entitlements; subsequent
+  `codesign --verify --deep --strict` PASS. Initial unsigned bundle verification
+  reported an incomplete resource seal; signing fixed the generated artifact.
+- The pre-existing running `/Applications/MateDive.app` was inspected but was not
+  quit or overwritten. Live Dock clicks in the rebuilt application have **not**
+  been exercised; the new bundle must be launched after exiting the old instance.
+  No claim of Windows/Linux native GUI validation is made.
+
+### Independent adversarial review and fixes
+Separate reviewer `/root/review_logo`: no P0/P1; two important P2 findings fixed
+and re-reviewed: WebKit composition-confirmation Enter (composition state,
+`isComposing`, and code 229 guard + regression tests), and stale local microphone
+state (authoritative backend fields + active polling). Also retained emergency
+stop availability when ordinary runtime refresh fails. Post-fix review found no
+blocking P2 issues. Review was static; it did not misrepresent the main agent’s
+executed build/test evidence as independently run.
+
+### Scope
+Only this identity/interface change is committed here. Other parallel runtime,
+storage, Windows/Linux, and lockfile edits are preserved and excluded. No Git
+identity changes or AI authorship trailers are added.
