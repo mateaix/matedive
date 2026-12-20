@@ -127,5 +127,11 @@
   "notes.clearApp": "清空此应用",
   "notes.clearAll": "全部清空",
   "notes.appsCount": "{count} 个应用",
-  "notes.refresh": "刷新"
+  "notes.refresh": "刷新",
+  "hotkey.edit": "编辑",
+  "hotkey.save": "保存",
+  "hotkey.reset": "恢复默认",
+  "hotkey.cancel": "取消",
+  "hotkey.pressHint": "点击输入框后按下修饰键 + 按键（如 Cmd+Shift+Space）。",
+  "hotkey.saved": "全局快捷键已更新。"
 }

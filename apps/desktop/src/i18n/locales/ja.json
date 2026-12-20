@@ -127,5 +127,11 @@
   "notes.clearApp": "このアプリを消去",
   "notes.clearAll": "すべて消去",
   "notes.appsCount": "{count} アプリ",
-  "notes.refresh": "更新"
+  "notes.refresh": "更新",
+  "hotkey.edit": "編集",
+  "hotkey.save": "保存",
+  "hotkey.reset": "初期化",
+  "hotkey.cancel": "キャンセル",
+  "hotkey.pressHint": "欄をクリックして修飾キー + キーを押してください（例: Cmd+Shift+Space）。",
+  "hotkey.saved": "グローバルショートカットを更新しました。"
 }

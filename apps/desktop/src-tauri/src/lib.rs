@@ -185,6 +185,7 @@ pub struct AppState {
     pub session: Arc<Session>,
     pub overlay: Arc<OverlayController>,
     pub hotkeys: Mutex<HotkeyStatus>,
+    pub active_hotkeys: Mutex<storage::PersistedHotkeys>,
     pub secure_rects: Arc<Mutex<Vec<Rect>>>,
     pub target_scope: Mutex<CaptureScope>,
     pub provider_cfg: Mutex<Option<ProviderConfig>>,
@@ -1049,6 +1050,60 @@ async fn run_diagnostics(
 }
 
 #[tauri::command]
+fn update_hotkeys(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    toggle_assistant: String,
+    hold_to_talk: String,
+    emergency_stop: String,
+) -> Result<HotkeyStatus, String> {
+    require_window(&window, "main")?;
+    let next = storage::PersistedHotkeys { toggle_assistant, hold_to_talk, emergency_stop };
+    // Hold active_hotkeys across the entire validate -> register -> save -> commit transaction
+    // so concurrent updates cannot interleave or overwrite each other's rollback state.
+    let mut active = state.active_hotkeys.lock();
+    if !state.talk.is_idle() {
+        return Err("release voice hotkey before changing shortcuts".to_string());
+    }
+    let prev = active.clone();
+    let status = match hotkeys::apply_hotkeys(&app, &next, &prev) {
+        Ok(st) => st,
+        Err((msg, maybe_rb_status)) => {
+            if let Some(rb_st) = maybe_rb_status {
+                *state.hotkeys.lock() = rb_st;
+            }
+            return Err(msg);
+        }
+    };
+    let mut snap = state.settings.lock().clone();
+    snap.hotkeys = Some(next.clone());
+    if let Err(save_err) = storage::save_settings(&snap) {
+        // Roll back OS registration so live shortcuts never diverge from persisted settings.
+        let rb_err = match hotkeys::apply_hotkeys(&app, &prev, &next) {
+            Ok(rb_st) => {
+                *state.hotkeys.lock() = rb_st;
+                None
+            }
+            Err((e, maybe_st)) => {
+                if let Some(rb_st) = maybe_st {
+                    *state.hotkeys.lock() = rb_st;
+                }
+                Some(e)
+            }
+        };
+        return Err(match rb_err {
+            None => format!("failed to save hotkeys ({save_err}); reverted"),
+            Some(re) => format!("failed to save hotkeys ({save_err}); rollback issue: {re}"),
+        });
+    }
+    state.settings.lock().hotkeys = Some(next.clone());
+    *active = next;
+    *state.hotkeys.lock() = status.clone();
+    Ok(status)
+}
+
+#[tauri::command]
 async fn get_run_history(
     window: WebviewWindow,
     state: State<'_, AppState>,
@@ -1832,6 +1887,7 @@ pub fn run() {
             session: session.clone(),
             overlay: overlay.clone(),
             hotkeys: Mutex::new(HotkeyStatus::default()),
+            active_hotkeys: Mutex::new(hotkeys::default_hotkeys()),
             secure_rects,
             target_scope: Mutex::new(CaptureScope::FullScreen),
             provider_cfg: Mutex::new(init_cfg),
@@ -1855,7 +1911,15 @@ pub fn run() {
             if let Err(err) = tray::setup_tray(&handle) {
                 eprintln!("MateDive tray setup warning: {err}");
             }
-            let hk = hotkeys::register_hotkeys(&handle);
+            let hk_cfg = app
+                .state::<AppState>()
+                .settings
+                .lock()
+                .hotkeys
+                .clone()
+                .unwrap_or_else(hotkeys::default_hotkeys);
+            let (hk, effective_hk) = hotkeys::register_hotkeys_with(&handle, &hk_cfg);
+            *app.state::<AppState>().active_hotkeys.lock() = effective_hk;
             *app.state::<AppState>().hotkeys.lock() = hk;
 
             // Start system-wide listen-only CGEventTap if Input Monitoring is granted.
@@ -1943,6 +2007,7 @@ pub fn run() {
             clear_app_notes,
             get_run_history,
             clear_run_history,
+            update_hotkeys,
             run_diagnostics,
             run_instant_command,
             get_voice_status,

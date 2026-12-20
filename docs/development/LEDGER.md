@@ -1112,3 +1112,37 @@ Independent reviewer subagent (`R31 Adversarial Reviewer`) reported **0 P0 / 4 P
 
 ### Next Round (R32)
 Customizable Global Hotkeys — validated shortcut parser + conflict check (no duplicate chords, requires modifier + key, never allows bare printable keys), `PersistedSettings.hotkeys` storage, live re-registration in `hotkeys.rs` (`update_hotkeys` Tauri command), and `ShortcutRecorder` UI in `FloatingAssistant.tsx` with 5-language i18n parity.
+
+## R32 Execution Log
+
+### Dual-Benchmark Gap Addressed
+- **Desktop ergonomics gap**: Global shortcuts (`Shift+Cmd+Space` / `Shift+Ctrl+Space`, `Ctrl+Shift+M`, `Alt+Shift+Esc`) were hardcoded and could collide with other OS/editor tools without allowing users to customize them safely.
+
+### Completed Capabilities
+- `apps/desktop/src-tauri/src/storage.rs`:
+  - Added `PersistedHotkeys` (`#[serde(deny_unknown_fields)]`) and backwards-compatible `#[serde(default)] pub hotkeys: Option<PersistedHotkeys>` on `PersistedSettings`; updated `settings_round_trip_permissions_and_rejects_secrets_or_symlinks` test.
+- `apps/desktop/src-tauri/src/hotkeys.rs`:
+  - Added `default_hotkeys()`, `parse_and_validate_shortcut()` (length `<= 64`, no control chars, rejects bare/modifier-only/`Shift`-only chords so typing is never hijacked, normalizes `Cmd`/`Opt`/`CmdOrCtrl`/`Key*`/`Digit*`, deduplicates modifiers), `validate_hotkey_bundle()` (rejects alias-equivalent duplicate chords), `register_hotkeys_with() -> (HotkeyStatus, PersistedHotkeys)`, and `apply_hotkeys()` with checked rollback returning `Err((msg, rollback_status))` if registering `emergency_stop` fails.
+  - Added `validates_custom_hotkeys_and_rejects_bare_or_duplicate_chords` covering alias normalization, bare/`Shift`-only/modifier-only/oversized/control rejections, and 4 alias-equivalent duplicate cases (`Cmd` vs `Super`, `Option` vs `Alt`, `KeyM` vs `M`, `Digit1` vs `1`).
+- `apps/desktop/src-tauri/src/lib.rs`:
+  - Added `AppState.active_hotkeys: Mutex<PersistedHotkeys>` serializing the full `validate -> register -> save -> commit` transaction so concurrent `update_hotkeys` calls cannot interleave or corrupt rollback state; startup stores effective registered bundle (not invalid saved config).
+  - Added `"main"`-restricted `update_hotkeys` refusing changes while voice talk is active, keeping `state.settings` untouched until `save_settings` succeeds, and rolling back live OS shortcuts if persistence fails.
+- `apps/desktop/src/`:
+  - Created `components/panels/HotkeysPanel.tsx` (`ShortcutRecorder` capturing `e.code` so macOS `Option+Shift+<letter>` and `Shift+<digit>` never emit composed non-ASCII keys, bare `Escape` cancel, Shift-only guard, busy input disable, platform-aware defaults, Reset/Cancel/Save, inline errors & OS warnings), wired into `FloatingAssistant.tsx`, and added **6 new keys** (`hotkey.*`) across all 5 locales (**135 keys × 5 languages** at 100% parity).
+
+### Test Evidence (R32)
+- `cd apps/desktop && npm test`: **10/10 passed** (Vitest 5.1.2: 5-language 135-key parity + overlay math, 95 ms).
+- `cd apps/desktop && npm run build`: **PASS** (`tsc --noEmit && vite build`, 491 ms; `dist/assets/index-CWAkjq9s.js` 317.45 kB).
+- `cargo fmt --all -- --check`: **PASS**.
+- `cargo run -p xtask -- check`: **PASS** (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `Info.plist` byte parity).
+- `cargo run -p xtask -- verify-schemas`: **PASS** (`schema_spec` 4/4, `governance_spi` 3/3).
+- `cargo test --workspace`: **121/121 passed, 0 failed, 0 ignored** (incl. `matedive-desktop-lib` 6/6, `matedive-e2e` 5/5 in 1.26s).
+- `cargo build -p matedive-desktop`: **PASS**.
+- `cargo run -p xtask -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- Read-only reference repo: `git -C /Users/mate/Codes/Open-Source/ai/freefall status --short` returned empty.
+
+### Adversarial Review Summary (R32)
+Independent reviewer subagent (`R32 Adversarial Reviewer`) returned **NO-GO** (1 P0, 4 P1, 6 P2). Fixed **P0-1** (`storage.rs` test missing `hotkeys`), **all 4 P1** (P1-1 transactional `save_settings` rollback without mutating `state.settings` early; P1-2 startup `effective_hk` stored instead of invalid config; P1-3 checked rollback status + `active_hotkeys` serialization mutex; P1-4 `e.code` capture fixing macOS `Option+Shift+M`/`K`), and key **P2s** (`Shift`-only chord rejection, platform-aware default toggle, bare `Escape` cancel, disabled inputs while busy, `CmdOrCtrl`/`Key*`/`Digit*`/duplicate-mod display cleanup, early `raw.len() > 64` check, expanded unit tests). Post-fix full verification passed 121/121 Cargo + 10/10 Vitest cleanly.
+
+### Next Round (R33)
+`dive-governance` enterprise hardening — `audit.jsonl` size-capped rotation (`0o600` non-symlink `O_NOFOLLOW`), `RemoteTaskEnvelope` TTL/expiry enforcement (`expires_at`), and monotonic policy version enforcement.

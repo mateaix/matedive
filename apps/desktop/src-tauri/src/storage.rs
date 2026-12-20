@@ -103,6 +103,14 @@ pub struct PersistedLive {
     pub voice: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistedHotkeys {
+    pub toggle_assistant: String,
+    pub hold_to_talk: String,
+    pub emergency_stop: String,
+}
+
 /// Non-secret persisted user settings. NEVER stores API keys, bearer/HMAC tokens,
 /// or `drive_consent` (Drive consent always requires explicit per-session opt-in).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -114,6 +122,8 @@ pub struct PersistedSettings {
     pub provider: Option<PersistedProvider>,
     pub stt: Option<PersistedStt>,
     pub live: Option<PersistedLive>,
+    #[serde(default)]
+    pub hotkeys: Option<PersistedHotkeys>,
 }
 
 pub fn data_dir() -> Option<PathBuf> {
@@ -242,6 +252,11 @@ mod tests {
                 model: "gemini-2.5-flash".into(),
                 url: None,
                 voice: None,
+            }),
+            hotkeys: Some(PersistedHotkeys {
+                toggle_assistant: "Shift+Cmd+Space".into(),
+                hold_to_talk: "Ctrl+Shift+M".into(),
+                emergency_stop: "Alt+Shift+Esc".into(),
             }),
         };
         save_settings_to(&path, &settings).unwrap();

@@ -45,6 +45,7 @@ import { HudPill } from './HudPill';
 import { ApprovalBanner } from './panels/ApprovalBanner';
 import { ControlPlanePanel } from './panels/ControlPlanePanel';
 import { HistoryAndNotesPanel } from './panels/HistoryAndNotesPanel';
+import { HotkeysPanel } from './panels/HotkeysPanel';
 import { LivePanel } from './panels/LivePanel';
 import { PermissionsAndTargetPanel } from './panels/PermissionsAndTargetPanel';
 import { ProviderPanel } from './panels/ProviderPanel';
@@ -1104,42 +1105,18 @@ export function FloatingAssistant() {
           t={t}
         />
 
-        <section className="rounded-xl border border-slate-800/80 bg-slate-900/70 p-3 text-[11px]">
-          <h2 className="mb-1.5 font-medium text-slate-200">{t('hotkey.title')}</h2>
-          <div className="grid grid-cols-3 gap-1 text-[10px] text-slate-400">
-            <div>
-              <span className="block text-slate-500">{t('hotkey.toggle')}</span>
-              <code className="text-slate-200">
-                {hotkeys?.toggle_assistant ?? 'Shift+Cmd+Space'}
-              </code>
-            </div>
-            <div>
-              <span className="block text-slate-500">{t('hotkey.talk')}</span>
-              <code className="text-slate-200">{hotkeys?.hold_to_talk ?? 'Ctrl+Shift+M'}</code>
-            </div>
-            <div>
-              <span className="block text-slate-500">{t('hotkey.stop')}</span>
-              <code className="text-slate-200">{hotkeys?.emergency_stop ?? 'Alt+Shift+Esc'}</code>
-            </div>
-          </div>
-          <div className="mt-3 border-t border-slate-800 pt-2">
-            <h3 className="mb-1 font-medium text-slate-300">
-              {t('audit.title')} ({status?.audit_count ?? 0})
-            </h3>
-            {audits.length === 0 ? (
-              <p className="text-[10px] text-slate-500">{t('audit.empty')}</p>
-            ) : (
-              <ul className="space-y-1 font-mono text-[10px] text-slate-400">
-                {audits.map((a) => (
-                  <li key={a.event_id} className="flex justify-between gap-2 truncate">
-                    <span className="truncate">{a.summary}</span>
-                    <span className="shrink-0 uppercase text-sky-400">{a.verdict}</span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-        </section>
+        <HotkeysPanel
+          hotkeys={hotkeys}
+          audits={audits}
+          auditCount={status?.audit_count ?? 0}
+          onSave={async (next) => {
+            if (!isTauriHost()) return;
+            const updated = await invoke<HotkeyStatus>('update_hotkeys', next);
+            setHotkeys(updated);
+            setOutput(t('hotkey.saved'));
+          }}
+          t={t}
+        />
         </div>
       )}
     </main>

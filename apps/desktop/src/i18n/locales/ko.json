@@ -127,5 +127,11 @@
   "notes.clearApp": "앱 지우기",
   "notes.clearAll": "모두 지우기",
   "notes.appsCount": "{count}개 앱",
-  "notes.refresh": "새로고침"
+  "notes.refresh": "새로고침",
+  "hotkey.edit": "편집",
+  "hotkey.save": "저장",
+  "hotkey.reset": "기본값",
+  "hotkey.cancel": "취소",
+  "hotkey.pressHint": "입력칸을 클릭하고 보조키 + 키를 누르세요 (예: Cmd+Shift+Space).",
+  "hotkey.saved": "전역 단축키가 업데이트되었습니다."
 }

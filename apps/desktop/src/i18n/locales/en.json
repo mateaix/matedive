@@ -127,5 +127,11 @@
   "notes.clearApp": "Clear app",
   "notes.clearAll": "Clear all",
   "notes.appsCount": "{count} apps",
-  "notes.refresh": "Refresh"
+  "notes.refresh": "Refresh",
+  "hotkey.edit": "Edit",
+  "hotkey.save": "Save",
+  "hotkey.reset": "Reset",
+  "hotkey.cancel": "Cancel",
+  "hotkey.pressHint": "Click a field and press modifier + key (e.g. Cmd+Shift+Space).",
+  "hotkey.saved": "Global shortcuts updated."
 }

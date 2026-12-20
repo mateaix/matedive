@@ -127,5 +127,11 @@
   "notes.clearApp": "Limpiar app",
   "notes.clearAll": "Limpiar todo",
   "notes.appsCount": "{count} apps",
-  "notes.refresh": "Actualizar"
+  "notes.refresh": "Actualizar",
+  "hotkey.edit": "Editar",
+  "hotkey.save": "Guardar",
+  "hotkey.reset": "Restablecer",
+  "hotkey.cancel": "Cancelar",
+  "hotkey.pressHint": "Haz clic en un campo y pulsa modificador + tecla (p. ej. Cmd+Shift+Space).",
+  "hotkey.saved": "Atajos globales actualizados."
 }
