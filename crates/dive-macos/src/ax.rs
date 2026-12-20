@@ -1,0 +1,573 @@
+use crate::permissions::check_permissions;
+use dive_action::AccessibilityBackend;
+use dive_capture::CaptureScope;
+use dive_grounding::rank_elements;
+use dive_protocol::{AxElement, Rect};
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+pub const AX_MAX_NODES: usize = 4000;
+pub const AX_MAX_ELEMENTS: usize = 150;
+pub const AX_TIMEOUT_S: f32 = 0.08;
+
+/// Safe macOS `AXUIElement` backend with RAII `CFRelease`, strict `CFGetTypeID` checks,
+/// cycle detection, transient-layer priority, fail-closed secure-field pruning (never reads
+/// password values or children), and live subrole + 1.0pt staleness re-validation.
+pub struct MacAccessibility {
+    secure_rects: Arc<Mutex<Vec<Rect>>>,
+    snapshots: Mutex<HashMap<u32, AxElement>>,
+    #[cfg(target_os = "macos")]
+    handles: Mutex<HashMap<u32, ax_ffi::AxRef>>,
+}
+
+impl MacAccessibility {
+    pub fn new(secure_rects: Arc<Mutex<Vec<Rect>>>) -> Self {
+        Self {
+            secure_rects,
+            snapshots: Mutex::new(HashMap::new()),
+            #[cfg(target_os = "macos")]
+            handles: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn clear_state(&self) {
+        self.secure_rects.lock().clear();
+        self.snapshots.lock().clear();
+        #[cfg(target_os = "macos")]
+        self.handles.lock().clear();
+    }
+}
+
+impl AccessibilityBackend for MacAccessibility {
+    fn elements(&self, scope: CaptureScope) -> Vec<AxElement> {
+        if !check_permissions().accessibility {
+            self.clear_state();
+            return Vec::new();
+        }
+        let pid = match scope {
+            CaptureScope::Private(b) => b.pid,
+            CaptureScope::FullScreen => {
+                let Some(front) = crate::process::frontmost_app() else {
+                    self.clear_state();
+                    return Vec::new();
+                };
+                front.pid
+            }
+        };
+        // Guard against invalid PIDs and macOS AppKit/WebKit deadlock when scanning own PID.
+        if pid == 0 || pid > i32::MAX as u32 || pid == std::process::id() {
+            self.clear_state();
+            return Vec::new();
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let (mut els, sec, handles) = ax_ffi::collect_app_elements(pid);
+            rank_elements(&mut els);
+            els.truncate(AX_MAX_ELEMENTS);
+            let mut next_snaps = HashMap::with_capacity(els.len());
+            let mut next_handles = HashMap::with_capacity(els.len());
+            for (idx, el) in els.iter_mut().enumerate() {
+                let old_n = el.n;
+                let new_n = (idx + 1) as u32;
+                el.n = new_n;
+                next_snaps.insert(new_n, el.clone());
+                if let Some(h) = handles.get(&old_n) {
+                    next_handles.insert(new_n, h.clone());
+                }
+            }
+            *self.secure_rects.lock() = sec;
+            *self.snapshots.lock() = next_snaps;
+            *self.handles.lock() = next_handles;
+            els
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = rank_elements;
+            Vec::new()
+        }
+    }
+
+    fn secure_rects(&self, _scope: CaptureScope) -> Vec<Rect> {
+        self.secure_rects.lock().clone()
+    }
+
+    fn perform_press(&self, n: u32) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            let snap = self.snapshots.lock().get(&n).cloned().ok_or("unknown element")?;
+            let handle = self.handles.lock().get(&n).cloned().ok_or("stale element handle")?;
+            ax_ffi::verify_not_stale(&snap, &handle, false)?;
+            ax_ffi::perform_action(&handle, "AXPress")
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = n;
+            Err("macOS AX unavailable".into())
+        }
+    }
+
+    fn perform_focus(&self, n: u32) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            let snap = self.snapshots.lock().get(&n).cloned().ok_or("unknown element")?;
+            let handle = self.handles.lock().get(&n).cloned().ok_or("stale element handle")?;
+            ax_ffi::verify_not_stale(&snap, &handle, false)?;
+            ax_ffi::set_focused(&handle, true)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = n;
+            Err("macOS AX unavailable".into())
+        }
+    }
+
+    fn perform_type(&self, n: u32, text: &str) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            let snap = self.snapshots.lock().get(&n).cloned().ok_or("unknown element")?;
+            if snap.is_secure_field() {
+                return Err("refusing to type into secure field".to_string());
+            }
+            let handle = self.handles.lock().get(&n).cloned().ok_or("stale element handle")?;
+            // Re-verify live role AND subrole right before typing!
+            ax_ffi::verify_not_stale(&snap, &handle, true)?;
+            ax_ffi::set_focused(&handle, true)?;
+            ax_ffi::set_value_with_settle(&handle, text)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (n, text);
+            Err("macOS AX unavailable".into())
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod ax_ffi {
+    use super::{AX_MAX_NODES, AX_TIMEOUT_S};
+    use dive_grounding::is_stale;
+    use dive_protocol::{AxElement, AxLayer, Rect};
+    use objc2_core_foundation::{CFArray, CFBoolean, CFString, CGPoint, CGSize};
+    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::ffi::c_void;
+    use std::time::{Duration, Instant};
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFGetTypeID(cf: *const c_void) -> usize;
+        fn CFHash(cf: *const c_void) -> usize;
+        fn CFStringGetTypeID() -> usize;
+        fn CFBooleanGetTypeID() -> usize;
+        fn CFArrayGetTypeID() -> usize;
+        fn CFRetain(cf: *const c_void) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AXUIElementGetTypeID() -> usize;
+        fn AXValueGetTypeID() -> usize;
+        fn AXUIElementCreateApplication(pid: i32) -> *mut c_void;
+        fn AXUIElementSetMessagingTimeout(el: *mut c_void, timeout_s: f32) -> i32;
+        fn AXUIElementCopyAttributeValue(
+            el: *mut c_void,
+            attr: *const c_void,
+            value: *mut *const c_void,
+        ) -> i32;
+        fn AXUIElementSetAttributeValue(
+            el: *mut c_void,
+            attr: *const c_void,
+            value: *const c_void,
+        ) -> i32;
+        fn AXUIElementPerformAction(el: *mut c_void, action: *const c_void) -> i32;
+        fn AXValueGetValue(value: *const c_void, value_type: u32, value_ptr: *mut c_void) -> bool;
+    }
+
+    const AX_VALUE_CGPOINT: u32 = 1;
+    const AX_VALUE_CGSIZE: u32 = 2;
+
+    /// RAII wrapper around any `+1` CoreFoundation object pointer.
+    struct OwnedCf(*const c_void);
+    impl OwnedCf {
+        fn type_id(&self) -> usize {
+            unsafe { CFGetTypeID(self.0) }
+        }
+        fn as_ptr(&self) -> *const c_void {
+            self.0
+        }
+    }
+    impl Drop for OwnedCf {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    /// RAII wrapper around a retained `AXUIElementRef`.
+    pub struct AxRef(*mut c_void);
+
+    unsafe impl Send for AxRef {}
+    unsafe impl Sync for AxRef {}
+
+    impl AxRef {
+        pub fn from_owned(ptr: *mut c_void) -> Option<Self> {
+            if ptr.is_null() || unsafe { CFGetTypeID(ptr) != AXUIElementGetTypeID() } {
+                if !ptr.is_null() {
+                    unsafe { CFRelease(ptr) };
+                }
+                return None;
+            }
+            unsafe { AXUIElementSetMessagingTimeout(ptr, AX_TIMEOUT_S) };
+            Some(Self(ptr))
+        }
+
+        pub fn from_borrowed(ptr: *const c_void) -> Option<Self> {
+            if ptr.is_null() || unsafe { CFGetTypeID(ptr) != AXUIElementGetTypeID() } {
+                return None;
+            }
+            let retained = unsafe { CFRetain(ptr) as *mut c_void };
+            unsafe { AXUIElementSetMessagingTimeout(retained, AX_TIMEOUT_S) };
+            Some(Self(retained))
+        }
+
+        pub fn as_ptr(&self) -> *mut c_void {
+            self.0
+        }
+
+        pub fn cf_hash(&self) -> usize {
+            unsafe { CFHash(self.0) }
+        }
+    }
+
+    impl Clone for AxRef {
+        fn clone(&self) -> Self {
+            let ptr = unsafe { CFRetain(self.0) as *mut c_void };
+            Self(ptr)
+        }
+    }
+
+    impl Drop for AxRef {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    fn copy_attr(el: &AxRef, name: &str) -> Option<OwnedCf> {
+        let key = CFString::from_str(name);
+        let mut out: *const c_void = std::ptr::null();
+        let rc = unsafe {
+            AXUIElementCopyAttributeValue(
+                el.as_ptr(),
+                (key.as_ref() as *const CFString).cast(),
+                &mut out,
+            )
+        };
+        if rc == 0 && !out.is_null() { Some(OwnedCf(out)) } else { None }
+    }
+
+    fn attr_string(el: &AxRef, name: &str) -> Option<String> {
+        let cf = copy_attr(el, name)?;
+        if cf.type_id() != unsafe { CFStringGetTypeID() } {
+            return None;
+        }
+        let s = unsafe { &*(cf.as_ptr() as *const CFString) }.to_string();
+        if s.is_empty() { None } else { Some(s) }
+    }
+
+    fn attr_bool(el: &AxRef, name: &str) -> Option<bool> {
+        let cf = copy_attr(el, name)?;
+        if cf.type_id() != unsafe { CFBooleanGetTypeID() } {
+            return None;
+        }
+        Some(unsafe { &*(cf.as_ptr() as *const CFBoolean) }.value())
+    }
+
+    fn attr_frame(el: &AxRef) -> Option<Rect> {
+        let ax_val_tid = unsafe { AXValueGetTypeID() };
+        let pos_cf = copy_attr(el, "AXPosition")?;
+        if pos_cf.type_id() != ax_val_tid {
+            return None;
+        }
+        let mut pt = CGPoint::ZERO;
+        if !unsafe {
+            AXValueGetValue(pos_cf.as_ptr(), AX_VALUE_CGPOINT, (&mut pt as *mut CGPoint).cast())
+        } {
+            return None;
+        }
+        let size_cf = copy_attr(el, "AXSize")?;
+        if size_cf.type_id() != ax_val_tid {
+            return None;
+        }
+        let mut sz = CGSize::ZERO;
+        if !unsafe {
+            AXValueGetValue(size_cf.as_ptr(), AX_VALUE_CGSIZE, (&mut sz as *mut CGSize).cast())
+        } {
+            return None;
+        }
+        if !pt.x.is_finite()
+            || !pt.y.is_finite()
+            || !sz.width.is_finite()
+            || !sz.height.is_finite()
+            || sz.width <= 0.0
+            || sz.height <= 0.0
+        {
+            return None;
+        }
+        Some(Rect::new(pt.x, pt.y, sz.width, sz.height))
+    }
+
+    fn attr_children(el: &AxRef, name: &str) -> Vec<AxRef> {
+        let Some(cf) = copy_attr(el, name) else {
+            return Vec::new();
+        };
+        if cf.type_id() != unsafe { CFArrayGetTypeID() } {
+            return Vec::new();
+        }
+        let arr = unsafe { &*(cf.as_ptr() as *const CFArray) };
+        let n = arr.count().max(0);
+        let mut out = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let child = unsafe { arr.value_at_index(i) };
+            if let Some(r) = AxRef::from_borrowed(child) {
+                out.push(r);
+            }
+        }
+        out
+    }
+
+    fn is_secure_role(role: &str, subrole: Option<&str>) -> bool {
+        let rl = role.to_ascii_lowercase();
+        if matches!(rl.as_str(), "axsecuretextfield" | "axpasswordfield") {
+            return true;
+        }
+        subrole.is_some_and(|sr| {
+            let sl = sr.to_ascii_lowercase();
+            matches!(sl.as_str(), "axsecuretextfield" | "axpasswordfield")
+        })
+    }
+
+    fn normalize_role(role: &str, subrole: Option<&str>) -> String {
+        if role == "AXTextField" && subrole == Some("AXSearchField") {
+            "AXSearchField".to_string()
+        } else {
+            role.to_string()
+        }
+    }
+
+    fn layer_of(role: &str, subrole: Option<&str>) -> Option<AxLayer> {
+        match role {
+            "AXMenu" => Some(AxLayer::Menu),
+            "AXPopover" => Some(AxLayer::Popover),
+            "AXSheet" => Some(AxLayer::Sheet),
+            "AXDialog" => Some(AxLayer::Dialog),
+            _ => match subrole {
+                Some(
+                    "AXDialog"
+                    | "AXSystemDialog"
+                    | "AXApplicationDialog"
+                    | "AXApplicationAlertDialog",
+                ) => Some(AxLayer::Dialog),
+                _ => None,
+            },
+        }
+    }
+
+    fn is_kept_role(role: &str) -> bool {
+        matches!(
+            role,
+            "AXTextField"
+                | "AXTextArea"
+                | "AXSearchField"
+                | "AXComboBox"
+                | "AXButton"
+                | "AXCheckBox"
+                | "AXRadioButton"
+                | "AXMenuItem"
+                | "AXMenuButton"
+                | "AXPopUpButton"
+                | "AXLink"
+                | "AXDisclosureTriangle"
+                | "AXMenuBarItem"
+                | "AXTab"
+                | "AXStaticText"
+        )
+    }
+
+    pub fn collect_app_elements(pid: u32) -> (Vec<AxElement>, Vec<Rect>, HashMap<u32, AxRef>) {
+        let Some(app) = AxRef::from_owned(unsafe { AXUIElementCreateApplication(pid as i32) })
+        else {
+            return (Vec::new(), Vec::new(), HashMap::new());
+        };
+        let mut queue: VecDeque<(AxRef, Option<AxLayer>)> = VecDeque::new();
+        let mut seen: HashSet<usize> = HashSet::new();
+        for w in attr_children(&app, "AXWindows") {
+            queue.push_back((w, None));
+        }
+        for c in attr_children(&app, "AXChildren") {
+            queue.push_back((c, None));
+        }
+
+        let mut elements = Vec::new();
+        let mut secure_rects = Vec::new();
+        let mut handles = HashMap::new();
+        let mut visited = 0usize;
+        let mut next_id = 1u32;
+
+        while let Some((node, inherited_layer)) = queue.pop_front() {
+            if visited >= AX_MAX_NODES {
+                break;
+            }
+            if !seen.insert(node.cf_hash()) {
+                continue;
+            }
+            visited += 1;
+
+            let Some(role) = attr_string(&node, "AXRole") else {
+                continue;
+            };
+            let subrole = attr_string(&node, "AXSubrole");
+
+            // Fail-closed password pruning: NEVER read value or descend into secure fields.
+            if is_secure_role(&role, subrole.as_deref()) {
+                if let Some(frame) = attr_frame(&node) {
+                    secure_rects.push(frame);
+                }
+                continue;
+            }
+
+            let cur_layer = layer_of(&role, subrole.as_deref()).or(inherited_layer);
+            let reported_role = normalize_role(&role, subrole.as_deref());
+
+            if is_kept_role(&reported_role)
+                && let Some(frame) = attr_frame(&node)
+            {
+                let id = next_id;
+                next_id += 1;
+                elements.push(AxElement {
+                    n: id,
+                    role: reported_role.clone(),
+                    title: attr_string(&node, "AXTitle"),
+                    label: attr_string(&node, "AXDescription"),
+                    placeholder: attr_string(&node, "AXPlaceholderValue"),
+                    id: attr_string(&node, "AXIdentifier"),
+                    value: if matches!(
+                        reported_role.as_str(),
+                        "AXTextField" | "AXSearchField" | "AXStaticText"
+                    ) {
+                        attr_string(&node, "AXValue")
+                    } else {
+                        None
+                    },
+                    help: attr_string(&node, "AXHelp"),
+                    ancestor: None,
+                    dialog: None,
+                    frame,
+                    enabled: attr_bool(&node, "AXEnabled").unwrap_or(true),
+                    layer: cur_layer,
+                });
+                handles.insert(id, node.clone());
+                if matches!(
+                    reported_role.as_str(),
+                    "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox"
+                ) {
+                    continue;
+                }
+            }
+
+            for child in attr_children(&node, "AXChildren") {
+                if cur_layer.is_some() {
+                    queue.push_front((child, cur_layer));
+                } else {
+                    queue.push_back((child, cur_layer));
+                }
+            }
+        }
+        (elements, secure_rects, handles)
+    }
+
+    pub fn verify_not_stale(
+        snapshot: &AxElement,
+        live_ref: &AxRef,
+        forbid_secure: bool,
+    ) -> Result<(), String> {
+        let raw_role = attr_string(live_ref, "AXRole").unwrap_or_default();
+        let subrole = attr_string(live_ref, "AXSubrole");
+        if forbid_secure && is_secure_role(&raw_role, subrole.as_deref()) {
+            return Err("refusing to type into live secure field".to_string());
+        }
+        let role = normalize_role(&raw_role, subrole.as_deref());
+        let frame = attr_frame(live_ref).ok_or("stale_target: missing frame")?;
+        let live = AxElement {
+            n: snapshot.n,
+            role,
+            title: attr_string(live_ref, "AXTitle"),
+            label: attr_string(live_ref, "AXDescription"),
+            placeholder: attr_string(live_ref, "AXPlaceholderValue"),
+            id: attr_string(live_ref, "AXIdentifier"),
+            value: None,
+            help: None,
+            ancestor: None,
+            dialog: None,
+            frame,
+            enabled: attr_bool(live_ref, "AXEnabled").unwrap_or(true),
+            layer: snapshot.layer,
+        };
+        if !live.enabled {
+            return Err("element_disabled".to_string());
+        }
+        if is_stale(snapshot, &live) {
+            return Err("stale_target".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn perform_action(el: &AxRef, action: &str) -> Result<(), String> {
+        let act = CFString::from_str(action);
+        let rc = unsafe {
+            AXUIElementPerformAction(el.as_ptr(), (act.as_ref() as *const CFString).cast())
+        };
+        if rc == 0 { Ok(()) } else { Err(format!("AXPerformAction({action}) failed: {rc}")) }
+    }
+
+    pub fn set_focused(el: &AxRef, focused: bool) -> Result<(), String> {
+        let attr = CFString::from_str("AXFocused");
+        let val = CFBoolean::new(focused);
+        let rc = unsafe {
+            AXUIElementSetAttributeValue(
+                el.as_ptr(),
+                (attr.as_ref() as *const CFString).cast(),
+                (val as *const CFBoolean).cast(),
+            )
+        };
+        if rc == 0 { Ok(()) } else { Err(format!("AXSetFocused failed: {rc}")) }
+    }
+
+    /// Sets `AXValue` and polls every 10ms up to 200ms so async Electron/Chromium DOMs commit.
+    pub fn set_value_with_settle(el: &AxRef, text: &str) -> Result<(), String> {
+        let attr = CFString::from_str("AXValue");
+        let val = CFString::from_str(text);
+        let rc = unsafe {
+            AXUIElementSetAttributeValue(
+                el.as_ptr(),
+                (attr.as_ref() as *const CFString).cast(),
+                (val.as_ref() as *const CFString).cast(),
+            )
+        };
+        if rc != 0 {
+            return Err(format!("AXSetValue failed: {rc}"));
+        }
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < deadline {
+            if attr_string(el, "AXValue").as_deref() == Some(text) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+}

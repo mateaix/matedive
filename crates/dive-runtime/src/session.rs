@@ -49,6 +49,7 @@ pub struct Session {
     drive_consent: Mutex<bool>,
     held: Mutex<HeldState>,
     pointer: Mutex<Point>,
+    scope: Mutex<CaptureScope>,
     gate_cfg: Mutex<GateConfig>,
     action_timestamps: Mutex<VecDeque<Instant>>,
 }
@@ -68,9 +69,19 @@ impl Session {
             drive_consent: Mutex::new(false),
             held: Mutex::new(HeldState::default()),
             pointer: Mutex::new(Point::new(640.0, 400.0)),
+            scope: Mutex::new(CaptureScope::FullScreen),
             gate_cfg: Mutex::new(GateConfig::default()),
             action_timestamps: Mutex::new(VecDeque::new()),
         }
+    }
+
+    pub fn set_scope(&self, scope: CaptureScope) {
+        *self.scope.lock() = scope;
+        self.backends.input.set_target(scope);
+    }
+
+    pub fn scope(&self) -> CaptureScope {
+        *self.scope.lock()
     }
 
     pub fn mode(&self) -> Mode {
@@ -109,9 +120,11 @@ impl Session {
         Ok(next)
     }
 
+    /// Scans AX elements (updating `secure_rects`) **before** capturing pixels so password
+    /// fields are masked on the very first observation and never leaked unmasked to JPEG.
     pub fn observe_once(&self, scope: CaptureScope) -> Result<(), String> {
-        let frame = self.backends.capture.grab(scope)?;
         let els = self.backends.ax.elements(scope);
+        let frame = self.backends.capture.grab(scope)?;
         self.elements.push(ElementTable {
             id: format!("e{}", frame.seq),
             frame_seq: frame.seq,
@@ -184,12 +197,13 @@ impl Session {
         let held_keys = self.held.lock().snapshot_keys();
         let drive_consent = *self.drive_consent.lock();
 
+        let private_capture = matches!(*self.scope.lock(), CaptureScope::Private(_));
         let verdict = self.gate.evaluate(
             &cmd,
             &GateContext {
                 mode,
                 drive_consent,
-                private_capture: false,
+                private_capture,
                 elements: &els,
                 held_keys: &held_keys,
             },

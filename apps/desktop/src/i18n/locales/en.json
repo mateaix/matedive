@@ -46,5 +46,14 @@
   "confirm.settling": "Wait...",
   "audit.title": "Recent Governance Audit",
   "audit.empty": "No audit events recorded yet.",
-  "window.hide": "Hide to tray"
+  "window.hide": "Hide to tray",
+  "perms.title": "macOS Permissions & Perception",
+  "perms.screen": "Screen",
+  "perms.ax": "Accessibility",
+  "perms.input": "Input Tap",
+  "perms.refresh": "Refresh",
+  "perms.targetWindow": "Target window",
+  "perms.fullScreen": "Full display",
+  "perms.observe": "Observe Screen",
+  "perms.summary": "{w}×{h} · {elements} AX · {secure} masked"
 }

@@ -46,5 +46,14 @@
   "confirm.settling": "잠시만...",
   "audit.title": "최근 거버넌스 감사",
   "audit.empty": "기록된 감사 이벤트가 없습니다.",
-  "window.hide": "트레이로 숨기기"
+  "window.hide": "트레이로 숨기기",
+  "perms.title": "macOS 권한 및 화면 인식",
+  "perms.screen": "화면 기록",
+  "perms.ax": "손쉬운 사용",
+  "perms.input": "입력 모니터링",
+  "perms.refresh": "새로고침",
+  "perms.targetWindow": "대상 창",
+  "perms.fullScreen": "전체 화면",
+  "perms.observe": "화면 관찰",
+  "perms.summary": "{w}×{h} · {elements}개 요소 · {secure}개 마스킹"
 }

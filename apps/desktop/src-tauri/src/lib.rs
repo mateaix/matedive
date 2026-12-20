@@ -2,7 +2,7 @@ mod hotkeys;
 mod overlay;
 mod tray;
 
-use dive_action::fake_backends;
+use dive_capture::{CaptureScope, TargetBinding};
 use dive_governance::{AuditEvent, AuditSink, LocalGovernance};
 use dive_overlay::{BuddyVisualState, ConfirmSnapshot};
 use dive_protocol::{DrawCommand, DrawShape, Locale, Mode, Point, Rect};
@@ -10,13 +10,53 @@ use dive_runtime::{RuntimeStatus, Session, match_instant};
 use hotkeys::HotkeyStatus;
 use overlay::{OverlayController, OverlaySnapshot, reset_click_through};
 use parking_lot::Mutex;
+use serde::Serialize;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, State, WebviewWindow};
+use tauri_plugin_opener::OpenerExt;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ObserveSummary {
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub changed: bool,
+    pub element_count: usize,
+    pub secure_field_count: usize,
+}
+
+#[cfg(target_os = "macos")]
+type NativePermissions = dive_macos::MacPermissions;
+#[cfg(not(target_os = "macos"))]
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct NativePermissions {
+    pub screen_recording: bool,
+    pub accessibility: bool,
+    pub listen_events: bool,
+    pub post_events: bool,
+}
+
+#[cfg(target_os = "macos")]
+type NativeWindowInfo = dive_macos::WindowInfo;
+#[cfg(not(target_os = "macos"))]
+#[derive(Debug, Clone, Serialize)]
+pub struct NativeWindowInfo {
+    pub window_id: u32,
+    pub pid: u32,
+    pub owner_name: String,
+    pub title: String,
+    pub bounds: Rect,
+    pub layer: i32,
+}
 
 pub struct AppState {
     pub session: Arc<Session>,
     pub overlay: Arc<OverlayController>,
     pub hotkeys: Mutex<HotkeyStatus>,
+    pub secure_rects: Arc<Mutex<Vec<Rect>>>,
+    pub target_scope: Mutex<CaptureScope>,
+    #[cfg(target_os = "macos")]
+    pub _event_tap: Mutex<Option<dive_macos::MacInputTap>>,
 }
 
 fn require_window(win: &WebviewWindow, expected: &str) -> Result<(), String> {
@@ -59,6 +99,116 @@ fn get_hotkey_status(
 ) -> Result<HotkeyStatus, String> {
     require_window(&window, "main")?;
     Ok(state.hotkeys.lock().clone())
+}
+
+#[tauri::command]
+fn get_macos_permissions(window: WebviewWindow) -> Result<NativePermissions, String> {
+    require_window(&window, "main")?;
+    #[cfg(target_os = "macos")]
+    {
+        Ok(dive_macos::check_permissions())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(NativePermissions::default())
+    }
+}
+
+#[tauri::command]
+fn open_macos_privacy_pane(
+    window: WebviewWindow,
+    app: AppHandle,
+    pane: String,
+) -> Result<(), String> {
+    require_window(&window, "main")?;
+    #[cfg(target_os = "macos")]
+    {
+        let url = dive_macos::privacy_pane_url(&pane)
+            .ok_or_else(|| "disallowed privacy pane".to_string())?;
+        app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, pane);
+        Err("macOS privacy settings unavailable on this OS".to_string())
+    }
+}
+
+#[tauri::command]
+fn list_target_windows(window: WebviewWindow) -> Result<Vec<NativeWindowInfo>, String> {
+    require_window(&window, "main")?;
+    #[cfg(target_os = "macos")]
+    {
+        let own_pid = std::process::id();
+        Ok(dive_macos::list_onscreen_windows()
+            .into_iter()
+            .filter(|w| w.pid != own_pid)
+            .take(40)
+            .collect())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+#[tauri::command]
+fn set_target_window(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    pid: Option<u32>,
+) -> Result<(), String> {
+    require_window(&window, "main")?;
+    let scope = match pid {
+        None => CaptureScope::FullScreen,
+        Some(p) => {
+            if p == std::process::id() {
+                return Err("cannot target MateDive own process".to_string());
+            }
+            let start_time_us = state
+                .session
+                .backends
+                .probe
+                .start_time_us(p)
+                .ok_or_else(|| format!("process {p} is not accessible"))?;
+            CaptureScope::Private(TargetBinding { pid: p, start_time_us })
+        }
+    };
+    // Clear stale secure_rects immediately when switching capture scope/target!
+    state.secure_rects.lock().clear();
+    *state.target_scope.lock() = scope;
+    state.session.set_scope(scope);
+    Ok(())
+}
+
+#[tauri::command]
+async fn probe_observe_once(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<ObserveSummary, String> {
+    require_window(&window, "main")?;
+    let scope = *state.target_scope.lock();
+    let session = state.session.clone();
+    let sec_store = state.secure_rects.clone();
+    tokio::task::spawn_blocking(move || {
+        session.observe_once(scope)?;
+        let frame = session.frames.latest().ok_or("no frame captured")?;
+        let el_count = session.elements.latest().map(|t| t.elements.len()).unwrap_or(0);
+        let sec = session.backends.ax.secure_rects(scope);
+        let sec_count = sec.len();
+        *sec_store.lock() = sec;
+        Ok(ObserveSummary {
+            seq: frame.seq,
+            width: frame.width,
+            height: frame.height,
+            changed: frame.changed,
+            element_count: el_count,
+            secure_field_count: sec_count,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -167,13 +317,27 @@ async fn run_instant_command(
 }
 
 #[tauri::command]
-fn get_overlay_snapshot(state: State<'_, AppState>) -> OverlaySnapshot {
-    state.overlay.snapshot()
+fn get_overlay_snapshot(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<OverlaySnapshot, String> {
+    if window.label() != "main" && window.label() != "overlay" {
+        return Err("unauthorized window".to_string());
+    }
+    Ok(state.overlay.snapshot())
 }
 
 #[tauri::command]
-fn overlay_set_reduced_motion(state: State<'_, AppState>, enabled: bool) {
+fn overlay_set_reduced_motion(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<(), String> {
+    if window.label() != "main" && window.label() != "overlay" {
+        return Err("unauthorized window".to_string());
+    }
     state.overlay.set_reduced_motion(enabled);
+    Ok(())
 }
 
 #[tauri::command]
@@ -248,7 +412,22 @@ fn overlay_add_annotation(
         color: validate_color(input.color),
         keep: input.keep.unwrap_or(false),
     };
-    state.overlay.add_annotation(cmd).map_err(|e| format!("{e:?}"))
+    let disp_origin = state
+        .session
+        .backends
+        .capture
+        .displays()
+        .into_iter()
+        .next()
+        .map(|d| d.origin)
+        .unwrap_or(Point::new(0.0, 0.0));
+    let secure_rects: Vec<Rect> = state
+        .secure_rects
+        .lock()
+        .iter()
+        .map(|r| Rect::new(r.x - disp_origin.x, r.y - disp_origin.y, r.w, r.h))
+        .collect();
+    state.overlay.add_annotation(cmd, &secure_rects).map_err(|e| format!("{e:?}"))
 }
 
 #[tauri::command]
@@ -318,7 +497,6 @@ fn overlay_reply_confirm(
     confirm_id: String,
     approved: bool,
 ) -> Result<bool, String> {
-    // Only the overlay confirmation pill may reply; R3 will add OS trusted-event verification.
     require_window(&window, "overlay")?;
     let res = state.overlay.reply_confirm(&confirm_id, approved, false);
     reset_click_through(&app);
@@ -335,16 +513,25 @@ fn toggle_assistant_window(window: WebviewWindow, app: AppHandle) -> Result<(), 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let governance = Arc::new(LocalGovernance::new(None));
-    let session = Arc::new(Session::new(fake_backends(), governance));
+    #[cfg(target_os = "macos")]
+    let (backends, secure_rects) = dive_macos::mac_backends();
+    #[cfg(not(target_os = "macos"))]
+    let (backends, secure_rects) = (dive_action::fake_backends(), Arc::new(Mutex::new(Vec::new())));
+
+    let session = Arc::new(Session::new(backends, governance));
     let overlay = Arc::new(OverlayController::new());
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(AppState {
-            session,
+            session: session.clone(),
             overlay: overlay.clone(),
             hotkeys: Mutex::new(HotkeyStatus::default()),
+            secure_rects,
+            target_scope: Mutex::new(CaptureScope::FullScreen),
+            #[cfg(target_os = "macos")]
+            _event_tap: Mutex::new(None),
         })
         .setup(move |app| {
             #[cfg(target_os = "macos")]
@@ -358,11 +545,46 @@ pub fn run() {
             }
             let hk = hotkeys::register_hotkeys(&handle);
             *app.state::<AppState>().hotkeys.lock() = hk;
+
+            // Start system-wide listen-only CGEventTap if Input Monitoring is granted.
+            // Dispatch actions asynchronously to avoid deadlocking the CGEventTap thread.
+            #[cfg(target_os = "macos")]
+            {
+                let arbiter = Arc::new(dive_safety::InputArbiter::default());
+                let agent_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let sess = session.clone();
+                let ov = overlay.clone();
+                let h2 = handle.clone();
+                let cb: dive_macos::TapCallback = Arc::new(move |action| {
+                    if action == dive_safety::InterruptAction::KillAll {
+                        sess.kill_switch.trigger("Esc pressed twice");
+                        let ov2 = ov.clone();
+                        let h3 = h2.clone();
+                        let _ = h2.run_on_main_thread(move || {
+                            ov2.cancel_confirm("Emergency stop (Esc ×2)");
+                            ov2.clear_annotations();
+                            ov2.set_state(
+                                BuddyVisualState::Error,
+                                Some("Emergency stop (Esc ×2)".into()),
+                            );
+                            reset_click_through(&h3);
+                        });
+                    }
+                });
+                if let Ok(tap) = dive_macos::MacInputTap::start(arbiter, agent_busy, cb) {
+                    *app.state::<AppState>()._event_tap.lock() = Some(tap);
+                }
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_runtime_status,
             get_hotkey_status,
+            get_macos_permissions,
+            open_macos_privacy_pane,
+            list_target_windows,
+            set_target_window,
+            probe_observe_once,
             set_locale,
             set_mode,
             set_drive_consent,

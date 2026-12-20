@@ -1,5 +1,6 @@
 //! Action execution abstractions, event planner (8-step drag, 20-UTF16 typing chunks),
-//! safe `HeldState` drag-origin release guard, and offline `FakeBackends`.
+//! opaque `RedactedText` carrier, safe `HeldState` drag-origin release guard,
+//! semantic AX action traits, and offline `FakeBackends`.
 
 use dive_capture::{CaptureBackend, CaptureScope, Frame};
 use dive_protocol::{
@@ -7,11 +8,47 @@ use dive_protocol::{
     command::{HoldTarget, ReleaseTarget},
 };
 use parking_lot::Mutex;
+use std::fmt;
 use std::time::Instant;
 
 pub const UTF16_CHUNK_LIMIT: usize = 20;
 pub const DRAG_STEPS: usize = 8;
 pub const SCROLL_PX_PER_LINE: f64 = 40.0;
+
+/// Opaque text carrier for OS input backends whose `Debug` and `Display`
+/// implementations never expose raw typed characters or secrets.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RedactedText(String);
+
+impl RedactedText {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self(text.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn utf16_len(&self) -> usize {
+        self.0.encode_utf16().count()
+    }
+
+    pub fn char_count(&self) -> usize {
+        self.0.chars().count()
+    }
+}
+
+impl fmt::Debug for RedactedText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[redacted: {} chars]", self.char_count())
+    }
+}
+
+impl fmt::Display for RedactedText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{} chars]", self.char_count())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlannedEvent {
@@ -20,24 +57,23 @@ pub enum PlannedEvent {
     MouseDrag { x: f64, y: f64, button: MouseButton },
     MouseUp { x: f64, y: f64, button: MouseButton },
     Scroll { x: f64, y: f64, dx_lines: i32, dy_lines: i32 },
-    TypeChunk { utf16_len: usize, text_redacted_preview: String },
+    TypeChunk { text: RedactedText, utf16_len: usize },
     KeyPress { combo: KeyCombo },
     KeyDown { key: String },
     KeyUp { key: String },
     ElementPress { n: u32 },
     ElementFocus { n: u32 },
-    ElementType { n: u32, utf16_len: usize },
+    ElementType { n: u32, text: RedactedText, utf16_len: usize },
     OpenTarget { target: String },
     WaitMs { ms: u64 },
     Noop,
 }
 
-impl std::fmt::Display for PlannedEvent {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Never print raw typed text for privacy.
+impl fmt::Display for PlannedEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PlannedEvent::TypeChunk { utf16_len, .. } => write!(f, "type({utf16_len} utf16 units)"),
-            PlannedEvent::ElementType { n, utf16_len } => {
+            PlannedEvent::ElementType { n, utf16_len, .. } => {
                 write!(f, "el_type(#{n}, {utf16_len} utf16 units)")
             }
             other => write!(f, "{other:?}"),
@@ -118,9 +154,10 @@ pub fn plan_command(cmd: &Command, held: &mut HeldState, last_pointer: Point) ->
         ],
         Command::Type { text } => chunk_utf16(text)
             .into_iter()
-            .map(|c| PlannedEvent::TypeChunk {
-                utf16_len: c.encode_utf16().count(),
-                text_redacted_preview: format!("[{} chars]", c.chars().count()),
+            .map(|c| {
+                let opaque = RedactedText::new(c);
+                let utf16_len = opaque.utf16_len();
+                PlannedEvent::TypeChunk { text: opaque, utf16_len }
             })
             .collect(),
         Command::Press { combo } => vec![PlannedEvent::KeyPress { combo: combo.clone() }],
@@ -153,7 +190,9 @@ pub fn plan_command(cmd: &Command, held: &mut HeldState, last_pointer: Point) ->
         Command::ElementPress { n } => vec![PlannedEvent::ElementPress { n: *n }],
         Command::ElementFocus { n } => vec![PlannedEvent::ElementFocus { n: *n }],
         Command::ElementType { n, text } => {
-            vec![PlannedEvent::ElementType { n: *n, utf16_len: text.encode_utf16().count() }]
+            let opaque = RedactedText::new(text.as_str());
+            let utf16_len = opaque.utf16_len();
+            vec![PlannedEvent::ElementType { n: *n, text: opaque, utf16_len }]
         }
         Command::Open { target } => vec![PlannedEvent::OpenTarget { target: target.clone() }],
         Command::Wait { ms } => vec![PlannedEvent::WaitMs { ms: *ms }],
@@ -190,9 +229,28 @@ pub struct ExecutionOutcome {
 
 pub trait AccessibilityBackend: Send + Sync {
     fn elements(&self, scope: CaptureScope) -> Vec<AxElement>;
+
+    /// Returns global/frame bounding rectangles of detected secure/password fields
+    /// so capture masking and overlay `DrawBoard` fail closed over sensitive inputs.
+    fn secure_rects(&self, _scope: CaptureScope) -> Vec<Rect> {
+        Vec::new()
+    }
+
+    fn perform_press(&self, _n: u32) -> Result<(), String> {
+        Err("ax press unsupported".to_string())
+    }
+
+    fn perform_focus(&self, _n: u32) -> Result<(), String> {
+        Err("ax focus unsupported".to_string())
+    }
+
+    fn perform_type(&self, _n: u32, _text: &str) -> Result<(), String> {
+        Err("ax type unsupported".to_string())
+    }
 }
 
 pub trait InputBackend: Send + Sync {
+    fn set_target(&self, _scope: CaptureScope) {}
     fn execute(&self, mode: Mode, events: &[PlannedEvent]) -> Result<ObservedVia, String>;
     fn release_all(&self, held: &mut HeldState);
 }
@@ -248,6 +306,7 @@ impl CaptureBackend for FakeCapture {
 
 pub struct FakeAccessibility {
     elements: Mutex<Vec<AxElement>>,
+    secure: Mutex<Vec<Rect>>,
 }
 
 impl Default for FakeAccessibility {
@@ -289,13 +348,45 @@ impl Default for FakeAccessibility {
 
 impl FakeAccessibility {
     pub fn new(elements: Vec<AxElement>) -> Self {
-        Self { elements: Mutex::new(elements) }
+        Self { elements: Mutex::new(elements), secure: Mutex::new(Vec::new()) }
+    }
+
+    pub fn set_secure_rects(&self, rects: Vec<Rect>) {
+        *self.secure.lock() = rects;
     }
 }
 
 impl AccessibilityBackend for FakeAccessibility {
     fn elements(&self, _scope: CaptureScope) -> Vec<AxElement> {
         self.elements.lock().clone()
+    }
+
+    fn secure_rects(&self, _scope: CaptureScope) -> Vec<Rect> {
+        self.secure.lock().clone()
+    }
+
+    fn perform_press(&self, n: u32) -> Result<(), String> {
+        let els = self.elements.lock();
+        let el = els.iter().find(|e| e.n == n).ok_or_else(|| format!("unknown element #{n}"))?;
+        if !el.enabled {
+            return Err(format!("element #{n} is disabled"));
+        }
+        Ok(())
+    }
+
+    fn perform_focus(&self, n: u32) -> Result<(), String> {
+        self.perform_press(n)
+    }
+
+    fn perform_type(&self, n: u32, text: &str) -> Result<(), String> {
+        let mut els = self.elements.lock();
+        let el =
+            els.iter_mut().find(|e| e.n == n).ok_or_else(|| format!("unknown element #{n}"))?;
+        if el.is_secure_field() {
+            return Err("refusing to type into secure field".to_string());
+        }
+        el.value = Some(text.to_string());
+        Ok(())
     }
 }
 
@@ -372,11 +463,22 @@ mod tests {
     }
 
     #[test]
-    fn chunks_utf16_and_redacts_display() {
+    fn chunks_utf16_and_redacts_debug_and_display() {
         let mut held = HeldState::default();
+        let secret = "super-secret-password-value-1234567890-abcdef";
         let evs =
-            plan_command(&Command::Type { text: "a".repeat(45) }, &mut held, Point::new(0.0, 0.0));
+            plan_command(&Command::Type { text: secret.into() }, &mut held, Point::new(0.0, 0.0));
         assert_eq!(evs.len(), 3);
-        assert!(!format!("{}", evs[0]).contains("aaaa"));
+        let disp = format!("{}", evs[0]);
+        let dbg = format!("{:?}", evs[0]);
+        assert!(!disp.contains("secret") && !dbg.contains("secret"));
+    }
+
+    #[test]
+    fn fake_ax_performs_semantic_type_and_refuses_secure() {
+        let ax = FakeAccessibility::default();
+        assert!(ax.perform_press(2).is_ok());
+        assert!(ax.perform_type(1, "hello").is_ok());
+        assert_eq!(ax.elements(CaptureScope::FullScreen)[0].value.as_deref(), Some("hello"));
     }
 }

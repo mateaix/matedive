@@ -184,13 +184,16 @@ impl ChangeGate {
 
 /// Masks secure/password field rectangles directly in-place on a BGRA buffer (2px outward pad).
 pub fn mask_rects_bgra(bgra: &mut [u8], width: u32, height: u32, rects: &[Rect]) {
-    let w = width as i64;
-    let h = height as i64;
+    let w = width as f64;
+    let h = height as f64;
     for r in rects {
-        let x0 = (r.x.floor() as i64 - 2).clamp(0, w) as usize;
-        let y0 = (r.y.floor() as i64 - 2).clamp(0, h) as usize;
-        let x1 = ((r.x + r.w).ceil() as i64 + 2).clamp(0, w) as usize;
-        let y1 = ((r.y + r.h).ceil() as i64 + 2).clamp(0, h) as usize;
+        if !r.x.is_finite() || !r.y.is_finite() || !r.w.is_finite() || !r.h.is_finite() {
+            continue;
+        }
+        let x0 = (r.x.floor() - 2.0).clamp(0.0, w) as usize;
+        let y0 = (r.y.floor() - 2.0).clamp(0.0, h) as usize;
+        let x1 = ((r.x + r.w).ceil() + 2.0).clamp(0.0, w) as usize;
+        let y1 = ((r.y + r.h).ceil() + 2.0).clamp(0.0, h) as usize;
         for y in y0..y1 {
             for x in x0..x1 {
                 let idx = (y * width as usize + x) * 4;

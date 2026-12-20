@@ -46,5 +46,14 @@
   "confirm.settling": "お待ちください...",
   "audit.title": "最近のガバナンス監査",
   "audit.empty": "監査イベントはまだありません。",
-  "window.hide": "トレイに隠す"
+  "window.hide": "トレイに隠す",
+  "perms.title": "macOS 権限と画面認識",
+  "perms.screen": "画面収録",
+  "perms.ax": "アクセシビリティ",
+  "perms.input": "入力監視",
+  "perms.refresh": "更新",
+  "perms.targetWindow": "対象ウィンドウ",
+  "perms.fullScreen": "全画面",
+  "perms.observe": "画面を観察",
+  "perms.summary": "{w}×{h} · {elements} 要素 · {secure} 件マスク"
 }

@@ -7,8 +7,8 @@
 | Round | Focus | Status | Commit |
 | :--- | :--- | :--- | :--- |
 | **R1** | Source analysis, parity matrix, Edition 2024 / Resolver 3 workspace, 5-language i18n, core protocols, safety, governance SPI, runtime smoke loop, React 19 + Tauri 2 shell | Completed | `3f021e2` |
-| **R2** | Desktop prototype & interactive overlay: system tray, global hotkeys, floating assistant, independent AI cursor, target highlight, screen annotations, state animations | Completed | Pending push |
-| **R3** | Native macOS perception & execution: ScreenCaptureKit + watchdog, ChangeGate, `AXUIElement` tree, window detection, `CGEvent` / `CGEventPostToPid` (fields 91/92), `CGEventTap` | Pending | — |
+| **R2** | Desktop prototype & interactive overlay: system tray, global hotkeys, floating assistant, independent AI cursor, target highlight, screen annotations, state animations | Completed | `1416381` |
+| **R3** | Native macOS perception & execution: ScreenCaptureKit + watchdog, ChangeGate, `AXUIElement` tree, window detection, `CGEvent` / `CGEventPostToPid` (fields 91/92), `CGEventTap` | Completed | Pending push |
 | **R4** | Rust Agent Harness: real cloud/local model HTTP/SSE adapters (OpenAI, Anthropic, Gemini, Ollama/OpenAI-compat), `Decider`, streaming planning, execution, verification, recovery | Pending | — |
 | **R5** | Real-time multimodal interaction: `cpal` mic capture, streaming STT/TTS, barge-in, OpenAI Realtime / Gemini Live | Pending | — |
 | **R6** | Security & operating modes: full Dry-run/Guide/Background/Drive enforcement, permission flows, approval UI, privacy guard, emergency stop | Pending | — |
@@ -94,3 +94,39 @@ Implement native macOS perception & execution in `dive-macos`, `dive-capture`, a
 
 ### Adversarial Review Summary (R2)
 Independent reviewer subagent (`R2 Adversarial Reviewer`) audited `dive-overlay`, `dive-macos`, `src-tauri`, and React components. Fixed all 4 P0 + 6 P1 findings (split capabilities + strict CSP + `window.label()` auth, dynamic main-thread & `isKindOfClass` check + `NSScreen::screens().firstObject()`, `DrawBudget` turn bug + IPC input validation + confirmation anti-phishing, homoglyph-folded `asks_for_secret` & fixed-point balanced-paren `strip_links`, hover-ID Set click-through + `StrictMode` listen cleanup, on-demand rAF + full `reduced_motion`, 30s capped `ConfirmGuard` hover pause + cancel on kill/consent-revoke, `Erase` + arrow bounds + ellipse/Bézier `hit_test`, NaN/zero-distance/CJK bubble guards, distinct `Ctrl+Shift+M` hotkey + safe `end_listening` + startup-hidden overlay).
+
+## R3 Execution Log
+
+### Completed Capabilities
+- `dive-action`: added opaque `RedactedText` (`Debug`/`Display` never expose raw typed text), updated `PlannedEvent::{TypeChunk, ElementType}`, added `secure_rects`/`perform_press`/`perform_focus`/`perform_type` to `AccessibilityBackend` + `FakeAccessibility`, and added `InputBackend::set_target`.
+- `dive-capture`: hardened `mask_rects_bgra` float-to-usize clamping against non-finite rects.
+- `dive-macos`:
+  - `process.rs`: `MacProcessProbe` using Darwin `proc_pidinfo(PROC_PIDTBSDINFO)` (136-byte `ProcBsdInfo`) for PID-reuse detection + `frontmost_app()`.
+  - `permissions.rs`: non-prompting TCC checks (`CGPreflightScreenCaptureAccess`, `AXIsProcessTrusted`, `CGPreflightListenEventAccess`, `CGPreflightPostEventAccess`) + static `privacy_pane_url` allowlist.
+  - `windows.rs`: `WindowInfo`, `window_id_at_point`, `occluding_owner_at_point` (includes non-zero layer foreign dialogs), `target_app_bounds`, `list_onscreen_windows()` with strict `CFGetTypeID` guards before every CF cast.
+  - `capture.rs`: `MacCapture` (`ScreenCaptureKit` `SCShareableContent` + `SCScreenshotManager`), explicit 32-bit BGRA (`0x4247_5241`) pixel format, secondary-display selection by largest overlap in `CaptureScope::Private`, `CGImage` format/stride/checked-arithmetic checks, `downscale_bgra`, `bgra_to_rgb`, in-place `mask_rects_bgra`, `ChangeGate`, JPEG encode.
+  - `ax.rs`: `MacAccessibility` with `OwnedCf`/`AxRef` RAII, strict `CFGetTypeID` checks, `CFHash` cycle detection, `clear_state()` on early returns, own-PID/invalid-PID guard, secure-field pruning, live `AXSubrole` check in `verify_not_stale`, `AXSearchField` normalization, 10ms×200ms `set_value_with_settle`.
+  - `input.rs`: `MacInput` (`DryRun`/`Guide`/`Background`/`Drive`), `post_events` check for Background & Drive, `CGEventPostToPid` fields 91 & 92 (fails closed if window missing), Private Drive non-zero-layer occlusion + frontmost check, scroll `set_location`, 20-UTF16 re-chunking, `release_all` skips HID warp in `Private` scope, `OpenTarget` uses `open --` / `open -a --` and propagates exit status.
+  - `tap.rs`: `MacInputTap` with `RetainedRunLoop`, timed `CFRunLoop::run_in_mode(0.25)` loop, `extern "C-unwind"` callback with `catch_unwind` barrier, ordered teardown before freeing `ctx_ptr`, `agent_busy` wiring, ignores `TapDisabledByUserInput`.
+- `dive-runtime`: added `Session::set_scope`/`scope`, reordered `observe_once()` to scan AX `secure_rects` **before** `capture.grab()`, wired real `private_capture` into `SafetyGate`.
+- `apps/desktop`: wired `dive_macos::mac_backends()`, `MacInputTap` kill-switch dispatch via `run_on_main_thread`, Quartz display-origin projection for `secure_rects` in `overlay_add_annotation`, `set_target_window` own-PID reject & stale `secure_rects` clear, `spawn_blocking` for `probe_observe_once`, window-label guards on `get_overlay_snapshot`/`overlay_set_reduced_motion`, privacy pane error redaction, and macOS Permissions & Perception UI with 57-key 5-language parity (`en`, `zh-CN`, `ja`, `es`, `ko`).
+
+### Test Evidence (R3)
+- `cd apps/desktop && npm test`: **6/6 passed** (Vitest 5.1.2: 5-language 57-key parity + overlay math).
+- `cd apps/desktop && npm run build`: **PASS** (`tsc --noEmit && vite build`, 4.92s; `dist/assets/index-7k5Ao89s.js` 260.91 kB).
+- `cargo fmt --all -- --check`: **PASS**.
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings).
+- `cargo test --workspace`: **49/49 passed, 0 failed** (incl. `dive-macos` 6/6 with live `reads_current_process_start_time`, `dive-action` 3/3, `dive-safety` 12/12 after warming lazy regexes prior to timing assertion).
+- `cargo build -p matedive-desktop`: **PASS** (full macOS Tauri 2 + `ScreenCaptureKit` + `objc2` binary).
+- `cargo run -p dive-runtime --bin matedive-cli -- smoke`: **PASS** (`matedive-cli smoke OK | instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+
+### Adversarial Review Summary (R3)
+Independent reviewer subagent (`R3 Adversarial Reviewer`) audited `dive-macos`, `dive-action`, `dive-capture`, `dive-runtime`, and `apps/desktop`. Resolved all 4 P0 + 8 P1 findings (`CFGetTypeID` guards in `ax.rs`/`windows.rs`, AX-before-capture masking order + clear stale `secure_rects`, `MacInputTap` retained run loop + timed mode + teardown before free, `extern "C-unwind"` + `catch_unwind` panic barrier, scroll `set_location` + Private Drive frontmost/non-zero-layer occlusion, `open --` / `open -a --` + exit status, live `AXSubrole` check + `AXSearchField` normalization, explicit 32-bit BGRA + `CGImage` checks + checked arithmetic + finite `mask_rects_bgra`, `private_capture` wired into `SafetyGate`, `agent_busy` + main-thread dispatch, `set_target_window` own-PID reject + `probe_observe_once` `spawn_blocking`, Background `post_events` check + fail-closed missing `window_id` + skip HID warp on `release_all` in Private mode, secondary-display selection in `capture_sck_bgra`, and Quartz display-origin subtraction for `secure_rects`).
+
+### Deferred P2 Follow-ups (R4–R8)
+- `ax.rs`: pair `CFHash` with `CFEqual` for exact cycle detection.
+- `capture.rs`: capture at physical Retina scale option in `SCStreamConfiguration` + continuous quiet-stream watchdog for R5/R6.
+- `input.rs`: reuse `CGEventSource` per batch instead of per event.
+- `dive-action`: add `ZeroizeOnDrop` on `RedactedText` and redacted `Debug` on `DispatchRecord`.
+- `apps/desktop/src-tauri`: replace hardcoded `(640, 400)` and raw `text` echo in `run_instant_command` (handled in R4).
+- `dive-macos`: replace `msg_send!` for `processIdentifier`/`processID` with typed bindings when available; upgrade `NSWindow` to true `NonactivatingPanel` subclass in R6/R8.

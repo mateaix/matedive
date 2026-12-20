@@ -46,5 +46,14 @@
   "confirm.settling": "Espera...",
   "audit.title": "Auditoría reciente",
   "audit.empty": "Aún no hay eventos de auditoría.",
-  "window.hide": "Ocultar en bandeja"
+  "window.hide": "Ocultar en bandeja",
+  "perms.title": "Permisos y percepción macOS",
+  "perms.screen": "Pantalla",
+  "perms.ax": "Accesibilidad",
+  "perms.input": "Entrada",
+  "perms.refresh": "Actualizar",
+  "perms.targetWindow": "Ventana objetivo",
+  "perms.fullScreen": "Pantalla completa",
+  "perms.observe": "Observar pantalla",
+  "perms.summary": "{w}×{h} · {elements} AX · {secure} ocultos"
 }

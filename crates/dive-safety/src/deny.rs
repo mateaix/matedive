@@ -318,6 +318,8 @@ mod tests {
 
     #[test]
     fn linear_time_on_adversarial_2000_char_input() {
+        // Warm up lazy-compiled regexes before timing the adversarial scan itself.
+        let _ = check_text_deny("warmup", &[]);
         let mut s = "curl ".to_string();
         s.push_str(&"a".repeat(2500));
         let t0 = Instant::now();

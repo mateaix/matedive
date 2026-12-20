@@ -1,11 +1,38 @@
-//! macOS native capabilities: virtual keycode table, process identity helper
-//! (`p_starttime` against PID reuse), and private CGEvent field constants.
-//! Full ScreenCaptureKit, AXUIElement, CGEventTap, and NSPanel bindings arrive in R2/R3.
+//! macOS native perception & execution crate:
+//! - `process`: `MacProcessProbe` (`sysctl p_starttime`) & `frontmost_app`
+//! - `permissions`: non-prompting TCC checks & allowlisted System Settings URLs
+//! - `windows`: `CGWindowListCopyWindowInfo`, window-under-pointer (fields 91/92), occlusion guard
+//! - `capture`: ScreenCaptureKit (`SCScreenshotManager`) + `ChangeGate` + password masking
+//! - `ax`: `AXUIElement` traversal with RAII `AxRef`, secure-field pruning & staleness re-check
+//! - `input`: `CGEvent` / `CGEventPostToPid` (fields 91/92, `EVENT_TAG`, 20-UTF16 chunking)
+//! - `tap`: listen-only `CGEventTap` feeding `dive_safety::InputArbiter` (double-Esc kill switch)
+//! - `window`: transparent all-spaces overlay `NSWindow` config & notch-safe positioning
 
+pub mod ax;
+pub mod capture;
+pub mod input;
+pub mod permissions;
+pub mod process;
+pub mod tap;
 pub mod window;
+pub mod windows;
 
-use dive_protocol::Platform;
+pub use ax::MacAccessibility;
+pub use capture::MacCapture;
+pub use input::MacInput;
+pub use permissions::{MacPermissions, check_permissions, privacy_pane_url};
+pub use process::{FrontmostApp, MacProcessProbe, frontmost_app};
+pub use tap::{MacInputTap, TapCallback};
 pub use window::{OverlayLayer, notch_safe_panel_origin, quartz_to_appkit_y};
+pub use windows::{
+    WindowInfo, list_onscreen_windows, occluding_owner_at_point, target_app_bounds,
+    window_id_at_point,
+};
+
+use dive_action::Backends;
+use dive_protocol::{Platform, Rect};
+use parking_lot::Mutex;
+use std::sync::Arc;
 
 /// Private CGEvent integer fields required so `CGEventPostToPid` routes mouse
 /// events to inactive AppKit windows in Background mode.
@@ -14,6 +41,42 @@ pub const CG_EVENT_WINDOW_UNDER_POINTER_HANDLING: u32 = 92;
 
 pub fn platform() -> Platform {
     Platform::Macos
+}
+
+/// Constructs a complete macOS native `Backends` bundle sharing a live `secure_rects` table
+/// between `MacAccessibility` and `MacCapture` so password fields are masked before JPEG encoding.
+pub fn mac_backends() -> (Backends, Arc<Mutex<Vec<Rect>>>) {
+    let secure_rects = Arc::new(Mutex::new(Vec::new()));
+    let capture = MacCapture::new(secure_rects.clone());
+    let ax = Arc::new(MacAccessibility::new(secure_rects.clone()));
+    let input = MacInput::new(ax.clone());
+
+    struct SharedAx(Arc<MacAccessibility>);
+    impl dive_action::AccessibilityBackend for SharedAx {
+        fn elements(&self, scope: dive_capture::CaptureScope) -> Vec<dive_protocol::AxElement> {
+            self.0.elements(scope)
+        }
+        fn secure_rects(&self, scope: dive_capture::CaptureScope) -> Vec<Rect> {
+            self.0.secure_rects(scope)
+        }
+        fn perform_press(&self, n: u32) -> Result<(), String> {
+            self.0.perform_press(n)
+        }
+        fn perform_focus(&self, n: u32) -> Result<(), String> {
+            self.0.perform_focus(n)
+        }
+        fn perform_type(&self, n: u32, text: &str) -> Result<(), String> {
+            self.0.perform_type(n, text)
+        }
+    }
+
+    let backends = Backends {
+        capture: Box::new(capture),
+        ax: Box::new(SharedAx(ax)),
+        input: Box::new(input),
+        probe: Box::new(MacProcessProbe),
+    };
+    (backends, secure_rects)
 }
 
 /// Maps canonical MateDive key names to macOS Carbon/Quartz virtual keycodes.
@@ -89,7 +152,7 @@ pub fn virtual_keycode(canonical: &str) -> Option<u16> {
     })
 }
 
-/// Capabilities supported natively on macOS (tracked across R2–R5).
+/// Capabilities supported natively on macOS.
 pub fn capabilities() -> &'static [&'static str] {
     &["ax.elements", "ax.query", "draw", "draw.visible", "live", "voice.out"]
 }

@@ -46,5 +46,14 @@
   "confirm.settling": "请稍候...",
   "audit.title": "近期治理审计",
   "audit.empty": "暂无审计事件。",
-  "window.hide": "收起至托盘"
+  "window.hide": "收起至托盘",
+  "perms.title": "macOS 权限与屏幕感知",
+  "perms.screen": "录屏",
+  "perms.ax": "辅助功能",
+  "perms.input": "输入监控",
+  "perms.refresh": "刷新",
+  "perms.targetWindow": "目标窗口",
+  "perms.fullScreen": "整个屏幕",
+  "perms.observe": "感知当前屏幕",
+  "perms.summary": "{w}×{h} · {elements} 个控件 · {secure} 个脱敏"
 }

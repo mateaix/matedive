@@ -2,7 +2,7 @@ use dive_overlay::{
     AnnotationItem, BuddyAnimator, BuddySnapshot, BuddyVisualState, ConfirmGuard, ConfirmSnapshot,
     DrawBoard, DrawBoardError, asks_for_secret, strip_links,
 };
-use dive_protocol::{DrawCommand, Point};
+use dive_protocol::{DrawCommand, Point, Rect};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -160,10 +160,14 @@ impl OverlayController {
         self.wake_loop();
     }
 
-    pub fn add_annotation(&self, cmd: DrawCommand) -> Result<String, DrawBoardError> {
+    pub fn add_annotation(
+        &self,
+        cmd: DrawCommand,
+        secure_rects: &[Rect],
+    ) -> Result<String, DrawBoardError> {
         let id = {
             let mut s = self.inner.lock();
-            s.board.add(cmd, &[])?
+            s.board.add(cmd, secure_rects)?
         };
         self.wake_loop();
         Ok(id)
@@ -344,6 +348,6 @@ mod tests {
             color: None,
             keep: false,
         };
-        assert_eq!(ctrl.add_annotation(phishing), Err(DrawBoardError::PhishingCopyRejected));
+        assert_eq!(ctrl.add_annotation(phishing, &[]), Err(DrawBoardError::PhishingCopyRejected));
     }
 }

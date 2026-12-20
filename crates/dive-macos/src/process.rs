@@ -1,0 +1,122 @@
+use dive_action::ProcessProbe;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrontmostApp {
+    pub pid: u32,
+    pub name: String,
+    pub bundle_id: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct ProcBsdInfo {
+    pbi_flags: u32,
+    pbi_status: u32,
+    pbi_xstatus: u32,
+    pbi_pid: u32,
+    pbi_ppid: u32,
+    pbi_uid: u32,
+    pbi_gid: u32,
+    pbi_ruid: u32,
+    pbi_rgid: u32,
+    pbi_svuid: u32,
+    pbi_svgid: u32,
+    rfu_1: u32,
+    pbi_comm: [u8; 16],
+    pbi_name: [u8; 32],
+    pbi_nfiles: u32,
+    pbi_pgid: u32,
+    pbi_pjobc: u32,
+    e_tdev: u32,
+    e_tpgid: u32,
+    pbi_nice: i32,
+    pbi_start_tvsec: u64,
+    pbi_start_tvusec: u64,
+}
+
+#[cfg(target_os = "macos")]
+const PROC_PIDTBSDINFO: libc::c_int = 3;
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn proc_pidinfo(
+        pid: libc::c_int,
+        flavor: libc::c_int,
+        arg: u64,
+        buffer: *mut libc::c_void,
+        buffersize: libc::c_int,
+    ) -> libc::c_int;
+}
+
+/// macOS process identity probe reading `proc_bsdinfo.pbi_start_tvsec/tvusec` via `proc_pidinfo`
+/// to prevent PID-reuse attacks in Private/Background capture.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MacProcessProbe;
+
+impl ProcessProbe for MacProcessProbe {
+    fn start_time_us(&self, pid: u32) -> Option<i64> {
+        #[cfg(target_os = "macos")]
+        {
+            if pid == 0 || pid > i32::MAX as u32 {
+                return None;
+            }
+            let mut info: ProcBsdInfo = unsafe { std::mem::zeroed() };
+            let size = std::mem::size_of::<ProcBsdInfo>() as libc::c_int;
+            let got = unsafe {
+                proc_pidinfo(
+                    pid as libc::c_int,
+                    PROC_PIDTBSDINFO,
+                    0,
+                    (&mut info as *mut ProcBsdInfo).cast(),
+                    size,
+                )
+            };
+            if got != size {
+                return None;
+            }
+            let sec = i64::try_from(info.pbi_start_tvsec).ok()?;
+            let usec = i64::try_from(info.pbi_start_tvusec).ok()?;
+            Some(sec.saturating_mul(1_000_000).saturating_add(usec))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = pid;
+            None
+        }
+    }
+}
+
+/// Queries the currently frontmost macOS application via `NSWorkspace`.
+#[cfg(target_os = "macos")]
+pub fn frontmost_app() -> Option<FrontmostApp> {
+    use objc2_app_kit::NSWorkspace;
+
+    let ws = NSWorkspace::sharedWorkspace();
+    let app = ws.frontmostApplication()?;
+    let pid: libc::pid_t = unsafe { objc2::msg_send![&app, processIdentifier] };
+    if pid <= 0 {
+        return None;
+    }
+    let name = app.localizedName().map(|s| s.to_string()).unwrap_or_default();
+    let bundle_id = app.bundleIdentifier().map(|s| s.to_string());
+    Some(FrontmostApp { pid: pid as u32, name, bundle_id })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn frontmost_app() -> Option<FrontmostApp> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn reads_current_process_start_time() {
+        let probe = MacProcessProbe;
+        let ts = probe.start_time_us(std::process::id()).expect("start_time_us");
+        assert!(ts > 0);
+    }
+}
