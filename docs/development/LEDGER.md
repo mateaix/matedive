@@ -28,7 +28,8 @@
 | **R20** | Expanded closed-loop E2E, Criterion benchmarks, whole-repo audit & `.app`/`.dmg` release | Completed | `55e04a0` |
 | **R21** | Bbox-tagged delta-box Live video & Live `click @tN` coordinate-verb grounding parity | Completed | `89c8f98` |
 | **R22** | Speculative voice pre-transcription (`EarlyTranscriber`) & live mic level feedback | Completed | `34e90ee` |
-| **R23** | Benchmark expansion (11 hot paths), 5-language docs parity sync, final audit & release refresh | Completed | Pending push |
+| **R23** | Benchmark expansion (11 hot paths), 5-language docs parity sync, final audit & release refresh | Completed | `da3c618` |
+| **R24** | Frontend HUD takeover & tutoring badge/card viewport-clamp Vitest coverage | Completed | Pending push |
 
 ## Architectural Decision Log (ADR)
 
@@ -853,3 +854,17 @@ Independent reviewer subagent (`R23 Final Adversarial Reviewer`) audited `55e04a
 - Live macOS `FixtureApp` GUI E2E requires an unlocked WindowServer session (`CGSSessionScreenIsLocked = 0`); when locked, `acceptance.rs` detects and reports `screen_locked=true` honestly.
 - `OpenAIRealtimeBackend` remains on full frames (`supports_delta_crop() == false`); delta-box crop tagging is active on `GeminiLiveBackend`.
 - Windows & Linux native capture/AX/input backends remain stubbed behind traits (`dive-windows`, `dive-linux`) for post-v0.1.0 implementation.
+
+## R24 Execution Log
+
+### Completed Capabilities
+- `apps/desktop/src/lib/overlayMath.test.ts`: added 2 Vitest unit tests verifying tutoring `Step` badge / `Answer` card clamping on compact & oversized displays and `pill` / `pill-alert` / `drawer` transitions with takeover or approval alerts (**10/10** Vitest tests).
+
+### Test Evidence (R24)
+- `cd apps/desktop && npm test`: **10/10 passed** (Vitest 5.1.2, 104 ms).
+- `cd apps/desktop && npm run build`: **PASS** (`tsc --noEmit && vite build`, 130 ms).
+- `cargo fmt --all -- --check && cargo run -p xtask -- check`: **PASS**.
+- Read-only reference repo: `git -C /Users/mate/Codes/Open-Source/ai/freefall status --short` returned empty.
+
+### Adversarial Review Summary (R24)
+Independent reviewer subagent (`R24 Test Reviewer`) verified `overlayMath.test.ts` (executing `npx vitest run src/lib/overlayMath.test.ts`: 7/7 passed) and returned **Verdict: Go** with zero false passes.

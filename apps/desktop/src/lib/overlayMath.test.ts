@@ -46,4 +46,21 @@ describe('overlay math helpers', () => {
       y: 38,
     });
   });
+
+  it('clamps tutoring step badges and answer cards cleanly on compact displays', () => {
+    // Step badge near top-left edge stays inside 12pt margin.
+    expect(clampOverlayPill(4, 4, 24, 24, 1024, 640, 0, 0)).toEqual({ x: 12, y: 12 });
+    // Answer card near bottom-right corner never clips past viewport bounds.
+    expect(clampOverlayPill(980, 600, 340, 120, 1024, 640, 0, 0)).toEqual({ x: 672, y: 508 });
+    // Oversized card larger than display width clamps cleanly to left margin.
+    expect(clampOverlayPill(200, 200, 1200, 800, 800, 600, 0, 0)).toEqual({ x: 12, y: 12 });
+  });
+
+  it('switches HUD between pill, pill-alert (takeover or approval), and drawer', () => {
+    const takeoverAlert = true;
+    const approvalAlert = false;
+    expect(computeHudLayoutMode(false, takeoverAlert || approvalAlert)).toBe('pill-alert');
+    expect(computeHudLayoutMode(true, takeoverAlert || approvalAlert)).toBe('drawer');
+    expect(computeHudLayoutMode(false, false)).toBe('pill');
+  });
 });
