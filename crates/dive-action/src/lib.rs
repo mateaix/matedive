@@ -236,6 +236,12 @@ pub trait AccessibilityBackend: Send + Sync {
         Vec::new()
     }
 
+    /// Returns `Ok(true)` if the currently focused UI element is a secure/sensitive field.
+    /// Defaults to fail-closed `Err` so clipboard readback never proceeds blindly.
+    fn is_focused_secure(&self) -> Result<bool, String> {
+        Err("focused secure check unavailable".to_string())
+    }
+
     fn perform_press(&self, _n: u32) -> Result<(), String> {
         Err("ax press unsupported".to_string())
     }
@@ -253,6 +259,17 @@ pub trait InputBackend: Send + Sync {
     fn set_target(&self, _scope: CaptureScope) {}
     fn execute(&self, mode: Mode, events: &[PlannedEvent]) -> Result<ObservedVia, String>;
     fn release_all(&self, held: &mut HeldState);
+
+    /// Safely reads plain-text clipboard contents bounded to `max_bytes` (UTF-8 char-boundary safe).
+    /// Implementations must check `ax.is_focused_secure()` first, refuse concealed/password-manager
+    /// pasteboard data, and fail closed.
+    fn read_clipboard_text(
+        &self,
+        _ax: &dyn AccessibilityBackend,
+        _max_bytes: usize,
+    ) -> Result<Option<String>, String> {
+        Err("clipboard readback unavailable".to_string())
+    }
 }
 
 pub trait ProcessProbe: Send + Sync {
@@ -307,6 +324,7 @@ impl CaptureBackend for FakeCapture {
 pub struct FakeAccessibility {
     elements: Mutex<Vec<AxElement>>,
     secure: Mutex<Vec<Rect>>,
+    focused_secure: Mutex<Result<bool, String>>,
 }
 
 impl Default for FakeAccessibility {
@@ -348,11 +366,19 @@ impl Default for FakeAccessibility {
 
 impl FakeAccessibility {
     pub fn new(elements: Vec<AxElement>) -> Self {
-        Self { elements: Mutex::new(elements), secure: Mutex::new(Vec::new()) }
+        Self {
+            elements: Mutex::new(elements),
+            secure: Mutex::new(Vec::new()),
+            focused_secure: Mutex::new(Ok(false)),
+        }
     }
 
     pub fn set_secure_rects(&self, rects: Vec<Rect>) {
         *self.secure.lock() = rects;
+    }
+
+    pub fn set_focused_secure(&self, state: Result<bool, String>) {
+        *self.focused_secure.lock() = state;
     }
 }
 
@@ -363,6 +389,10 @@ impl AccessibilityBackend for FakeAccessibility {
 
     fn secure_rects(&self, _scope: CaptureScope) -> Vec<Rect> {
         self.secure.lock().clone()
+    }
+
+    fn is_focused_secure(&self) -> Result<bool, String> {
+        self.focused_secure.lock().clone()
     }
 
     fn perform_press(&self, n: u32) -> Result<(), String> {
@@ -390,9 +420,25 @@ impl AccessibilityBackend for FakeAccessibility {
     }
 }
 
-#[derive(Default)]
 pub struct FakeInput {
     pub recorded: Mutex<Vec<PlannedEvent>>,
+    clipboard: Mutex<Result<Option<String>, String>>,
+}
+
+impl Default for FakeInput {
+    fn default() -> Self {
+        Self { recorded: Mutex::new(Vec::new()), clipboard: Mutex::new(Ok(None)) }
+    }
+}
+
+impl FakeInput {
+    pub fn set_clipboard(&self, text: Option<String>) {
+        *self.clipboard.lock() = Ok(text);
+    }
+
+    pub fn set_clipboard_error(&self, err: String) {
+        *self.clipboard.lock() = Err(err);
+    }
 }
 
 impl InputBackend for FakeInput {
@@ -412,6 +458,24 @@ impl InputBackend for FakeInput {
     fn release_all(&self, held: &mut HeldState) {
         let evs = held.let_go_events();
         self.recorded.lock().extend(evs);
+    }
+
+    fn read_clipboard_text(
+        &self,
+        ax: &dyn AccessibilityBackend,
+        max_bytes: usize,
+    ) -> Result<Option<String>, String> {
+        if ax.is_focused_secure()? {
+            return Err("focused UI element is secure or sensitive".to_string());
+        }
+        let val = self.clipboard.lock().clone()?;
+        Ok(val.map(|s| {
+            let mut end = s.len().min(max_bytes);
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            s[..end].to_string()
+        }))
     }
 }
 

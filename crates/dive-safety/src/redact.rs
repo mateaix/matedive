@@ -15,6 +15,8 @@ static SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         Regex::new(r"([a-z][a-z0-9+.\-]*://)[^/@\s:]+:[^/@\s]+@").unwrap(),
         // Query secrets
         Regex::new(r"(?i)([?&](?:api_key|apikey|token|key|sig|signature|access_token|refresh_token|client_secret|password|passwd|pwd|secret)=)[^&\s]+").unwrap(),
+        // Standalone PEM private key blocks (multiline, space-folded single-line, or unclosed)
+        Regex::new(r"(?is)-----BEGIN\s+[A-Z0-9 ]*PRIVATE\s+KEY-----(?:.*?-----END\s+[A-Z0-9 ]*PRIVATE\s+KEY-----|[A-Za-z0-9+/=\s:\-]{8,})").unwrap(),
         // Key-value / JSON / YAML / env secrets (prefixed, hyphenated, escaped quotes, multiline quoted)
         Regex::new(r#"(?i)((?:\b|["'])[A-Za-z0-9_\-]*(?:password|passwd|passphrase|secret|api[_-]key|apikey|private[_-]key|refresh[_-]token|access[_-]token|auth[_-]token|session[_-]token|bearer[_-]token|client[_-]secret|api[_-]secret)["']?\s*[:=]\s*|\bpwd["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&}"']+)"#).unwrap(),
     ]
@@ -38,7 +40,7 @@ pub fn redact(raw: &str, extra_secrets: &[String]) -> String {
 
     for (idx, re) in SECRET_PATTERNS.iter().enumerate() {
         out = match idx {
-            2 | 4 | 5 => re.replace_all(&out, "${1}[redacted]").into_owned(),
+            2 | 4 | 6 => re.replace_all(&out, "${1}[redacted]").into_owned(),
             3 => re.replace_all(&out, "${1}[redacted]@").into_owned(),
             _ => re.replace_all(&out, "[redacted]").into_owned(),
         };
@@ -106,6 +108,20 @@ mod tests {
             redact("Enter your password to continue", &[]),
             "Enter your password to continue"
         );
+    }
+
+    #[test]
+    fn redacts_standalone_pem_private_keys() {
+        let rsa = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEASecretBody123\n-----END RSA PRIVATE KEY-----";
+        let openssh = "-----BEGIN OPENSSH PRIVATE KEY----- b3BlbnNzaC1rZXktdjEAAAAASecretSSH -----END OPENSSH PRIVATE KEY-----";
+        let ec = "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEISecretEC\n-----END EC PRIVATE KEY-----";
+        let pkcs8 = "-----BEGIN PRIVATE KEY----- MIIEvQIBADANBgSecretP8 -----END PRIVATE KEY-----";
+        let unclosed = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgSecretUnclosed";
+        for pem in [rsa, openssh, ec, pkcs8, unclosed] {
+            let out = redact(pem, &[]);
+            assert!(!out.contains("Secret"), "leaked PEM in: {out}");
+            assert!(out.contains("[redacted]"), "missing [redacted] in: {out}");
+        }
     }
 
     #[test]

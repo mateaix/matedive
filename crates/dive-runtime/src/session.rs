@@ -9,7 +9,7 @@ use dive_governance::{
     AuditEvent, AuditSink, AuditVerdict, LocalGovernance, PolicyEngine, local::apply_policy_to_gate,
 };
 use dive_grounding::{ElementTable, ElementTableStore};
-use dive_protocol::{Command, Locale, Mode, ObservedVia, Platform, Point};
+use dive_protocol::{Command, Locale, Mapping, Mode, ObservedVia, Platform, Point, Rect};
 use dive_safety::{EgressPolicy, GateConfig, GateContext, KillSwitch, SafetyGate, Verdict};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,97 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+pub const MAX_CLIPBOARD_READBACK_BYTES: usize = 4096;
+const MAX_CLIPBOARD_SCAN_BYTES: usize = 65_536;
+
+fn copy_rects_overlap(a: Rect, b: Rect) -> bool {
+    a.w > 0.0
+        && a.h > 0.0
+        && b.w > 0.0
+        && b.h > 0.0
+        && a.x < b.x + b.w
+        && b.x < a.x + a.w
+        && a.y < b.y + b.h
+        && b.y < a.y + a.h
+}
+
+fn is_bidi_or_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Sanitizes untrusted clipboard text before attaching it to model context:
+/// - pre-caps raw scan at 65,536 bytes on a UTF-8 char boundary
+/// - strips C0/C1 control chars, zero-width/invisible chars, and Unicode bidi overrides
+/// - rejects hard-deny & obfuscated governance `extra_deny` substrings via `dive_safety::check_text_deny`
+/// - redacts credentials/tokens/standalone PEM private keys via `dive_safety::redact`
+/// - neutralizes ASCII `<`/`>` and fullwidth `＜`/`＞` to prevent `</UNTRUSTED_CLIPBOARD>` breakout
+/// - strictly bounds UTF-8 output to `max_bytes.min(MAX_CLIPBOARD_READBACK_BYTES)` on a char boundary
+pub fn sanitize_clipboard_readback(
+    raw: &str,
+    extra_deny: &[String],
+    max_bytes: usize,
+) -> Result<String, String> {
+    let cap = max_bytes.min(MAX_CLIPBOARD_READBACK_BYTES);
+    let scan_end = raw.floor_char_boundary(MAX_CLIPBOARD_SCAN_BYTES.min(raw.len()));
+    let scanned = &raw[..scan_end];
+    let mut cleaned = String::with_capacity(scanned.len().min(cap.saturating_mul(2).max(64)));
+    for ch in scanned.chars() {
+        if is_bidi_or_invisible(ch) {
+            continue;
+        }
+        if ch == '\r' || ch == '\n' || ch == '\t' {
+            cleaned.push(' ');
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        cleaned.push(ch);
+    }
+    let check_end = cleaned.floor_char_boundary(MAX_CLIPBOARD_READBACK_BYTES.min(cleaned.len()));
+    if let Some(m) = dive_safety::check_text_deny(&cleaned[..check_end], extra_deny) {
+        return Err(format!("clipboard blocked by safety/governance policy: {m:?}"));
+    }
+    let redacted = dive_safety::redact(&cleaned, &[]);
+    let neutralized = redacted.replace(['<', '\u{FF1C}'], "[").replace(['>', '\u{FF1E}'], "]");
+    let trimmed = neutralized.trim();
+    let result = if trimmed.len() <= cap {
+        trimmed.to_string()
+    } else {
+        let marker = "...[truncated]";
+        if cap <= marker.len() {
+            let mut end = cap.min(trimmed.len());
+            while end > 0 && !trimmed.is_char_boundary(end) {
+                end -= 1;
+            }
+            trimmed[..end].to_string()
+        } else {
+            let body_cap = cap - marker.len();
+            let mut end = body_cap.min(trimmed.len());
+            while end > 0 && !trimmed.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}{marker}", &trimmed[..end])
+        }
+    };
+    if let Some(m) = dive_safety::check_text_deny(&result, extra_deny) {
+        return Err(format!("clipboard blocked by safety/governance policy: {m:?}"));
+    }
+    Ok(result)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeStatus {
@@ -64,6 +155,7 @@ pub struct Session {
     pub agent_busy: Arc<AtomicBool>,
     user_interrupted: AtomicBool,
     paused_prompt: Mutex<Option<String>>,
+    approved_clipboard_note: Mutex<Option<String>>,
     cancel_notify: tokio::sync::Notify,
     mode: Mutex<Mode>,
     locale: Mutex<Locale>,
@@ -94,6 +186,7 @@ impl Session {
             agent_busy: Arc::new(AtomicBool::new(false)),
             user_interrupted: AtomicBool::new(false),
             paused_prompt: Mutex::new(None),
+            approved_clipboard_note: Mutex::new(None),
             cancel_notify: tokio::sync::Notify::new(),
             mode: Mutex::new(Mode::DryRun),
             locale: Mutex::new(Locale::En),
@@ -108,6 +201,7 @@ impl Session {
 
     pub fn set_scope(&self, scope: CaptureScope) {
         self.approvals.cancel();
+        self.clear_approved_clipboard_note();
         *self.scope.lock() = scope;
         self.backends.capture.reset_frame_guard();
         self.backends.input.set_target(scope);
@@ -158,6 +252,7 @@ impl Session {
     pub fn trigger_user_takeover(&self) {
         self.user_interrupted.store(true, Ordering::SeqCst);
         self.steering.clear();
+        self.clear_approved_clipboard_note();
         self.tasks.stop_all();
         self.approvals.cancel();
         self.release_all_inputs();
@@ -182,6 +277,84 @@ impl Session {
 
     pub fn clear_paused_prompt(&self) {
         *self.paused_prompt.lock() = None;
+    }
+
+    pub fn take_approved_clipboard_note(&self) -> Option<String> {
+        self.approved_clipboard_note.lock().take()
+    }
+
+    pub fn clear_approved_clipboard_note(&self) {
+        *self.approved_clipboard_note.lock() = None;
+    }
+
+    /// Reads clipboard contents for an **already user-approved** `Command::Copy { rect }`,
+    /// projecting `secure_rects` and element bounds into screenshot pixels before overlap checking,
+    /// verifying focused non-secure state once inside `InputBackend::read_clipboard_text`,
+    /// and sanitizing/redacting/bounding the result.
+    pub async fn read_safe_clipboard_for_copy(
+        self: &Arc<Self>,
+        rect: Rect,
+        frame: &dive_capture::Frame,
+        scope: CaptureScope,
+    ) -> Result<String, String> {
+        if self.kill_switch.is_killed() || self.is_interrupted() {
+            return Err("interrupted or kill switch active".to_string());
+        }
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.w.is_finite()
+            || !rect.h.is_finite()
+            || rect.w <= 0.0
+            || rect.h <= 0.0
+        {
+            return Err("invalid copy region".to_string());
+        }
+        let sec_rects = self.backends.ax.secure_rects(scope);
+        let latest_tbl = self.elements.latest();
+        let has_els = latest_tbl.as_ref().is_some_and(|t| !t.elements.is_empty());
+        let mapping =
+            frame.display.as_ref().and_then(|d| Mapping::new(d.clone(), frame.width, frame.height));
+        if mapping.is_none() && (!sec_rects.is_empty() || has_els) {
+            return Err("cannot map display geometry to verify secure field overlap".to_string());
+        }
+        let to_shot = |r: Rect| match &mapping {
+            Some(m) => m.rect_to_shot(r),
+            None => r,
+        };
+        if sec_rects.iter().any(|r| copy_rects_overlap(rect, to_shot(*r))) {
+            return Err("copy region overlaps a secure field".to_string());
+        }
+        if let Some(tbl) = latest_tbl
+            && tbl.elements.iter().any(|el| {
+                copy_rects_overlap(rect, to_shot(el.frame))
+                    && (el.is_secure_field()
+                        || el.display_name().is_some_and(dive_safety::is_sensitive_field))
+            })
+        {
+            return Err("copy region overlaps a secure or sensitive field".to_string());
+        }
+
+        let this = Arc::clone(self);
+        let raw_opt = tokio::task::spawn_blocking(move || {
+            this.backends
+                .input
+                .read_clipboard_text(this.backends.ax.as_ref(), MAX_CLIPBOARD_READBACK_BYTES)
+        })
+        .await
+        .map_err(|e| format!("clipboard task failed: {e}"))??;
+
+        if self.kill_switch.is_killed() || self.is_interrupted() {
+            return Err("interrupted or kill switch active".to_string());
+        }
+        let Some(raw) = raw_opt.filter(|s| !s.is_empty()) else {
+            return Ok(String::new());
+        };
+        let policy = self.governance.effective_policy().await;
+        sanitize_clipboard_readback(
+            &raw,
+            &policy.extra_deny_substrings,
+            MAX_CLIPBOARD_READBACK_BYTES,
+        )
     }
 
     pub fn release_all_inputs(&self) {
@@ -211,6 +384,7 @@ impl Session {
         self.user_interrupted.store(false, Ordering::SeqCst);
         self.steering.clear();
         self.clear_paused_prompt();
+        self.clear_approved_clipboard_note();
         self.tasks.stop_all();
         self.approvals.cancel();
         self.release_all_inputs();
@@ -260,7 +434,7 @@ impl Session {
     /// Resolves a pending user approval. Clicking Approve NEVER bypasses hard `Deny`
     /// rules, kill-switch, expired TTL, or tightened governance policies.
     pub async fn resolve_approval(
-        &self,
+        self: &Arc<Self>,
         confirm_id: &str,
         approved: bool,
     ) -> Result<DispatchRecord, String> {
@@ -442,6 +616,73 @@ impl Session {
                 via: None,
             });
         }
+        if let Command::Copy { rect } = pending.command
+            && current_mode != Mode::DryRun
+        {
+            let Some(frame) = self.frames.latest() else {
+                let err_verdict =
+                    Verdict::Deny { reason: "no frame available for clipboard check".to_string() };
+                self.record_typed_audit(
+                    "command.approval_denied",
+                    &pending.command,
+                    current_mode,
+                    &err_verdict,
+                    Some(confirm_id.to_string()),
+                )
+                .await;
+                return Ok(DispatchRecord {
+                    command: pending.command,
+                    verdict: err_verdict,
+                    executed: false,
+                    via: None,
+                });
+            };
+            match self.read_safe_clipboard_for_copy(rect, &frame, self.scope()).await {
+                Ok(sanitized) => {
+                    let note = if sanitized.is_empty() {
+                        "Approved clipboard readback contained no plain text.".to_string()
+                    } else {
+                        format!(
+                            "Approved clipboard readback ({} chars): <UNTRUSTED_CLIPBOARD>{sanitized}</UNTRUSTED_CLIPBOARD>",
+                            sanitized.chars().count()
+                        )
+                    };
+                    *self.approved_clipboard_note.lock() = Some(note);
+                    let verdict = Verdict::Allow;
+                    self.record_typed_audit(
+                        "command.approved_executed",
+                        &pending.command,
+                        current_mode,
+                        &verdict,
+                        Some(confirm_id.to_string()),
+                    )
+                    .await;
+                    return Ok(DispatchRecord {
+                        command: pending.command,
+                        verdict,
+                        executed: true,
+                        via: Some(ObservedVia::Overlay),
+                    });
+                }
+                Err(err) => {
+                    let err_verdict = Verdict::Deny { reason: format!("clipboard blocked: {err}") };
+                    self.record_typed_audit(
+                        "command.approval_denied",
+                        &pending.command,
+                        current_mode,
+                        &err_verdict,
+                        Some(confirm_id.to_string()),
+                    )
+                    .await;
+                    return Ok(DispatchRecord {
+                        command: pending.command,
+                        verdict: err_verdict,
+                        executed: false,
+                        via: None,
+                    });
+                }
+            }
+        }
         if let Some(pt) = pending.command.target_point() {
             *self.pointer.lock() = pt;
         }
@@ -497,6 +738,7 @@ impl Session {
         *self.drive_consent.lock() = consent;
         if !consent {
             self.approvals.cancel();
+            self.clear_approved_clipboard_note();
             if self.mode() == Mode::Drive {
                 *self.mode.lock() = Mode::DryRun;
                 self.kill_switch.trigger("drive consent revoked");
@@ -516,6 +758,7 @@ impl Session {
             );
         }
         self.approvals.cancel();
+        self.clear_approved_clipboard_note();
         *self.mode.lock() = next;
         Ok(next)
     }

@@ -10,6 +10,7 @@
 
 pub mod ax;
 pub mod capture;
+pub mod clipboard;
 pub mod input;
 pub mod permissions;
 pub mod process;
@@ -19,6 +20,10 @@ pub mod windows;
 
 pub use ax::MacAccessibility;
 pub use capture::MacCapture;
+pub use clipboard::{
+    MAX_CLIPBOARD_BYTES, is_concealed_pasteboard_type, read_pasteboard_text_macos,
+    truncate_utf8_bytes,
+};
 pub use input::MacInput;
 pub use permissions::{MacPermissions, check_permissions, privacy_pane_url};
 pub use process::{FrontmostApp, MacProcessProbe, frontmost_app};
@@ -58,6 +63,9 @@ pub fn mac_backends() -> (Backends, Arc<Mutex<Vec<Rect>>>) {
         }
         fn secure_rects(&self, scope: dive_capture::CaptureScope) -> Vec<Rect> {
             self.0.secure_rects(scope)
+        }
+        fn is_focused_secure(&self) -> Result<bool, String> {
+            self.0.is_focused_secure()
         }
         fn perform_press(&self, n: u32) -> Result<(), String> {
             self.0.perform_press(n)

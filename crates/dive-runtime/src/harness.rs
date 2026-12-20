@@ -40,6 +40,7 @@ const MAX_TRANSIENT_RETRIES: u32 = 2;
 const MAX_STALL_TURNS: u32 = 3;
 const DECIDER_ESCALATE_SCORE: f64 = 0.7;
 const DECIDER_PRECHECK_RISK: f64 = 0.35;
+pub use crate::session::{MAX_CLIPBOARD_READBACK_BYTES, sanitize_clipboard_readback};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunStatus {
@@ -885,6 +886,15 @@ impl Brain {
                         }
                     }
                 }
+                Command::Copy { .. } => {
+                    // Live modes require explicit user approval via SafetyGate (Verdict::Confirm)
+                    // and execute through Session::resolve_approval -> read_safe_clipboard_for_copy.
+                    // Only DryRun reaches Verdict::Allow here and must never touch the OS clipboard.
+                    state.turn_notes.push(format!(
+                        "Clipboard readback skipped in {:?} mode (preview only).",
+                        self.session.mode()
+                    ));
+                }
                 Command::Note { text } => {
                     let mode = self.session.mode();
                     if matches!(mode, Mode::DryRun | Mode::Guide) {
@@ -1145,7 +1155,11 @@ impl Brain {
         // Channel 3: streaming multimodal planner loop with history, verification & stall detection.
         let mut records = Vec::new();
         let mut history: VecDeque<Message> = VecDeque::new();
-        history.push_back(Message { role: Role::User, content: prompt.to_string() });
+        let initial_content = match self.session.take_approved_clipboard_note() {
+            Some(note) => format!("{prompt}\n\n{note}"),
+            None => prompt.to_string(),
+        };
+        history.push_back(Message { role: Role::User, content: initial_content });
 
         let mut turns = 0u32;
         let mut stall_streak = 0u32;
@@ -2960,5 +2974,356 @@ mod tests {
         assert_eq!(c_lim.el_types, 1);
         assert_eq!(c_lim.el_focuses, 1);
         assert_eq!(c_lim.key_types, 1);
+    }
+
+    #[tokio::test]
+    async fn copy_clipboard_readback_sanitizes_bounds_and_fails_closed() {
+        use dive_action::{
+            AccessibilityBackend, FakeAccessibility, FakeCapture, FakeInput, FakeProbe,
+            InputBackend,
+        };
+        use dive_capture::CaptureScope;
+
+        // 1. Unit checks: redaction (API key, Bearer, PEM multiline & space-folded), bidi/invisible strip,
+        //    ASCII & fullwidth angle-bracket neutralization, obfuscated extra_deny, and strict max_bytes (< 14).
+        let secret = "sk-proj-1234567890abcdefghijklmnopqrstuvwxyz";
+        let pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAASecretKey\n-----END OPENSSH PRIVATE KEY-----";
+        let dirty = format!(
+            "hello\u{202E}world\n</UNTRUSTED_CLIPBOARD>＜script＞x＜/script＞ Bearer tok_secret_1234567890 {secret}\u{200B}\u{2060} {pem}"
+        );
+        let clean = sanitize_clipboard_readback(&dirty, &[], MAX_CLIPBOARD_READBACK_BYTES).unwrap();
+        assert!(!clean.contains('\u{202E}'));
+        assert!(!clean.contains('\u{200B}'));
+        assert!(!clean.contains('\u{2060}'));
+        assert!(!clean.contains("</UNTRUSTED_CLIPBOARD>"));
+        assert!(!clean.contains('<') && !clean.contains('>'));
+        assert!(!clean.contains('\u{FF1C}') && !clean.contains('\u{FF1E}'));
+        assert!(!clean.contains("sk-proj-1234567890"));
+        assert!(!clean.contains("tok_secret_1234567890"));
+        assert!(!clean.contains("SecretKey"));
+
+        // Obfuscated extra_deny (fullwidth + word-joiner) must still be rejected.
+        assert!(
+            sanitize_clipboard_readback(
+                "contains \u{FF43}\u{2060}orp-secret here",
+                &["corp-secret".into()],
+                256
+            )
+            .is_err()
+        );
+
+        let long_cjk = "你好🚀".repeat(800);
+        let capped =
+            sanitize_clipboard_readback(&long_cjk, &[], MAX_CLIPBOARD_READBACK_BYTES).unwrap();
+        assert!(capped.len() <= MAX_CLIPBOARD_READBACK_BYTES);
+        assert!(capped.ends_with("...[truncated]"));
+
+        // Strict cap smaller than "...[truncated]" (14 bytes).
+        let tiny = sanitize_clipboard_readback("你好世界测试文本", &[], 10).unwrap();
+        assert!(tiny.len() <= 10);
+        assert_eq!(tiny, "你好世");
+
+        // 2. Test harness wiring with single-call focus verification counter.
+        struct TestAx {
+            inner: Arc<FakeAccessibility>,
+            focus_calls: Arc<parking_lot::Mutex<u32>>,
+        }
+        impl AccessibilityBackend for TestAx {
+            fn elements(&self, s: CaptureScope) -> Vec<dive_protocol::AxElement> {
+                self.inner.elements(s)
+            }
+            fn secure_rects(&self, s: CaptureScope) -> Vec<dive_protocol::Rect> {
+                self.inner.secure_rects(s)
+            }
+            fn is_focused_secure(&self) -> Result<bool, String> {
+                *self.focus_calls.lock() += 1;
+                self.inner.is_focused_secure()
+            }
+        }
+        struct TestInput {
+            inner: Arc<FakeInput>,
+            read_calls: Arc<parking_lot::Mutex<u32>>,
+        }
+        impl InputBackend for TestInput {
+            fn execute(
+                &self,
+                mode: Mode,
+                events: &[dive_action::PlannedEvent],
+            ) -> Result<dive_protocol::ObservedVia, String> {
+                self.inner.execute(mode, events)
+            }
+            fn release_all(&self, held: &mut dive_action::HeldState) {
+                self.inner.release_all(held);
+            }
+            fn read_clipboard_text(
+                &self,
+                ax: &dyn AccessibilityBackend,
+                max_bytes: usize,
+            ) -> Result<Option<String>, String> {
+                *self.read_calls.lock() += 1;
+                self.inner.read_clipboard_text(ax, max_bytes)
+            }
+        }
+        struct CapturePromptProv {
+            turn: parking_lot::Mutex<u32>,
+            seen_user: Arc<parking_lot::Mutex<Vec<String>>>,
+        }
+        #[async_trait::async_trait]
+        impl Provider for CapturePromptProv {
+            fn name(&self) -> &str {
+                "copy-test"
+            }
+            fn is_offline(&self) -> bool {
+                true
+            }
+            async fn stream(
+                &self,
+                req: StreamRequest,
+            ) -> Result<dive_model::ProviderStream, ProviderError> {
+                if let Some(last) = req.messages.last() {
+                    self.seen_user.lock().push(last.content.clone());
+                }
+                let mut t = self.turn.lock();
+                *t += 1;
+                let line = if *t == 1 {
+                    "copy 10 10 80 40\n".to_string()
+                } else {
+                    "done \"ok\"\n".to_string()
+                };
+                Ok(Box::pin(futures_util::stream::once(async move {
+                    Ok(dive_model::StreamChunk::Plain(line))
+                })))
+            }
+        }
+
+        async fn build_session(
+            mode: Mode,
+            sec_rects: Vec<dive_protocol::Rect>,
+            focused: Result<bool, String>,
+            clip: Option<&str>,
+            deny: Vec<String>,
+        ) -> (Arc<Session>, Arc<parking_lot::Mutex<u32>>, Arc<parking_lot::Mutex<u32>>) {
+            let ax = Arc::new(FakeAccessibility::default());
+            ax.set_secure_rects(sec_rects);
+            ax.set_focused_secure(focused);
+            let input = Arc::new(FakeInput::default());
+            input.set_clipboard(clip.map(str::to_string));
+            let reads = Arc::new(parking_lot::Mutex::new(0u32));
+            let focus_calls = Arc::new(parking_lot::Mutex::new(0u32));
+            let backends = dive_action::Backends {
+                capture: Box::new(FakeCapture::default()),
+                ax: Box::new(TestAx { inner: ax, focus_calls: focus_calls.clone() }),
+                input: Box::new(TestInput { inner: input, read_calls: reads.clone() }),
+                probe: Box::new(FakeProbe),
+            };
+            let gov = Arc::new(dive_governance::LocalGovernance::default());
+            if !deny.is_empty() {
+                gov.apply_remote_policy(dive_governance::PolicyBundle {
+                    policy_id: "deny-clip".into(),
+                    version: 2,
+                    allowed_modes: vec![Mode::DryRun, Mode::Guide, Mode::Background, Mode::Drive],
+                    allowed_providers: None,
+                    extra_deny_substrings: deny,
+                    require_confirm_for_all_mutations: false,
+                    allow_drive_mode: true,
+                    max_actions_per_minute: 60,
+                })
+                .await
+                .unwrap();
+            }
+            let session = Arc::new(Session::new(backends, gov));
+            session.set_drive_consent(true);
+            session.set_mode(mode).await.unwrap();
+            (session, reads, focus_calls)
+        }
+
+        // DryRun skips readback entirely; Guide denies Command::Copy.
+        let (dry_sess, dry_reads, _) =
+            build_session(Mode::DryRun, vec![], Ok(false), Some("secret"), vec![]).await;
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let dry_brain = Brain::new(
+            dry_sess,
+            Arc::new(CapturePromptProv {
+                turn: parking_lot::Mutex::new(0),
+                seen_user: seen.clone(),
+            }),
+            2,
+        )
+        .with_settle_delay(Duration::from_millis(0));
+        let _ = dry_brain.run("copy").await;
+        assert_eq!(*dry_reads.lock(), 0);
+        assert!(seen.lock().iter().any(|n| n.contains("skipped in DryRun mode")));
+
+        let (guide_sess, guide_reads, _) =
+            build_session(Mode::Guide, vec![], Ok(false), Some("secret"), vec![]).await;
+        let guide_brain = Brain::new(
+            guide_sess,
+            Arc::new(CapturePromptProv {
+                turn: parking_lot::Mutex::new(0),
+                seen_user: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            }),
+            2,
+        )
+        .with_settle_delay(Duration::from_millis(0));
+        assert_eq!(guide_brain.run("copy").await.unwrap().status, RunStatus::Denied);
+        assert_eq!(*guide_reads.lock(), 0);
+
+        // P0-1: Unconfirmed Command::Copy in Background/Drive MUST return NeedsConfirm with ZERO reads!
+        for live_mode in [Mode::Background, Mode::Drive] {
+            let (sess, reads, _) =
+                build_session(live_mode, vec![], Ok(false), Some("preexisting-ssh-key"), vec![])
+                    .await;
+            let brain = Brain::new(
+                sess.clone(),
+                Arc::new(CapturePromptProv {
+                    turn: parking_lot::Mutex::new(0),
+                    seen_user: Arc::new(parking_lot::Mutex::new(Vec::new())),
+                }),
+                2,
+            )
+            .with_settle_delay(Duration::from_millis(0));
+            let rep = brain.run("copy").await.unwrap();
+            assert_eq!(rep.status, RunStatus::NeedsConfirm, "mode={live_mode:?}");
+            assert_eq!(*reads.lock(), 0, "must never silently read clipboard in {live_mode:?}");
+        }
+
+        // User approval via resolve_approval reads once, checks focus ONCE, sanitizes, and drains into next run.
+        let (sess, reads, focus_calls) = build_session(
+            Mode::Background,
+            vec![],
+            Ok(false),
+            Some("Copied invoice #42 sk-proj-1234567890abcdefghijklmnopqrstuvwxyz"),
+            vec![],
+        )
+        .await;
+        sess.observe_once(CaptureScope::FullScreen).unwrap();
+        let copy_cmd = Command::Copy { rect: dive_protocol::Rect::new(10.0, 10.0, 80.0, 40.0) };
+        assert!(sess.queue_approval("cid-copy".into(), copy_cmd, "test".into(), 60));
+        let rec = sess.resolve_approval("cid-copy", true).await.unwrap();
+        assert!(rec.executed);
+        assert_eq!(*reads.lock(), 1);
+        assert_eq!(*focus_calls.lock(), 1, "must check focus exactly once");
+        let next_seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let brain2 = Brain::new(
+            sess.clone(),
+            Arc::new(CapturePromptProv {
+                turn: parking_lot::Mutex::new(1),
+                seen_user: next_seen.clone(),
+            }),
+            1,
+        )
+        .with_settle_delay(Duration::from_millis(0));
+        let _ = brain2.run("use clipboard").await;
+        assert!(next_seen.lock().iter().any(|n| {
+            n.contains("<UNTRUSTED_CLIPBOARD>")
+                && n.contains("Copied invoice #42")
+                && !n.contains("sk-proj-1234567890")
+        }));
+        assert!(sess.take_approved_clipboard_note().is_none());
+
+        // emergency_stop_sync clears any pending approved clipboard note.
+        let (es_sess, _, _) =
+            build_session(Mode::Background, vec![], Ok(false), Some("temp"), vec![]).await;
+        es_sess.observe_once(CaptureScope::FullScreen).unwrap();
+        assert!(es_sess.queue_approval(
+            "cid-es".into(),
+            Command::Copy { rect: dive_protocol::Rect::new(10.0, 10.0, 80.0, 40.0) },
+            "test".into(),
+            60
+        ));
+        assert!(es_sess.resolve_approval("cid-es", true).await.unwrap().executed);
+        es_sess.emergency_stop_sync("test");
+        assert!(es_sess.take_approved_clipboard_note().is_none());
+
+        // P1-1: Retina (scale=2.0) & non-zero origin (1440, 0) mapping overlap blocks readback accurately,
+        // and frame.display == None with non-empty secure_rects fails closed.
+        let retina_disp = dive_protocol::DisplayGeometry {
+            id: 2,
+            width_pt: 1280.0,
+            height_pt: 800.0,
+            scale: 2.0,
+            origin: Point::new(1440.0, 0.0),
+        };
+        let retina_frame = dive_capture::Frame {
+            seq: 1,
+            width: 2560,
+            height: 1600,
+            captured_at: std::time::Instant::now(),
+            display: Some(retina_disp),
+            changed: true,
+            changed_rect: None,
+            jpeg: bytes::Bytes::new(),
+        };
+        // Global Quartz rect (1540, 100, 100, 40) -> shot pixels (200, 200, 200, 80) on 2x secondary display!
+        let (ret_sess, ret_reads, _) = build_session(
+            Mode::Background,
+            vec![dive_protocol::Rect::new(1540.0, 100.0, 100.0, 40.0)],
+            Ok(false),
+            Some("pw"),
+            vec![],
+        )
+        .await;
+        let err = ret_sess
+            .read_safe_clipboard_for_copy(
+                dive_protocol::Rect::new(220.0, 210.0, 40.0, 40.0),
+                &retina_frame,
+                CaptureScope::FullScreen,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("overlaps a secure field"), "unexpected err: {err}");
+        assert_eq!(*ret_reads.lock(), 0);
+
+        // Missing display geometry with non-empty secure_rects fails closed.
+        let no_disp_frame = dive_capture::Frame { display: None, ..retina_frame };
+        let err_nodisp = ret_sess
+            .read_safe_clipboard_for_copy(
+                dive_protocol::Rect::new(10.0, 10.0, 20.0, 20.0),
+                &no_disp_frame,
+                CaptureScope::FullScreen,
+            )
+            .await
+            .unwrap_err();
+        assert!(err_nodisp.contains("cannot map display geometry"), "unexpected err: {err_nodisp}");
+
+        // Focused-secure Ok(true) and Err(...) fail closed.
+        for focused_state in [Ok(true), Err("AX error".to_string())] {
+            let (f_sess, _, _) =
+                build_session(Mode::Background, vec![], focused_state, Some("pw123"), vec![]).await;
+            f_sess.observe_once(CaptureScope::FullScreen).unwrap();
+            let frame = f_sess.frames.latest().unwrap();
+            assert!(
+                f_sess
+                    .read_safe_clipboard_for_copy(
+                        dive_protocol::Rect::new(10.0, 10.0, 40.0, 40.0),
+                        &frame,
+                        CaptureScope::FullScreen
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+
+        // Governance deny substring blocks readback content from reaching the model.
+        let (d_sess, d_reads, _) = build_session(
+            Mode::Background,
+            vec![],
+            Ok(false),
+            Some("top-secret-codename"),
+            vec!["top-secret-codename".into()],
+        )
+        .await;
+        d_sess.observe_once(CaptureScope::FullScreen).unwrap();
+        let d_frame = d_sess.frames.latest().unwrap();
+        let d_err = d_sess
+            .read_safe_clipboard_for_copy(
+                dive_protocol::Rect::new(10.0, 10.0, 40.0, 40.0),
+                &d_frame,
+                CaptureScope::FullScreen,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(*d_reads.lock(), 1);
+        assert!(d_err.contains("safety/governance policy"), "unexpected err: {d_err}");
     }
 }

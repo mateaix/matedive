@@ -151,6 +151,17 @@ impl InputBackend for MacInput {
             let _ = evs;
         }
     }
+
+    fn read_clipboard_text(
+        &self,
+        ax: &dyn AccessibilityBackend,
+        max_bytes: usize,
+    ) -> Result<Option<String>, String> {
+        if ax.is_focused_secure()? {
+            return Err("refusing clipboard readback while secure field is focused".to_string());
+        }
+        crate::clipboard::read_pasteboard_text_macos(max_bytes)
+    }
 }
 
 #[cfg(target_os = "macos")]

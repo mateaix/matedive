@@ -95,6 +95,24 @@ impl AccessibilityBackend for MacAccessibility {
         self.secure_rects.lock().clone()
     }
 
+    fn is_focused_secure(&self) -> Result<bool, String> {
+        if !check_permissions().accessibility {
+            return Err("accessibility permission required to verify non-secure focus".to_string());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            match ax_ffi::focused_element_is_secure() {
+                Ok(Some(is_sec)) => Ok(is_sec),
+                Ok(None) => Err("cannot verify focused element (no AX value)".to_string()),
+                Err(e) => Err(e),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err("macOS AX unavailable".to_string())
+        }
+    }
+
     fn perform_press(&self, n: u32) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         {
@@ -193,6 +211,7 @@ mod ax_ffi {
         fn AXUIElementGetTypeID() -> usize;
         fn AXValueGetTypeID() -> usize;
         fn AXUIElementCreateApplication(pid: i32) -> *mut c_void;
+        fn AXUIElementCreateSystemWide() -> *mut c_void;
         fn AXUIElementSetMessagingTimeout(el: *mut c_void, timeout_s: f32) -> i32;
         fn AXUIElementCopyAttributeValue(
             el: *mut c_void,
@@ -633,6 +652,61 @@ mod ax_ffi {
             AXUIElementPerformAction(el.as_ptr(), (act.as_ref() as *const CFString).cast())
         };
         if rc == 0 { Ok(()) } else { Err(format!("AXPerformAction({action}) failed: {rc}")) }
+    }
+
+    const K_AX_ERROR_NO_VALUE: i32 = -25212;
+
+    /// Returns `Ok(Some(true))` if the system-wide focused AX element is secure or sensitive,
+    /// `Ok(Some(false))` if confirmed non-secure, `Ok(None)` if no element reports focus,
+    /// and `Err(...)` on any AX error (fail closed).
+    pub fn focused_element_is_secure() -> Result<Option<bool>, String> {
+        let sys_ptr = unsafe { AXUIElementCreateSystemWide() };
+        let Some(sys) = AxRef::from_owned(sys_ptr) else {
+            return Err("AXUIElementCreateSystemWide failed".to_string());
+        };
+        let attr = CFString::from_str("AXFocusedUIElement");
+        let mut out: *const c_void = std::ptr::null();
+        let rc = unsafe {
+            AXUIElementCopyAttributeValue(
+                sys.as_ptr(),
+                (attr.as_ref() as *const CFString).cast(),
+                &mut out,
+            )
+        };
+        if rc == K_AX_ERROR_NO_VALUE {
+            if !out.is_null() {
+                unsafe { CFRelease(out) };
+            }
+            return Ok(None);
+        }
+        if rc != 0 || out.is_null() {
+            if !out.is_null() {
+                unsafe { CFRelease(out) };
+            }
+            return Err(format!("AXFocusedUIElement query failed: {rc}"));
+        }
+        let Some(focused) = AxRef::from_owned(out as *mut c_void) else {
+            return Err("AXFocusedUIElement returned non-element".to_string());
+        };
+        let raw_role = attr_string(&focused, "AXRole").unwrap_or_default();
+        let subrole = attr_string(&focused, "AXSubrole");
+        if is_secure_role(&raw_role, subrole.as_deref()) {
+            return Ok(Some(true));
+        }
+        if let Some(role_desc) = attr_string(&focused, "AXRoleDescription") {
+            let rd = role_desc.to_ascii_lowercase();
+            if rd.contains("secure") || rd.contains("password") {
+                return Ok(Some(true));
+            }
+        }
+        for key in ["AXTitle", "AXDescription", "AXPlaceholderValue", "AXIdentifier"] {
+            if let Some(val) = attr_string(&focused, key)
+                && dive_safety::is_sensitive_field(&val)
+            {
+                return Ok(Some(true));
+            }
+        }
+        Ok(Some(false))
     }
 
     pub fn set_focused(el: &AxRef, focused: bool) -> Result<(), String> {

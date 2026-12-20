@@ -262,6 +262,17 @@ impl SafetyGate {
                 }
                 Verdict::Allow
             }
+            Command::Copy { .. } => {
+                if ctx.mode == Mode::DryRun {
+                    Verdict::Allow
+                } else {
+                    // Always require explicit user approval before reading system clipboard,
+                    // even when confirmations are turned off (prevents silent exfiltration).
+                    Verdict::Confirm {
+                        reason: "reading system clipboard requires user approval".to_string(),
+                    }
+                }
+            }
             _ => {
                 if cmd.is_mutating() && cfg.require_confirm_for_all_mutations {
                     Verdict::Confirm {
@@ -536,5 +547,22 @@ mod tests {
             Verdict::Confirm { .. }
         ));
         assert_eq!(gate.evaluate(&Command::ElementFocus { n: 3 }, &c, &cfg), Verdict::Allow);
+    }
+
+    #[test]
+    fn copy_requires_approval_in_live_modes_even_when_confirmations_off() {
+        let gate = SafetyGate::new();
+        let cfg = GateConfig { confirmations_enabled: false, ..GateConfig::default() };
+        let copy = Command::Copy { rect: Rect::new(10.0, 10.0, 80.0, 40.0) };
+
+        assert_eq!(gate.evaluate(&copy, &ctx(Mode::DryRun, &[]), &cfg), Verdict::Allow);
+        assert!(matches!(gate.evaluate(&copy, &ctx(Mode::Guide, &[]), &cfg), Verdict::Deny { .. }));
+        assert!(matches!(
+            gate.evaluate(&copy, &ctx(Mode::Background, &[]), &cfg),
+            Verdict::Confirm { .. }
+        ));
+        let mut drive_ctx = ctx(Mode::Drive, &[]);
+        drive_ctx.drive_consent = true;
+        assert!(matches!(gate.evaluate(&copy, &drive_ctx, &cfg), Verdict::Confirm { .. }));
     }
 }
