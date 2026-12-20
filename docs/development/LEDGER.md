@@ -1,0 +1,71 @@
+# MateDive v0.1.0 — Persistent Development Ledger
+
+> Single source of truth for multi-round progress, architectural decisions, test evidence, open defects, and next actions. Update at the end of every round before committing.
+
+## Master Roadmap
+
+| Round | Focus | Status | Commit |
+| :--- | :--- | :--- | :--- |
+| **R1** | Source analysis, parity matrix, Edition 2024 / Resolver 3 workspace, 5-language i18n, core protocols, safety, governance SPI, runtime smoke loop, React 19 + Tauri 2 shell | Completed | Pending push |
+| **R2** | Desktop prototype & interactive overlay: system tray, global hotkeys, floating assistant, independent AI cursor, target highlight, screen annotations, state animations | Pending | — |
+| **R3** | Native macOS perception & execution: ScreenCaptureKit + watchdog, ChangeGate, `AXUIElement` tree, window detection, `CGEvent` / `CGEventPostToPid` (fields 91/92), `CGEventTap` | Pending | — |
+| **R4** | Rust Agent Harness: real cloud/local model HTTP/SSE adapters (OpenAI, Anthropic, Gemini, Ollama/OpenAI-compat), `Decider`, streaming planning, execution, verification, recovery | Pending | — |
+| **R5** | Real-time multimodal interaction: `cpal` mic capture, streaming STT/TTS, barge-in, OpenAI Realtime / Gemini Live | Pending | — |
+| **R6** | Security & operating modes: full Dry-run/Guide/Background/Drive enforcement, permission flows, approval UI, privacy guard, emergency stop | Pending | — |
+| **R7** | Governance interfaces & extensions: local governance endpoints, `rmcp` MCP server (9 tools), versioned protocol hardening | Pending | — |
+| **R8** | Comprehensive acceptance & release: real desktop E2E (FixtureApp), benchmarks, independent adversarial review, regression, macOS packaging | Pending | — |
+
+## Architectural Decision Log (ADR)
+
+- **ADR-001 (Rust Edition 2024 + Cargo Resolver 3)**: Toolchain is `rustc 1.96.0` / `cargo 1.96.0`. All workspace crates use `edition = "2024"`, `resolver = "3"`, and latest stable crates.io versions verified on 2026-12-20.
+- **ADR-002 (React 19 + Tauri 2 `src-tauri` Desktop Shell)**: Per explicit user override, desktop frontend uses **React 19 + TypeScript + Vite + Tailwind CSS 4** inside `apps/desktop/` with Tauri 2 host in `apps/desktop/src-tauri/` (no Vue).
+- **ADR-003 (Strongly Typed `Command` AST, Drop `pycompat`)**: Unlike Freefall's Python migration crates (`pycompat` + `fancy-regex` + JSON `Map`), MateDive uses a single shared typed `enum Command`, linear-time `regex` + deterministic shell state-machine normalizers, and native `tokio` async throughout.
+- **ADR-004 (Decoupled Local-First `dive-governance` SPI)**: Zero JVM, database, or middleware dependencies in v0.1.0. `LocalGovernance` merges optional remote `PolicyBundle`s monotonically (tighten-only), ensuring remote governance can never weaken or bypass `dive-safety`.
+- **ADR-005 (Pure-Rust Core + Trait-Isolated OS Adapters)**: `dive-runtime` depends strictly on traits (`Backends`, `Provider`, `Decider`, `Governance`) and never directly on `dive-macos`/`dive-windows`/`dive-linux`.
+- **ADR-006 (5-Language i18n — `mateone` Standard)**: Support `en` (primary), `zh-CN`, `ja`, `es`, and `ko` across protocol (`dive_protocol::Locale`), desktop React i18n (`apps/desktop/src/i18n/`), and root READMEs, with automated Vitest key-parity verification.
+
+## Latest Dependency Versions Snapshot (2026-12-20)
+
+- **Rust**: `serde 1.0.230`, `serde_json 1.0.157`, `thiserror 2.0.21`, `anyhow 1.0.105`, `tokio 1.54.2`, `tokio-tungstenite 0.30.0`, `futures-util 0.3.34`, `bytes 1.12.2`, `tracing 0.1.45`, `tracing-subscriber 0.3.24`, `reqwest 0.13.5`, `regex 1.13.2`, `unicode-normalization 0.1.26`, `url 2.5.9`, `uuid 1.29.3`, `chrono 0.4.46`, `clap 4.6.10`, `image 0.25.10`, `jpeg-encoder 0.7.1`, `cpal 0.18.2`, `rubato 5.1.1`, `objc2 0.6.5`, `objc2-foundation 0.3.2`, `objc2-app-kit 0.3.2`, `objc2-core-graphics 0.3.2`, `objc2-core-foundation 0.3.2`, `libc 0.2.192`, `tauri 2.13.1`, `tauri-build 2.8.1`, `tauri-plugin-global-shortcut 2.4.1`, `tauri-plugin-opener 2.7.3`, `keyring 4.2.0`, `rmcp 3.16.0`, `axum 0.8.9`, `criterion 0.8.2`, `jsonschema 0.66.1`, `sha2 0.11.3`, `hmac 0.13.0`, `hex 0.4.3`, `base64 0.23.1`, `parking_lot 0.13.0`, `tower-http 0.7.1`, `async-trait 0.1.92`, `screencapturekit 12.0.2`.
+- **Frontend (npm)**: `react 19.3.1`, `react-dom 19.3.1`, `@types/react 19.3.4`, `@types/react-dom 19.3.0`, `@vitejs/plugin-react 6.3.1`, `vite 8.4.4`, `typescript 7.1.2`, `@tauri-apps/api 2.13.0`, `@tauri-apps/cli 2.13.1`, `@tauri-apps/plugin-global-shortcut 2.4.1`, `@tauri-apps/plugin-opener 2.7.3`, `tailwindcss 4.3.5`, `@tailwindcss/vite 4.3.5`, `lucide-react 1.94.0`, `vitest 5.1.2`.
+
+## R1 Execution Log
+
+### Checklist
+- [x] Deep read-only analysis of Freefall reference repo (protocol, Rust clients, macOS Swift app, Python Brain harness/safety/models/live/voice/benchmarks)
+- [x] Git init & root files (`.gitignore`, `LICENSE`, `NOTICE`, `rustfmt.toml`, `README.md`, `README.{zh-CN,ja,es,ko}.md`, `AGENTS.md`)
+- [x] Architecture docs, Freefall parity matrix, harness standards, persistent ledger
+- [x] Canonical JSON Schemas (`matedive-protocol.v1.json`, `governance-spi.v1.json`), Java governance guide, macOS packaging templates
+- [x] Cargo workspace & 16 crates + `xtask` implemented with real unit/schema tests
+- [x] `apps/desktop` React 19 + Tauri 2 (`src-tauri`) shell with 5-language i18n (`mateone` standard) built and wired to `dive-runtime`
+- [x] Full verification (`npm test`, `npm run build`, `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace`, `matedive-cli smoke`)
+- [x] Independent adversarial review & all 5 P0 + 7 P1 findings fixed and regressed
+- [ ] R1 git commit & push (`rex <rex@easeos.com>` -> `https://github.com/mateaix/matedive.git`)
+
+### Test Evidence
+- `cd apps/desktop && npm test`: **3/3 passed** (Vitest 5.1.2, 100% key parity across `en`, `zh-CN`, `ja`, `es`, `ko`, normalization & interpolation).
+- `cd apps/desktop && npm run build`: **PASS** (`tsc --noEmit` + Vite 8.4.4, built in 124 ms; `dist/assets/index-rb56w-cw.js` 233.24 kB).
+- `cargo fmt --all -- --check`: **PASS**.
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings).
+- `cargo test --workspace`: **39/39 passed, 0 failed** (protocol schema parity, governance monotonic tightening & schema parity, safety obfuscation/UTF-8/ReDoS/TypedLine/homoglyph, capture ChangeGate & password mask, vision FrameGuard, grounding staleness, action drag/safe-release, model StreamGuard UTF-8, voice VAD noise-escape & Korean NFC stop-word, live resampler, overlay Flight & ConfirmGuard, platform key tables, MCP registry/auth).
+- `cargo run -p dive-runtime --bin matedive-cli -- smoke`: **PASS** (`matedive-cli smoke OK | instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+
+### Adversarial Review Summary (R1)
+Independent reviewer subagent (`R1 Adversarial Reviewer`) audited workspace DAG, deps, 5-language i18n, protocol, safety, governance, runtime, and supporting crates. Fixed all 5 P0 + 7 P1 findings:
+- **P0-1**: UTF-8 `floor_char_boundary` slicing in `deny.rs`/`redact.rs` + fail-closed `RequireConfirm` when input exceeds `MAX_SCAN_BYTES`.
+- **P0-2**: Enforced `validate_open_target` in both `match_instant` and `SafetyGate::evaluate`; rejected CLI flags (`-`) and filesystem paths (`/`, `\`, `~`, `.`).
+- **P0-3**: Changed `PolicyBundle::allowed_providers` to `Option<Vec<String>>` (`None` = unrestricted, `Some([])` = deny all) so disjoint intersections can never widen to allow-all.
+- **P0-4**: Byte-prefix + `is_char_boundary` check in `StreamGuard::push` to prevent multibyte retry panics.
+- **P0-5**: Checked assembled `TypedLine` + overflow on newline in `Type`/`ElementType` before confirm/allow.
+- **P1-1..7**: Octal ANSI-C decoding & NFKC folding & missing Unix/Windows deny patterns (`deny.rs`), backspace/`ctrl+m`/`ctrl+j`/extra close combos (`gate.rs`), cross-platform `is_secure_field`, `Session`/`Brain` enforcement of `allowed_modes`/`allowed_providers`/`max_actions_per_minute` + kill-switch re-check + per-turn re-observation + fail-closed parse errors, Korean Hangul NFC fix in `dive-voice::is_stop`, parser rounding/NaN/trailing-quote/comma-in-quote/`keep`-in-quote fixes (`command.rs`), `FrameRing::wait_change_after` lost-wakeup fix (`notified.as_mut().enable()`).
+
+### Open Issues / Risks (Deferred P2 Backlog for R2–R7)
+- `ClientEvent`/`BrainEvent` enum-level `deny_unknown_fields` in `dive-protocol/src/wire.rs`.
+- `PlannedEvent::TypeChunk`/`ElementType` need an opaque (non-Display) payload carrier when wiring real OS input backends in R3.
+- `dive-safety::interrupt` Escape keycode currently macOS `53`; generalize per platform in R3/R6.
+- `dive-mcp::constant_time_eq` early-return on length mismatch to harden in R7.
+- Tighten `apps/desktop/src-tauri/tauri.conf.json` CSP before release (R8).
+- Add real OS adapters in R2 (`NSPanel`, tray, hotkeys, React Canvas AI cursor & annotations) and R3 (ScreenCaptureKit + watchdog, `AXUIElement`, `CGEventPostToPid` fields 91/92, `CGEventTap`).
+
+### Next Round Plan (R2)
+Build the interactive desktop prototype & overlay on macOS: tray icon + menu, global hotkeys (`Ctrl+Space` hold / `Shift+Cmd+Space` command box), notch-safe floating command panel, per-display non-activating `NSPanel` overlays, React Canvas independent AI cursor (Bézier flight + spring + comet trail + ripples), target highlight & drawing annotations, and state animations.

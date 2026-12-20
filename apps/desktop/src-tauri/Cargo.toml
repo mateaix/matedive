@@ -1,0 +1,29 @@
+[package]
+name = "matedive-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "matedive_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+dive-action.workspace = true
+dive-governance.workspace = true
+dive-overlay.workspace = true
+dive-protocol.workspace = true
+dive-runtime.workspace = true
+dive-safety.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri.workspace = true
+tauri-plugin-global-shortcut.workspace = true
+tauri-plugin-opener.workspace = true
+
+[lints]
+workspace = true

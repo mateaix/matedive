@@ -1,0 +1,32 @@
+# MateDive
+
+[English](README.md) · **简体中文** · [日本語](README.ja.md) · [Español](README.es.md) · [한국어](README.ko.md)
+
+**MateDive** 是一个基于 **Rust（Edition 2024，Cargo Resolver 3）+ Tauri 2 + React 19 + TypeScript + Vite + Tailwind CSS 4** 构建的跨平台、模型无关的实时 Computer Use Agent。
+
+项目坚持本地优先（零 JVM、外部数据库或中间件依赖），参考 OpenAI Skydive 与 Freefall，同时通过 `dive-governance` 与版本化 JSON Schema 为未来的 Java/Spring Boot 企业治理生态（**MateGovern**、**MateHive**、**MateOne**）预留解耦、仅允许收紧策略的扩展接口。
+
+## 当前状态
+
+正在多轮推进 **v0.1.0**（macOS 优先，预留 Windows/Linux 适配接口）。进度与测试证据见 [docs/development/LEDGER.md](docs/development/LEDGER.md)。
+
+## 工程结构
+
+- `apps/desktop/`：Tauri 2（`src-tauri`）+ React 19 + TypeScript + Vite + Tailwind CSS 4 桌面应用（支持 5 种界面语言）。
+- `crates/`：16 个 Rust 模块化 crate（`dive-protocol`、`dive-safety`、`dive-governance`、`dive-capture`、`dive-vision`、`dive-grounding`、`dive-action`、`dive-model`、`dive-voice`、`dive-live`、`dive-overlay`、`dive-runtime`、`dive-macos`、`dive-windows`、`dive-linux`、`dive-mcp`）。
+- `protocols/`：JSON Schema Draft 2020-12 通信与治理契约。
+- `integrations/java-governance/`：面向 Java/Spring Boot 控制平面的解耦集成规范。
+
+## 快速开始
+
+```bash
+cd apps/desktop && npm install && npm test && npm run build && cd ../..
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo run -p dive-runtime --bin matedive-cli -- smoke
+```
+
+## 开源协议
+
+MIT — 详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。

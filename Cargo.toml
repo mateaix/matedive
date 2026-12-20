@@ -1,0 +1,88 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/dive-protocol",
+    "crates/dive-safety",
+    "crates/dive-governance",
+    "crates/dive-capture",
+    "crates/dive-vision",
+    "crates/dive-grounding",
+    "crates/dive-action",
+    "crates/dive-model",
+    "crates/dive-voice",
+    "crates/dive-live",
+    "crates/dive-overlay",
+    "crates/dive-runtime",
+    "crates/dive-macos",
+    "crates/dive-windows",
+    "crates/dive-linux",
+    "crates/dive-mcp",
+    "xtask",
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+repository = "https://github.com/mateaix/matedive"
+
+[workspace.dependencies]
+# Internal crates
+dive-protocol = { path = "crates/dive-protocol" }
+dive-safety = { path = "crates/dive-safety" }
+dive-governance = { path = "crates/dive-governance" }
+dive-capture = { path = "crates/dive-capture" }
+dive-vision = { path = "crates/dive-vision" }
+dive-grounding = { path = "crates/dive-grounding" }
+dive-action = { path = "crates/dive-action" }
+dive-model = { path = "crates/dive-model" }
+dive-voice = { path = "crates/dive-voice" }
+dive-live = { path = "crates/dive-live" }
+dive-overlay = { path = "crates/dive-overlay" }
+dive-runtime = { path = "crates/dive-runtime" }
+dive-macos = { path = "crates/dive-macos" }
+dive-windows = { path = "crates/dive-windows" }
+dive-linux = { path = "crates/dive-linux" }
+dive-mcp = { path = "crates/dive-mcp" }
+
+# Core / async / serialization (latest stable versions)
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+anyhow = "1.0.105"
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "sync", "time", "io-util", "fs", "signal"] }
+futures-util = "0.3.34"
+bytes = "1.12.2"
+async-trait = "0.1.92"
+parking_lot = "0.13.0"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+regex = "1.13.2"
+unicode-normalization = "0.1.26"
+url = "2.5.9"
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+chrono = { version = "0.4.46", features = ["serde"] }
+clap = { version = "4.6.10", features = ["derive"] }
+jpeg-encoder = "0.7.1"
+libc = "0.2.192"
+sha2 = "0.11.3"
+hmac = "0.13.0"
+hex = "0.4.3"
+base64 = "0.23.1"
+jsonschema = "0.66.1"
+
+# Desktop (Tauri 2)
+tauri = { version = "2.13.1", features = ["tray-icon", "macos-private-api"] }
+tauri-build = "2.8.1"
+tauri-plugin-global-shortcut = "2.4.1"
+tauri-plugin-opener = "2.7.3"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

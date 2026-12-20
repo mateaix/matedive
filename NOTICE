@@ -1,0 +1,19 @@
+# Third-Party Attribution
+
+MateDive is licensed under the MIT License.
+
+Parts of MateDive's wire protocol design, safety rule concepts, coordinate
+mapping math, animation physics constants, and platform keycode tables are
+inspired by or adapted from open-source MIT-licensed projects:
+
+1. **Freefall** (https://github.com/freefall-ai/freefall)
+   Copyright (c) 2026 Freefall contributors
+   Licensed under the MIT License.
+
+2. **Voice-control-agent** (aievolutionpl/Voice-control-agent)
+   Windows virtual key table and absolute mouse mapping concepts originally
+   attributed in Freefall's `clients/windows/src/keys.rs`.
+   Licensed under the MIT License.
+
+The original Freefall reference repository was consulted read-only and is not
+modified by MateDive.

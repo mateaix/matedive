@@ -1,0 +1,24 @@
+# Rust
+/target/
+/apps/desktop/src-tauri/target/
+/apps/desktop/src-tauri/gen/
+**/*.rs.bk
+
+# Node / Frontend
+/apps/desktop/node_modules/
+/apps/desktop/dist/
+npm-debug.log*
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Local runtime & secrets
+.env
+.env.*
+!.env.example
+.matedive-local/
+*.log

@@ -1,0 +1,84 @@
+# MateDive v0.1.0 — System Architecture Overview
+
+## 1. High-Level Execution Plane vs Governance Control Plane
+
+MateDive enforces strict decoupling between the real-time **Rust Execution Plane** (local-first, sub-50ms overhead, zero JVM/DB dependency) and the optional future **Java Enterprise Governance Control Plane** (`MateGovern`, `MateHive`, `MateOne`).
+
+```mermaid
+flowchart TD
+    UI["Desktop Shell (Tauri 2 + React 19 + TS + Vite)"]
+    OVERLAY["Overlay Layer (Per-display NSPanel + React Canvas)"]
+    RUNTIME["dive-runtime (Agent Harness, Session, 4 Modes, Instant Channel)"]
+    PROTO["dive-protocol (Wire v1, Typed Command AST, LineParser, Mapping)"]
+    SAFETY["dive-safety (Fail-Closed SafetyGate, Deny, Risk, KillSwitch, Redact)"]
+    GOV["dive-governance (SPI Traits + LocalGovernance + Broadcast Bus)"]
+    MODEL["dive-model (Provider/Decider Traits, StreamGuard, LocalDecider)"]
+    LIVE["dive-live (LiveBackend, Barge-in, PCM16 Resampler)"]
+    VOICE["dive-voice (EnergyVAD + Noise Escape, EarlyTranscriber, is_stop)"]
+    CAP["dive-capture & dive-vision (ChangeGate, FrameRing, Mask, FrameGuard)"]
+    GND["dive-grounding (ElementTableStore, 3-Tier Resolver)"]
+    ACT["dive-action (EventPlanner, HeldState, ActionExecutor)"]
+    OS["Platform Adapters (dive-macos / dive-windows / dive-linux)"]
+    MCP["dive-mcp (9-Tool Registry, Loopback Auth)"]
+    JAVA["Future Java/Spring Boot Plane (MateGovern / MateHive / MateOne)"]
+
+    UI --> RUNTIME
+    OVERLAY --> UI
+    RUNTIME --> PROTO
+    RUNTIME --> SAFETY
+    RUNTIME --> GOV
+    RUNTIME --> MODEL
+    RUNTIME --> LIVE
+    RUNTIME --> VOICE
+    RUNTIME --> CAP
+    RUNTIME --> GND
+    RUNTIME --> ACT
+    MCP --> RUNTIME
+    GOV --> SAFETY
+    ACT --> CAP
+    ACT --> GND
+    MODEL --> SAFETY
+    UI --> OS
+    OS --> CAP
+    OS --> ACT
+    JAVA -. "Optional Async SPI / JSON Schema v1 (tighten-only)" .-> GOV
+```
+
+## 2. Three Execution Channels
+
+1. **Channel 1 — Local Instant Commands (`dive-runtime::instant`)**:
+   Deterministic zero-LLM grammar (`open`, `scroll`, `again`, `next/prev tab`, `zoom`, `undo`, `press`, `click`, `type`). Routes through `SafetyGate`, `Governance` audit hooks, and `ActionExecutor`. Target overhead: <= 25 ms.
+2. **Channel 2 — Live Multimodal Session (`dive-live`)**:
+   Always-on full-duplex audio (24 kHz wire / 16 kHz Gemini & Qwen) + adaptive change-gated frames. Forces semantic `@target` / `@tN` resolution via `dive-grounding`, never raw ungrounded coordinates. Supports instant barge-in and spoken stop.
+3. **Channel 3 — Complex Task Planner (`dive-runtime::harness`)**:
+   Multi-turn streaming vision-action loop: `Provider::stream` -> `StreamGuard` (dedup/reorder/divergence halt) -> `LineParser` -> speculative `SafetyGate::evaluate` -> `Governance::audit` -> `ActionExecutor::execute` -> settle & verification -> repeat/stall guard.
+
+## 3. Four Operating Modes
+
+| Mode | Acts on OS? | Acting Lock | Safety Gate | Semantics |
+| :--- | :--- | :--- | :--- | :--- |
+| `DryRun` | No | No | `live = false` (records would-ask) | Default safe mode; plans and logs commands without posting OS events. |
+| `Guide` | Never | No | Enforced (`live = true`) | Only non-mutating verbs (`say`, `done`, `note`, `task`, `wait`, `inspect`, `point`, `draw`). |
+| `Background` | Yes (target PID) | Yes | Always enforced | AX-first + `CGEventPostToPid` (with window fields 91/92) without stealing focus or moving real cursor. Blocks global combos. |
+| `Drive` | Yes (real HID) | Yes | Always enforced | Requires explicit `drive_consent`. Any client refusal halts immediately. Private Drive blocks screenshot combos. |
+
+## 4. Tauri 2 + React + macOS `NSPanel` Overlay Design (R2/R3)
+
+- **Per-Display Non-Activating Panels**: One transparent borderless `NSPanel` per `NSScreen` (`level = screenSaver` for companion/pills, `screenSaver - 1` for annotations), `styleMask = borderless | nonactivatingPanel`, `hidesOnDeactivate = false`, `collectionBehavior = canJoinAllSpaces | stationary | fullScreenAuxiliary | ignoresCycle`.
+- **Dynamic Click-Through**: `set_ignore_cursor_events(true)` everywhere except when cursor hovers interactive pills, cards, or 12pt stroked annotation bands.
+- **Anti-Self-Approval**: Subclass/filter `sendEvent:` to drop events tagged with `EVENT_TAG`, enforce `500 ms` settle guard in `ConfirmGuard`, and never bind `Return` to Approve.
+- **Known macOS Pitfalls to Guard Against**:
+  1. **Carbon TIS off main thread** crashes macOS 14+; always cache layout on main thread.
+  2. **Missing `CGEvent` fields 91 & 92** on `CGEventPostToPid` silently drops background clicks in AppKit apps.
+  3. **ScreenCaptureKit quiet-display stall** on static external monitors; always pair `SCStream` with `SCScreenshotManager` watchdog.
+  4. **CoreAudio discrete multi-channel mic** produces silence unless channel 0 is explicitly selected.
+  5. **Tauri WebView stealing focus** breaks Background/Guide modes; always use non-activating `NSPanel`.
+  6. **Own-process AX scan deadlock**; never scan own PID's AX tree from a background thread while main thread blocks.
+
+## 5. Internationalization (5-Language `mateone` Standard)
+
+MateDive supports the exact 5 locales standardized in `mateone`: `en` (`English`, primary), `zh-CN` (`简体中文`), `ja` (`日本語`), `es` (`Español`), and `ko` (`한국어`).
+
+- Protocol layer: `dive_protocol::Locale` with prefix normalization (`zh`/`ja`/`ko`/`es`/`en`).
+- Desktop UI layer: `apps/desktop/src/i18n/` (`translate.ts`, `index.tsx`, `locales/*.json`), synced to Rust via `set_locale` and tested for 100% key parity in Vitest.
+- Docs: Root `README.md`, `README.zh-CN.md`, `README.ja.md`, `README.es.md`, `README.ko.md`.

@@ -1,0 +1,425 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:matedive:protocol:v1",
+  "title": "MateDive Wire Protocol v1",
+  "description": "Versioned JSON wire protocol between MateDive desktop/OS clients and the Rust Agent Harness.",
+  "type": "object",
+  "x-media": {
+    "header_format": ">BdI",
+    "header_bytes": 13,
+    "kinds": {
+      "1": "screen_frame (client->brain, JPEG)",
+      "2": "audio_in (client->brain, PCM16 LE 24kHz mono)",
+      "3": "voice_out (brain->client, PCM16 LE 24kHz mono)"
+    }
+  },
+  "$defs": {
+    "Mode": {
+      "type": "string",
+      "enum": ["dry-run", "guide", "background", "drive"]
+    },
+    "Platform": {
+      "type": "string",
+      "enum": ["macos", "windows", "linux"]
+    },
+    "Locale": {
+      "type": "string",
+      "enum": ["en", "zh-CN", "ja", "es", "ko"]
+    },
+    "CoordinateSpace": {
+      "type": "string",
+      "enum": ["pixel", "norm1000"]
+    },
+    "Rect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["x", "y", "w", "h"],
+      "properties": {
+        "x": { "type": "number" },
+        "y": { "type": "number" },
+        "w": { "type": "number", "minimum": 0 },
+        "h": { "type": "number", "minimum": 0 }
+      }
+    },
+    "Point": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["x", "y"],
+      "properties": {
+        "x": { "type": "number" },
+        "y": { "type": "number" }
+      }
+    },
+    "DisplayGeometry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "width_pt", "height_pt", "scale", "origin"],
+      "properties": {
+        "id": { "type": "integer", "minimum": 0 },
+        "width_pt": { "type": "number", "exclusiveMinimum": 0 },
+        "height_pt": { "type": "number", "exclusiveMinimum": 0 },
+        "scale": { "type": "number", "exclusiveMinimum": 0 },
+        "origin": { "$ref": "#/$defs/Point" }
+      }
+    },
+    "AxLayer": {
+      "type": "string",
+      "enum": ["menu", "popover", "sheet", "dialog"]
+    },
+    "AxElement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["n", "role", "frame", "enabled"],
+      "properties": {
+        "n": { "type": "integer", "minimum": 1 },
+        "role": { "type": "string" },
+        "title": { "type": "string" },
+        "label": { "type": "string" },
+        "placeholder": { "type": "string" },
+        "id": { "type": "string" },
+        "value": { "type": "string" },
+        "help": { "type": "string" },
+        "ancestor": { "type": "string" },
+        "dialog": { "type": "string" },
+        "frame": { "$ref": "#/$defs/Rect" },
+        "enabled": { "type": "boolean" },
+        "layer": { "$ref": "#/$defs/AxLayer" }
+      }
+    },
+    "CommandResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cmd_id", "ok", "at"],
+      "properties": {
+        "cmd_id": { "type": "string" },
+        "ok": { "type": "boolean" },
+        "at": { "type": "number" },
+        "error": { "type": "string" },
+        "observed_via": { "type": "string" }
+      }
+    },
+    "WireCommand": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cmd_id", "line"],
+      "properties": {
+        "cmd_id": { "type": "string" },
+        "line": { "type": "string" },
+        "seq": { "type": "integer", "minimum": 0 },
+        "frame_seq": { "type": "integer", "minimum": 0 },
+        "mode": { "$ref": "#/$defs/Mode" },
+        "target": { "$ref": "#/$defs/Point" },
+        "ax_only": { "type": "boolean" }
+      }
+    },
+    "ClientEvent": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "mode", "modes", "platform"],
+          "properties": {
+            "type": { "const": "session.create" },
+            "mode": { "$ref": "#/$defs/Mode" },
+            "modes": { "type": "array", "items": { "$ref": "#/$defs/Mode" } },
+            "platform": { "$ref": "#/$defs/Platform" },
+            "client": { "type": "string" },
+            "displays": { "type": "array", "items": { "$ref": "#/$defs/DisplayGeometry" } },
+            "target_app": { "type": "string" },
+            "drive_consent": { "type": "boolean" },
+            "confirmations": { "type": "boolean" },
+            "locale": { "$ref": "#/$defs/Locale" },
+            "capabilities": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "text"],
+          "properties": {
+            "type": { "const": "input.text.append" },
+            "text": { "type": "string" },
+            "spoken": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "const": "input.audio.end" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "results"],
+          "properties": {
+            "type": { "const": "computer.command.results" },
+            "results": { "type": "array", "items": { "$ref": "#/$defs/CommandResult" } }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "scope", "cmd_ids", "released"],
+          "properties": {
+            "type": { "const": "computer.input.nack" },
+            "scope": { "type": "string", "enum": ["user-input", "escape", "permission"] },
+            "cmd_ids": { "type": "array", "items": { "type": "string" } },
+            "released": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "confirm_id", "approved"],
+          "properties": {
+            "type": { "const": "confirm.reply" },
+            "confirm_id": { "type": "string" },
+            "approved": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "held", "pointer"],
+          "properties": {
+            "type": { "const": "client.state" },
+            "held": { "type": "array", "items": { "type": "string" } },
+            "pointer": { "$ref": "#/$defs/Point" },
+            "frontmost_app": { "type": ["string", "null"] },
+            "drive_consent": { "type": "boolean" },
+            "frames_held": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "seq", "width", "height"],
+          "properties": {
+            "type": { "const": "media.frame.meta" },
+            "seq": { "type": "integer", "minimum": 0 },
+            "width": { "type": "integer", "minimum": 1 },
+            "height": { "type": "integer", "minimum": 1 },
+            "display": { "type": "integer", "minimum": 0 },
+            "scale": { "type": "number", "exclusiveMinimum": 0 },
+            "changed_rect": { "$ref": "#/$defs/Rect" },
+            "captured": { "type": "number" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "table", "frame_seq", "width", "height", "elements"],
+          "properties": {
+            "type": { "const": "ax.elements" },
+            "table": { "type": "string" },
+            "frame_seq": { "type": "integer", "minimum": 0 },
+            "width": { "type": "integer", "minimum": 1 },
+            "height": { "type": "integer", "minimum": 1 },
+            "elements": { "type": "array", "maxItems": 150, "items": { "$ref": "#/$defs/AxElement" } },
+            "truncated": { "type": "boolean" },
+            "unchanged": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "kind"],
+          "properties": {
+            "type": { "const": "draw.event" },
+            "kind": { "type": "string", "enum": ["cleared", "dismissed", "moved", "paused", "resumed"] },
+            "ids": { "type": "array", "items": { "type": "string" } },
+            "by": { "type": "string", "enum": ["user", "client"] }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "const": "live.start" },
+            "provider": { "type": "string" },
+            "speak": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "const": "live.stop" }
+          }
+        }
+      ]
+    },
+    "BrainEvent": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "session", "brain"],
+          "properties": {
+            "type": { "const": "session.created" },
+            "session": { "type": "string" },
+            "brain": { "type": "string" },
+            "provider": { "type": "string" },
+            "decider": { "type": "string" },
+            "stt": { "type": "string" },
+            "voice_local": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "label"],
+          "properties": {
+            "type": { "const": "computer.label.updated" },
+            "label": { "type": "string" },
+            "detail": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "cmds"],
+          "properties": {
+            "type": { "const": "computer.commands" },
+            "cmds": { "type": "array", "items": { "$ref": "#/$defs/WireCommand" } },
+            "turn": { "type": "integer", "minimum": 0 },
+            "frame_seq": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "cmd_id"],
+          "properties": {
+            "type": { "const": "computer.safety.started" },
+            "cmd_id": { "type": "string" },
+            "target": { "$ref": "#/$defs/Point" },
+            "frame_seq": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "cmd_id", "outcome"],
+          "properties": {
+            "type": { "const": "computer.safety.finished" },
+            "cmd_id": { "type": "string" },
+            "outcome": { "type": "string", "enum": ["allow", "confirm", "block"] },
+            "reason": { "type": "string" },
+            "withdrawn": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "confirm_id", "summary", "countdown_s"],
+          "properties": {
+            "type": { "const": "confirm.request" },
+            "confirm_id": { "type": "string" },
+            "summary": { "type": "string" },
+            "countdown_s": { "type": "integer", "minimum": 1 },
+            "cmd_id": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "text"],
+          "properties": {
+            "type": { "const": "say" },
+            "text": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "task_id", "state", "title"],
+          "properties": {
+            "type": { "const": "task.updated" },
+            "task_id": { "type": "string" },
+            "state": { "type": "string", "enum": ["active", "queued", "done", "stopped"] },
+            "title": { "type": "string" },
+            "notes": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "cmd_id"],
+          "properties": {
+            "type": { "const": "clock.report" },
+            "cmd_id": { "type": "string" },
+            "obs": { "type": ["number", "null"] },
+            "net": { "type": ["number", "null"] },
+            "inf": { "type": ["number", "null"] },
+            "line": { "type": ["number", "null"] },
+            "disp": { "type": ["number", "null"] },
+            "app": { "type": ["number", "null"] },
+            "fb": { "type": ["number", "null"] }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "code", "message"],
+          "properties": {
+            "type": { "const": "error" },
+            "code": { "type": "string" },
+            "message": { "type": "string" },
+            "speech_fallback": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "on"],
+          "properties": {
+            "type": { "const": "live.state" },
+            "on": { "type": "boolean" },
+            "provider": { "type": "string" },
+            "fps": { "type": "number" },
+            "audio_rate": { "type": "integer" },
+            "error": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "role", "text", "is_final"],
+          "properties": {
+            "type": { "const": "live.transcript" },
+            "role": { "type": "string", "enum": ["user", "agent"] },
+            "text": { "type": "string" },
+            "is_final": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "who", "active"],
+          "properties": {
+            "type": { "const": "live.activity" },
+            "who": { "type": "string", "enum": ["user", "agent"] },
+            "active": { "type": "boolean" },
+            "interrupted": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "query_id"],
+          "properties": {
+            "type": { "const": "ax.query" },
+            "query_id": { "type": "string" },
+            "app": { "type": "string" }
+          }
+        }
+      ]
+    }
+  }
+}

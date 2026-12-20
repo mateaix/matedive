@@ -1,0 +1,282 @@
+use chrono::Utc;
+use dive_action::{Backends, HeldState, plan_command};
+use dive_capture::{CaptureScope, FrameRing};
+use dive_governance::{
+    AuditEvent, AuditSink, AuditVerdict, LocalGovernance, PolicyEngine, local::apply_policy_to_gate,
+};
+use dive_grounding::{ElementTable, ElementTableStore};
+use dive_protocol::{Command, Locale, Mode, ObservedVia, Platform, Point};
+use dive_safety::{GateConfig, GateContext, KillSwitch, SafetyGate, Verdict};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeStatus {
+    pub version: String,
+    pub platform: Platform,
+    pub mode: Mode,
+    pub locale: Locale,
+    pub drive_consent: bool,
+    pub killed: bool,
+    pub device_id: String,
+    pub audit_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct DispatchRecord {
+    pub command: Command,
+    pub verdict: Verdict,
+    pub executed: bool,
+    pub via: Option<ObservedVia>,
+}
+
+/// Core session state machine unifying mode enforcement, safety gate,
+/// governance policy tightening/audit/rate-limiting, capture ring, and input backends.
+pub struct Session {
+    pub platform: Platform,
+    pub backends: Backends,
+    pub frames: FrameRing,
+    pub elements: ElementTableStore,
+    pub gate: SafetyGate,
+    pub governance: Arc<LocalGovernance>,
+    pub kill_switch: KillSwitch,
+    mode: Mutex<Mode>,
+    locale: Mutex<Locale>,
+    drive_consent: Mutex<bool>,
+    held: Mutex<HeldState>,
+    pointer: Mutex<Point>,
+    gate_cfg: Mutex<GateConfig>,
+    action_timestamps: Mutex<VecDeque<Instant>>,
+}
+
+impl Session {
+    pub fn new(backends: Backends, governance: Arc<LocalGovernance>) -> Self {
+        Self {
+            platform: Platform::current(),
+            backends,
+            frames: FrameRing::new(8),
+            elements: ElementTableStore::new(),
+            gate: SafetyGate::new(),
+            governance,
+            kill_switch: KillSwitch::default(),
+            mode: Mutex::new(Mode::DryRun),
+            locale: Mutex::new(Locale::En),
+            drive_consent: Mutex::new(false),
+            held: Mutex::new(HeldState::default()),
+            pointer: Mutex::new(Point::new(640.0, 400.0)),
+            gate_cfg: Mutex::new(GateConfig::default()),
+            action_timestamps: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    pub fn mode(&self) -> Mode {
+        *self.mode.lock()
+    }
+
+    pub fn locale(&self) -> Locale {
+        *self.locale.lock()
+    }
+
+    pub fn set_locale(&self, locale: Locale) {
+        *self.locale.lock() = locale;
+    }
+
+    pub fn set_drive_consent(&self, consent: bool) {
+        *self.drive_consent.lock() = consent;
+        if !consent && self.mode() == Mode::Drive {
+            *self.mode.lock() = Mode::DryRun;
+            self.kill_switch.trigger("drive consent revoked");
+            let mut held = self.held.lock();
+            self.backends.input.release_all(&mut held);
+        }
+    }
+
+    pub async fn set_mode(&self, next: Mode) -> Result<Mode, String> {
+        let policy = self.governance.effective_policy().await;
+        if !policy.allowed_modes.contains(&next) {
+            return Err(format!("mode `{}` disallowed by governance policy", next.as_str()));
+        }
+        if next.requires_consent() && (!*self.drive_consent.lock() || !policy.allow_drive_mode) {
+            return Err(
+                "Drive mode requires explicit local consent and policy approval".to_string()
+            );
+        }
+        *self.mode.lock() = next;
+        Ok(next)
+    }
+
+    pub fn observe_once(&self, scope: CaptureScope) -> Result<(), String> {
+        let frame = self.backends.capture.grab(scope)?;
+        let els = self.backends.ax.elements(scope);
+        self.elements.push(ElementTable {
+            id: format!("e{}", frame.seq),
+            frame_seq: frame.seq,
+            width: frame.width,
+            height: frame.height,
+            elements: els,
+        });
+        self.frames.push(frame);
+        Ok(())
+    }
+
+    pub async fn status(&self) -> RuntimeStatus {
+        let drive_consent = *self.drive_consent.lock();
+        let mode = self.mode();
+        let locale = self.locale();
+        let killed = self.kill_switch.is_killed();
+        let device_id = self.governance.device_id();
+        let audit_count = self.governance.recent(1000).await.len();
+        RuntimeStatus {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            platform: self.platform,
+            mode,
+            locale,
+            drive_consent,
+            killed,
+            device_id,
+            audit_count,
+        }
+    }
+
+    fn check_and_record_rate_limit(&self, max_per_min: u32) -> bool {
+        let now = Instant::now();
+        let window = Duration::from_secs(60);
+        let mut q = self.action_timestamps.lock();
+        while let Some(&front) = q.front() {
+            if now.saturating_duration_since(front) >= window {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        if q.len() >= max_per_min.max(1) as usize {
+            return false;
+        }
+        q.push_back(now);
+        true
+    }
+
+    /// Evaluates a single typed `Command` through `SafetyGate` + monotonic `Governance`
+    /// policy (mode, rate limit, deny rules), records an audit event, and dispatches.
+    pub async fn dispatch(&self, cmd: Command, correlation_id: Option<String>) -> DispatchRecord {
+        let mode = self.mode();
+        if self.kill_switch.is_killed() {
+            let verdict = Verdict::Deny { reason: "kill switch active".to_string() };
+            self.record_audit(&cmd, mode, &verdict, correlation_id).await;
+            return DispatchRecord { command: cmd, verdict, executed: false, via: None };
+        }
+
+        let policy = self.governance.effective_policy().await;
+        if !policy.allowed_modes.contains(&mode) {
+            let verdict = Verdict::Deny {
+                reason: format!("mode `{}` disallowed by governance policy", mode.as_str()),
+            };
+            self.record_audit(&cmd, mode, &verdict, correlation_id).await;
+            return DispatchRecord { command: cmd, verdict, executed: false, via: None };
+        }
+
+        let effective_cfg = apply_policy_to_gate(&self.gate_cfg.lock(), &policy);
+        let els = self.elements.latest().map(|t| t.elements).unwrap_or_default();
+        let held_keys = self.held.lock().snapshot_keys();
+        let drive_consent = *self.drive_consent.lock();
+
+        let verdict = self.gate.evaluate(
+            &cmd,
+            &GateContext {
+                mode,
+                drive_consent,
+                private_capture: false,
+                elements: &els,
+                held_keys: &held_keys,
+            },
+            &effective_cfg,
+        );
+
+        let verdict = if matches!(verdict, Verdict::Allow)
+            && cmd.is_mutating()
+            && !self.check_and_record_rate_limit(policy.max_actions_per_minute)
+        {
+            Verdict::Deny {
+                reason: format!(
+                    "governance rate limit exceeded ({} actions/min)",
+                    policy.max_actions_per_minute
+                ),
+            }
+        } else {
+            verdict
+        };
+
+        self.record_audit(&cmd, mode, &verdict, correlation_id).await;
+
+        if !matches!(verdict, Verdict::Allow) || self.kill_switch.is_killed() {
+            return DispatchRecord { command: cmd, verdict, executed: false, via: None };
+        }
+
+        if let Some(pt) = cmd.target_point() {
+            *self.pointer.lock() = pt;
+        }
+        let events = {
+            let mut held = self.held.lock();
+            plan_command(&cmd, &mut held, *self.pointer.lock())
+        };
+        let via = match self.backends.input.execute(mode, &events) {
+            Ok(v) => Some(v),
+            Err(err) => {
+                let err_verdict = Verdict::Deny { reason: format!("backend error: {err}") };
+                return DispatchRecord {
+                    command: cmd,
+                    verdict: err_verdict,
+                    executed: false,
+                    via: None,
+                };
+            }
+        };
+
+        DispatchRecord { command: cmd, verdict, executed: via.is_some(), via }
+    }
+
+    async fn record_audit(
+        &self,
+        cmd: &Command,
+        mode: Mode,
+        verdict: &Verdict,
+        correlation_id: Option<String>,
+    ) {
+        let audit_verdict = match verdict {
+            Verdict::Allow => AuditVerdict::Allow,
+            Verdict::Confirm { .. } => AuditVerdict::Confirm,
+            Verdict::Deny { .. } => AuditVerdict::Deny,
+        };
+        // Never log raw typed text for privacy.
+        let summary = match cmd {
+            Command::Type { text } => format!("type({} chars)", text.chars().count()),
+            Command::ElementType { n, text } => {
+                format!("el_type(#{n}, {} chars)", text.chars().count())
+            }
+            other => format!("{other:?}"),
+        };
+        let ev = AuditEvent {
+            event_id: Uuid::new_v4().to_string(),
+            timestamp: Utc::now().to_rfc3339(),
+            device_id: self.governance.device_id(),
+            subject_id: self.governance.subject_id(),
+            event_type: "command.evaluated".to_string(),
+            mode,
+            verdict: audit_verdict,
+            summary,
+            correlation_id,
+        };
+        let _ = self.governance.record(ev).await;
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let mut held = self.held.lock();
+        self.backends.input.release_all(&mut held);
+    }
+}

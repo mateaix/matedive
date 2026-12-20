@@ -1,0 +1,118 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:matedive:governance:v1",
+  "title": "MateDive Enterprise Governance SPI v1",
+  "description": "Cross-language contract decoupling the Rust Execution Plane from future Java/Spring Boot control planes (MateGovern, MateHive, MateOne). Remote policies are monotonically tightening only.",
+  "type": "object",
+  "$defs": {
+    "DeviceRegistration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["device_id", "hostname", "os", "arch", "agent_version", "registered_at"],
+      "properties": {
+        "device_id": { "type": "string", "minLength": 1 },
+        "hostname": { "type": "string", "minLength": 1 },
+        "os": { "type": "string", "enum": ["macos", "windows", "linux"] },
+        "arch": { "type": "string", "minLength": 1 },
+        "agent_version": { "type": "string", "minLength": 1 },
+        "tenant_id": { "type": ["string", "null"] },
+        "labels": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "registered_at": { "type": "string" }
+      }
+    },
+    "IdentityContext": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["subject_id", "roles", "authenticated", "source"],
+      "properties": {
+        "subject_id": { "type": "string", "minLength": 1 },
+        "display_name": { "type": ["string", "null"] },
+        "tenant_id": { "type": ["string", "null"] },
+        "roles": { "type": "array", "items": { "type": "string" } },
+        "authenticated": { "type": "boolean" },
+        "source": { "type": "string", "enum": ["local", "enterprise-oidc", "mtls"] }
+      }
+    },
+    "PolicyBundle": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["policy_id", "version", "allowed_modes", "allowed_providers", "extra_deny_substrings", "require_confirm_for_all_mutations", "allow_drive_mode", "max_actions_per_minute"],
+      "properties": {
+        "policy_id": { "type": "string", "minLength": 1 },
+        "version": { "type": "integer", "minimum": 1 },
+        "allowed_modes": {
+          "type": "array",
+          "items": { "type": "string", "enum": ["dry-run", "guide", "background", "drive"] }
+        },
+        "allowed_providers": {
+          "type": ["array", "null"],
+          "items": { "type": "string" }
+        },
+        "extra_deny_substrings": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "require_confirm_for_all_mutations": { "type": "boolean" },
+        "allow_drive_mode": { "type": "boolean" },
+        "max_actions_per_minute": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "RemoteTaskEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["task_id", "prompt", "requested_mode", "issuer", "created_at"],
+      "properties": {
+        "task_id": { "type": "string", "minLength": 1 },
+        "prompt": { "type": "string", "minLength": 1 },
+        "requested_mode": { "type": "string", "enum": ["dry-run", "guide", "background", "drive"] },
+        "issuer": { "type": "string", "minLength": 1 },
+        "created_at": { "type": "string" },
+        "correlation_id": { "type": ["string", "null"] }
+      }
+    },
+    "ApprovalTicket": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ticket_id", "cmd_summary", "reason", "mode", "requested_at", "expires_at"],
+      "properties": {
+        "ticket_id": { "type": "string", "minLength": 1 },
+        "cmd_summary": { "type": "string" },
+        "reason": { "type": "string" },
+        "mode": { "type": "string", "enum": ["dry-run", "guide", "background", "drive"] },
+        "requested_at": { "type": "string" },
+        "expires_at": { "type": "string" }
+      }
+    },
+    "ApprovalDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ticket_id", "approved", "approver", "decided_at"],
+      "properties": {
+        "ticket_id": { "type": "string", "minLength": 1 },
+        "approved": { "type": "boolean" },
+        "approver": { "type": "string", "minLength": 1 },
+        "reason": { "type": ["string", "null"] },
+        "decided_at": { "type": "string" }
+      }
+    },
+    "AuditEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["event_id", "timestamp", "device_id", "subject_id", "event_type", "mode", "verdict", "summary"],
+      "properties": {
+        "event_id": { "type": "string", "minLength": 1 },
+        "timestamp": { "type": "string" },
+        "device_id": { "type": "string" },
+        "subject_id": { "type": "string" },
+        "event_type": { "type": "string" },
+        "mode": { "type": "string", "enum": ["dry-run", "guide", "background", "drive"] },
+        "verdict": { "type": "string", "enum": ["allow", "confirm", "deny", "info"] },
+        "summary": { "type": "string" },
+        "correlation_id": { "type": ["string", "null"] }
+      }
+    }
+  }
+}

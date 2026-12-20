@@ -1,0 +1,21 @@
+//! Fail-closed safety gate, linear-time shell de-obfuscation & deny rules,
+//! multilingual homoglyph risk detection, human-interrupt & double-Esc kill switch,
+//! credential redaction, single-agent acting lock, and egress allowlists.
+
+pub mod acting;
+pub mod deny;
+pub mod egress;
+pub mod gate;
+pub mod interrupt;
+pub mod redact;
+pub mod risk;
+
+pub use acting::{ActingLock, ActingLockError};
+pub use deny::{DenyMatch, check_text_deny, normalize_unix, normalize_windows};
+pub use egress::{EgressError, EgressPolicy};
+pub use gate::{GateConfig, GateContext, SafetyGate, Verdict};
+pub use interrupt::{
+    EVENT_TAG, InputArbiter, InterruptAction, KillSwitch, PointerTolerance, UserInputEvent,
+};
+pub use redact::{error_text, redact};
+pub use risk::{is_backs_out, is_risky, is_sensitive_field, risk_score};

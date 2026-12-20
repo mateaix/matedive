@@ -1,0 +1,16 @@
+[package]
+name = "dive-action"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+dive-capture.workspace = true
+dive-grounding.workspace = true
+dive-protocol.workspace = true
+parking_lot.workspace = true
+
+[lints]
+workspace = true

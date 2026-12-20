@@ -1,0 +1,12 @@
+[package]
+name = "dive-linux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+dive-protocol.workspace = true
+
+[lints]
+workspace = true
