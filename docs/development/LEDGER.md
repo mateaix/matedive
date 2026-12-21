@@ -2181,6 +2181,15 @@ Independent reviewer subagent (`R57 Grand Final Adversarial Reviewer`) initially
 - Fixed `cancel_confirm` leaving `WaitingForUser` stuck, preserved `spatial_active` across `set_active_display`/`toggle_visible`/`reply_confirm` approval, and made `shouldDrawBuddyCursor` fail closed on `undefined`.
 - Verification: `./scripts/verify.sh` **ALL PASS** (`73s`); Independent review (`Skydive R1 Overlay Reviewer`): initial **NO-GO** (2 P1 / 4 P2) -> fixed -> re-review **GO (0 P0 / 0 P1)**.
 
+### Skydive R2 — Unified Stop/Cancel State Machine & Zero-Noise HUD Pill
+- Separated graceful run cancellation (`Session::run_cancelled`) from emergency kill switch and user takeover (`crates/dive-runtime/src/session.rs`, `crates/dive-runtime/src/harness.rs`): `cancel_active_run()` gates on `agent_busy`, guards `clear_paused_prompt()` with `!is_user_interrupted()`, `emergency_stop_sync()` clears `run_cancelled`, and `run_with_guard` returns `RunStatus::Stopped` immediately when already killed or interrupted.
+- Added `voice_cancel_listening` (generation-gated `end_listening()`, zero STT call) and `cancel_active_task` (guards `overlay.set_state(Idle, None)` with `!kill_switch.is_killed()`) IPC commands in `apps/desktop/src-tauri/src/lib.rs`.
+- Replaced the idle red `×` octagon in `HudPill.tsx` with an exhaustive `hudPillAction` state machine (`none` / `cancel-voice` / `stop-task` / `reset-kill`), inline 5-bar `micLevel` equalizer while listening, `X` cancel / `Square` stop / `RotateCcw` reset controls, and Live mic stop support in `FloatingAssistant.tsx`.
+- Added state-driven HUD pill CSS classes and `prefers-reduced-motion` override in `apps/desktop/src/index.css`; updated 5 locales (`en`, `zh-CN`, `ja`, `es`, `ko`) to 279 keys each (`hud.listeningHint`, `hud.cancelVoice`, `hud.cancelTask`, `hud.stoppedGracefully`).
+- Verification: `./scripts/verify.sh` **ALL PASS** (`117s`; Vitest 34/34, `tsc` + Vite build, `cargo fmt`, `clippy -D warnings`, workspace tests, schemas, CLI `smoke`/`doctor`, cross checks); Independent review (`Skydive R2 State & Cancel Reviewer`): initial **NO-GO** (0 P0 / 4 P1 / 5 P2) -> fixed -> re-review **GO (0 P0 / 0 P1)**.
+- Follow-up notes (non-blocking): future run-generation ID to eliminate sub-microsecond `_steer_clear`/`_busy` drop gap in direct `Brain::run()`, and `HudPill` component test coverage.
+
+
 
 
 

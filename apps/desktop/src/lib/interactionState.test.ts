@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { interactionState } from './interactionState';
+import { hudPillAction, interactionState } from './interactionState';
 import type { RuntimeStatus } from './types';
 
 const runtime: RuntimeStatus = {
@@ -24,5 +24,14 @@ describe('control deck status precedence', () => {
     expect(interactionState(true, runtime, true)).toBe('listening');
     expect(interactionState(true, runtime, false)).toBe('working');
     expect(interactionState(true, { ...runtime, agent_busy: false }, false)).toBe('ready');
+  });
+  it('shows trailing stop/cancel/reset pill action only when relevant', () => {
+    expect(hudPillAction('ready')).toBe('none');
+    expect(hudPillAction('offline')).toBe('none');
+    expect(hudPillAction('approval')).toBe('none');
+    expect(hudPillAction('paused')).toBe('none');
+    expect(hudPillAction('listening')).toBe('cancel-voice');
+    expect(hudPillAction('working')).toBe('stop-task');
+    expect(hudPillAction('stopped')).toBe('reset-kill');
   });
 });

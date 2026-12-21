@@ -16,3 +16,22 @@ export function interactionState(
   if (status.agent_busy) return 'working';
   return 'ready';
 }
+
+export type HudPillAction = 'none' | 'cancel-voice' | 'stop-task' | 'reset-kill';
+
+/** Context-sensitive trailing HUD action — stays completely absent when idle. */
+export function hudPillAction(state: InteractionState): HudPillAction {
+  switch (state) {
+    case 'stopped':
+      return 'reset-kill';
+    case 'listening':
+      return 'cancel-voice';
+    case 'working':
+      return 'stop-task';
+    case 'ready':
+    case 'offline':
+    case 'approval':
+    case 'paused':
+      return 'none';
+  }
+}

@@ -1756,6 +1756,46 @@ async fn voice_stop_and_transcribe(
 }
 
 #[tauri::command]
+fn voice_cancel_listening(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    token: String,
+) -> Result<(), String> {
+    require_window(&window, "main")?;
+    let token = token.parse::<u64>().map_err(|_| "invalid voice capture token".to_string())?;
+    let expected_generation = state.voice.capture_generation();
+    if state.talk.release_token(TALK_UI, token).is_none() {
+        return Ok(());
+    }
+    if state.voice.stop_all_if_generation(expected_generation) {
+        state.overlay.end_listening();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn cancel_active_task(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    require_window(&window, "main")?;
+    state.session.cancel_active_run();
+    state.talk.force_clear();
+    state.voice.stop_all();
+    state.live.stop_sync();
+    state.overlay.cancel_confirm("Cancelled");
+    state.overlay.clear_annotations();
+    state.overlay.clear_interactive_rects();
+    state.overlay.clear_chord_toast();
+    if !state.session.kill_switch.is_killed() {
+        state.overlay.set_state(BuddyVisualState::Idle, None);
+    }
+    reset_click_through(&app);
+    Ok(())
+}
+
+#[tauri::command]
 fn voice_speak(
     window: WebviewWindow,
     state: State<'_, AppState>,
@@ -2425,6 +2465,7 @@ pub fn run() {
             set_drive_consent,
             trigger_kill_switch,
             reset_kill_switch,
+            cancel_active_task,
             set_keep_local,
             reply_pending_approval,
             get_recent_audits,
@@ -2457,6 +2498,7 @@ pub fn run() {
             set_stt_config,
             voice_start_listening,
             voice_stop_and_transcribe,
+            voice_cancel_listening,
             voice_speak,
             voice_stop_speaking,
             get_live_status,

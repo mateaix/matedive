@@ -177,4 +177,17 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 .intent-send { width: 26px; height: 26px; border-radius: 8px; }
 .intent-tool--quiet-stop { color: #b18c98; }
 .intent-tool--quiet-stop:hover:not(:disabled) { color: #ffc1cb; background: #3c2631; }
+.intent-tool--cancel { color: #fda4af; border-color: #9f123966; background: #361923; }
+.intent-tool--cancel:hover:not(:disabled) { color: #fff1f2; background: #5a2031; }
+.intent-bar--listening { border-color: #34d39999; box-shadow: 0 4px 16px #0006, 0 0 0 1px #10b98133; }
+.intent-bar--working { border-color: #38bdf888; box-shadow: 0 4px 16px #0006, 0 0 0 1px #38bdf822; }
+.intent-bar--approval, .intent-bar--paused { border-color: #fbbf2488; }
+.intent-bar--stopped { border-color: #f43f5e99; }
+.hud-voice-inline { display: flex; flex: 1; min-width: 0; align-items: center; gap: 8px; padding: 0 4px; }
+.hud-voice-wave { display: inline-flex; flex-shrink: 0; align-items: center; gap: 2.5px; height: 20px; }
+.hud-voice-bar { display: block; width: 3px; min-height: 4px; border-radius: 999px; background: #5eead4; transition: height 90ms ease-out; }
+.hud-kbd { margin-left: auto; flex-shrink: 0; padding: 1px 5px; border: 1px solid #3c887880; border-radius: 5px; background: #0f2c2a; color: #99f6e4; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 10px; line-height: 1.4; }
 .deck-header-actions { display: flex; gap: 6px; align-items: center; }
+@media (prefers-reduced-motion: reduce) {
+  .hud-voice-bar { transition: none; }
+}

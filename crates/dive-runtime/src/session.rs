@@ -155,6 +155,7 @@ pub struct Session {
     pub egress: Mutex<EgressPolicy>,
     pub agent_busy: Arc<AtomicBool>,
     user_interrupted: AtomicBool,
+    run_cancelled: AtomicBool,
     paused_prompt: Mutex<Option<String>>,
     approved_clipboard_note: Mutex<Option<String>>,
     cancel_notify: tokio::sync::Notify,
@@ -188,6 +189,7 @@ impl Session {
             egress: Mutex::new(EgressPolicy::default()),
             agent_busy: Arc::new(AtomicBool::new(false)),
             user_interrupted: AtomicBool::new(false),
+            run_cancelled: AtomicBool::new(false),
             paused_prompt: Mutex::new(None),
             approved_clipboard_note: Mutex::new(None),
             cancel_notify: tokio::sync::Notify::new(),
@@ -294,12 +296,38 @@ impl Session {
         self.cancel_notify.notify_waiters();
     }
 
-    pub fn is_interrupted(&self) -> bool {
+    /// Gracefully cancels the active run without tripping `kill_switch` or entering
+    /// persistent user-takeover pause mode.
+    pub fn cancel_active_run(&self) {
+        if self.agent_busy.load(Ordering::SeqCst) {
+            self.run_cancelled.store(true, Ordering::SeqCst);
+        }
+        self.steering.clear();
+        self.clear_approved_clipboard_note();
+        self.tasks.stop_all();
+        self.approvals.cancel();
+        if !self.is_user_interrupted() {
+            self.clear_paused_prompt();
+        }
+        self.release_all_inputs();
+        self.cancel_notify.notify_waiters();
+    }
+
+    pub fn clear_run_cancel(&self) {
+        self.run_cancelled.store(false, Ordering::SeqCst);
+    }
+
+    pub fn is_user_interrupted(&self) -> bool {
         self.user_interrupted.load(Ordering::SeqCst)
+    }
+
+    pub fn is_interrupted(&self) -> bool {
+        self.user_interrupted.load(Ordering::SeqCst) || self.run_cancelled.load(Ordering::SeqCst)
     }
 
     pub fn clear_interrupt(&self) {
         self.user_interrupted.store(false, Ordering::SeqCst);
+        self.run_cancelled.store(false, Ordering::SeqCst);
     }
 
     pub fn set_paused_prompt(&self, prompt: Option<String>) {
@@ -420,6 +448,7 @@ impl Session {
     pub fn emergency_stop_sync(&self, reason: &str) {
         self.kill_switch.trigger(reason);
         self.user_interrupted.store(false, Ordering::SeqCst);
+        self.run_cancelled.store(false, Ordering::SeqCst);
         self.steering.clear();
         self.clear_paused_prompt();
         self.clear_approved_clipboard_note();
@@ -1012,7 +1041,7 @@ impl Session {
         let killed = self.kill_switch.is_killed();
         let keep_local = self.keep_local();
         let agent_busy = self.agent_busy.load(Ordering::SeqCst);
-        let user_interrupted = self.is_interrupted();
+        let user_interrupted = self.is_user_interrupted();
         let paused_prompt_preview = if user_interrupted {
             self.paused_prompt.lock().as_ref().map(|p| {
                 let redacted = dive_safety::redact(p, &[]);

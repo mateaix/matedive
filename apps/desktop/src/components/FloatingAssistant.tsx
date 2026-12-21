@@ -87,6 +87,7 @@ export function FloatingAssistant() {
     labelKey: string;
   } | null>(null);
   const [visualState, setVisualState] = useState<BuddyVisualState>('idle');
+  const [micLevel, setMicLevel] = useState(0);
   const [perms, setPerms] = useState<MacPermissions | null>(null);
   const [windows, setWindows] = useState<WindowInfo[]>([]);
   const [targetPid, setTargetPid] = useState<string>('');
@@ -360,11 +361,17 @@ export function FloatingAssistant() {
     let unlisten: (() => void) | undefined;
     let unlistenTakeover: (() => void) | undefined;
     let prevHasConfirm = false;
-    void listen<{ buddy: { state: BuddyVisualState }; confirm: unknown }>(
+    void listen<{ buddy: { state: BuddyVisualState; mic_level?: number }; confirm: unknown }>(
       'overlay://snapshot',
       (ev) => {
         if (cancelled) return;
         const next = ev.payload.buddy.state;
+        const nextLvl = ev.payload.buddy.mic_level;
+        if (next === 'listening' && typeof nextLvl === 'number' && Number.isFinite(nextLvl)) {
+          setMicLevel(nextLvl);
+        } else if (next !== 'listening') {
+          setMicLevel(0);
+        }
         const prev = prevVisualStateRef.current;
         const hasConfirm = Boolean(ev.payload.confirm);
         const confirmCleared = prevHasConfirm && !hasConfirm;
@@ -815,7 +822,7 @@ export function FloatingAssistant() {
     talkStoppingRef.current = true;
     setVisualState((previous) => (previous === 'listening' ? 'idle' : previous));
     try {
-      await invoke<TranscriptResult>('voice_stop_and_transcribe', { token }).catch(() => undefined);
+      await invoke('voice_cancel_listening', { token }).catch(() => undefined);
     } finally {
       if (gesture === talkGestureRef.current) {
         talkStoppingRef.current = false;
@@ -901,9 +908,8 @@ export function FloatingAssistant() {
         const token = await invoke<string>('voice_start_listening');
         const cancelled = (BigInt(token) >> 2n) <= talkCancelledThroughRef.current;
         if (gesture !== talkGestureRef.current || cancelled || talkCancelDiscardRef.current || talkStopRequestedRef.current) {
-          // Released or cancelled before device finished opening: close quietly without surfacing
-          // a false-positive "zero audio frames" or permission error.
-          await invoke<TranscriptResult>('voice_stop_and_transcribe', { token }).catch(() => undefined);
+          // Released or cancelled before device finished opening: close quietly with zero STT call.
+          await invoke('voice_cancel_listening', { token }).catch(() => undefined);
           if (gesture === talkGestureRef.current) {
             talkHeldRef.current = false;
             talkLatchedRef.current = false;
@@ -964,7 +970,15 @@ export function FloatingAssistant() {
   };
 
   const handleTalkCancel = (discardLatched = false) => {
-    if (!isTauriHost() || talkStoppingRef.current || !talkHeldRef.current) return;
+    if (!isTauriHost() || talkStoppingRef.current) return;
+    if (!talkHeldRef.current) {
+      if (discardLatched && liveStatus?.mic_streaming) {
+        void invoke<LiveUiStatus>('live_stop')
+          .then((st) => setLiveStatus(st))
+          .catch(() => undefined);
+      }
+      return;
+    }
     if (talkLatchedRef.current && !discardLatched) return;
     const gesture = talkGestureRef.current;
     const token = talkTokenRef.current;
@@ -1146,14 +1160,26 @@ export function FloatingAssistant() {
     }
   };
 
-  const toggleKill = async () => {
+  const handleCancelTask = async () => {
     if (!isTauriHost()) return;
-    if (status?.killed) {
+    try {
+      await invoke('cancel_active_task');
+      setRunning(false);
+      setVisualState('idle');
+      showInfo(t('hud.stoppedGracefully'));
+    } catch (err) {
+      showError(err);
+    }
+    await refresh();
+  };
+
+  const handleResetKill = async () => {
+    if (!isTauriHost()) return;
+    try {
       await invoke('reset_kill_switch');
       setVisualState('idle');
-    } else {
-      await invoke('trigger_kill_switch');
-      setVisualState('error');
+    } catch (err) {
+      showError(err);
     }
     await refresh();
   };
@@ -1179,6 +1205,8 @@ export function FloatingAssistant() {
         working={running || Boolean(status?.agent_busy)}
         killed={Boolean(status?.killed)}
         listening={microphoneOn}
+        uiState={uiState}
+        micLevel={micLevel}
         stateLabel={t(`deck.state.${uiState}`)}
         disabled={!attached || !status || Boolean(status.killed || status.pending_approval || status.user_interrupted)}
         expanded={expanded}
@@ -1186,8 +1214,9 @@ export function FloatingAssistant() {
         setPrompt={setPrompt}
         onSubmit={(text) => void handleRun(text)}
         onTalk={(active) => void handleTalk(active)}
-        onTalkCancel={() => handleTalkCancel(false)}
-        onToggleKill={() => void toggleKill()}
+        onTalkCancel={(discardLatched = false) => handleTalkCancel(discardLatched)}
+        onCancelTask={() => void handleCancelTask()}
+        onResetKill={() => void handleResetKill()}
         onToggleExpand={() => setExpanded((prev) => !prev)}
         t={t}
       />

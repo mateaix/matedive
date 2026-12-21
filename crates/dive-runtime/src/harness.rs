@@ -1260,10 +1260,24 @@ impl Brain {
         impl Drop for SteerClearGuard<'_> {
             fn drop(&mut self) {
                 self.0.steering.clear();
+                self.0.clear_run_cancel();
             }
         }
-        self.session.clear_interrupt();
+        if !self.session.kill_switch.is_killed() && self.session.is_user_interrupted() {
+            self.session.clear_interrupt();
+        }
         let _steer_clear = SteerClearGuard(&self.session);
+        if self.session.kill_switch.is_killed() || self.session.is_interrupted() {
+            self.session.release_all_inputs();
+            self.emit(HarnessEvent::Finished { status: RunStatus::Stopped, turns: 0 });
+            return Ok(RunReport {
+                status: RunStatus::Stopped,
+                used_instant_channel: false,
+                turns: 0,
+                records: Vec::new(),
+                pending_confirm: None,
+            });
+        }
 
         let scope = self.session.scope();
         let screen_unavailable = match self.session.observe_once(scope) {
@@ -4446,5 +4460,76 @@ mod tests {
         assert!(rep2.records.is_empty());
         assert_eq!(calls_fail.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(*imgs_fail.lock(), vec![0, 0]);
+    }
+
+    #[tokio::test]
+    async fn cancel_active_run_stops_cleanly_without_kill_switch_or_takeover() {
+        struct HangingFirstProvider {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+            entered: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait::async_trait]
+        impl dive_model::Provider for HangingFirstProvider {
+            fn name(&self) -> &str {
+                "test-cancel"
+            }
+            async fn stream(
+                &self,
+                _req: dive_model::StreamRequest,
+            ) -> Result<dive_model::ProviderStream, dive_model::ProviderError> {
+                let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    self.entered.notify_waiters();
+                    Ok(Box::pin(futures_util::stream::pending()))
+                } else {
+                    Ok(Box::pin(futures_util::stream::iter(vec![
+                        Ok(dive_model::StreamChunk::Plain("done \"ok\"\n".to_string())),
+                        Ok(dive_model::StreamChunk::Done { truncated: false }),
+                    ])))
+                }
+            }
+        }
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let session = Arc::new(Session::new(fake_backends(), Arc::new(LocalGovernance::new(None))));
+        let brain = Arc::new(
+            Brain::new(
+                session.clone(),
+                Arc::new(HangingFirstProvider { calls: calls.clone(), entered: entered.clone() }),
+                4,
+            )
+            .with_settle_delay(Duration::ZERO),
+        );
+
+        let notified = entered.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let brain_run = brain.clone();
+        let run_task = tokio::spawn(async move { brain_run.run("hang forever").await });
+        notified.await;
+
+        session.cancel_active_run();
+        let rep = run_task.await.unwrap().unwrap();
+        assert_eq!(rep.status, RunStatus::Stopped);
+        assert!(!session.kill_switch.is_killed());
+        assert!(!session.is_interrupted());
+
+        // Immediate follow-up run succeeds without manual reset.
+        let rep2 = brain.run("next task").await.unwrap();
+        assert_eq!(rep2.status, RunStatus::Completed);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Idle cancel_active_run must never latch status().user_interrupted.
+        session.cancel_active_run();
+        assert!(!session.status().await.user_interrupted);
+        assert!(!session.is_interrupted());
+
+        // emergency_stop_sync clears any pending run_cancelled flag.
+        session.agent_busy.store(true, std::sync::atomic::Ordering::SeqCst);
+        session.cancel_active_run();
+        session.emergency_stop_sync("test");
+        session.agent_busy.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!session.is_interrupted());
     }
 }

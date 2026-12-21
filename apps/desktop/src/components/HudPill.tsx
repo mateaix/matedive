@@ -5,10 +5,12 @@ import {
   ChevronDown,
   Loader2,
   Mic,
-  OctagonX,
   RotateCcw,
   SlidersHorizontal,
+  Square,
+  X,
 } from 'lucide-react';
+import { hudPillAction, type InteractionState } from '../lib/interactionState';
 import { isTauriHost } from '../lib/overlayMath';
 import type { TranslateFn } from '../lib/types';
 import { BrandIcon } from './BrandIcon';
@@ -16,6 +18,8 @@ import { BrandIcon } from './BrandIcon';
 export interface HudPillProps {
   modeLabel: string;
   stateLabel: string;
+  uiState: InteractionState;
+  micLevel?: number;
   disabled: boolean;
   liveConnected: boolean;
   agentBusy: boolean;
@@ -27,22 +31,28 @@ export interface HudPillProps {
   setPrompt: (value: string) => void;
   onSubmit: (text: string) => void;
   onTalk: (active: boolean) => void;
-  onTalkCancel?: () => void;
-  onToggleKill: () => void;
+  onTalkCancel?: (discardLatched?: boolean) => void;
+  onCancelTask: () => void;
+  onResetKill: () => void;
   onToggleExpand: () => void;
   t: TranslateFn;
 }
 
+const WAVE_FACTORS = [0.45, 0.8, 1.0, 0.72, 0.4];
+
 export function HudPill({
-  modeLabel, stateLabel, disabled, liveConnected, agentBusy, working = false, killed,
+  modeLabel, stateLabel, uiState, micLevel = 0, disabled, liveConnected, agentBusy, working = false,
   listening, expanded, prompt, setPrompt, onSubmit, onTalk, onTalkCancel,
-  onToggleKill, onToggleExpand, t,
+  onCancelTask, onResetKill, onToggleExpand, t,
 }: HudPillProps) {
   const composing = useRef(false);
   const isWorking = Boolean(working || agentBusy);
+  const effectiveState: InteractionState =
+    uiState === 'ready' && isWorking && !listening ? 'working' : uiState;
+  const action = hudPillAction(effectiveState);
   const submitLabel = agentBusy ? t('hud.steer') : t('command.run');
-  const stopLabel = killed ? t('status.reset') : t('status.stop');
   const expandLabel = expanded ? t('hud.collapse') : t('hud.expand');
+  const clampedLevel = Number.isFinite(micLevel) ? Math.max(0, Math.min(1, micLevel)) : 0;
   const triggerSubmit = (forceFromButton = false) => {
     if (disabled) return;
     if (forceFromButton) composing.current = false;
@@ -51,56 +61,72 @@ export function HudPill({
     onSubmit(prompt);
   };
   return (
-    <div data-tauri-drag-region className="intent-bar">
+    <div data-tauri-drag-region className={`intent-bar intent-bar--${effectiveState}`}>
       <div data-tauri-drag-region className="intent-bar-identity" title={`${t('brand.name')} · ${stateLabel} · ${modeLabel}${liveConnected ? ' · Live' : ''}`}>
         <BrandIcon active className="h-9 w-9" label={t('brand.name')} />
         <span className="sr-only" role="status">{stateLabel} · {modeLabel}</span>
       </div>
-      <div className="intent-input">
-        <input
-          id="matedive-intent"
-          aria-label={agentBusy ? t('hud.steerPlaceholder') : t('command.placeholder')}
-          value={prompt}
-          onChange={(e) => setPrompt(e.target.value)}
-          onCompositionStart={() => { composing.current = true; }}
-          onCompositionEnd={() => { composing.current = false; }}
-          onBlur={() => { composing.current = false; }}
-          onKeyDown={(e) => {
-            if (e.key !== 'Enter') return;
-            if (defersIntentSubmit(e.nativeEvent, composing.current)) {
-              e.preventDefault();
-              return;
-            }
-            e.preventDefault();
-            triggerSubmit(false);
-          }}
-          placeholder={agentBusy ? t('hud.steerPlaceholder') : isWorking ? t('command.running') : t('deck.inputPlaceholder')}
-          autoComplete="off"
-          spellCheck={false}
-        />
-        {prompt.trim() ? (
-          <button
-            type="button"
-            className="intent-send"
-            title={submitLabel}
-            aria-label={submitLabel}
-            disabled={disabled}
-            onClick={() => triggerSubmit(true)}
-          >
-            <ArrowUp aria-hidden="true" size={15} />
-          </button>
-        ) : isWorking ? (
-          <span
-            className="intent-working"
-            role={expanded ? undefined : 'status'}
-            aria-hidden={expanded ? true : undefined}
-            title={t('command.running')}
-          >
-            <Loader2 aria-hidden="true" size={15} className="animate-spin" />
-            {!expanded && <span className="sr-only">{t('command.running')}</span>}
+      {listening ? (
+        <div className="hud-voice-inline" role="status" aria-live="polite">
+          <span className="hud-voice-wave" aria-hidden="true">
+            {WAVE_FACTORS.map((f, idx) => (
+              <span
+                key={idx}
+                className="hud-voice-bar"
+                style={{ height: `${Math.round(5 + Math.max(0.12, clampedLevel) * f * 13)}px` }}
+              />
+            ))}
           </span>
-        ) : null}
-      </div>
+          <span className="truncate text-[12px] text-emerald-100">{t('hud.listeningHint')}</span>
+          <kbd className="hud-kbd">Esc</kbd>
+        </div>
+      ) : (
+        <div className="intent-input">
+          <input
+            id="matedive-intent"
+            aria-label={agentBusy ? t('hud.steerPlaceholder') : t('command.placeholder')}
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            onCompositionStart={() => { composing.current = true; }}
+            onCompositionEnd={() => { composing.current = false; }}
+            onBlur={() => { composing.current = false; }}
+            onKeyDown={(e) => {
+              if (e.key !== 'Enter') return;
+              if (defersIntentSubmit(e.nativeEvent, composing.current)) {
+                e.preventDefault();
+                return;
+              }
+              e.preventDefault();
+              triggerSubmit(false);
+            }}
+            placeholder={agentBusy ? t('hud.steerPlaceholder') : isWorking ? t('command.running') : t('deck.inputPlaceholder')}
+            autoComplete="off"
+            spellCheck={false}
+          />
+          {prompt.trim() ? (
+            <button
+              type="button"
+              className="intent-send"
+              title={submitLabel}
+              aria-label={submitLabel}
+              disabled={disabled}
+              onClick={() => triggerSubmit(true)}
+            >
+              <ArrowUp aria-hidden="true" size={15} />
+            </button>
+          ) : isWorking ? (
+            <span
+              className="intent-working"
+              role={expanded ? undefined : 'status'}
+              aria-hidden={expanded ? true : undefined}
+              title={t('command.running')}
+            >
+              <Loader2 aria-hidden="true" size={15} className="animate-spin" />
+              {!expanded && <span className="sr-only">{t('command.running')}</span>}
+            </span>
+          ) : null}
+        </div>
+      )}
       <button
         type="button"
         className={`intent-tool ${listening ? 'intent-tool--listening' : ''}`}
@@ -122,7 +148,7 @@ export function HudPill({
           onTalk(false);
         }}
         onPointerCancel={() => {
-          if (onTalkCancel) onTalkCancel();
+          onTalkCancel?.(false);
         }}
         onKeyDown={(e) => {
           if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) {
@@ -137,9 +163,42 @@ export function HudPill({
           }
         }}
       ><Mic aria-hidden="true" size={16} /></button>
-      <button type="button" className={`intent-tool ${killed ? 'intent-tool--reset' : agentBusy || listening || liveConnected ? 'intent-tool--stop' : 'intent-tool--quiet-stop'}`} title={stopLabel} aria-label={stopLabel} onClick={onToggleKill} disabled={!isTauriHost()}>
-        {killed ? <RotateCcw aria-hidden="true" size={16} /> : <OctagonX aria-hidden="true" size={17} />}
-      </button>
+      {action === 'cancel-voice' && (
+        <button
+          type="button"
+          className="intent-tool intent-tool--cancel"
+          title={t('hud.cancelVoice')}
+          aria-label={t('hud.cancelVoice')}
+          onClick={() => onTalkCancel?.(true)}
+          disabled={!isTauriHost()}
+        >
+          <X aria-hidden="true" size={15} />
+        </button>
+      )}
+      {action === 'stop-task' && (
+        <button
+          type="button"
+          className="intent-tool intent-tool--stop"
+          title={t('hud.cancelTask')}
+          aria-label={t('hud.cancelTask')}
+          onClick={onCancelTask}
+          disabled={!isTauriHost()}
+        >
+          <Square aria-hidden="true" size={13} fill="currentColor" />
+        </button>
+      )}
+      {action === 'reset-kill' && (
+        <button
+          type="button"
+          className="intent-tool intent-tool--reset"
+          title={t('status.reset')}
+          aria-label={t('status.reset')}
+          onClick={onResetKill}
+          disabled={!isTauriHost()}
+        >
+          <RotateCcw aria-hidden="true" size={16} />
+        </button>
+      )}
       <button type="button" className={`intent-tool ${expanded ? 'intent-tool--selected' : ''}`} title={expandLabel} aria-label={expandLabel} aria-expanded={expanded} onClick={onToggleExpand}>
         {expanded ? <ChevronDown aria-hidden="true" size={16} /> : <SlidersHorizontal aria-hidden="true" size={16} />}
       </button>
