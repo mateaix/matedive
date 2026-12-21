@@ -1,0 +1,40 @@
+[
+  {
+    "click": 1,
+    "state": "hidden",
+    "expected": "hidden"
+  },
+  {
+    "click": 2,
+    "state": "shown",
+    "expected": "shown"
+  },
+  {
+    "click": 3,
+    "state": "hidden",
+    "expected": "hidden"
+  },
+  {
+    "click": 4,
+    "state": "shown",
+    "expected": "shown"
+  },
+  {
+    "click": 5,
+    "state": "hidden",
+    "expected": "hidden"
+  },
+  {
+    "click": 6,
+    "state": "shown",
+    "expected": "shown"
+  },
+  {
+    "case": "focus_loss",
+    "state": "shown"
+  },
+  {
+    "case": "minimized_then_dock_click",
+    "state": "shown"
+  }
+]

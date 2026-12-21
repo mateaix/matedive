@@ -1707,3 +1707,55 @@ capture/start/release, repeated presses, and post-capture focus checks are still
 pending the user's device-access confirmation. No microphone permission was
 silently granted and no claim of successful real recording is made yet. Dock
 show/hide and clarity were independently verified before this prompt.
+
+
+## Native Dock toggle and recording cancellation — 2026-12-20
+
+### Behavior and fixes
+- macOS Reopen now uses the same main-window visibility/minimization toggle as
+  the tray and global assistant shortcut. The always-visible overlay does not
+  determine the main window's state. Close/hide and minimization retain the
+  multi-resolution idle/active Dock artwork.
+- Actual input capture on the preceding installed build (PID 22616) passed three
+  hold/release cycles, ten rapid presses and emergency stop with the same live
+  process. No audio files were saved and STT was unconfigured. A subsequent held
+  capture/hide test failed: input remained running until emergency stop.
+- UI-owned temporary recording now cancels natively on hide, loss of focus, or
+  minimization. Exact gesture tokens, cancellation reservations and epoch
+  watermarks prevent delayed UI replies from affecting a newer press.
+- Independent review found another P1: delayed stop/cancel could close a newer
+  native stream after ownership changed. Stops now snapshot the capture
+  generation before releasing ownership, and conditional close validates the
+  generation under the mic lock. Hardware opens and network awaits do not hold
+  that lock. Emergency stop invalidation cannot be overwritten by preparation.
+- Barrier regressions force old cleanup to run after a newer capture starts and
+  prove the newer PCM drain continues consuming bytes. Reviewer
+  `/root/review_logo` re-reviewed the final code: no blocking P0/P1; no claims
+  that static review substitutes for physical microphone tests.
+
+### Executed validation
+- Desktop build and 22 Vitest tests in five files: PASS.
+- Formatting, workspace Clippy with warnings denied, workspace tests: PASS;
+  162 Rust tests passed, zero failures/ignored tests. CLI smoke: PASS
+  (`instant=pass`, `planner=pass (3 cmds)`, `safety_deny=pass`, `audit_events=5`).
+- Optimized installed build PID 39894 passed six actual Dock clicks alternating
+  hidden/shown, Finder focus change without changing the active icon, and
+  minimized-window restoration with one Dock click. Native screenshots and
+  JSON are in `docs/development/evidence/dive-core-native/`.
+- Final clean optimized package built in 2m12s, 14.22 MiB, ad-hoc signed with
+  existing entitlements, strict signature verification passed, and installed
+  by staged rename with backup `20261220-232037`. Installed executable and ICNS
+  SHA-256 match the build. Executable SHA-256:
+  `4da364f28469640e1909f97f6576a34dcc1ae5aae4894c875735828985cbd9ff`.
+
+### Explicit hardware blocker
+Subsequent microphone attempts did not observe CoreAudio input activation; these
+are failures/inconclusive runs, not passes. A temporary debug package reported
+stream-open success without a runtime panic, but was removed after diagnosis.
+The desktop subsequently returned `CGSSessionScreenIsLocked=1`; native clicks
+cannot validate the application while locked. The user has been asked to unlock.
+The clean optimized release is installed and started, but final real capture /
+release / rapid press / hidden-while-held / minimization regression remains
+pending an unlocked desktop. The supplied crash screenshot names old PID 16443
+at 18:45:38, not the current installed process. No final microphone pass is
+claimed.

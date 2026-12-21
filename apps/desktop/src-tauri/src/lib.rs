@@ -96,6 +96,7 @@ pub struct ConfirmReplyOutcome {
 pub const TALK_IDLE: u64 = 0;
 pub const TALK_UI: u64 = 1;
 pub const TALK_HOTKEY: u64 = 2;
+const TALK_CANCELLING: u64 = 3;
 
 /// Lock-free single-word ownership + epoch guard eliminating UI↔hotkey TOCTOU races,
 /// stale-worker mic kills, and post-emergency-stop mic leaks.
@@ -116,6 +117,9 @@ impl TalkGuard {
     }
 
     pub fn try_acquire(&self, owner: u64) -> Option<u64> {
+        if owner != TALK_UI && owner != TALK_HOTKEY {
+            return None;
+        }
         let mut cur = self.state.load(std::sync::atomic::Ordering::SeqCst);
         loop {
             if cur & 3 != TALK_IDLE {
@@ -150,6 +154,59 @@ impl TalkGuard {
                 Ok(_) => return Some(cur),
                 Err(obs) => cur = obs,
             }
+        }
+    }
+
+    /// Release exactly one UI gesture, never a newer capture with the same owner.
+    pub fn release_token(&self, owner: u64, token: u64) -> Option<u64> {
+        if (owner != TALK_UI && owner != TALK_HOTKEY) || token & 3 != owner {
+            return None;
+        }
+        self.state
+            .compare_exchange(
+                token,
+                token & !3,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .ok()
+    }
+
+    /// Reserve the owner slot while native capture is being cancelled. New UI or
+    /// hotkey captures cannot start between invalidating an epoch and closing audio.
+    pub fn current_token(&self, owner: u64) -> Option<u64> {
+        let token = self.state.load(std::sync::atomic::Ordering::SeqCst);
+        ((owner == TALK_UI || owner == TALK_HOTKEY) && token & 3 == owner).then_some(token)
+    }
+
+    pub fn begin_cancel(&self, owner: u64) -> Option<u64> {
+        self.begin_cancel_token(owner, self.current_token(owner)?)
+    }
+
+    pub fn begin_cancel_token(&self, owner: u64, token: u64) -> Option<u64> {
+        if (owner != TALK_UI && owner != TALK_HOTKEY) || token & 3 != owner {
+            return None;
+        }
+        let next = ((token >> 2).wrapping_add(1) << 2) | TALK_CANCELLING;
+        self.state
+            .compare_exchange(
+                token,
+                next,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .ok()
+            .map(|_| next)
+    }
+
+    pub fn finish_cancel(&self, token: u64) {
+        if token & 3 == TALK_CANCELLING {
+            let _ = self.state.compare_exchange(
+                token,
+                token & !3,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            );
         }
     }
 
@@ -1515,32 +1572,45 @@ fn set_stt_config(
 }
 
 #[tauri::command]
-fn voice_start_listening(window: WebviewWindow, state: State<'_, AppState>) -> Result<(), String> {
+fn voice_start_listening(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
     require_window(&window, "main")?;
+    if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(true) {
+        return Err("assistant is hidden".to_string());
+    }
     if state.session.kill_switch.is_killed() {
         return Err("kill switch active".to_string());
     }
+    let expected_generation = state.voice.capture_generation();
     let Some(token) = state.talk.try_acquire(TALK_UI) else {
         return Err("microphone is already active".to_string());
     };
-    if let Err(err) =
-        state.voice.start_listening_with_hooks(state.session.clone(), state.overlay.clone())
-    {
-        if state.talk.is_current(token) {
-            state.talk.release(TALK_UI);
+    let generation = match state.voice.start_listening_with_hooks(
+        state.session.clone(),
+        state.overlay.clone(),
+        expected_generation,
+    ) {
+        Ok(generation) => generation,
+        Err(err) => {
+            state.talk.release_token(TALK_UI, token);
+            return Err(err);
         }
-        return Err(err);
-    }
-    // Re-check after CoreAudio open so emergency_stop / fast-release can never leak an open mic.
-    if !state.talk.is_current(token) || state.session.kill_switch.is_killed() {
-        if state.talk.is_idle() || state.session.kill_switch.is_killed() {
-            state.voice.stop_all();
+    };
+    if !state.talk.is_current(token)
+        || state.session.kill_switch.is_killed()
+        || !window.is_visible().unwrap_or(false)
+        || window.is_minimized().unwrap_or(true)
+    {
+        if state.voice.stop_all_if_generation(generation) {
             state.overlay.end_listening();
         }
+        state.talk.release_token(TALK_UI, token);
         return Err("listening cancelled".to_string());
     }
     state.overlay.set_state(BuddyVisualState::Listening, Some("Listening...".into()));
-    Ok(())
+    Ok(token.to_string())
 }
 
 #[tauri::command]
@@ -1548,9 +1618,12 @@ async fn voice_stop_and_transcribe(
     window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
+    token: String,
 ) -> Result<TranscriptResult, String> {
     require_window(&window, "main")?;
-    let Some(token) = state.talk.release(TALK_UI) else {
+    let token = token.parse::<u64>().map_err(|_| "invalid voice capture token".to_string())?;
+    let expected_generation = state.voice.capture_generation();
+    let Some(token) = state.talk.release_token(TALK_UI, token) else {
         return Ok(TranscriptResult {
             transcript: String::new(),
             stopped: false,
@@ -1563,8 +1636,11 @@ async fn voice_stop_and_transcribe(
         });
     };
     let expected_epoch = token >> 2;
-    let mut res = state.voice.stop_and_transcribe(&state.session).await?;
+    let mut res =
+        state.voice.stop_and_transcribe_for_generation(&state.session, expected_generation).await?;
     if res.cancelled
+        || !window.is_visible().unwrap_or(false)
+        || window.is_minimized().unwrap_or(true)
         || state.session.kill_switch.is_killed()
         || state.talk.epoch() != expected_epoch
     {
@@ -2151,11 +2227,10 @@ pub fn run() {
         .run(|app, event| match event {
             tauri::RunEvent::Ready => branding::sync(app),
             #[cfg(target_os = "macos")]
-            tauri::RunEvent::Reopen { .. } => {
-                if let Err(err) = tray::show_assistant(app) {
-                    eprintln!("MateDive reopen warning: {err}");
-                }
-            }
+            // The overlay is always visible, so macOS's has_visible_windows flag
+            // cannot represent the assistant. Use the main-window toggle shared
+            // with the tray and shortcut, including minimized-window restoration.
+            tauri::RunEvent::Reopen { .. } => tray::toggle_assistant(app),
             tauri::RunEvent::WindowEvent { label, event, .. } if label == "main" => match event {
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
@@ -2163,9 +2238,20 @@ pub fn run() {
                         eprintln!("MateDive hide warning: {err}");
                     }
                 }
-                tauri::WindowEvent::Focused(_) | tauri::WindowEvent::Resized(_) => {
+                tauri::WindowEvent::Focused(false) => {
+                    tray::cancel_ui_talk(app, false);
                     branding::sync(app);
                 }
+                tauri::WindowEvent::Resized(_) => {
+                    if app
+                        .get_webview_window("main")
+                        .is_some_and(|w| w.is_minimized().unwrap_or(true))
+                    {
+                        tray::cancel_ui_talk(app, true);
+                    }
+                    branding::sync(app);
+                }
+                tauri::WindowEvent::Focused(true) => branding::sync(app),
                 _ => {}
             },
             _ => {}
@@ -2174,7 +2260,51 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::hud_size_for_mode;
+    use super::{TALK_HOTKEY, TALK_UI, TalkGuard, hud_size_for_mode};
+
+    #[test]
+    fn ui_cancellation_reserves_capture_until_audio_is_closed() {
+        let guard = TalkGuard::new();
+        let original = guard.try_acquire(TALK_UI).unwrap();
+        let cancellation = guard.begin_cancel(TALK_UI).unwrap();
+        assert!(!guard.is_current(original));
+        assert!(guard.try_acquire(TALK_UI).is_none());
+        assert!(guard.try_acquire(TALK_HOTKEY).is_none());
+        assert!(guard.release(TALK_UI).is_none());
+        guard.finish_cancel(cancellation);
+        let newer = guard.try_acquire(TALK_HOTKEY).unwrap();
+        guard.finish_cancel(cancellation);
+        assert!(guard.is_current(newer), "stale cancellation cannot clear a newer owner");
+    }
+
+    #[test]
+    fn ui_cancellation_never_claims_hotkey_capture_or_revives_after_stop() {
+        let guard = TalkGuard::new();
+        let hotkey = guard.try_acquire(TALK_HOTKEY).unwrap();
+        assert!(guard.begin_cancel(TALK_UI).is_none());
+        assert!(guard.is_current(hotkey));
+        guard.release(TALK_HOTKEY).unwrap();
+        guard.try_acquire(TALK_UI).unwrap();
+        let cancellation = guard.begin_cancel(TALK_UI).unwrap();
+        guard.force_clear();
+        let newer = guard.try_acquire(TALK_UI).unwrap();
+        guard.finish_cancel(cancellation);
+        assert!(guard.is_current(newer));
+        assert!(guard.try_acquire(0).is_none());
+        assert!(guard.begin_cancel(3).is_none());
+    }
+
+    #[test]
+    fn stale_gesture_release_cannot_stop_a_newer_ui_capture() {
+        let guard = TalkGuard::new();
+        let old = guard.try_acquire(TALK_UI).unwrap();
+        assert_eq!(guard.release_token(TALK_UI, old), Some(old));
+        let current = guard.try_acquire(TALK_UI).unwrap();
+        assert!(guard.release_token(TALK_UI, old).is_none());
+        assert!(guard.is_current(current));
+        assert!(guard.release_token(TALK_HOTKEY, current).is_none());
+        assert_eq!(guard.release_token(TALK_UI, current), Some(current));
+    }
 
     #[test]
     fn hud_layout_modes_validate_strictly() {

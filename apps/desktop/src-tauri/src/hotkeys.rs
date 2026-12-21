@@ -194,17 +194,21 @@ fn register_parsed_bundle(
                 let overlay = state.overlay.clone();
                 let talk = state.talk.clone();
                 tauri::async_runtime::spawn_blocking(move || {
+                    let expected_generation = voice.capture_generation();
                     if !talk.is_current(token) || session.kill_switch.is_killed() {
                         return;
                     }
-                    match voice.start_listening_with_hooks(session, overlay.clone()) {
-                        Ok(()) => {
+                    match voice.start_listening_with_hooks(
+                        session,
+                        overlay.clone(),
+                        expected_generation,
+                    ) {
+                        Ok(generation) => {
                             let killed =
                                 app_handle.state::<AppState>().session.kill_switch.is_killed();
                             if !talk.is_current(token) || killed {
                                 // Never stop a newer UI mic session that started after release.
-                                if talk.is_idle() || killed {
-                                    voice.stop_all();
+                                if voice.stop_all_if_generation(generation) {
                                     overlay.end_listening();
                                 }
                                 return;
@@ -215,8 +219,8 @@ fn register_parsed_bundle(
                             );
                         }
                         Err(err) => {
-                            if talk.is_current(token) {
-                                talk.release(TALK_HOTKEY);
+                            if talk.release_token(TALK_HOTKEY, token).is_none() {
+                                return;
                             }
                             overlay.set_state(BuddyVisualState::Error, Some("Mic error".into()));
                             let _ = app_handle.emit_to("main", "voice://error", err);
@@ -225,7 +229,9 @@ fn register_parsed_bundle(
                 });
             }
             ShortcutState::Released => {
-                let Some(token) = state.talk.release(TALK_HOTKEY) else {
+                let Some(token) = state.talk.current_token(TALK_HOTKEY) else { return };
+                let generation = state.voice.capture_generation();
+                let Some(token) = state.talk.release_token(TALK_HOTKEY, token) else {
                     return;
                 };
                 let expected_epoch = token >> 2;
@@ -236,7 +242,7 @@ fn register_parsed_bundle(
                 let talk = state.talk.clone();
                 let session = state.session.clone();
                 tauri::async_runtime::spawn(async move {
-                    let res = voice.stop_and_transcribe(&session).await;
+                    let res = voice.stop_and_transcribe_for_generation(&session, generation).await;
                     if talk.epoch() != expected_epoch
                         || app_handle.state::<AppState>().session.kill_switch.is_killed()
                     {

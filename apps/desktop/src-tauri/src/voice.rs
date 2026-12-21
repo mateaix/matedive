@@ -190,14 +190,9 @@ impl VoiceController {
         &self,
         session: Arc<dive_runtime::Session>,
         overlay: Arc<crate::overlay::OverlayController>,
-    ) -> Result<(), String> {
-        self.stop_all();
-        let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let my_cap_gen = self.capture_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let cancel = Arc::new(tokio::sync::Notify::new());
-        *self.cancel_notify.lock() = cancel.clone();
-        self.pcm_buf.lock().clear();
-        self.early.lock().reset();
+        expected_generation: u64,
+    ) -> Result<u64, String> {
+        let (my_gen, my_cap_gen, cancel) = self.prepare_capture(expected_generation)?;
         let (mut cap, rx) = MicCapture::start(DEFAULT_CAPTURE_RATE)?;
         if self.generation.load(Ordering::SeqCst) != my_gen {
             cap.stop();
@@ -214,7 +209,7 @@ impl VoiceController {
         }
         *mic_slot = Some(cap);
         *self.drain_task.lock() = Some(task);
-        Ok(())
+        Ok(my_gen)
     }
 
     #[cfg(test)]
@@ -223,14 +218,8 @@ impl VoiceController {
         session: Arc<dive_runtime::Session>,
         rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     ) {
-        self.stop_all();
-        let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let my_cap_gen = self.capture_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let cancel = Arc::new(tokio::sync::Notify::new());
-        *self.cancel_notify.lock() = cancel.clone();
+        let (my_gen, my_cap_gen, cancel) = self.prepare_capture(self.capture_generation()).unwrap();
         self.drained_bytes.store(0, Ordering::SeqCst);
-        self.pcm_buf.lock().clear();
-        self.early.lock().reset();
         let task = self.spawn_pcm_drain(my_gen, my_cap_gen, cancel, rx, session, |_, _| {});
         if self.generation.load(Ordering::SeqCst) != my_gen {
             task.abort();
@@ -441,11 +430,19 @@ impl VoiceController {
     /// Stops capture, checks speech energy, enforces `keep_local` & governance
     /// `allowed_providers` (auditing `egress.blocked` on denial), transcribes via configured STT,
     /// and checks 12-language whole-utterance `is_stop`. Returns `cancelled: true` if superseded.
+    #[cfg(test)]
     pub async fn stop_and_transcribe(
         &self,
         session: &dive_runtime::Session,
     ) -> Result<TranscriptResult, String> {
-        let my_gen = self.generation.load(Ordering::SeqCst);
+        self.stop_and_transcribe_for_generation(session, self.capture_generation()).await
+    }
+
+    pub async fn stop_and_transcribe_for_generation(
+        &self,
+        session: &dive_runtime::Session,
+        my_gen: u64,
+    ) -> Result<TranscriptResult, String> {
         let cancel = self.cancel_notify.lock().clone();
         let cancelled = |raw_ms: u32, sent_ms: u32, vad_end_reason: Option<&'static str>| {
             Ok(TranscriptResult {
@@ -677,13 +674,12 @@ impl VoiceController {
         self.tts.stop();
     }
 
-    /// Immediately stops active mic capture, clears buffered PCM, supersedes in-flight
-    /// audio open/STT operations, and kills TTS playback.
-    pub fn stop_all(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        self.capture_gen.fetch_add(1, Ordering::SeqCst);
-        self.cancel_notify.lock().notify_waiters();
-        if let Some(mut cap) = self.mic.lock().take() {
+    pub fn capture_generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    fn clear_capture_locked(&self, mic_slot: &mut Option<MicCapture>) {
+        if let Some(mut cap) = mic_slot.take() {
             cap.stop();
         }
         if let Some(task) = self.drain_task.lock().take() {
@@ -695,6 +691,53 @@ impl VoiceController {
         self.early.lock().reset();
         self.pcm_buf.lock().clear();
         self.tts.stop();
+    }
+
+    /// Prepare under the same lock used by conditional stop. Never hold it while
+    /// opening hardware or making network requests. CAS keeps emergency invalidation
+    /// effective even if it happens while preparation is holding the mic lock.
+    fn prepare_capture(
+        &self,
+        expected: u64,
+    ) -> Result<(u64, u64, Arc<tokio::sync::Notify>), String> {
+        let mut mic = self.mic.lock();
+        let generation = expected.checked_add(1).ok_or("capture generation exhausted")?;
+        self.generation
+            .compare_exchange(expected, generation, Ordering::SeqCst, Ordering::SeqCst)
+            .map_err(|_| "listening cancelled".to_string())?;
+        let capture_gen = self.capture_gen.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        self.cancel_notify.lock().notify_waiters();
+        self.clear_capture_locked(&mut mic);
+        let cancel = Arc::new(tokio::sync::Notify::new());
+        *self.cancel_notify.lock() = cancel.clone();
+        Ok((generation, capture_gen, cancel))
+    }
+
+    /// Conditional UI/hotkey cleanup can never close a later generation's stream.
+    pub fn stop_all_if_generation(&self, expected: u64) -> bool {
+        let mut mic = self.mic.lock();
+        let Some(next) = expected.checked_add(1) else { return false };
+        if self
+            .generation
+            .compare_exchange(expected, next, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return false;
+        }
+        self.capture_gen.fetch_add(1, Ordering::SeqCst);
+        self.cancel_notify.lock().notify_waiters();
+        self.clear_capture_locked(&mut mic);
+        true
+    }
+
+    /// Emergency stop invalidates in-flight opens immediately, before taking any
+    /// locks; capture preparation cannot overwrite that invalidation.
+    pub fn stop_all(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.capture_gen.fetch_add(1, Ordering::SeqCst);
+        self.cancel_notify.lock().notify_waiters();
+        let mut mic = self.mic.lock();
+        self.clear_capture_locked(&mut mic);
     }
 }
 
@@ -857,6 +900,78 @@ mod tests {
         let session =
             Arc::new(dive_runtime::Session::new(dive_action::fake_backends(), gov.clone()));
         (session, gov)
+    }
+
+    #[tokio::test]
+    async fn delayed_stop_cannot_close_or_transcribe_a_newer_capture() {
+        let (session, _gov) = make_session();
+        let voice = Arc::new(VoiceController::new());
+        let (_old_tx, old_rx) = tokio::sync::mpsc::channel(2);
+        voice.start_with_test_rx(session.clone(), old_rx);
+        let old_generation = voice.capture_generation();
+        let ready = Arc::new(std::sync::Barrier::new(2));
+        let go = Arc::new(std::sync::Barrier::new(2));
+        let worker = {
+            let voice = voice.clone();
+            let session = session.clone();
+            let ready = ready.clone();
+            let go = go.clone();
+            std::thread::spawn(move || {
+                ready.wait();
+                go.wait();
+                tauri::async_runtime::block_on(
+                    voice.stop_and_transcribe_for_generation(&session, old_generation),
+                )
+            })
+        };
+        ready.wait();
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        voice.start_with_test_rx(session, rx);
+        let new_generation = voice.capture_generation();
+        go.wait();
+        let result = worker.join().unwrap().unwrap();
+        assert!(result.cancelled);
+        assert_eq!(voice.capture_generation(), new_generation);
+        tx.send(vec![0; 64]).await.unwrap();
+        voice.wait_for_drained_bytes(64).await;
+        voice.stop_all();
+    }
+
+    #[test]
+    fn delayed_cancel_cannot_stop_a_capture_started_after_force_clear() {
+        let (session, _gov) = make_session();
+        let voice = Arc::new(VoiceController::new());
+        let (_old_tx, old_rx) = tokio::sync::mpsc::channel(2);
+        voice.start_with_test_rx(session.clone(), old_rx);
+        let expected = voice.capture_generation();
+        let ready = Arc::new(std::sync::Barrier::new(2));
+        let go = Arc::new(std::sync::Barrier::new(2));
+        let worker = {
+            let voice = voice.clone();
+            let ready = ready.clone();
+            let go = go.clone();
+            std::thread::spawn(move || {
+                ready.wait();
+                go.wait();
+                voice.stop_all_if_generation(expected)
+            })
+        };
+        ready.wait();
+        voice.stop_all();
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        voice.start_with_test_rx(session, rx);
+        let newer = voice.capture_generation();
+        go.wait();
+        assert!(!worker.join().unwrap());
+        assert_eq!(voice.capture_generation(), newer);
+        assert!(voice.prepare_capture(expected).is_err(), "stale open must also be refused");
+        tx.try_send(vec![0; 64]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while voice.drained_bytes.load(Ordering::SeqCst) < 64 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(voice.drained_bytes.load(Ordering::SeqCst), 64);
+        voice.stop_all();
     }
 
     #[test]

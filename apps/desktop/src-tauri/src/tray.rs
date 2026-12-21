@@ -1,9 +1,9 @@
-use crate::{AppState, branding};
+use crate::{AppState, TALK_UI, branding};
 use dive_overlay::BuddyVisualState;
 use dive_protocol::Mode;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 pub fn show_assistant(app: &AppHandle) -> tauri::Result<()> {
     if let Some(win) = app.get_webview_window("main") {
@@ -15,7 +15,29 @@ pub fn show_assistant(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Cancel only temporary UI-owned PTT. Hotkey capture and Live retain their own
+/// ownership; a stale UI cleanup must never stop a newly acquired microphone.
+pub fn cancel_ui_talk(app: &AppHandle, invalidate_pending: bool) {
+    let Some(state) = app.try_state::<AppState>() else { return };
+    let original = state.talk.current_token(TALK_UI);
+    let generation = state.voice.capture_generation();
+    let cancellation = original.and_then(|token| state.talk.begin_cancel_token(TALK_UI, token));
+    // Snapshot before releasing the reservation; a late notification must not
+    // invalidate a new gesture that acquired the microphone after this cleanup.
+    let through_epoch = cancellation.map(|token| token >> 2).unwrap_or_else(|| state.talk.epoch());
+    if let Some(token) = cancellation {
+        if state.voice.stop_all_if_generation(generation) {
+            state.overlay.end_listening();
+        }
+        state.talk.finish_cancel(token);
+    }
+    if cancellation.is_some() || invalidate_pending {
+        let _ = app.emit_to("main", "voice://ui-cancelled", through_epoch.to_string());
+    }
+}
+
 pub fn hide_assistant(app: &AppHandle) -> tauri::Result<()> {
+    cancel_ui_talk(app, true);
     if let Some(win) = app.get_webview_window("main") {
         win.hide()?;
         branding::sync(app);

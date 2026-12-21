@@ -110,6 +110,9 @@ export function FloatingAssistant() {
   const [capabilities, setCapabilities] = useState<PlatformCapabilities | null>(null);
 
   const talkHeldRef = useRef(false);
+  const talkGestureRef = useRef(0);
+  const talkTokenRef = useRef<string | null>(null);
+  const talkCancelledThroughRef = useRef(-1n);
   const talkStoppingRef = useRef(false);
   const prevVisualStateRef = useRef<BuddyVisualState>('idle');
   const statusRef = useRef<RuntimeStatus | null>(null);
@@ -227,6 +230,27 @@ export function FloatingAssistant() {
       // Never report a microphone as off because a status query failed.
     }
   }, []);
+
+  useEffect(() => {
+    if (!isTauriHost()) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<string>('voice://ui-cancelled', ({ payload }) => {
+      if (disposed || !/^\d{1,20}$/.test(payload)) return;
+      const through = BigInt(payload);
+      if (through > talkCancelledThroughRef.current) talkCancelledThroughRef.current = through;
+      const token = talkTokenRef.current;
+      if (token && (BigInt(token) >> 2n) <= through) {
+        talkGestureRef.current += 1;
+        talkTokenRef.current = null;
+        talkHeldRef.current = false;
+        talkStoppingRef.current = false;
+        setVisualState((previous) => previous === 'listening' ? 'idle' : previous);
+      }
+      void refreshMicrophone();
+    }).then((stop) => { if (disposed) stop(); else unlisten = stop; });
+    return () => { disposed = true; unlisten?.(); };
+  }, [refreshMicrophone]);
 
   useEffect(() => {
     if (!attached || !(voiceStatus?.listening || liveStatus?.mic_streaming || visualState === 'listening')) return;
@@ -561,34 +585,48 @@ export function FloatingAssistant() {
     }
     if (active) {
       if (talkHeldRef.current) return;
+      const gesture = ++talkGestureRef.current;
       talkHeldRef.current = true;
+      talkTokenRef.current = null;
       talkStoppingRef.current = false;
       try {
-        await invoke('voice_start_listening');
-        if (!talkHeldRef.current) {
-          talkStoppingRef.current = true;
-          await invoke<TranscriptResult>('voice_stop_and_transcribe').catch(() => undefined);
-          talkStoppingRef.current = false;
-          void refreshMicrophone();
-          setVisualState('idle');
+        const token = await invoke<string>('voice_start_listening');
+        const cancelled = (BigInt(token) >> 2n) <= talkCancelledThroughRef.current;
+        if (gesture !== talkGestureRef.current || cancelled || !talkHeldRef.current) {
+          // Even a late start reply can only release its own capture, never a newer one.
+          await invoke<TranscriptResult>('voice_stop_and_transcribe', { token }).catch(() => undefined);
+          if (gesture === talkGestureRef.current) {
+            talkHeldRef.current = false;
+            talkTokenRef.current = null;
+            talkStoppingRef.current = false;
+            void refreshMicrophone();
+            setVisualState('idle');
+          }
           return;
         }
+        talkTokenRef.current = token;
         await refreshMicrophone();
-        setVisualState('listening');
+        if (gesture === talkGestureRef.current) setVisualState('listening');
       } catch (err) {
+        if (gesture !== talkGestureRef.current) return;
         talkHeldRef.current = false;
+        talkTokenRef.current = null;
         void refreshMicrophone();
         setVisualState('error');
         setOutput(t('command.error', { error: String(err) }));
       }
     } else {
       if (!talkHeldRef.current || talkStoppingRef.current) return;
+      const gesture = talkGestureRef.current;
+      const token = talkTokenRef.current;
       talkHeldRef.current = false;
+      // A start still opening the device will release itself when its reply arrives.
+      if (!token) return;
       talkStoppingRef.current = true;
       void refreshMicrophone();
       try {
-        const res = await invoke<TranscriptResult>('voice_stop_and_transcribe');
-        if (res.cancelled) return;
+        const res = await invoke<TranscriptResult>('voice_stop_and_transcribe', { token });
+        if (gesture !== talkGestureRef.current || (BigInt(token) >> 2n) <= talkCancelledThroughRef.current || res.cancelled) return;
         if (res.stopped) {
           setOutput(t('voice.stopped'));
           setVisualState('error');
@@ -601,10 +639,15 @@ export function FloatingAssistant() {
           await handleRun(res.transcript);
         }
       } catch (err) {
-        setOutput(t('command.error', { error: String(err) }));
-        setVisualState('error');
+        if (gesture === talkGestureRef.current) {
+          setOutput(t('command.error', { error: String(err) }));
+          setVisualState('error');
+        }
       } finally {
-        talkStoppingRef.current = false;
+        if (gesture === talkGestureRef.current) {
+          talkStoppingRef.current = false;
+          talkTokenRef.current = null;
+        }
         void refreshMicrophone();
       }
     }

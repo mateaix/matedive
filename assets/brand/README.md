@@ -29,5 +29,7 @@ replacement is atomic. The system controls Dock magnification and interpolation.
 
 Activation means the assistant window is visible and not minimized. It does not
 mean the microphone is on, execution is authorized, or a task has completed.
-Hiding/closing restores standby; reopening from Dock, tray, or hotkey restores
-activated. Merely switching to another application keeps the activated icon.
+Hiding/closing restores standby. Clicking the Dock icon, tray icon, or global
+shortcut toggles the existing assistant: hidden/minimized → show + activated;
+visible → hide + standby. Initial launch opens the assistant. Merely switching
+to another application keeps the activated icon.
