@@ -1,6 +1,10 @@
 import { useRef, useState } from 'react';
 import { ArrowUpRight, CornerDownLeft, AppWindow, Sparkles, Zap } from 'lucide-react';
-import { inferPresetIdFromApiKey, slugifyProfileId } from '../../lib/modelHub';
+import {
+  inferPresetIdFromApiKey,
+  pickPreferredBrainModel,
+  slugifyProfileId,
+} from '../../lib/modelHub';
 import type {
   DiscoveryReport,
   LocalEngineDiscovery,
@@ -75,7 +79,7 @@ export function IntentOverview({
     setBusy(true);
     setErr(null);
     const preset = presets.find((p) => p.id === engine.preset_id);
-    const chosenModel = engine.models[0] ?? preset?.default_model ?? 'default';
+    const chosenModel = pickPreferredBrainModel(engine.models, preset?.default_model ?? 'default');
     try {
       await onQuickConnect({
         id: slugifyProfileId(engine.preset_id, []),
@@ -103,6 +107,15 @@ export function IntentOverview({
 
   const connectPreset = async (preset: ProviderPreset, keyValue: string | null) => {
     if (busyRef.current) return;
+    if (preset.is_local) {
+      const matched = (discovery?.local_engines ?? []).find(
+        (e) => e.reachable && e.preset_id === preset.id,
+      );
+      if (matched) {
+        await connectLocal(matched);
+        return;
+      }
+    }
     busyRef.current = true;
     setBusy(true);
     setErr(null);

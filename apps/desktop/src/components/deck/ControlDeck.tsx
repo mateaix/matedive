@@ -9,7 +9,7 @@ const TABS = [
   { id: 'activity', icon: Activity },
   { id: 'settings', icon: Settings2 },
 ] as const;
-type Tab = (typeof TABS)[number]['id'];
+export type DeckTab = (typeof TABS)[number]['id'];
 
 interface ControlDeckProps {
   session: ReactNode;
@@ -20,13 +20,20 @@ interface ControlDeckProps {
   microphoneOn: boolean;
   attached: boolean;
   keepLocal: boolean;
+  activeTab?: DeckTab;
+  onTabChange?: (tab: DeckTab) => void;
   onHide?: () => void;
   t: TranslateFn;
 }
 
 export function ControlDeck(props: ControlDeckProps) {
   const { t, state, microphoneOn, attached, keepLocal } = props;
-  const [tab, setTab] = useState<Tab>('session');
+  const [internalTab, setInternalTab] = useState<DeckTab>('session');
+  const tab = props.activeTab ?? internalTab;
+  const setTab = (next: DeckTab) => {
+    setInternalTab(next);
+    props.onTabChange?.(next);
+  };
   const id = useId();
   const buttons = useRef<Array<HTMLButtonElement | null>>([]);
 

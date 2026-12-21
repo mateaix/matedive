@@ -614,6 +614,8 @@ pub fn classify_model(model_id: &str) -> ModelDescriptor {
         || lower.contains("internvl")
         || lower.contains("gemma3")
         || lower.contains("gemma-3")
+        || lower.contains("gemma4")
+        || lower.contains("gemma-4")
         || lower.contains("llama-4")
         || lower.contains("-omni");
 
@@ -1282,5 +1284,7 @@ mod tests {
         assert!(!custom.vision && !custom.text_only_warning);
         let vlm = classify_model("my-custom-vlm");
         assert!(vlm.vision);
+        let gemma4 = classify_model("gemma4:latest");
+        assert!(gemma4.vision && !gemma4.text_only_warning);
     }
 }

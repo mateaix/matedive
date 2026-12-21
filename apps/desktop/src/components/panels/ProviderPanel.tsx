@@ -14,6 +14,7 @@ import {
   classifyModelForRole,
   filterModelsForBrain,
   isProfileBlockedByPolicy,
+  pickPreferredBrainModel,
   probeStageLabel,
   profileSupportsLive,
   profileSupportsStt,
@@ -387,7 +388,7 @@ export function ProviderPanel({
     setQuickBusy(true);
     setError(null);
     const preset = presets.find((p) => p.id === engine.preset_id);
-    const chosenModel = engine.models[0] ?? preset?.default_model ?? 'default';
+    const chosenModel = pickPreferredBrainModel(engine.models, preset?.default_model ?? 'default');
     const id = slugifyProfileId(
       engine.preset_id,
       providers.map((p) => p.id),

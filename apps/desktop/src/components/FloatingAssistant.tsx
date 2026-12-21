@@ -49,7 +49,7 @@ import type {
   WindowInfo,
 } from '../lib/types';
 import { HudPill } from './HudPill';
-import { ControlDeck } from './deck/ControlDeck';
+import { ControlDeck, type DeckTab } from './deck/ControlDeck';
 import { IntentOverview } from './deck/IntentOverview';
 import { ModeControls } from './deck/ModeControls';
 import { SessionActivity } from './deck/SessionActivity';
@@ -110,7 +110,9 @@ export function FloatingAssistant() {
   const [replyingApproval, setReplyingApproval] = useState(false);
   const [takeoverBusy, setTakeoverBusy] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const [deckTab, setDeckTab] = useState<DeckTab>('session');
   const firstConnectionRef = useRef(true);
+  const autoScannedRef = useRef(false);
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
   const [history, setHistory] = useState<RunHistoryEntry[]>([]);
   const [appNotes, setAppNotes] = useState<Record<string, AppNote[]>>({});
@@ -565,7 +567,7 @@ export function FloatingAssistant() {
     setLiveStatus(res.live);
   };
 
-  const handleScanModels = async () => {
+  const handleScanModels = useCallback(async () => {
     if (!isTauriHost() || scanBusyRef.current) return;
     scanBusyRef.current = true;
     setScanningModels(true);
@@ -578,7 +580,20 @@ export function FloatingAssistant() {
       scanBusyRef.current = false;
       setScanningModels(false);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    if (
+      expanded &&
+      hubState !== null &&
+      hubState.providers.length === 0 &&
+      !discovery &&
+      !autoScannedRef.current
+    ) {
+      autoScannedRef.current = true;
+      void handleScanModels();
+    }
+  }, [expanded, hubState, discovery, handleScanModels]);
 
   const handleUpsertProfile = async (
     input: UpsertProviderInput,
@@ -983,6 +998,8 @@ export function FloatingAssistant() {
           microphoneOn={microphoneOn}
           attached={attached}
           keepLocal={Boolean(status?.keep_local)}
+          activeTab={deckTab}
+          onTabChange={setDeckTab}
           onHide={isTauriHost() ? () => void invoke('toggle_assistant_window').catch(() => undefined) : undefined}
           t={t}
           session={
@@ -997,6 +1014,7 @@ export function FloatingAssistant() {
                   if (warn) setOutput(warn);
                 }}
                 onOpenModelHub={() => {
+                  setDeckTab('settings');
                   providerOpenRef.current = true;
                   setProviderOpen(true);
                   if (!discovery) void handleScanModels();

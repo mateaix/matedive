@@ -6,6 +6,7 @@ import {
   filterPresetsByRegion,
   inferPresetIdFromApiKey,
   isProfileBlockedByPolicy,
+  pickPreferredBrainModel,
   probeStageLabel,
   profileSupportsLive,
   profileSupportsStt,
@@ -214,6 +215,13 @@ describe('modelHub helpers', () => {
     expect(classifyModelForRole('gpt-4o-realtime-preview').live).toBe(true);
     expect(classifyModelForRole('whisper-1').stt).toBe(true);
     expect(classifyModelForRole('custom-local-model').text_only_warning).toBe(false);
+    expect(classifyModelForRole('gemma4:latest').vision).toBe(true);
+    expect(pickPreferredBrainModel(['deepseek-r1:7b', 'gemma4:latest'], 'qwen2.5vl:7b')).toBe(
+      'gemma4:latest',
+    );
+    expect(pickPreferredBrainModel(['text-embedding-3-small'], 'qwen2.5vl:7b')).toBe(
+      'qwen2.5vl:7b',
+    );
 
     expect(inferPresetIdFromApiKey('sk-ant-abc')).toBe('anthropic');
     expect(inferPresetIdFromApiKey('AIzaSyTest')).toBe('gemini');

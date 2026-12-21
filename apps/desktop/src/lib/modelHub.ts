@@ -288,6 +288,8 @@ export function classifyModelForRole(modelId: string): ClientModelDescriptor {
     lower.includes('internvl') ||
     lower.includes('gemma3') ||
     lower.includes('gemma-3') ||
+    lower.includes('gemma4') ||
+    lower.includes('gemma-4') ||
     lower.includes('llama-4') ||
     lower.includes('-omni');
   const excludedNonVision = excluded || lower.includes('o1-mini') || lower.includes('o3-mini');
@@ -328,6 +330,18 @@ export function filterModelsForBrain(
       return server ? { ...server, excluded: classified.excluded } : classified;
     })
     .filter((d) => !d.excluded);
+}
+
+export function pickPreferredBrainModel(
+  models: readonly string[],
+  fallback: string,
+): string {
+  const candidates = filterModelsForBrain(models);
+  const vision = candidates.find((d) => d.vision);
+  if (vision) return vision.id;
+  const nonTextOnly = candidates.find((d) => !d.text_only_warning);
+  if (nonTextOnly) return nonTextOnly.id;
+  return candidates[0]?.id ?? fallback;
 }
 
 export function inferPresetIdFromApiKey(rawKey: string): string | null {
