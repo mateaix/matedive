@@ -216,7 +216,12 @@ export function FloatingAssistant() {
       setAttached(true);
       if (firstConnectionRef.current) {
         firstConnectionRef.current = false;
-        if (s.platform === 'macos' && (!p.accessibility || !p.screen_recording)) setExpanded(true);
+        if (
+          hub.providers.length === 0 ||
+          (s.platform === 'macos' && (!p.accessibility || !p.screen_recording))
+        ) {
+          setExpanded(true);
+        }
       }
     } catch {
       setAttached(false);
@@ -509,6 +514,8 @@ export function FloatingAssistant() {
   const handleRun = async (textToRun: string) => {
     const trimmed = textToRun.trim();
     if (!trimmed) return;
+    setExpanded(true);
+    setDeckTab('session');
     if (!isTauriHost()) {
       setOutput(t('status.browserPreview'));
       return;
@@ -528,14 +535,20 @@ export function FloatingAssistant() {
     runBusyRef.current = true;
     setPrompt('');
     setVisualState('working');
+    setOutput(t('command.running'));
     try {
       const runPromise = invoke<AgentRunResult>('run_agent_prompt', { text: trimmed });
       // Sync live `agent_busy` promptly so subsequent submits/voice steer mid-flight.
       void refresh();
       const res = await runPromise;
-      const head = `${res.status} (${res.used_instant_channel ? 'instant' : `turns=${res.turns}`})`;
-      const tail = res.summary_lines.length > 0 ? ` · ${res.summary_lines.join('; ')}` : '';
-      setOutput(`${head}${tail}`);
+      const reply = res.reply_text?.trim() ?? '';
+      if (reply.length > 0 && res.status === 'Completed') {
+        setOutput(reply);
+      } else {
+        const head = `${res.status} (${res.used_instant_channel ? 'instant' : `turns=${res.turns}`})`;
+        const tail = res.summary_lines.length > 0 ? ` · ${res.summary_lines.join('; ')}` : '';
+        setOutput(reply.length > 0 ? `${reply}\n${head}${tail}` : `${head}${tail}`);
+      }
       if (res.status === 'Denied' || res.status === 'Stopped' || res.status === 'Stuck') {
         setVisualState('error');
       } else if (res.status === 'NeedsConfirm') {

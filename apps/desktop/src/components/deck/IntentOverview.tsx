@@ -157,6 +157,12 @@ export function IntentOverview({
         <div className="intent-target"><AppWindow aria-hidden="true" size={13} /><span>{target}</span></div>
       </div>
 
+      {output && (
+        <div className="deck-output" role="status">
+          {output}
+        </div>
+      )}
+
       {showQuickSetup && (
         <section className="deck-card space-y-2 border-sky-500/35 bg-sky-500/5">
           <div className="flex items-center justify-between gap-2">
@@ -293,7 +299,6 @@ export function IntentOverview({
         </div>
         <p className="deck-help">{t('deck.draftHint')}</p>
       </section>
-      {output && <div className="deck-output" role="status">{output}</div>}
     </>
   );
 }

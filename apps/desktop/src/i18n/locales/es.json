@@ -31,6 +31,7 @@
   "command.talk": "Mantén para hablar",
   "command.listening": "Escuchando...",
   "command.resultIdle": "Listo para comandos instantáneos locales o tareas planificadas.",
+  "command.running": "Procesando…",
   "command.error": "Error al ejecutar: {error}",
   "overlay.title": "Cursor IA y anotaciones",
   "overlay.fly": "Mover cursor",

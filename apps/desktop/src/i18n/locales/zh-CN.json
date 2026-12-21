@@ -31,6 +31,7 @@
   "command.talk": "按住说话",
   "command.listening": "正在聆听...",
   "command.resultIdle": "已就绪，支持本地即时指令或任务规划。",
+  "command.running": "正在思考并处理指令…",
   "command.error": "执行失败：{error}",
   "overlay.title": "独立 AI 光标与屏幕标注",
   "overlay.fly": "移动光标",

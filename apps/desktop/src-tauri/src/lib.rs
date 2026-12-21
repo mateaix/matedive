@@ -85,6 +85,38 @@ pub struct AgentRunResult {
     pub used_instant_channel: bool,
     pub turns: u32,
     pub summary_lines: Vec<String>,
+    pub reply_text: Option<String>,
+}
+
+/// Extracts redacted assistant conversational text from executed, allowed `Say` and `Done`
+/// commands only. Fails closed on denied/confirm-gated/unexecuted records, and never surfaces
+/// typed text (`Type`/`ElementType`) or any other mutating command payload.
+/// Note: `extra_secrets` catches active provider keys even without a known prefix; arbitrary
+/// bare screen passwords without a key/value delimiter cannot be detected by regex alone.
+pub(crate) fn extract_reply_text(
+    records: &[dive_runtime::session::DispatchRecord],
+    extra_secrets: &[String],
+) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for rec in records {
+        if !rec.executed || !matches!(rec.verdict, dive_safety::Verdict::Allow) {
+            continue;
+        }
+        let raw = match &rec.command {
+            dive_protocol::Command::Say { text } => text,
+            dive_protocol::Command::Done { summary } => summary,
+            _ => continue,
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let redacted = dive_safety::redact(trimmed, extra_secrets);
+        if parts.last().map(String::as_str) != Some(redacted.as_str()) {
+            parts.push(redacted);
+        }
+    }
+    if parts.is_empty() { None } else { Some(parts.join("\n")) }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -759,6 +791,15 @@ async fn run_agent_prompt(
     if trimmed.is_empty() {
         return Err("prompt must not be empty".to_string());
     }
+    let extra_secrets: Vec<String> = state
+        .provider_cfg
+        .lock()
+        .as_ref()
+        .and_then(|c| c.api_key.as_ref())
+        .map(|k| k.expose().to_string())
+        .into_iter()
+        .filter(|s| s.len() >= 4)
+        .collect();
     let provider_opt = state.provider.lock().clone();
     let Some(provider) = provider_opt else {
         // No provider configured: execute Channel 1 instant commands directly through Session
@@ -829,6 +870,7 @@ async fn run_agent_prompt(
             used_instant_channel: true,
             turns: 0,
             summary_lines: vec![summary_line],
+            reply_text: extract_reply_text(std::slice::from_ref(&rec), &extra_secrets),
         });
     };
 
@@ -1011,6 +1053,7 @@ async fn run_agent_prompt(
         used_instant_channel: rep.used_instant_channel,
         turns: rep.turns,
         summary_lines,
+        reply_text: extract_reply_text(&rep.records, &extra_secrets),
     })
 }
 
@@ -2496,5 +2539,59 @@ mod tests {
         assert_eq!(hud_size_for_mode("drawer").unwrap(), (480.0, 640.0));
         assert!(hud_size_for_mode("fullscreen").is_err());
         assert!(hud_size_for_mode("").is_err());
+    }
+
+    #[test]
+    fn extract_reply_text_redacts_secrets_and_ignores_mutating_commands() {
+        use dive_protocol::Command;
+        use dive_runtime::session::DispatchRecord;
+        use dive_safety::Verdict;
+
+        let mk = |command: Command, verdict: Verdict, executed: bool| DispatchRecord {
+            command,
+            verdict,
+            executed,
+            via: None,
+        };
+
+        let custom_key = "custom-opaque-key-987654".to_string();
+        let extras = vec![custom_key.clone()];
+        let records = vec![
+            mk(Command::Type { text: "super-secret-password".into() }, Verdict::Allow, true),
+            mk(Command::ElementType { n: 1, text: "typed-via-ax".into() }, Verdict::Allow, true),
+            mk(
+                Command::Say { text: "denied reply".into() },
+                Verdict::Deny { reason: "no".into() },
+                false,
+            ),
+            mk(
+                Command::Done { summary: "confirm reply".into() },
+                Verdict::Confirm { reason: "ask".into() },
+                false,
+            ),
+            mk(Command::Say { text: "not executed".into() }, Verdict::Allow, false),
+            mk(Command::Say { text: "  我是 MateDive  ".into() }, Verdict::Allow, true),
+            mk(Command::Say { text: "我是 MateDive".into() }, Verdict::Allow, true),
+            mk(
+                Command::Done {
+                    summary: format!("Key sk-1234567890abcdef1234 and {custom_key} checked"),
+                },
+                Verdict::Allow,
+                true,
+            ),
+            mk(Command::Say { text: "   ".into() }, Verdict::Allow, true),
+        ];
+
+        assert_eq!(
+            super::extract_reply_text(&records, &extras).as_deref(),
+            Some("我是 MateDive\nKey [redacted] and [redacted] checked")
+        );
+
+        let only_type = vec![
+            mk(Command::Type { text: "do-not-leak".into() }, Verdict::Allow, true),
+            mk(Command::ElementType { n: 2, text: "also-no".into() }, Verdict::Allow, true),
+        ];
+        assert_eq!(super::extract_reply_text(&only_type, &extras), None);
+        assert_eq!(super::extract_reply_text(&[], &extras), None);
     }
 }

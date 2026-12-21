@@ -1479,7 +1479,7 @@ impl Brain {
             } else {
                 0
             };
-            let req = StreamRequest { messages, images, max_tokens: 512 };
+            let req = StreamRequest { messages, images, max_tokens: 2048 };
             let mut stream = match self.stream_with_retry(req).await {
                 Ok(s) => s,
                 Err(e) if e.starts_with("session budget limit reached") => {

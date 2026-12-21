@@ -31,6 +31,7 @@
   "command.talk": "길게 눌러 말하기",
   "command.listening": "듣는 중...",
   "command.resultIdle": "로컬 즉시 명령 또는 플래너 작업 준비 완료.",
+  "command.running": "처리 중…",
   "command.error": "실행 실패: {error}",
   "overlay.title": "독립 AI 커서 및 화면 주석",
   "overlay.fly": "커서 이동",

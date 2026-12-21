@@ -264,6 +264,7 @@ export interface AgentRunResult {
   used_instant_channel: boolean;
   turns: number;
   summary_lines: string[];
+  reply_text?: string | null;
 }
 
 export interface VoiceStatus {

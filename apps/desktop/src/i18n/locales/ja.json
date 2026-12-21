@@ -31,6 +31,7 @@
   "command.talk": "長押しで話す",
   "command.listening": "聞き取り中...",
   "command.resultIdle": "ローカル即時コマンドまたはプランナー指示の準備ができています。",
+  "command.running": "処理中…",
   "command.error": "実行失敗: {error}",
   "overlay.title": "独立 AI カーソルと画面注釈",
   "overlay.fly": "カーソル移動",
