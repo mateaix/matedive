@@ -2196,6 +2196,13 @@ Independent reviewer subagent (`R57 Grand Final Adversarial Reviewer`) initially
 - Added `hud.recenterHint` across all 5 locales (`en`, `zh-CN`, `ja`, `es`, `ko`), bringing parity to **280 keys × 5**.
 - Verification: `./scripts/verify.sh` **ALL PASS** (`40s`; Vitest 34/34, `tsc` + Vite build, `cargo fmt`, `clippy -D warnings`, workspace tests, schemas, CLI `smoke`/`doctor`, cross checks); Independent review (`Skydive R3 Polish & Final Reviewer`): initial **NO-GO** (0 P0 / 2 P1 / 4 P2) -> all fixed -> re-review **GO (0 P0 / 0 P1)**.
 
+### Fix — "打开计算器" Smart-Quote Parse Error, Chinese Instant Open & Actionable Error Guide
+- Fixed `strip_decorations` in `crates/dive-protocol/src/command.rs` to only normalize outer smart quotes when ASCII `"` is absent (preserving nested CJK quotes inside `say "..."` / `done "..."`), and failed closed on mixed leading smart quotes in `extract_quoted_or_rest`. Clarified quote escaping in `crates/dive-runtime/src/prompt.rs`.
+- Added Chinese app aliases (`计算器` / `系统设置` / `访达` / `终端` / `备忘录` / etc.) in `crates/dive-protocol/src/links.rs` and Chinese instant-open prefix support in `crates/dive-runtime/src/instant.rs` (rejecting trailing `？`/`?` questions and requiring non-URL non-ASCII targets to map to a known alias so multi-clause prompts still route to the planner; keeping `screen_unavailable` fail-closed).
+- Updated `crates/dive-macos/src/input.rs` to skip `check_permissions().post_events` when all events are launch/wait/noop (`OpenTarget` uses `/usr/bin/open -a --`). Added `mode` field to `AgentRunResult` (`apps/desktop/src-tauri/src/lib.rs`, `apps/desktop/src/lib/types.ts`).
+- Added `apps/desktop/src/lib/errorGuide.ts` + `errorGuide.test.ts` and wired `FloatingAssistant.tsx` to translate raw runtime/permission/wiring errors into actionable localized messages with quick-fix buttons (Settings / Privacy panes), auto-scanning models when opening Settings, and distinguishing `DryRun` simulations without masking `[Deny]`/`[Confirm]` lines. Updated all 5 locales (`en`, `zh-CN`, `ja`, `es`, `ko`) to **293 keys × 5** (aligned `ja`/`ko` Drive terminology).
+- Verification: `./scripts/verify.sh` **ALL PASS** (`242s`; Vitest **41/41**, `tsc` + Vite build, `cargo fmt`, `clippy -D warnings`, workspace tests, schemas, CLI `smoke`/`doctor`, cross checks); Independent review (`Calculator & Error Guide Reviewer`): initial **NO-GO** (0 P0 / 2 P1 / 5 P2) -> fixed -> re-review **GO (0 P0 / 0 P1)**.
+
 
 
 

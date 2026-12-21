@@ -62,7 +62,13 @@ impl InputBackend for MacInput {
             }
         }
 
-        if !check_permissions().post_events {
+        let needs_cg_events = events.iter().any(|ev| {
+            !matches!(
+                ev,
+                PlannedEvent::OpenTarget { .. } | PlannedEvent::WaitMs { .. } | PlannedEvent::Noop
+            )
+        });
+        if needs_cg_events && !check_permissions().post_events {
             return Err("accessibility / post-event permission required".to_string());
         }
 

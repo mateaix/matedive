@@ -264,8 +264,11 @@ fn strip_decorations(raw: &str) -> String {
     if s.len() >= 2 && s.starts_with('`') && s.ends_with('`') {
         s = s[1..s.len() - 1].trim();
     }
-    // Normalize smart quotes to straight ASCII quotes
-    s.replace(['\u{201c}', '\u{201d}'], "\"").replace(['\u{2018}', '\u{2019}'], "'")
+    // Normalize smart quotes to straight ASCII quotes only when ASCII double quotes
+    // are absent, so nested CJK quotes inside `say "..."` / `done "..."` stay intact.
+    let normalized =
+        if s.contains('"') { s.to_string() } else { s.replace(['\u{201c}', '\u{201d}'], "\"") };
+    normalized.replace(['\u{2018}', '\u{2019}'], "'")
 }
 
 fn parse_element_ref(tok: &str) -> Option<u32> {
@@ -319,6 +322,8 @@ fn extract_quoted_or_rest(args: &str) -> Result<String, LineError> {
             });
         }
         Ok(out)
+    } else if trimmed.starts_with(['\u{201c}', '\u{201d}']) {
+        Err(LineError::UnterminatedQuote)
     } else {
         Ok(trimmed.to_string())
     }
@@ -868,5 +873,29 @@ mod tests {
             label,
             Command::Draw(d) if d.shape == DrawShape::Label && d.text.as_deref() == Some("Start")
         ));
+    }
+
+    #[test]
+    fn preserves_inner_smart_quotes_and_normalizes_outer_smart_quotes() {
+        let ctx = ParseContext::new(1280, 800, Platform::Macos);
+        assert_eq!(
+            parse_line("say \"请先在“系统设置”中开启“屏幕录制”权限\"", &ctx),
+            Ok(Command::Say {
+                text: "请先在“系统设置”中开启“屏幕录制”权限".to_string()
+            })
+        );
+        assert_eq!(
+            parse_line("done \"无法打开“计算器”\"", &ctx),
+            Ok(Command::Done { summary: "无法打开“计算器”".to_string() })
+        );
+        assert_eq!(parse_line("say “你好”", &ctx), Ok(Command::Say { text: "你好".to_string() }));
+        assert!(matches!(
+            parse_line("open \"Safari\" extra", &ctx),
+            Err(LineError::InvalidArgs { verb, .. }) if verb == "quote"
+        ));
+        assert_eq!(
+            parse_line("open “javascript:alert(1)\"", &ctx),
+            Err(LineError::UnterminatedQuote)
+        );
     }
 }

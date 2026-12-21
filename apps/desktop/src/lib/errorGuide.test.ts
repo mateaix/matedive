@@ -1,0 +1,166 @@
+import { describe, expect, it } from 'vitest';
+import { classifyErrorGuide, formatRunOutcome } from './errorGuide';
+import type { AgentRunResult, TranslateFn } from './types';
+
+const t: TranslateFn = (key, vars) => {
+  if (!vars) return key;
+  return `${key}:${Object.entries(vars)
+    .map(([k, v]) => `${k}=${v}`)
+    .join(',')}`;
+};
+
+describe('errorGuide', () => {
+  it('maps invalid model command parse error to friendly guidance and model settings action', () => {
+    const res = classifyErrorGuide(
+      'invalid model command: invalid arguments for `quote`: unexpected trailing text after closing quote',
+      'macos',
+      t,
+    );
+    expect(res).toEqual({
+      tone: 'error',
+      text: 'command.errInvalidModelCommand',
+      action: { kind: 'open-settings', labelKey: 'command.openModelSettings' },
+    });
+  });
+
+  it('maps macOS permission errors to privacy actions only on macOS', () => {
+    const macScreen = classifyErrorGuide('screen recording permission required', 'macos', t);
+    expect(macScreen.action).toEqual({
+      kind: 'privacy',
+      pane: 'screen',
+      labelKey: 'command.openScreenSettings',
+    });
+
+    const linuxScreen = classifyErrorGuide('screen recording permission required', 'linux', t);
+    expect(linuxScreen.text).toBe('command.errScreenPermission');
+    expect(linuxScreen.action).toBeNull();
+
+    const macAx = classifyErrorGuide('accessibility / post-event permission required', 'macos', t);
+    expect(macAx.action).toEqual({
+      kind: 'privacy',
+      pane: 'accessibility',
+      labelKey: 'command.openAccessibilitySettings',
+    });
+
+    const macInput = classifyErrorGuide('input monitoring permission denied', 'macos', t);
+    expect(macInput.action).toEqual({
+      kind: 'privacy',
+      pane: 'input',
+      labelKey: 'command.openInputSettings',
+    });
+  });
+
+  it('maps execution wiring errors accurately', () => {
+    expect(classifyErrorGuide('no_target_app', 'macos', t).text).toBe('command.errNoTargetApp');
+    expect(classifyErrorGuide('off_target_window (occluded by Finder)', 'macos', t).text).toBe(
+      'command.errOffTargetWindow',
+    );
+    expect(
+      classifyErrorGuide('Drive mode lacks consent or policy permission', 'macos', t).text,
+    ).toBe('command.errDriveConsent');
+    expect(
+      classifyErrorGuide('mutating commands are disabled in Guide mode', 'macos', t).text,
+    ).toBe('command.errGuideReadOnly');
+    expect(classifyErrorGuide('open exited with status exit status: 1', 'macos', t).text).toBe(
+      'command.errOpenAppFailed',
+    );
+    expect(classifyErrorGuide('connection refused', 'macos', t)).toEqual({
+      tone: 'error',
+      text: 'command.errProviderUnreachable',
+      action: { kind: 'open-settings', labelKey: 'command.openModelSettings' },
+    });
+  });
+
+  it('falls back to raw command.error for unknown messages', () => {
+    expect(classifyErrorGuide('unexpected cosmic ray', 'macos', t)).toEqual({
+      tone: 'error',
+      text: 'command.error:error=unexpected cosmic ray',
+      action: null,
+    });
+    expect(classifyErrorGuide('command exited with status 5', 'macos', t)).toEqual({
+      tone: 'error',
+      text: 'command.error:error=command exited with status 5',
+      action: null,
+    });
+    expect(classifyErrorGuide('HTTP status 502 Bad Gateway', 'macos', t)).toEqual({
+      tone: 'error',
+      text: 'command.errProviderUnreachable',
+      action: { kind: 'open-settings', labelKey: 'command.openModelSettings' },
+    });
+  });
+
+  it('does not mask denied summary lines inside a Completed run', () => {
+    const mixed: AgentRunResult = {
+      status: 'Completed',
+      mode: 'dry-run',
+      used_instant_channel: false,
+      turns: 2,
+      summary_lines: [
+        'open Calculator [Deny { reason: "blocked" }] executed=false',
+        'wait 100 [Allow] executed=true',
+      ],
+      reply_text: null,
+    };
+    const out = formatRunOutcome(mixed, 'dry-run', 'macos', t);
+    expect(out.text).toContain('Deny');
+    expect(out.text).not.toContain('command.dryRunSimulated');
+  });
+
+  it('formats dry-run simulated and instant completed outcomes cleanly', () => {
+    const dryRunRes: AgentRunResult = {
+      status: 'Completed',
+      mode: 'dry-run',
+      used_instant_channel: true,
+      turns: 0,
+      summary_lines: ['open Calculator [Allow] executed=true'],
+      reply_text: null,
+    };
+    expect(formatRunOutcome(dryRunRes, 'dry-run', 'macos', t)).toEqual({
+      tone: 'info',
+      text: 'command.dryRunSimulated:summary=open Calculator',
+      action: null,
+    });
+
+    const driveInstantRes: AgentRunResult = {
+      status: 'Completed',
+      mode: 'drive',
+      used_instant_channel: true,
+      turns: 0,
+      summary_lines: ['open Calculator [Allow] executed=true'],
+      reply_text: null,
+    };
+    expect(formatRunOutcome(driveInstantRes, 'drive', 'macos', t)).toEqual({
+      tone: 'info',
+      text: 'command.instantCompleted:summary=open Calculator',
+      action: null,
+    });
+  });
+
+  it('maps denied run summary lines and empty stuck runs to actionable guidance', () => {
+    const deniedNoTarget: AgentRunResult = {
+      status: 'Denied',
+      mode: 'background',
+      used_instant_channel: true,
+      turns: 0,
+      summary_lines: ['open Calculator [Deny { reason: "no_target_app" }] executed=false'],
+      reply_text: null,
+    };
+    expect(formatRunOutcome(deniedNoTarget, 'background', 'macos', t).text).toBe(
+      'command.errNoTargetApp',
+    );
+
+    const emptyStuck: AgentRunResult = {
+      status: 'Stuck',
+      mode: 'dry-run',
+      used_instant_channel: false,
+      turns: 1,
+      summary_lines: [],
+      reply_text: null,
+    };
+    expect(formatRunOutcome(emptyStuck, 'dry-run', 'macos', t)).toEqual({
+      tone: 'error',
+      text: 'command.errModelEmptyReply',
+      action: { kind: 'open-settings', labelKey: 'command.openModelSettings' },
+    });
+  });
+});

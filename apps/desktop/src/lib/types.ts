@@ -261,6 +261,7 @@ export interface ApplyRoutesResult {
 
 export interface AgentRunResult {
   status: string;
+  mode?: string;
   used_instant_channel: boolean;
   turns: number;
   summary_lines: string[];

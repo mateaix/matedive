@@ -118,35 +118,43 @@ pub fn resolve_app_alias(raw: &str, platform: Platform) -> Result<String, LinkEr
     let key = folded.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
     let canonical = match key.as_str() {
         "vscode" | "vs code" | "code" | "visual studio code" => Some("Visual Studio Code"),
-        "chrome" | "google chrome" => Some("Google Chrome"),
+        "chrome" | "google chrome" | "谷歌浏览器" => Some("Google Chrome"),
         "edge" | "ms edge" | "microsoft edge" => Some("Microsoft Edge"),
         "firefox" | "mozilla firefox" => Some("Firefox"),
         "brave" | "brave browser" => Some("Brave Browser"),
         "arc" => Some("Arc"),
-        "safari" if platform == Platform::Macos => Some("Safari"),
+        "safari" | "safari浏览器" if platform == Platform::Macos => Some("Safari"),
         "iterm" | "iterm2" if platform == Platform::Macos => Some("iTerm2"),
-        "settings" | "system settings" | "system preferences" | "preferences"
+        "settings" | "system settings" | "system preferences" | "preferences" | "设置"
+        | "系统设置" | "偏好设置" | "系统偏好设置"
             if platform == Platform::Macos =>
         {
             Some("System Settings")
         }
-        "settings" | "system settings" | "preferences" => Some("Settings"),
-        "finder" | "files" if platform == Platform::Macos => Some("Finder"),
-        "explorer" | "file explorer" | "files" if platform == Platform::Windows => {
+        "settings" | "system settings" | "preferences" | "设置" | "系统设置" | "偏好设置"
+        | "系统偏好设置" => Some("Settings"),
+        "finder" | "files" | "访达" if platform == Platform::Macos => Some("Finder"),
+        "explorer" | "file explorer" | "files" | "文件资源管理器"
+            if platform == Platform::Windows =>
+        {
             Some("File Explorer")
         }
         "files" | "file manager" if platform == Platform::Linux => Some("Files"),
-        "terminal" | "term" => Some("Terminal"),
-        "notepad" if platform == Platform::Windows => Some("Notepad"),
-        "textedit" | "text edit" if platform == Platform::Macos => Some("TextEdit"),
-        "calc" | "calculator" => Some("Calculator"),
-        "calendar" if platform == Platform::Macos => Some("Calendar"),
-        "mail" if platform == Platform::Macos => Some("Mail"),
-        "notes" if platform == Platform::Macos => Some("Notes"),
-        "messages" | "imessage" if platform == Platform::Macos => Some("Messages"),
-        "music" | "apple music" if platform == Platform::Macos => Some("Music"),
-        "preview" if platform == Platform::Macos => Some("Preview"),
-        "activity monitor" if platform == Platform::Macos => Some("Activity Monitor"),
+        "terminal" | "term" | "终端" => Some("Terminal"),
+        "notepad" | "记事本" if platform == Platform::Windows => Some("Notepad"),
+        "textedit" | "text edit" | "文本编辑" if platform == Platform::Macos => {
+            Some("TextEdit")
+        }
+        "calc" | "calculator" | "计算器" => Some("Calculator"),
+        "calendar" | "日历" if platform == Platform::Macos => Some("Calendar"),
+        "mail" | "邮件" if platform == Platform::Macos => Some("Mail"),
+        "notes" | "备忘录" if platform == Platform::Macos => Some("Notes"),
+        "messages" | "imessage" | "信息" if platform == Platform::Macos => Some("Messages"),
+        "music" | "apple music" | "音乐" if platform == Platform::Macos => Some("Music"),
+        "preview" | "预览" if platform == Platform::Macos => Some("Preview"),
+        "activity monitor" | "活动监视器" if platform == Platform::Macos => {
+            Some("Activity Monitor")
+        }
         "xcode" if platform == Platform::Macos => Some("Xcode"),
         "slack" => Some("Slack"),
         "discord" => Some("Discord"),
@@ -216,6 +224,11 @@ mod tests {
         );
         assert_eq!(resolve_app_alias("chrome", Platform::Linux).unwrap(), "Google Chrome");
         assert_eq!(resolve_app_alias("微信", Platform::Macos).unwrap(), "WeChat");
+        assert_eq!(resolve_app_alias("计算器", Platform::Macos).unwrap(), "Calculator");
+        assert_eq!(resolve_app_alias("系统设置", Platform::Macos).unwrap(), "System Settings");
+        assert_eq!(resolve_app_alias("系统设置", Platform::Windows).unwrap(), "Settings");
+        assert_eq!(resolve_app_alias("访达", Platform::Macos).unwrap(), "Finder");
+        assert_eq!(resolve_app_alias("终端", Platform::Macos).unwrap(), "Terminal");
         assert_eq!(resolve_app_alias("settings", Platform::Macos).unwrap(), "System Settings");
         assert_eq!(resolve_app_alias("settings", Platform::Windows).unwrap(), "Settings");
         assert_eq!(resolve_app_alias("explorer", Platform::Windows).unwrap(), "File Explorer");

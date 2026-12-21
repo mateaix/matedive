@@ -82,6 +82,7 @@ struct ProviderConfigInput {
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentRunResult {
     pub status: String,
+    pub mode: String,
     pub used_instant_channel: bool,
     pub turns: u32,
     pub summary_lines: Vec<String>,
@@ -869,6 +870,7 @@ async fn run_agent_prompt(
         .await;
         return Ok(AgentRunResult {
             status: status.to_string(),
+            mode: hist_mode.as_str().to_string(),
             used_instant_channel: true,
             turns: 0,
             summary_lines: vec![summary_line],
@@ -1054,6 +1056,7 @@ async fn run_agent_prompt(
     .await;
     Ok(AgentRunResult {
         status: status_str,
+        mode: hist_mode.as_str().to_string(),
         used_instant_channel: rep.used_instant_channel,
         turns: rep.turns,
         summary_lines,

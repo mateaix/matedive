@@ -11,6 +11,11 @@ import {
 } from 'lucide-react';
 import { useI18n, type LocaleCode } from '../i18n';
 import {
+  classifyErrorGuide,
+  formatRunOutcome,
+  type OutputActionSpec,
+} from '../lib/errorGuide';
+import {
   computeHudLayoutMode,
   isTauriHost,
   type BuddyVisualState,
@@ -82,10 +87,7 @@ export function FloatingAssistant() {
   const [prompt, setPrompt] = useState('');
   const [output, setOutput] = useState('');
   const [outputTone, setOutputTone] = useState<'info' | 'error'>('info');
-  const [outputAction, setOutputAction] = useState<{
-    pane: 'screen' | 'accessibility' | 'input' | 'microphone';
-    labelKey: string;
-  } | null>(null);
+  const [outputAction, setOutputAction] = useState<OutputActionSpec | null>(null);
   const [visualState, setVisualState] = useState<BuddyVisualState>('idle');
   const [micLevel, setMicLevel] = useState(0);
   const [perms, setPerms] = useState<MacPermissions | null>(null);
@@ -557,40 +559,10 @@ export function FloatingAssistant() {
   }, []);
 
   const showError = useCallback((raw: unknown) => {
-    const msg = String(raw);
-    const lower = msg.toLowerCase();
-    setOutputTone('error');
-    if (lower.includes('no model provider configured')) {
-      setOutput(tRef.current('command.noProvider'));
-      setOutputAction(null);
-    } else if (lower.includes('screen recording permission')) {
-      setOutput(tRef.current('command.errScreenPermission'));
-      setOutputAction(
-        statusRef.current?.platform === 'macos'
-          ? { pane: 'screen', labelKey: 'command.openScreenSettings' }
-          : null,
-      );
-    } else if (lower.includes('accessibility') && lower.includes('permission')) {
-      setOutput(tRef.current('command.errAccessibilityPermission'));
-      setOutputAction(
-        statusRef.current?.platform === 'macos'
-          ? { pane: 'accessibility', labelKey: 'command.openAccessibilitySettings' }
-          : null,
-      );
-    } else if (
-      lower.includes('microphone') &&
-      (lower.includes('permission') || lower.includes('denied'))
-    ) {
-      setOutput(tRef.current('command.errMicrophonePermission'));
-      setOutputAction(
-        statusRef.current?.platform === 'macos'
-          ? { pane: 'microphone', labelKey: 'command.openMicrophoneSettings' }
-          : null,
-      );
-    } else {
-      setOutput(tRef.current('command.error', { error: msg }));
-      setOutputAction(null);
-    }
+    const guided = classifyErrorGuide(raw, statusRef.current?.platform, tRef.current);
+    setOutputTone(guided.tone);
+    setOutput(guided.text);
+    setOutputAction(guided.action);
   }, []);
 
   const handleRun = async (textToRun: string) => {
@@ -628,46 +600,16 @@ export function FloatingAssistant() {
       // Sync live `agent_busy` promptly so subsequent submits/voice steer mid-flight.
       void refresh();
       const res = await runPromise;
-      const reply = res.reply_text?.trim() ?? '';
       const isFailure = res.status === 'Denied' || res.status === 'Stopped' || res.status === 'Stuck';
-      if (reply.length > 0 && res.status === 'Completed') {
-        clearOutputMeta();
-        setOutput(reply);
-      } else {
-        const head = `${res.status} (${res.used_instant_channel ? 'instant' : `turns=${res.turns}`})`;
-        const tail = res.summary_lines.length > 0 ? ` · ${res.summary_lines.join('; ')}` : '';
-        const tailLower = tail.toLowerCase();
-        if (isFailure && tailLower.includes('screen recording permission')) {
-          setOutputTone('error');
-          setOutput(t('command.errScreenPermission'));
-          setOutputAction(
-            statusRef.current?.platform === 'macos'
-              ? { pane: 'screen', labelKey: 'command.openScreenSettings' }
-              : null,
-          );
-        } else if (
-          isFailure &&
-          tailLower.includes('accessibility') &&
-          tailLower.includes('permission')
-        ) {
-          setOutputTone('error');
-          setOutput(t('command.errAccessibilityPermission'));
-          setOutputAction(
-            statusRef.current?.platform === 'macos'
-              ? { pane: 'accessibility', labelKey: 'command.openAccessibilitySettings' }
-              : null,
-          );
-        } else if (res.status === 'Stuck' && reply.length === 0 && res.summary_lines.length === 0) {
-          setOutputTone('error');
-          setOutputAction(null);
-          setOutput(t('command.errModelEmptyReply'));
-        } else {
-          const text = reply.length > 0 ? `${reply}\n${head}${tail}` : `${head}${tail}`;
-          setOutputTone(isFailure ? 'error' : 'info');
-          setOutputAction(null);
-          setOutput(text);
-        }
-      }
+      const outcome = formatRunOutcome(
+        res,
+        statusRef.current?.mode,
+        statusRef.current?.platform,
+        t,
+      );
+      setOutputTone(outcome.tone);
+      setOutput(outcome.text);
+      setOutputAction(outcome.action);
       if (isFailure) {
         setVisualState('error');
       } else if (res.status === 'NeedsConfirm') {
@@ -1128,10 +1070,18 @@ export function FloatingAssistant() {
     setTakeoverBusy(true);
     try {
       const res = await invoke<AgentRunResult>('resume_agent_task');
-      showInfo(
-        res.summary_lines.length > 0
-          ? `${t('takeover.resumed')} ${res.status}: ${res.summary_lines.join(' | ')}`
-          : t('takeover.resumed'),
+      const outcome = formatRunOutcome(
+        res,
+        statusRef.current?.mode,
+        statusRef.current?.platform,
+        t,
+      );
+      setOutputTone(outcome.tone);
+      setOutputAction(outcome.action);
+      setOutput(
+        outcome.tone === 'error'
+          ? outcome.text
+          : `${t('takeover.resumed')} ${outcome.text}`,
       );
       await refresh();
     } catch (err) {
@@ -1293,7 +1243,20 @@ export function FloatingAssistant() {
                 outputTone={outputTone}
                 outputAction={
                   outputAction
-                    ? { label: t(outputAction.labelKey), onClick: () => openPrivacy(outputAction.pane) }
+                    ? {
+                        label: t(outputAction.labelKey),
+                        onClick: () => {
+                          if (outputAction.kind === 'privacy') {
+                            openPrivacy(outputAction.pane);
+                          } else {
+                            setExpanded(true);
+                            setDeckTab('settings');
+                            providerOpenRef.current = true;
+                            setProviderOpen(true);
+                            if (!discovery) void handleScanModels();
+                          }
+                        },
+                      }
                     : null
                 }
                 hub={hubState}
