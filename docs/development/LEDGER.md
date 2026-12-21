@@ -1881,3 +1881,29 @@ Independent reviewer subagent (`R49 Adversarial Reviewer`) initially returned **
 
 ### Next Round (R50)
 Implement `dive-windows` W3 (`win_uia.rs` dedicated STA COM `IUIAutomation` worker, shared `secure_rects` with `LiveWindowsCapture` & `AppState`, `Background` mode semantic actions, truthful `supports_background_click`/`supports_clipboard_readback`, and `tauri.conf.json` Windows bundle config).
+
+## R50 Execution Log — `dive-windows` W3 (Live STA COM UIA, Shared `secure_rects`, Windows Bundle Config)
+
+### Completed Capabilities
+- `crates/dive-windows/Cargo.toml`: added target-gated pure-Rust `windows = "0.62"` (matching Tauri's locked version; `Win32_Foundation`, `Win32_System_Com`, `Win32_UI_Accessibility`, `Win32_UI_WindowsAndMessaging`) and promoted `parking_lot` for shared `secure_rects`.
+- `crates/dive-windows/src/win_capture.rs`: added `window_dpi_scale(hwnd_raw)` (`MonitorFromWindow` + `GetDpiForMonitor`).
+- `crates/dive-windows/src/win_uia.rs` (`#[cfg(target_os = "windows")]`):
+  - Dedicated STA COM worker thread (`COINIT_APARTMENTTHREADED`, `CUIAutomation`, drop order `cache -> walker -> automation -> CoUninitialize`) with bounded `sync_channel(32)` and 3s timeouts.
+  - `rect_from_win_scaled` converts physical `CurrentBoundingRectangle()` into logical DIPs matching `DisplayGeometry`/`Mapping::rect_to_shot` (eliminating HiDPI `scale²` double-scaling).
+  - Bounded walk (`MAX_ELEMENTS = 150`, `MAX_DEPTH = 10`, `MAX_NODES_VISITED = 1_500`), excludes MateDive's own PID, verifies `LiveWindowsProcessProbe.start_time_us` for `CaptureScope::Private`, never reads `ValuePattern::CurrentValue` on password/sensitive controls, includes `CurrentHelpText()` in security checks, wraps `EnumWindows` callback in `catch_unwind`, and clears both `cache` and `secure_rects` on snapshot errors.
+  - `secure_rects()` returns cached rects without re-walking or shifting element handles.
+  - `verify_live_element_ok` enforces live security, `CurrentIsEnabled`, role/name match, and `<= 2.0 DIP` bounds drift before `Press` (`Invoke`/`Toggle`/`Select`), `Focus` (`SetFocus`), and `Type` (`WINDOWS_DRIVE_TYPE_CHAR_LIMIT`, `!CurrentIsReadOnly()`, `ValuePattern::SetValue` + `judge_text_write_effect`).
+- `crates/dive-windows/src/{lib,uia,win_input}.rs` & `apps/desktop/src-tauri/src/lib.rs`: added `windows_backends_shared` sharing `Arc<Mutex<Vec<Rect>>>` across UIA, `LiveWindowsCapture`, and `AppState::secure_rects`, wired `Mode::Background` semantic UIA actions (`ObservedVia::AxPress`), and enabled truthful `supports_background_click: true` / `supports_clipboard_readback: true` when UIA is wired.
+- `apps/desktop/src-tauri/tauri.conf.json`: added `bundle.windows` (`webviewInstallMode: downloadBootstrapper`, `wix.language: en-US`, `nsis.installMode: currentUser`).
+
+### Verification Evidence (R50)
+- `cargo check --target x86_64-pc-windows-msvc --all-targets -p dive-windows`: **PASS** (1.05s, zero errors/warnings). *(Cross-target check on macOS; native Windows runtime execution runs in GitHub Actions `windows-latest`.)*
+- `cargo run -p xtask -- check`: **PASS**.
+- `cargo test -p dive-windows`: **6/6 passed**; `cargo test -p matedive-desktop`: **16/16 passed**.
+- `tauri.conf.json` Windows bundle schema validation: **OK**.
+
+### Adversarial Review Summary (R50)
+Independent reviewer subagent (`R50 Adversarial Reviewer`) initially returned **NO-GO** (1 P0 / 3 P1 / 3 P2). Fixed P0 (HiDPI `scale²` double-scaling via `window_dpi_scale` + `rect_from_win_scaled`), all 3 P1s (cached `secure_rects()` without re-walk + error cache clear; `verify_live_element_ok` live enabled/security/staleness/`CurrentIsReadOnly`/`WINDOWS_DRIVE_TYPE_CHAR_LIMIT`; own-PID exclusion + `start_time_us` verification on `Private`), and all 3 P2s (`catch_unwind` on `EnumWindows`, `CurrentHelpText`, `MAX_ELEMENTS = 150`, `ObservedVia::AxPress`). Re-review returned **Verdict: GO (0 P0 / 0 P1)**.
+
+### Next Round (R51)
+Implement `dive-linux` L1 (`x11_backend.rs`: pure-Rust `x11rb` RandR/GetImage/XTest/XInput2/clipboard/`/proc` probe + `wayland_capture.rs`: `grim` capture with strict timeout & fail-closed input refusal, wired into `linux_backends_shared` and `src-tauri`).

@@ -160,22 +160,59 @@ pub fn windows_backends() -> Backends {
 pub fn windows_backends_with_hook(
     hook_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Backends {
+    windows_backends_shared(hook_active).0
+}
+
+/// Constructs Windows `Backends` AND the shared `secure_rects` store updated by live UIA
+/// and consumed by `LiveWindowsCapture` and the desktop overlay (matching `dive_macos::mac_backends`).
+pub fn windows_backends_shared(
+    hook_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> (Backends, std::sync::Arc<parking_lot::Mutex<Vec<dive_protocol::Rect>>>) {
+    let secure_rects = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
     #[cfg(target_os = "windows")]
     {
-        let capture = Box::new(crate::win_capture::LiveWindowsCapture::default());
-        let input = Box::new(crate::win_input::LiveWindowsInput::new(hook_active));
+        struct SharedAx(std::sync::Arc<crate::win_uia::LiveWindowsAccessibility>);
+        impl AccessibilityBackend for SharedAx {
+            fn elements(&self, scope: CaptureScope) -> Vec<AxElement> {
+                self.0.elements(scope)
+            }
+            fn secure_rects(&self, scope: CaptureScope) -> Vec<dive_protocol::Rect> {
+                self.0.secure_rects(scope)
+            }
+            fn is_focused_secure(&self) -> Result<bool, String> {
+                self.0.is_focused_secure()
+            }
+            fn perform_press(&self, n: u32) -> Result<(), String> {
+                self.0.perform_press(n)
+            }
+            fn perform_focus(&self, n: u32) -> Result<(), String> {
+                self.0.perform_focus(n)
+            }
+            fn perform_type(&self, n: u32, text: &str) -> Result<(), String> {
+                self.0.perform_type(n, text)
+            }
+        }
+        let uia = std::sync::Arc::new(crate::win_uia::LiveWindowsAccessibility::new(
+            secure_rects.clone(),
+        ));
+        let capture = Box::new(crate::win_capture::LiveWindowsCapture::new(secure_rects.clone()));
+        let input =
+            Box::new(crate::win_input::LiveWindowsInput::new(hook_active, Some(uia.clone())));
         let probe = Box::new(crate::win_input::LiveWindowsProcessProbe);
-        Backends { capture, ax: Box::new(WindowsAccessibility), input, probe }
+        (Backends { capture, ax: Box::new(SharedAx(uia)), input, probe }, secure_rects)
     }
     #[cfg(not(target_os = "windows"))]
     {
         let _ = hook_active;
-        Backends {
-            capture: Box::new(WindowsCapture),
-            ax: Box::new(WindowsAccessibility),
-            input: Box::new(WindowsInput),
-            probe: Box::new(WindowsProcessProbe),
-        }
+        (
+            Backends {
+                capture: Box::new(WindowsCapture),
+                ax: Box::new(WindowsAccessibility),
+                input: Box::new(WindowsInput),
+                probe: Box::new(WindowsProcessProbe),
+            },
+            secure_rects,
+        )
     }
 }
 
@@ -205,10 +242,9 @@ mod tests {
         assert!(WindowsInput.physical_pointer_refusal().is_some());
         assert!(WindowsInput.execute(Mode::Drive, &[]).is_err());
         assert_eq!(WindowsInput.execute(Mode::DryRun, &[]).unwrap(), ObservedVia::DryRun);
-        assert!(b.ax.is_focused_secure().is_err());
-        assert!(WindowsCapture.grab(CaptureScope::FullScreen).is_err());
         #[cfg(not(target_os = "windows"))]
         {
+            assert!(b.ax.is_focused_secure().is_err());
             assert!(!caps.supports_physical_pointer);
             assert!(b.input.physical_pointer_refusal().is_some());
             assert!(b.capture.grab(CaptureScope::FullScreen).is_err());

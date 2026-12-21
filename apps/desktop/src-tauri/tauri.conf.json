@@ -60,6 +60,17 @@
     "macOS": {
       "minimumSystemVersion": "14.0",
       "entitlements": "../../../packaging/macos/MateDive.entitlements"
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
+      "wix": {
+        "language": "en-US"
+      },
+      "nsis": {
+        "installMode": "currentUser"
+      }
     }
   }
 }

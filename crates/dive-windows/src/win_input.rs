@@ -340,17 +340,18 @@ pub fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
 /// and privacy-gated `CF_UNICODETEXT` clipboard readback.
 pub struct LiveWindowsInput {
     hook_active: Arc<AtomicBool>,
+    ax: Option<Arc<dyn AccessibilityBackend>>,
 }
 
 impl Default for LiveWindowsInput {
     fn default() -> Self {
-        Self::new(Arc::new(AtomicBool::new(false)))
+        Self::new(Arc::new(AtomicBool::new(false)), None)
     }
 }
 
 impl LiveWindowsInput {
-    pub fn new(hook_active: Arc<AtomicBool>) -> Self {
-        Self { hook_active }
+    pub fn new(hook_active: Arc<AtomicBool>, ax: Option<Arc<dyn AccessibilityBackend>>) -> Self {
+        Self { hook_active, ax }
     }
 }
 
@@ -358,11 +359,10 @@ impl InputBackend for LiveWindowsInput {
     fn capabilities(&self) -> PlatformCapabilities {
         PlatformCapabilities {
             platform: Platform::Windows,
-            supports_background_click: false,
+            supports_background_click: self.ax.is_some(),
             supports_window_activation: false,
             supports_physical_pointer: true,
-            // Flipped to `true` once live UIA `is_focused_secure()` is wired in R50.
-            supports_clipboard_readback: false,
+            supports_clipboard_readback: self.ax.is_some(),
             supports_global_input_tap: self.hook_active.load(Ordering::SeqCst),
             supports_window_capture: false,
             display_server: Some("win32".to_string()),
@@ -374,7 +374,31 @@ impl InputBackend for LiveWindowsInput {
             Mode::DryRun => Ok(ObservedVia::DryRun),
             Mode::Guide => Ok(ObservedVia::Overlay),
             Mode::Background => {
-                Err("windows background UIA mode is not wired yet (planned for R50)".to_string())
+                let ax = self
+                    .ax
+                    .as_ref()
+                    .ok_or_else(|| "windows UIA backend unavailable for background mode")?;
+                for ev in events {
+                    match ev {
+                        PlannedEvent::ElementPress { n } => ax.perform_press(*n)?,
+                        PlannedEvent::ElementFocus { n } => ax.perform_focus(*n)?,
+                        PlannedEvent::ElementType { n, text, .. } => {
+                            ax.perform_type(*n, text.as_str())?
+                        }
+                        PlannedEvent::OpenTarget { target } => open_target_shell_execute(target)?,
+                        PlannedEvent::WaitMs { ms } => {
+                            std::thread::sleep(Duration::from_millis((*ms).min(10_000)));
+                        }
+                        PlannedEvent::Noop => {}
+                        _ => {
+                            return Err(
+                                "background mode allows only semantic UIA actions on Windows"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+                Ok(ObservedVia::AxPress)
             }
             Mode::Drive => {
                 for ev in events {
@@ -470,13 +494,26 @@ impl InputBackend for LiveWindowsInput {
                         PlannedEvent::KeyUp { key } => {
                             post_key_edge(key, false)?;
                         }
-                        PlannedEvent::ElementPress { .. }
-                        | PlannedEvent::ElementFocus { .. }
-                        | PlannedEvent::ElementType { .. } => {
-                            return Err(
-                                "windows UIA semantic actions are not wired yet (planned for R50)"
-                                    .to_string(),
-                            );
+                        PlannedEvent::ElementPress { n } => {
+                            let ax = self
+                                .ax
+                                .as_ref()
+                                .ok_or_else(|| "windows UIA backend unavailable")?;
+                            ax.perform_press(*n)?;
+                        }
+                        PlannedEvent::ElementFocus { n } => {
+                            let ax = self
+                                .ax
+                                .as_ref()
+                                .ok_or_else(|| "windows UIA backend unavailable")?;
+                            ax.perform_focus(*n)?;
+                        }
+                        PlannedEvent::ElementType { n, text, .. } => {
+                            let ax = self
+                                .ax
+                                .as_ref()
+                                .ok_or_else(|| "windows UIA backend unavailable")?;
+                            ax.perform_type(*n, text.as_str())?;
                         }
                         PlannedEvent::OpenTarget { target } => {
                             open_target_shell_execute(target)?;

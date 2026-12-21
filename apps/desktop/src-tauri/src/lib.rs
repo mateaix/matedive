@@ -1986,10 +1986,7 @@ pub fn run() {
     #[cfg(target_os = "windows")]
     let win_hook_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
     #[cfg(target_os = "windows")]
-    let (backends, secure_rects) = (
-        dive_windows::windows_backends_with_hook(win_hook_active.clone()),
-        Arc::new(Mutex::new(Vec::new())),
-    );
+    let (backends, secure_rects) = dive_windows::windows_backends_shared(win_hook_active.clone());
     #[cfg(target_os = "linux")]
     let (backends, secure_rects) = (dive_linux::linux_backends(), Arc::new(Mutex::new(Vec::new())));
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]

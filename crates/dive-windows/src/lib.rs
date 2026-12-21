@@ -13,6 +13,8 @@ pub mod win_capture;
 pub mod win_hooks;
 #[cfg(target_os = "windows")]
 pub mod win_input;
+#[cfg(target_os = "windows")]
+pub mod win_uia;
 
 use dive_protocol::Platform;
 
@@ -26,6 +28,8 @@ pub use win_hooks::{WindowsHookCallback, WindowsInputHookHandle};
 pub use win_input::{
     LiveWindowsInput, LiveWindowsProcessProbe, WINDOWS_EVENT_TAG, current_process_integrity_rid,
 };
+#[cfg(target_os = "windows")]
+pub use win_uia::LiveWindowsAccessibility;
 
 #[cfg(not(target_os = "windows"))]
 pub fn exclude_hwnd_from_capture(_hwnd_raw: isize) -> bool {
@@ -44,7 +48,7 @@ pub use elevation::{
 pub use keys::{is_modifier_vk, virtual_key};
 pub use uia::{
     WindowsAccessibility, WindowsCapture, WindowsInput, WindowsProcessProbe, is_uia_element_secure,
-    normalize_uia_role, windows_backends, windows_backends_with_hook,
+    normalize_uia_role, windows_backends, windows_backends_shared, windows_backends_with_hook,
 };
 
 pub const WINDOWS_DRIVE_TYPE_CHAR_LIMIT: usize = 1000;

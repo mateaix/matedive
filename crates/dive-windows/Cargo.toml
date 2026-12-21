@@ -10,11 +10,17 @@ dive-action.workspace = true
 dive-capture.workspace = true
 dive-protocol.workspace = true
 dive-safety.workspace = true
+parking_lot.workspace = true
 serde.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-parking_lot.workspace = true
 unicode-normalization.workspace = true
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Accessibility",
+    "Win32_UI_WindowsAndMessaging",
+] }
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

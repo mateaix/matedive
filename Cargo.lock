@@ -1441,6 +1441,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "serde",
  "unicode-normalization",
+ "windows",
  "windows-sys 0.101.0",
 ]
 

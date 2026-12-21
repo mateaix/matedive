@@ -15,7 +15,8 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GdiFlush, GetDC, GetMonitorInfoW,
-    HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFOEXW, ReleaseDC, SRCCOPY, SelectObject,
+    HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
+    ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -235,6 +236,24 @@ pub fn capture_rect_bgra(x: i32, y: i32, width: u32, height: u32) -> Result<Vec<
     }
     let slice = unsafe { std::slice::from_raw_parts(dib.bits, byte_len) };
     Ok(slice.to_vec())
+}
+
+/// Returns the effective DPI scale factor (`dpi_x / 96.0`) for the monitor containing `hwnd_raw`.
+/// Fails closed if `hwnd_raw == 0`, monitor lookup fails, or DPI is invalid.
+pub fn window_dpi_scale(hwnd_raw: isize) -> Result<f64, String> {
+    if hwnd_raw == 0 {
+        return Err("null hwnd for monitor DPI lookup".to_string());
+    }
+    let hwnd: HWND = hwnd_raw as HWND;
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if hmon.is_null() {
+        return Err("MonitorFromWindow returned null".to_string());
+    }
+    let mut dpi_x = 0u32;
+    let mut dpi_y = 0u32;
+    let hr = unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+    display::effective_dpi_scale(hr, dpi_x)
+        .ok_or_else(|| "GetDpiForMonitor returned invalid effective DPI for window".to_string())
 }
 
 /// Excludes a native Win32 HWND (e.g., Tauri HUD or overlay window) from screenshots via
