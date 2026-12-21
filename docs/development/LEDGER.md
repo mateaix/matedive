@@ -2171,6 +2171,16 @@ Independent reviewer subagent (`R57 Grand Final Adversarial Reviewer`) initially
 - `./scripts/verify.sh`: **ALL PASS** (`51s`) — Vitest **33/33** (incl. `talkGesture.test.ts` & 5-locale parity **275 keys × 5**), `tsc --noEmit && vite build`, `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (**210 passed, 0 failed, 0 ignored** across 48 suites), `verify-schemas`, `matedive-cli smoke` & `doctor`, `dive-windows`/`dive-linux` compile-only checks.
 - Independent review (`macOS Mic Stability Reviewer`): Initial **NO-GO** (0 P0 / 2 P1 / 6 P2) -> fixed both P1s (`onPointerCancel` abort path; quiet release-while-opening + `300ms` grace + TCC check on zero-frames) and 4 P2s (`Escape` discard + `[]` deps, `cancel.notified().enable()`, resampler phase clamp + edge-case tests, independent language trim). Re-review verdict: **GO (0 P0 / 0 P1)**.
 
+---
+
+## Skydive Polish R1: Purposeful Spatial Overlay & Zero Debug Bubbles
+
+- Added `spatial_active` gating (`OverlaySnapshot` / `OverlayInner` / `shouldDrawBuddyCursor`) plus `state_dirty` emission guarantee in [overlay.rs](file:///Users/mate/Codes/mate/matedive/apps/desktop/src-tauri/src/overlay.rs) so non-spatial Q&A, voice, and idle states never render stray cursors, orphan bubbles, or a bottom fullscreen Stop pill on the desktop.
+- Re-anchored idle cursor home from hardcoded `(280, 220)` to top-center `(width_pt / 2, min(96, height_pt * 0.5))` via `BuddyAnimator::set_home_pos` ([cursor.rs](file:///Users/mate/Codes/mate/matedive/crates/dive-overlay/src/cursor.rs)).
+- Removed raw/noisy overlay bubbles (`"Listening..."`, `"Mode: ..."`, `"Ready"`, `"turn N changed=..."`) across `lib.rs`, `hotkeys.rs`, and `tray.rs`, and gated `OverlayStage` cursor rAF loop on `shouldDrawBuddyCursor(cur)` (0% cursor canvas CPU when hidden).
+- Fixed `cancel_confirm` leaving `WaitingForUser` stuck, preserved `spatial_active` across `set_active_display`/`toggle_visible`/`reply_confirm` approval, and made `shouldDrawBuddyCursor` fail closed on `undefined`.
+- Verification: `./scripts/verify.sh` **ALL PASS** (`73s`); Independent review (`Skydive R1 Overlay Reviewer`): initial **NO-GO** (2 P1 / 4 P2) -> fixed -> re-review **GO (0 P0 / 0 P1)**.
+
 
 
 

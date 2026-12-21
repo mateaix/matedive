@@ -243,6 +243,22 @@ impl BuddyAnimator {
         self.state
     }
 
+    /// Re-anchors the resting cursor position and home without triggering a flight animation.
+    pub fn set_home_pos(&mut self, pos: Point) {
+        if !is_finite_point(pos) {
+            return;
+        }
+        self.spring.pos = pos;
+        self.spring.vel = Point::new(0.0, 0.0);
+        self.home = pos;
+        self.flight = None;
+        self.is_preview = false;
+        self.ripple_state = None;
+        self.error_shake_t = None;
+        self.tilt_deg = 0.0;
+        self.scale = 1.0;
+    }
+
     pub fn fly_to(&mut self, target: Point, preview: bool) {
         if !is_finite_point(target) {
             return;

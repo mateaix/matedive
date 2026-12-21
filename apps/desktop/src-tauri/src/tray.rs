@@ -130,10 +130,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                     let overlay = state.overlay.clone();
                     tauri::async_runtime::spawn(async move {
                         if session.set_mode(target).await.is_ok() {
-                            overlay.set_state(
-                                BuddyVisualState::Idle,
-                                Some(format!("Mode: {}", target.as_str())),
-                            );
+                            overlay.set_state(BuddyVisualState::Idle, None);
                         }
                     });
                 }

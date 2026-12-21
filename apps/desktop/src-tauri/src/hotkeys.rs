@@ -213,10 +213,7 @@ fn register_parsed_bundle(
                                 }
                                 return;
                             }
-                            overlay.set_state(
-                                BuddyVisualState::Listening,
-                                Some("Listening...".into()),
-                            );
+                            overlay.set_state(BuddyVisualState::Listening, None);
                         }
                         Err(err) => {
                             if talk.release_token(TALK_HOTKEY, token).is_none() {

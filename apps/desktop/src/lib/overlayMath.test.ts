@@ -97,11 +97,12 @@ describe('overlay math helpers', () => {
     expect(compact.y + 34).toBeLessThan(220 - 62);
   });
 
-  it('hides the AI cursor when idle with no active animation, bubble, or confirmation', () => {
+  it('hides the AI cursor unless spatially active or confirming an action', () => {
     const base = {
       visible: true,
+      spatial_active: false,
       buddy: {
-        pos: { x: 280, y: 220 },
+        pos: { x: 640, y: 96 },
         tilt_deg: 0,
         scale: 1,
         state: 'idle' as const,
@@ -118,25 +119,45 @@ describe('overlay math helpers', () => {
       chord_toast: null,
     };
     expect(shouldDrawBuddyCursor(base)).toBe(false);
-    expect(shouldDrawBuddyCursor({ ...base, visible: false, buddy: { ...base.buddy, state: 'working' } })).toBe(false);
+    // Pure text/voice states without spatial_active keep the desktop clean.
     for (const state of ['working', 'thinking', 'listening', 'done', 'error'] as const) {
-      expect(shouldDrawBuddyCursor({ ...base, buddy: { ...base.buddy, state } })).toBe(true);
+      expect(shouldDrawBuddyCursor({ ...base, buddy: { ...base.buddy, state } })).toBe(false);
     }
     expect(
       shouldDrawBuddyCursor({
         ...base,
-        buddy: { ...base.buddy, bubble: { text: 'hi', remaining_s: 1, total_s: 2 } },
+        buddy: { ...base.buddy, bubble: { text: 'turn 1', remaining_s: 1, total_s: 2 } },
+      }),
+    ).toBe(false);
+    // Spatially active states show the cursor and feedback.
+    const spatial = { ...base, spatial_active: true };
+    expect(shouldDrawBuddyCursor(spatial)).toBe(false);
+    expect(shouldDrawBuddyCursor({ ...spatial, visible: false, buddy: { ...spatial.buddy, state: 'working' } })).toBe(false);
+    for (const state of ['working', 'thinking', 'listening', 'done', 'error'] as const) {
+      expect(shouldDrawBuddyCursor({ ...spatial, buddy: { ...spatial.buddy, state } })).toBe(true);
+    }
+    expect(
+      shouldDrawBuddyCursor({
+        ...spatial,
+        buddy: { ...spatial.buddy, bubble: { text: 'hi', remaining_s: 1, total_s: 2 } },
       }),
     ).toBe(true);
     expect(
       shouldDrawBuddyCursor({
-        ...base,
+        ...spatial,
         buddy: {
-          ...base.buddy,
+          ...spatial.buddy,
           ripple: { pos: { x: 10, y: 10 }, progress: 0.2, radius: 14, opacity: 0.5 },
         },
       }),
     ).toBe(true);
+    // Confirmation pill always shows even if spatial_active is unset; undefined fails closed.
+    expect(
+      shouldDrawBuddyCursor({
+        ...base,
+        confirm: undefined as unknown as null,
+      }),
+    ).toBe(false);
     expect(
       shouldDrawBuddyCursor({
         ...base,

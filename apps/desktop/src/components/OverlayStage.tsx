@@ -19,8 +19,9 @@ import {
 
 const INITIAL_SNAPSHOT: OverlaySnapshot = {
   visible: true,
+  spatial_active: false,
   buddy: {
-    pos: { x: 280, y: 220 },
+    pos: { x: 640, y: 96 },
     tilt_deg: 0,
     scale: 1,
     state: 'idle',
@@ -273,9 +274,10 @@ export function OverlayStage() {
       const continuous =
         cur.visible &&
         !reducedMotion &&
-        (cur.buddy.active_anim ||
-          cur.buddy.state === 'listening' ||
-          cur.buddy.state === 'thinking' ||
+        ((shouldDrawBuddyCursor(cur) &&
+          (cur.buddy.active_anim ||
+            cur.buddy.state === 'listening' ||
+            cur.buddy.state === 'thinking')) ||
           cur.annotations.some(
             (a) => a.progress < 1 || (!a.keep && (a.opacity ?? 1) < 1),
           ));
@@ -292,7 +294,11 @@ export function OverlayStage() {
     if (snap.visible) {
       for (const a of snap.annotations) valid.add(a.id);
       if (snap.confirm) valid.add(snap.confirm.confirm_id);
-      if ((snap.buddy.state === 'working' || snap.buddy.state === 'thinking') && !snap.confirm) {
+      if (
+        snap.spatial_active &&
+        (snap.buddy.state === 'working' || snap.buddy.state === 'thinking') &&
+        !snap.confirm
+      ) {
         valid.add('__overlay_stop__');
       }
     }
@@ -374,8 +380,10 @@ export function OverlayStage() {
   }, []);
 
   const confirm = snap.confirm;
+  const showCursor = shouldDrawBuddyCursor(snap);
   const showStopPill =
     snap.visible &&
+    Boolean(snap.spatial_active) &&
     (snap.buddy.state === 'working' || snap.buddy.state === 'thinking') &&
     !confirm;
   const confirmKey = confirm
@@ -489,7 +497,7 @@ export function OverlayStage() {
     <div ref={rootRef} className="pointer-events-none fixed inset-0 overflow-hidden select-none">
       <canvas ref={canvasRef} className="fixed inset-0 h-full w-full" />
 
-      {snap.buddy.bubble && (
+      {showCursor && snap.buddy.bubble && (
         <div
           className="fixed max-w-[240px] rounded-xl border border-slate-700/70 bg-slate-900/90 px-3 py-1.5 text-xs text-slate-100 shadow-lg backdrop-blur"
           style={{ left: bubblePos.x, top: bubblePos.y }}

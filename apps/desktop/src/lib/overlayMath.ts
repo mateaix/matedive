@@ -101,6 +101,7 @@ export interface ChordToastSnapshot {
 
 export interface OverlaySnapshot {
   visible: boolean;
+  spatial_active?: boolean;
   buddy: BuddySnapshot;
   annotations: AnnotationItem[];
   confirm: ConfirmSnapshot | null;
@@ -224,14 +225,16 @@ export function computeChordToastPosition(viewportW: number, viewportH: number):
 
 export function shouldDrawBuddyCursor(snap: OverlaySnapshot): boolean {
   if (!snap.visible) return false;
+  const hasConfirm = snap.confirm != null;
+  if (snap.spatial_active !== true && !hasConfirm) return false;
   const b = snap.buddy;
   return (
     b.state !== 'idle' ||
     b.active_anim ||
-    b.bubble !== null ||
+    b.bubble != null ||
     b.trail.length > 0 ||
-    b.ripple !== null ||
-    snap.confirm !== null
+    b.ripple != null ||
+    hasConfirm
   );
 }
 

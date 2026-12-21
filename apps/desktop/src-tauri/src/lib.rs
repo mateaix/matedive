@@ -537,7 +537,7 @@ async fn set_mode(
     let next = state.session.set_mode(mode).await?;
     state.session.clear_paused_prompt();
     state.overlay.cancel_confirm("Mode changed");
-    state.overlay.set_state(BuddyVisualState::Idle, Some(format!("Mode: {}", next.as_str())));
+    state.overlay.set_state(BuddyVisualState::Idle, None);
     Ok(next)
 }
 
@@ -678,7 +678,7 @@ async fn reply_pending_approval(
 fn reset_kill_switch(window: WebviewWindow, state: State<'_, AppState>) -> Result<(), String> {
     require_window(&window, "main")?;
     state.session.kill_switch.reset();
-    state.overlay.set_state(BuddyVisualState::Idle, Some("Ready".into()));
+    state.overlay.set_state(BuddyVisualState::Idle, None);
     Ok(())
 }
 
@@ -883,7 +883,8 @@ async fn run_agent_prompt(
     let obs_secure = state.secure_rects.clone();
     let observer: dive_runtime::HarnessObserver = Arc::new(move |ev| match ev {
         HarnessEvent::Status { status, .. } => {
-            overlay.set_state(BuddyVisualState::Working, Some(status.to_string()));
+            let bubble = overlay.is_spatial_active().then(|| status.to_string());
+            overlay.set_state(BuddyVisualState::Working, bubble);
         }
         HarnessEvent::CommandEvaluated { summary, verdict, executed, target } => {
             if let Some(pt) = target {
@@ -914,17 +915,14 @@ async fn run_agent_prompt(
                 }
             }
         }
-        HarnessEvent::TurnObserved { turn, changed, .. } => {
+        HarnessEvent::TurnObserved { .. } => {
             if let Some(frame) = obs_session.frames.latest()
                 && let Some(disp) = &frame.display
                 && let Some(host_disp) = overlay::resolve_host_display(disp)
             {
                 overlay::sync_overlay_display(&obs_app, &overlay, host_disp);
             }
-            overlay.set_state(
-                BuddyVisualState::Working,
-                Some(format!("turn {turn} changed={changed}")),
-            );
+            overlay.set_state(BuddyVisualState::Working, None);
         }
         HarnessEvent::DrawRequested { cmd } => {
             if obs_session.kill_switch.is_killed() || obs_session.is_interrupted() {
@@ -985,14 +983,18 @@ async fn run_agent_prompt(
             overlay.set_state(BuddyVisualState::Working, Some(label.into()));
         }
         HarnessEvent::Finished { status, .. } => {
-            let visual = match status {
-                RunStatus::Completed => BuddyVisualState::Done,
-                RunStatus::NeedsConfirm => BuddyVisualState::WaitingForUser,
-                RunStatus::Denied | RunStatus::Stopped | RunStatus::Stuck => {
-                    BuddyVisualState::Error
-                }
-            };
-            overlay.set_state(visual, Some(format!("{status:?}")));
+            if !overlay.is_spatial_active() && !matches!(status, RunStatus::NeedsConfirm) {
+                overlay.set_state(BuddyVisualState::Idle, None);
+            } else {
+                let visual = match status {
+                    RunStatus::Completed => BuddyVisualState::Done,
+                    RunStatus::NeedsConfirm => BuddyVisualState::WaitingForUser,
+                    RunStatus::Denied | RunStatus::Stopped | RunStatus::Stuck => {
+                        BuddyVisualState::Error
+                    }
+                };
+                overlay.set_state(visual, Some(format!("{status:?}")));
+            }
         }
     });
 
@@ -1344,7 +1346,7 @@ fn dismiss_takeover(window: WebviewWindow, state: State<'_, AppState>) -> Result
     state.session.clear_interrupt();
     state.session.clear_paused_prompt();
     if !state.session.kill_switch.is_killed() {
-        state.overlay.set_state(BuddyVisualState::Idle, Some("Ready".into()));
+        state.overlay.set_state(BuddyVisualState::Idle, None);
     }
     Ok(())
 }
@@ -1704,7 +1706,7 @@ async fn voice_start_listening(
         state.talk.release_token(TALK_UI, token);
         return Err("listening cancelled".to_string());
     }
-    state.overlay.set_state(BuddyVisualState::Listening, Some("Listening...".into()));
+    state.overlay.set_state(BuddyVisualState::Listening, None);
     Ok(token.to_string())
 }
 

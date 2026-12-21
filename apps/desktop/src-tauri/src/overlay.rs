@@ -18,6 +18,8 @@ const MAX_INTERACTIVE_RECTS: usize = 64;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OverlaySnapshot {
     pub visible: bool,
+    #[serde(default)]
+    pub spatial_active: bool,
     pub buddy: BuddySnapshot,
     pub annotations: Vec<AnnotationItem>,
     pub confirm: Option<ConfirmSnapshot>,
@@ -27,6 +29,8 @@ pub struct OverlaySnapshot {
 
 struct OverlayInner {
     visible: bool,
+    spatial_active: bool,
+    state_dirty: bool,
     active_display: DisplayGeometry,
     buddy: BuddyAnimator,
     board: DrawBoard,
@@ -65,8 +69,10 @@ impl OverlayController {
         Self {
             inner: Mutex::new(OverlayInner {
                 visible: true,
+                spatial_active: false,
+                state_dirty: false,
                 active_display: default_display(),
-                buddy: BuddyAnimator::new(Point::new(280.0, 220.0)),
+                buddy: BuddyAnimator::new(Point::new(640.0, 96.0)),
                 board: DrawBoard::new(),
                 confirm: None,
                 confirm_result: None,
@@ -80,6 +86,10 @@ impl OverlayController {
 
     pub fn wake_loop(&self) {
         self.wake.notify_one();
+    }
+
+    pub fn is_spatial_active(&self) -> bool {
+        self.inner.lock().spatial_active
     }
 
     pub fn active_display(&self) -> DisplayGeometry {
@@ -97,6 +107,8 @@ impl OverlayController {
                 || (s.active_display.width_pt - display.width_pt).abs() > 0.5
                 || (s.active_display.height_pt - display.height_pt).abs() > 0.5;
             if diff {
+                let home =
+                    Point::new(display.width_pt / 2.0, 96.0_f64.min(display.height_pt * 0.5));
                 s.active_display = display;
                 // Clear annotations on ANY geometry change (id, origin, or size) so stale
                 // coordinates never ghost onto the resized/relocated overlay.
@@ -104,6 +116,13 @@ impl OverlayController {
                 s.board.new_turn();
                 s.chord_toast.clear();
                 s.interactive_rects.clear();
+                if s.confirm.is_none() && !s.spatial_active {
+                    s.buddy.set_home_pos(home);
+                } else if s.confirm.is_none() && s.buddy.state() == BuddyVisualState::Idle {
+                    s.spatial_active = false;
+                    s.buddy.set_home_pos(home);
+                }
+                s.state_dirty = true;
             }
             diff
         };
@@ -122,12 +141,17 @@ impl OverlayController {
             let id = c.confirm_id.clone();
             s.confirm = None;
             s.confirm_result = Some((id, false));
-            s.buddy.set_state(BuddyVisualState::Idle);
+            if s.buddy.state() == BuddyVisualState::WaitingForUser {
+                s.buddy.set_state(BuddyVisualState::Idle);
+                s.spatial_active = false;
+            }
+            s.state_dirty = true;
         }
         let buddy = s.buddy.step(0.0, None);
         let confirm = s.confirm.as_ref().map(|c| c.snapshot(now));
         OverlaySnapshot {
             visible: s.visible,
+            spatial_active: s.spatial_active,
             buddy,
             annotations: s.board.items().to_vec(),
             confirm,
@@ -140,11 +164,11 @@ impl OverlayController {
     pub fn step(&self, dt: f64) -> (OverlaySnapshot, bool, bool) {
         let mut s = self.inner.lock();
         let now = Instant::now();
+        let ext_dirty = std::mem::take(&mut s.state_dirty);
         let prev_state = s.buddy.state();
         let prev_has_bubble = s.buddy.has_bubble();
+        let prev_spatial = s.spatial_active;
         let buddy = s.buddy.step(dt, None);
-        let buddy_settled =
-            prev_state != buddy.state || (prev_has_bubble && buddy.bubble.is_none());
         let (board_keep, board_dirty) = s.board.step_with_dirty(dt);
         let (toast_keep, toast_dirty) = s.chord_toast.step(dt);
         let mut confirm_active = false;
@@ -161,9 +185,20 @@ impl OverlayController {
                 confirm_active = true;
             }
         }
+        if buddy.state == BuddyVisualState::Idle
+            && !buddy.active_anim
+            && buddy.bubble.is_none()
+            && s.confirm.is_none()
+        {
+            s.spatial_active = false;
+        }
+        let buddy_settled = prev_state != buddy.state
+            || (prev_has_bubble && buddy.bubble.is_none())
+            || prev_spatial != s.spatial_active;
         let confirm = s.confirm.as_ref().map(|c| c.snapshot(now));
         let snap = OverlaySnapshot {
             visible: s.visible,
+            spatial_active: s.spatial_active,
             buddy,
             annotations: s.board.items().to_vec(),
             confirm,
@@ -175,7 +210,8 @@ impl OverlayController {
                 || confirm_active
                 || toast_keep
                 || (cfg!(target_os = "macos") && !s.interactive_rects.is_empty()));
-        let should_emit = snap.buddy.active_anim
+        let should_emit = ext_dirty
+            || snap.buddy.active_anim
             || buddy_settled
             || board_dirty
             || toast_dirty
@@ -190,12 +226,18 @@ impl OverlayController {
     }
 
     pub fn show_chord_toast(&self, label: &str) {
-        self.inner.lock().chord_toast.show(label, DEFAULT_CHORD_TOAST_TTL_S);
+        let mut s = self.inner.lock();
+        s.chord_toast.show(label, DEFAULT_CHORD_TOAST_TTL_S);
+        s.state_dirty = true;
+        drop(s);
         self.wake_loop();
     }
 
     pub fn clear_chord_toast(&self) {
-        self.inner.lock().chord_toast.clear();
+        let mut s = self.inner.lock();
+        s.chord_toast.clear();
+        s.state_dirty = true;
+        drop(s);
         self.wake_loop();
     }
 
@@ -205,7 +247,11 @@ impl OverlayController {
             s.visible = !s.visible;
             if !s.visible {
                 s.interactive_rects.clear();
+                if s.confirm.is_none() {
+                    s.spatial_active = false;
+                }
             }
+            s.state_dirty = true;
             s.visible
         };
         self.wake_loop();
@@ -276,6 +322,8 @@ impl OverlayController {
         }
         {
             let mut s = self.inner.lock();
+            s.spatial_active = true;
+            s.state_dirty = true;
             s.buddy.set_state(BuddyVisualState::Working);
             s.buddy.fly_to(target, preview);
         }
@@ -292,7 +340,11 @@ impl OverlayController {
             s.buddy.set_state(state);
             if let Some(msg) = bubble {
                 s.buddy.show_bubble(&msg);
+            } else if state == BuddyVisualState::Idle && s.confirm.is_none() {
+                s.buddy.clear_bubble();
+                s.spatial_active = false;
             }
+            s.state_dirty = true;
         }
         self.wake_loop();
         self.snapshot()
@@ -305,6 +357,10 @@ impl OverlayController {
             s.buddy.reset_mic_level();
             if s.buddy.state() == BuddyVisualState::Listening {
                 s.buddy.set_state(BuddyVisualState::Idle);
+                if s.confirm.is_none() {
+                    s.spatial_active = false;
+                }
+                s.state_dirty = true;
             }
         }
         self.wake_loop();
@@ -323,9 +379,15 @@ impl OverlayController {
             {
                 let had_bubble = s.buddy.has_bubble();
                 let was_non_idle = s.buddy.state() != BuddyVisualState::Idle;
+                let was_spatial = s.spatial_active;
                 s.buddy.clear_bubble();
                 s.buddy.set_state(BuddyVisualState::Idle);
-                had_bubble || was_non_idle
+                s.spatial_active = false;
+                let changed = had_bubble || was_non_idle || was_spatial;
+                if changed {
+                    s.state_dirty = true;
+                }
+                changed
             } else {
                 false
             }
@@ -359,14 +421,21 @@ impl OverlayController {
     ) -> Result<String, DrawBoardError> {
         let id = {
             let mut s = self.inner.lock();
-            s.board.add(cmd, secure_rects)?
+            let id = s.board.add(cmd, secure_rects)?;
+            s.state_dirty = true;
+            id
         };
         self.wake_loop();
         Ok(id)
     }
 
     pub fn dismiss_annotation(&self, id: &str) -> bool {
-        let ok = self.inner.lock().board.dismiss(id);
+        let mut s = self.inner.lock();
+        let ok = s.board.dismiss(id);
+        if ok {
+            s.state_dirty = true;
+        }
+        drop(s);
         self.wake_loop();
         ok
     }
@@ -375,6 +444,7 @@ impl OverlayController {
         let mut s = self.inner.lock();
         s.board.clear();
         s.board.new_turn();
+        s.state_dirty = true;
         drop(s);
         self.wake_loop();
     }
@@ -383,7 +453,11 @@ impl OverlayController {
         let mut s = self.inner.lock();
         if let Some(old) = s.confirm.take() {
             s.confirm_result = Some((old.confirm_id, false));
+            if s.buddy.state() == BuddyVisualState::WaitingForUser {
+                s.buddy.set_state(BuddyVisualState::Idle);
+            }
             s.buddy.show_bubble(reason);
+            s.state_dirty = true;
         }
         drop(s);
         self.wake_loop();
@@ -412,6 +486,8 @@ impl OverlayController {
             if let Some(old) = s.confirm.take() {
                 s.confirm_result = Some((old.confirm_id, false));
             }
+            s.spatial_active = true;
+            s.state_dirty = true;
             s.buddy.set_state(BuddyVisualState::WaitingForUser);
             s.confirm = Some(guard);
         }
@@ -447,12 +523,14 @@ impl OverlayController {
         s.confirm = None;
         s.confirm_result = Some((confirm_id.to_string(), approved));
         // Defer `Done` until `resolve_approval` confirms execution.
+        s.spatial_active = approved;
         s.buddy.set_state(if approved {
             BuddyVisualState::Working
         } else {
             BuddyVisualState::Idle
         });
         s.buddy.show_bubble(if approved { "Checking..." } else { "Cancelled" });
+        s.state_dirty = true;
         drop(s);
         self.wake_loop();
         Ok(approved)
@@ -841,5 +919,55 @@ mod tests {
             assert_eq!(snap.buddy.state, st);
             assert!(snap.buddy.bubble.is_some());
         }
+    }
+
+    #[test]
+    fn spatial_active_stays_false_for_non_spatial_states_and_reanchors_idle_home() {
+        let ctrl = OverlayController::new();
+        assert!(!ctrl.is_spatial_active());
+        assert!(!ctrl.snapshot().spatial_active);
+
+        ctrl.set_state(BuddyVisualState::Listening, None);
+        assert!(!ctrl.is_spatial_active());
+        ctrl.set_state(BuddyVisualState::Working, None);
+        assert!(!ctrl.is_spatial_active());
+        ctrl.set_state(BuddyVisualState::Idle, None);
+        assert!(!ctrl.is_spatial_active());
+
+        // Re-anchoring display while idle centers home under the top HUD pill.
+        let mut wide = ctrl.active_display();
+        wide.width_pt = 1920.0;
+        wide.height_pt = 1080.0;
+        assert!(ctrl.set_active_display(wide));
+        let home = ctrl.snapshot().buddy.pos;
+        assert!((home.x - 960.0).abs() < 0.1);
+        assert!((home.y - 96.0).abs() < 0.1);
+
+        // fly_to activates spatial mode; returning to Idle clears it.
+        ctrl.fly_to(Point::new(400.0, 500.0), false);
+        assert!(ctrl.is_spatial_active());
+        ctrl.set_state(BuddyVisualState::Idle, None);
+        assert!(!ctrl.is_spatial_active());
+
+        // request_confirm also activates spatial mode and survives display geometry changes.
+        let c = ctrl.request_confirm("Approve test".into(), 15).unwrap();
+        assert!(ctrl.is_spatial_active());
+        let mut resized = ctrl.active_display();
+        resized.width_pt = 2560.0;
+        assert!(ctrl.set_active_display(resized));
+        assert!(ctrl.is_spatial_active());
+        ctrl.cancel_confirm("Cancelled");
+        let _ = c;
+        ctrl.dismiss_idle_cursor();
+        assert!(!ctrl.is_spatial_active());
+
+        // External state change while inner loop keeps ticking must emit via state_dirty.
+        ctrl.set_interactive_rects(vec![Rect::new(0.0, 0.0, 40.0, 40.0)]);
+        ctrl.fly_to(Point::new(300.0, 300.0), false);
+        let _ = ctrl.step(0.016);
+        ctrl.set_state(BuddyVisualState::Idle, None);
+        let (snap_idle, _, emit_idle) = ctrl.step(0.016);
+        assert!(emit_idle, "state_dirty must emit Idle transition even with interactive_rects");
+        assert!(!snap_idle.spatial_active);
     }
 }
