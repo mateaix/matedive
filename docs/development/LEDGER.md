@@ -1907,3 +1907,26 @@ Independent reviewer subagent (`R50 Adversarial Reviewer`) initially returned **
 
 ### Next Round (R51)
 Implement `dive-linux` L1 (`x11_backend.rs`: pure-Rust `x11rb` RandR/GetImage/XTest/XInput2/clipboard/`/proc` probe + `wayland_capture.rs`: `grim` capture with strict timeout & fail-closed input refusal, wired into `linux_backends_shared` and `src-tauri`).
+
+## R51 Execution Log — `dive-linux` L1 (Pure-Rust X11 Backend & `grim` Wayland Capture)
+
+### Completed Capabilities
+- `crates/dive-linux/Cargo.toml`: added target-gated pure-Rust `x11rb = "0.14"` (`randr`, `shm`, `xtest`, `xinput`, `xfixes`, `xkb`), `image` (`png`, `jpeg`), `libc`, `unicode-normalization`, and promoted `parking_lot`.
+- `crates/dive-linux/src/x11_backend.rs` (`#[cfg(target_os = "linux")]`):
+  - `enumerate_x11_displays` via RandR with Xvfb root fallback (origin `(0, 0)` sorted first); `LiveX11Capture` captures the primary CRTC consistent with `displays().first()`, validates depth `24 | 32` and non-empty dimensions, normalizes LSB/MSB BGRA, masks shared `secure_rects` via `Mapping::rect_to_shot`, fails closed on `CaptureScope::Private`, and encodes JPEG.
+  - `LiveX11Input` (`InputBackend`): `XTest` motion/button/wheel/key/text, per-`execute()` `KeymapCache` with X11 col-1 `NoSymbol` uppercase fallback, `0x7F` DEL rejection, fail-closed missing `Shift_L`, reverse-order modifier unwind on partial failure, socket reset on error, NFKC-validated `xdg-open` with detached zombie reaper, `Mode::Background` pointer refusal, and truthful `PlatformCapabilities`.
+  - `XInput2TakeoverMonitor`: mandatory `XIQueryVersion(2, 2)` negotiation before `XIQueryDevice(Device::ALL)` / `XISelectEvents`, per-device `ev.sourceid` XTEST slave filtering (no global mute window — physical `Esc ×2` and takeover stay active during bursts), `KeyEventFlags::KEY_REPEAT` filtering, idle `query_pointer` skip.
+  - `LiveLinuxProcessProbe`: deterministic `/proc/<pid>/stat` (splitting after last `')'`, rejecting `Z`/`X`/`x`) anchored to `/proc/stat`'s invariant integer `btime`.
+- `crates/dive-linux/src/wayland_capture.rs` (`#[cfg(target_os = "linux")]`): `grim` capture-only backend with 10s timeout, concurrent capped stdout/stderr draining (`64 MiB` / `64 KiB`), `CaptureScope::Private` fail-closed, and fail-closed `WaylandInput`.
+- `crates/dive-linux/src/{lib,atspi}.rs` & `apps/desktop/src-tauri/src/lib.rs`: added `linux_backends_shared`, gated `atspi.rs` non-Linux fail-closed assertions cleanly for Linux CI, and wired `XInput2TakeoverMonitor::start` + `_linux_xi2` + `linux_hook_active` into `AppState` on Linux X11.
+
+### Verification Evidence (R51)
+- `cargo check --target x86_64-unknown-linux-gnu --all-targets -p dive-linux`: **PASS** (0.72s, zero errors/warnings). *(Cross-target check on macOS; native Linux runtime execution runs in GitHub Actions `ubuntu-24.04`.)*
+- `cargo run -p xtask -- check`: **PASS**.
+- `cargo test -p dive-linux`: **4/4 passed**; `cargo test -p matedive-desktop`: **16/16 passed**.
+
+### Adversarial Review Summary (R51)
+Independent reviewer subagent (`R51 Adversarial Reviewer`) initially returned **NO-GO** (3 P0 / 3 P1 / 4 P2). Fixed all findings (P0 `src-tauri` `XInput2TakeoverMonitor` wiring; P0 replaced 120ms global mute with `XIQueryDevice` XTEST `sourceid` filtering; P0 mandatory `XIQueryVersion(2, 2)`; P1 `/proc/stat` `btime` determinism; P1 primary CRTC capture alignment; P1 `KeymapCache` + `0x7F` + fail-closed `Shift_L`; P2 depth/dim checks, `xdg-open` reaper, socket reset, idle `query_pointer`, `KEY_REPEAT`, pipe caps). Re-review returned **Verdict: GO (0 P0 / 0 P1)**.
+
+### Next Round (R52)
+Implement `dive-linux` L2 (`linux_atspi.rs` live `zbus` AT-SPI2 backend + KWin `ScreenShot2` D-Bus capture + `tests/x11_xvfb.rs` wired into CI), sync docs & all 5 root READMEs truthfully with R47–R52 status, and run the Grand Final R47–R52 Adversarial Audit.

@@ -159,13 +159,48 @@ impl ProcessProbe for LinuxProcessProbe {
     }
 }
 
-/// Constructs truthful fail-closed `Backends` for Linux hosts.
+/// Constructs truthful `Backends` for Linux hosts (routing live X11 vs Wayland capture-only
+/// on Linux, and fail-closed stubs on non-Linux hosts so cross-host unit tests remain valid).
 pub fn linux_backends() -> Backends {
-    Backends {
-        capture: Box::new(LinuxCapture),
-        ax: Box::new(LinuxAccessibility),
-        input: Box::new(LinuxInput::default()),
-        probe: Box::new(LinuxProcessProbe),
+    linux_backends_shared(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))).0
+}
+
+/// Constructs Linux `Backends` AND the shared `secure_rects` store for capture masking and overlay.
+pub fn linux_backends_shared(
+    hook_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> (Backends, std::sync::Arc<parking_lot::Mutex<Vec<dive_protocol::Rect>>>) {
+    let secure_rects = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    #[cfg(target_os = "linux")]
+    {
+        let env = LinuxSessionEnv::from_env();
+        let backends = match env.display_server() {
+            crate::session::DisplayServer::X11 => {
+                crate::x11_backend::x11_backends_shared(hook_active, secure_rects.clone(), None)
+            }
+            crate::session::DisplayServer::Wayland => {
+                crate::wayland_capture::wayland_backends_shared(env, secure_rects.clone())
+            }
+            crate::session::DisplayServer::Unknown => Backends {
+                capture: Box::new(LinuxCapture),
+                ax: Box::new(LinuxAccessibility),
+                input: Box::new(LinuxInput::with_env(env)),
+                probe: Box::new(crate::x11_backend::LiveLinuxProcessProbe),
+            },
+        };
+        (backends, secure_rects)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = hook_active;
+        (
+            Backends {
+                capture: Box::new(LinuxCapture),
+                ax: Box::new(LinuxAccessibility),
+                input: Box::new(LinuxInput::default()),
+                probe: Box::new(LinuxProcessProbe),
+            },
+            secure_rects,
+        )
     }
 }
 
@@ -272,11 +307,18 @@ mod tests {
         let b = linux_backends();
         let caps = b.input.capabilities();
         assert_eq!(caps.platform, Platform::Linux);
-        assert!(!caps.supports_physical_pointer);
-        assert!(b.input.physical_pointer_refusal().is_some());
-        assert!(b.ax.is_focused_secure().is_err());
-        assert!(b.capture.grab(CaptureScope::FullScreen).is_err());
-        assert_eq!(b.input.execute(Mode::DryRun, &[]).unwrap(), ObservedVia::DryRun);
-        assert!(b.input.execute(Mode::Drive, &[]).is_err());
+        assert!(LinuxCapture.grab(CaptureScope::FullScreen).is_err());
+        assert!(LinuxInput::default().execute(Mode::Drive, &[]).is_err());
+        assert_eq!(LinuxInput::default().execute(Mode::DryRun, &[]).unwrap(), ObservedVia::DryRun);
+        assert!(LinuxAccessibility.is_focused_secure().is_err());
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(!caps.supports_physical_pointer);
+            assert!(b.input.physical_pointer_refusal().is_some());
+            assert!(b.ax.is_focused_secure().is_err());
+            assert!(b.capture.grab(CaptureScope::FullScreen).is_err());
+            assert_eq!(b.input.execute(Mode::DryRun, &[]).unwrap(), ObservedVia::DryRun);
+            assert!(b.input.execute(Mode::Drive, &[]).is_err());
+        }
     }
 }

@@ -10,7 +10,21 @@ dive-action.workspace = true
 dive-capture.workspace = true
 dive-protocol.workspace = true
 dive-safety.workspace = true
+parking_lot.workspace = true
 serde.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+libc.workspace = true
+unicode-normalization.workspace = true
+x11rb = { version = "0.14", default-features = false, features = [
+    "randr",
+    "shm",
+    "xtest",
+    "xinput",
+    "xfixes",
+    "xkb",
+] }
 
 [lints]
 workspace = true

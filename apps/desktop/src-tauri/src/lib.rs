@@ -259,6 +259,10 @@ pub struct AppState {
     pub _win_hook: Mutex<Option<dive_windows::WindowsInputHookHandle>>,
     #[cfg(target_os = "windows")]
     pub win_hook_active: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(target_os = "linux")]
+    pub _linux_xi2: Mutex<Option<dive_linux::XInput2TakeoverMonitor>>,
+    #[cfg(target_os = "linux")]
+    pub linux_hook_active: Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub(crate) fn projected_secure_rects(
@@ -1988,7 +1992,9 @@ pub fn run() {
     #[cfg(target_os = "windows")]
     let (backends, secure_rects) = dive_windows::windows_backends_shared(win_hook_active.clone());
     #[cfg(target_os = "linux")]
-    let (backends, secure_rects) = (dive_linux::linux_backends(), Arc::new(Mutex::new(Vec::new())));
+    let linux_hook_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(target_os = "linux")]
+    let (backends, secure_rects) = dive_linux::linux_backends_shared(linux_hook_active.clone());
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     let (backends, secure_rects) = (dive_action::fake_backends(), Arc::new(Mutex::new(Vec::new())));
 
@@ -2086,6 +2092,10 @@ pub fn run() {
             _win_hook: Mutex::new(None),
             #[cfg(target_os = "windows")]
             win_hook_active,
+            #[cfg(target_os = "linux")]
+            _linux_xi2: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            linux_hook_active,
         })
         .setup(move |app| {
             #[cfg(target_os = "macos")]
@@ -2228,6 +2238,66 @@ pub fn run() {
                 match dive_windows::WindowsInputHookHandle::start(agent_busy, flag, cb) {
                     Ok(h) => *app.state::<AppState>()._win_hook.lock() = Some(h),
                     Err(e) => eprintln!("warning: windows input hook failed to start: {e}"),
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                if dive_linux::session::LinuxSessionEnv::from_env().display_server()
+                    == dive_linux::DisplayServer::X11
+                {
+                    let agent_busy = session.agent_busy.clone();
+                    let sess = session.clone();
+                    let ov = overlay.clone();
+                    let h2 = handle.clone();
+                    let talk_tap = talk.clone();
+                    let voice_tap = voice.clone();
+                    let cb: dive_linux::LinuxTakeoverCallback =
+                        Arc::new(move |action| match action {
+                            dive_safety::InterruptAction::KillAll => {
+                                sess.emergency_stop_sync("Esc pressed twice");
+                                sess.governance.clear_queued_tasks();
+                                talk_tap.force_clear();
+                                voice_tap.stop_all();
+                                let h3 = h2.clone();
+                                let sess2 = sess.clone();
+                                let _ = h2.run_on_main_thread(move || {
+                                    let st = h3.state::<AppState>();
+                                    st.live.stop_sync();
+                                    st.overlay.cancel_confirm("Emergency stop (Esc ×2)");
+                                    st.overlay.clear_annotations();
+                                    st.overlay.set_state(
+                                        BuddyVisualState::Error,
+                                        Some("Emergency stop (Esc ×2)".into()),
+                                    );
+                                    reset_click_through(&h3);
+                                    tauri::async_runtime::spawn(async move {
+                                        sess2
+                                            .record_emergency_stop_audit("Esc pressed twice")
+                                            .await;
+                                    });
+                                });
+                            }
+                            dive_safety::InterruptAction::Interrupt => {
+                                sess.trigger_user_takeover();
+                                let ov2 = ov.clone();
+                                let h3 = h2.clone();
+                                let _ = h2.run_on_main_thread(move || {
+                                    ov2.cancel_confirm("User took over");
+                                    ov2.set_state(
+                                        BuddyVisualState::WaitingForUser,
+                                        Some("Paused — user took over".into()),
+                                    );
+                                    reset_click_through(&h3);
+                                    let _ = tauri::Emitter::emit(&h3, "session://takeover", true);
+                                });
+                            }
+                            dive_safety::InterruptAction::Ignore => {}
+                        });
+                    let flag = app.state::<AppState>().linux_hook_active.clone();
+                    match dive_linux::XInput2TakeoverMonitor::start(agent_busy, flag, cb) {
+                        Ok(m) => *app.state::<AppState>()._linux_xi2.lock() = Some(m),
+                        Err(e) => eprintln!("warning: XInput2 takeover monitor unavailable: {e}"),
+                    }
                 }
             }
             Ok(())
