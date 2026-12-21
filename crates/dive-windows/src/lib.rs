@@ -7,8 +7,20 @@ pub mod display;
 pub mod elevation;
 pub mod keys;
 pub mod uia;
+#[cfg(target_os = "windows")]
+pub mod win_capture;
 
 use dive_protocol::Platform;
+
+#[cfg(target_os = "windows")]
+pub use win_capture::{
+    LiveWindowsCapture, capture_rect_bgra, enumerate_monitors, exclude_hwnd_from_capture,
+};
+
+#[cfg(not(target_os = "windows"))]
+pub fn exclude_hwnd_from_capture(_hwnd_raw: isize) -> bool {
+    false
+}
 
 pub use capture::{CaptureRoute, LEGACY_DEADLINE_FLOOR_MS, plan_capture_budget};
 pub use display::{

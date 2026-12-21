@@ -149,10 +149,16 @@ impl ProcessProbe for WindowsProcessProbe {
     }
 }
 
-/// Constructs truthful fail-closed `Backends` for Windows hosts.
+/// Constructs truthful `Backends` for Windows hosts (live GDI capture on Windows,
+/// fail-closed stubs for unbound OS hooks and cross-host tests).
 pub fn windows_backends() -> Backends {
+    #[cfg(target_os = "windows")]
+    let capture: Box<dyn CaptureBackend> =
+        Box::new(crate::win_capture::LiveWindowsCapture::default());
+    #[cfg(not(target_os = "windows"))]
+    let capture: Box<dyn CaptureBackend> = Box::new(WindowsCapture);
     Backends {
-        capture: Box::new(WindowsCapture),
+        capture,
         ax: Box::new(WindowsAccessibility),
         input: Box::new(WindowsInput),
         probe: Box::new(WindowsProcessProbe),
@@ -184,6 +190,8 @@ mod tests {
         assert!(!caps.supports_physical_pointer);
         assert!(b.input.physical_pointer_refusal().is_some());
         assert!(b.ax.is_focused_secure().is_err());
+        assert!(WindowsCapture.grab(CaptureScope::FullScreen).is_err());
+        #[cfg(not(target_os = "windows"))]
         assert!(b.capture.grab(CaptureScope::FullScreen).is_err());
         assert_eq!(b.input.execute(Mode::DryRun, &[]).unwrap(), ObservedVia::DryRun);
         assert!(b.input.execute(Mode::Drive, &[]).is_err());

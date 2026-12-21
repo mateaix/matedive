@@ -1,0 +1,369 @@
+//! Live Windows monitor/DPI enumeration, RAII GDI DIB screen capture, JPEG encoding,
+//! and `WDA_EXCLUDEFROMCAPTURE` HUD exclusion.
+
+use crate::{capture::plan_capture_budget, display};
+use dive_capture::{
+    CaptureBackend, CaptureScope, ChangeGate, Frame, encode_bgra_jpeg, mask_rects_bgra,
+};
+use dive_protocol::{DisplayGeometry, Mapping, Point, Rect};
+use parking_lot::Mutex;
+use std::mem::size_of;
+use std::ptr::{null, null_mut};
+use std::sync::Arc;
+use std::time::Instant;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows_sys::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GdiFlush, GetDC, GetMonitorInfoW,
+    HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFOEXW, ReleaseDC, SRCCOPY, SelectObject,
+};
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetWindowDisplayAffinity, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+};
+
+struct ScreenDc(HDC);
+
+impl ScreenDc {
+    fn acquire() -> Result<Self, String> {
+        let hdc = unsafe { GetDC(null_mut()) };
+        if hdc.is_null() {
+            return Err("GetDC(NULL) failed".to_string());
+        }
+        Ok(Self(hdc))
+    }
+}
+
+impl Drop for ScreenDc {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = ReleaseDC(null_mut(), self.0);
+            }
+        }
+    }
+}
+
+struct MemDc(HDC);
+
+impl MemDc {
+    fn create(compat: HDC) -> Result<Self, String> {
+        let hdc = unsafe { CreateCompatibleDC(compat) };
+        if hdc.is_null() {
+            return Err("CreateCompatibleDC failed".to_string());
+        }
+        Ok(Self(hdc))
+    }
+}
+
+impl Drop for MemDc {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = DeleteDC(self.0);
+            }
+        }
+    }
+}
+
+struct DibSection {
+    bmp: HBITMAP,
+    old_obj: HGDIOBJ,
+    mem_dc: MemDc,
+    bits: *mut u8,
+}
+
+impl Drop for DibSection {
+    fn drop(&mut self) {
+        if !self.old_obj.is_null() && !self.mem_dc.0.is_null() {
+            unsafe {
+                let _ = SelectObject(self.mem_dc.0, self.old_obj);
+            }
+        }
+        if !self.bmp.is_null() {
+            unsafe {
+                let _ = DeleteObject(self.bmp.cast());
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn collect_monitor_cb(
+    monitor: HMONITOR,
+    _hdc: HDC,
+    _rect: *mut RECT,
+    lparam: LPARAM,
+) -> i32 {
+    if lparam == 0 {
+        return 0;
+    }
+    let list = unsafe { &mut *(lparam as *mut Vec<HMONITOR>) };
+    list.push(monitor);
+    1
+}
+
+/// Enumerates all attached Windows monitors with effective per-monitor DPI scaling.
+/// Fails closed if `EnumDisplayMonitors`, `GetMonitorInfoW`, or `GetDpiForMonitor` reports errors.
+pub fn enumerate_monitors() -> Result<Vec<DisplayGeometry>, String> {
+    let mut handles: Vec<HMONITOR> = Vec::new();
+    let ok = unsafe {
+        EnumDisplayMonitors(
+            null_mut(),
+            null(),
+            Some(collect_monitor_cb),
+            (&raw mut handles) as LPARAM,
+        )
+    };
+    let mut info_failed = false;
+    let mut dpi_failed = false;
+    let mut displays = Vec::with_capacity(handles.len());
+
+    for (idx, hmon) in handles.into_iter().enumerate() {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if unsafe { GetMonitorInfoW(hmon, (&raw mut info).cast()) } == 0 {
+            info_failed = true;
+            break;
+        }
+        let mut dpi_x = 0u32;
+        let mut dpi_y = 0u32;
+        let hr = unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+        let Some(scale) = display::effective_dpi_scale(hr, dpi_x) else {
+            dpi_failed = true;
+            break;
+        };
+        let r = info.monitorInfo.rcMonitor;
+        let px_w = r.right.abs_diff(r.left) as f64;
+        let px_h = r.bottom.abs_diff(r.top) as f64;
+        displays.push(DisplayGeometry {
+            id: (idx + 1) as u32,
+            width_pt: px_w / scale,
+            height_pt: px_h / scale,
+            scale,
+            origin: Point::new(r.left as f64 / scale, r.top as f64 / scale),
+        });
+    }
+
+    match display::classify_enumeration(ok != 0, info_failed, dpi_failed) {
+        display::EnumerationOutcome::Completed => {
+            if displays.is_empty() {
+                return Err("no monitors returned by EnumDisplayMonitors".to_string());
+            }
+            display::sort_displays_primary_first(&mut displays);
+            Ok(displays)
+        }
+        display::EnumerationOutcome::MonitorInfoUnreadable => {
+            Err("GetMonitorInfoW failed while enumerating monitors".to_string())
+        }
+        display::EnumerationOutcome::DpiUnreadable => {
+            Err("GetDpiForMonitor returned invalid effective DPI".to_string())
+        }
+        display::EnumerationOutcome::EnumerationFailed => {
+            Err("EnumDisplayMonitors failed".to_string())
+        }
+    }
+}
+
+/// Captures a physical-pixel virtual desktop rectangle into a tightly packed top-down BGRA buffer.
+pub fn capture_rect_bgra(x: i32, y: i32, width: u32, height: u32) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 {
+        return Err("capture rectangle must be non-empty".to_string());
+    }
+    let byte_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "capture buffer dimensions overflow".to_string())?;
+    if isize::try_from(byte_len).is_err() {
+        return Err("capture buffer exceeds isize::MAX".to_string());
+    }
+    if width > i32::MAX as u32 || height > i32::MAX as u32 {
+        return Err("capture dimensions exceed Win32 GDI limits".to_string());
+    }
+
+    let screen = ScreenDc::acquire()?;
+    let mem_dc = MemDc::create(screen.0)?;
+    let mut bmi = BITMAPINFO::default();
+    bmi.bmiHeader = BITMAPINFOHEADER {
+        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: width as i32,
+        biHeight: -(height as i32), // top-down DIB
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB,
+        ..Default::default()
+    };
+
+    let mut raw_bits: *mut core::ffi::c_void = null_mut();
+    let bmp =
+        unsafe { CreateDIBSection(mem_dc.0, &bmi, DIB_RGB_COLORS, &mut raw_bits, null_mut(), 0) };
+    if bmp.is_null() {
+        return Err("CreateDIBSection failed".to_string());
+    }
+    if raw_bits.is_null() {
+        unsafe {
+            let _ = DeleteObject(bmp.cast());
+        }
+        return Err("CreateDIBSection returned null pixel buffer".to_string());
+    }
+    let old_obj = unsafe { SelectObject(mem_dc.0, bmp.cast()) };
+    if old_obj.is_null() || old_obj == (-1isize as HGDIOBJ) {
+        unsafe {
+            let _ = DeleteObject(bmp.cast());
+        }
+        return Err("SelectObject failed".to_string());
+    }
+    let dib = DibSection { bmp, old_obj, mem_dc, bits: raw_bits.cast() };
+
+    let ok = unsafe {
+        BitBlt(
+            dib.mem_dc.0,
+            0,
+            0,
+            width as i32,
+            height as i32,
+            screen.0,
+            x,
+            y,
+            SRCCOPY | CAPTUREBLT,
+        )
+    };
+    if ok == 0 {
+        return Err("BitBlt screen capture failed".to_string());
+    }
+    unsafe {
+        let _ = GdiFlush();
+    }
+    let slice = unsafe { std::slice::from_raw_parts(dib.bits, byte_len) };
+    Ok(slice.to_vec())
+}
+
+/// Excludes a native Win32 HWND (e.g., Tauri HUD or overlay window) from screenshots via
+/// `WDA_EXCLUDEFROMCAPTURE` and verifies the applied affinity readback.
+pub fn exclude_hwnd_from_capture(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let hwnd: HWND = hwnd_raw as HWND;
+    let mut actual = WDA_NONE;
+    unsafe {
+        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0
+            && GetWindowDisplayAffinity(hwnd, &mut actual) != 0
+            && actual == WDA_EXCLUDEFROMCAPTURE
+    }
+}
+
+struct CaptureState {
+    seq: u64,
+    gate: ChangeGate,
+}
+
+/// Live Windows GDI screen capture backend with `ChangeGate`, secure-rect masking, and JPEG encoding.
+pub struct LiveWindowsCapture {
+    state: Mutex<CaptureState>,
+    secure_rects: Arc<Mutex<Vec<Rect>>>,
+}
+
+impl Default for LiveWindowsCapture {
+    fn default() -> Self {
+        Self::new(Arc::new(Mutex::new(Vec::new())))
+    }
+}
+
+impl LiveWindowsCapture {
+    pub fn new(secure_rects: Arc<Mutex<Vec<Rect>>>) -> Self {
+        Self {
+            state: Mutex::new(CaptureState { seq: 0, gate: ChangeGate::default() }),
+            secure_rects,
+        }
+    }
+}
+
+impl CaptureBackend for LiveWindowsCapture {
+    fn displays(&self) -> Vec<DisplayGeometry> {
+        enumerate_monitors().unwrap_or_default()
+    }
+
+    fn grab(&self, scope: CaptureScope) -> Result<Frame, String> {
+        if matches!(scope, CaptureScope::Private(_)) {
+            return Err(
+                "windows private window-scoped capture is not implemented yet; failing closed"
+                    .to_string(),
+            );
+        }
+        // Reserve deadline routing using the cross-tested WGC/GDI budget planner.
+        // Live D3D11/WGC frame pool lands on top of this GDI path once validated in Windows CI.
+        let _route = plan_capture_budget(1_000, false);
+        let displays = enumerate_monitors()?;
+        let primary =
+            displays.into_iter().next().ok_or_else(|| "no primary monitor".to_string())?;
+        let px_x = (primary.origin.x * primary.scale).round() as i32;
+        let px_y = (primary.origin.y * primary.scale).round() as i32;
+        let px_w = (primary.width_pt * primary.scale).round().max(1.0) as u32;
+        let px_h = (primary.height_pt * primary.scale).round().max(1.0) as u32;
+
+        let mut bgra = capture_rect_bgra(px_x, px_y, px_w, px_h)?;
+        let mapping = Mapping::new(primary.clone(), px_w, px_h);
+        let masks: Vec<Rect> = self
+            .secure_rects
+            .lock()
+            .iter()
+            .map(|r| match &mapping {
+                Some(m) => m.rect_to_shot(*r),
+                None => Rect::new(
+                    (r.x - primary.origin.x) * primary.scale,
+                    (r.y - primary.origin.y) * primary.scale,
+                    r.w * primary.scale,
+                    r.h * primary.scale,
+                ),
+            })
+            .collect();
+        if !masks.is_empty() {
+            mask_rects_bgra(&mut bgra, px_w, px_h, &masks);
+        }
+
+        let (seq, changed_rect) = {
+            let mut s = self.state.lock();
+            s.seq = s.seq.saturating_add(1);
+            let dirty = s.gate.check_bgra(&bgra, px_w, px_h);
+            (s.seq, dirty)
+        };
+        let w16 = u16::try_from(px_w).map_err(|_| "monitor width exceeds JPEG u16 limit")?;
+        let h16 = u16::try_from(px_h).map_err(|_| "monitor height exceeds JPEG u16 limit")?;
+        let jpeg = encode_bgra_jpeg(&bgra, w16, h16, 75)?;
+
+        Ok(Frame {
+            seq,
+            width: px_w,
+            height: px_h,
+            captured_at: Instant::now(),
+            display: Some(primary),
+            changed: changed_rect.is_some(),
+            changed_rect,
+            jpeg,
+        })
+    }
+
+    fn reset_frame_guard(&self) {
+        self.state.lock().gate = ChangeGate::default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_empty_and_overflow_capture_rects_and_null_hwnd() {
+        assert!(capture_rect_bgra(0, 0, 0, 100).is_err());
+        assert!(capture_rect_bgra(0, 0, 100, 0).is_err());
+        assert!(capture_rect_bgra(0, 0, u32::MAX, 2).is_err());
+        assert!(!exclude_hwnd_from_capture(0));
+    }
+
+    #[test]
+    fn private_scope_fails_closed() {
+        let cap = LiveWindowsCapture::default();
+        let scope = CaptureScope::Private(dive_capture::TargetBinding { pid: 1, start_time_us: 1 });
+        assert!(cap.grab(scope).is_err());
+    }
+}

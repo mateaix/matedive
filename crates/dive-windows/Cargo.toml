@@ -12,5 +12,14 @@ dive-protocol.workspace = true
 dive-safety.workspace = true
 serde.workspace = true
 
+[target.'cfg(target_os = "windows")'.dependencies]
+parking_lot.workspace = true
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 [lints]
 workspace = true

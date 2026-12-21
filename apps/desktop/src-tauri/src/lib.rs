@@ -2157,6 +2157,20 @@ pub fn run() {
                     *app.state::<AppState>()._event_tap.lock() = Some(tap);
                 }
             }
+            #[cfg(target_os = "windows")]
+            {
+                for label in ["main", "overlay"] {
+                    if let Some(win) = handle.get_webview_window(label)
+                        && let Ok(hwnd) = win.hwnd()
+                    {
+                        if !dive_windows::exclude_hwnd_from_capture(hwnd.0 as isize) {
+                            eprintln!(
+                                "warning: WDA_EXCLUDEFROMCAPTURE failed for window `{label}`"
+                            );
+                        }
+                    }
+                }
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

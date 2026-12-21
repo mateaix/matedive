@@ -1832,3 +1832,28 @@ Independent reviewer subagent (`R47 Adversarial Reviewer`) initially returned **
 
 ### Next Round (R48)
 Add 3-OS GitHub Actions CI & Release workflows (`.github/workflows/{ci,release}.yml`) and implement `dive-windows` W1 (`win_capture.rs`: live monitor/DPI enumeration, RAII GDI DIB capture, JPEG encoding, `WDA_EXCLUDEFROMCAPTURE` HUD exclusion wired into `src-tauri`).
+
+## R48 Execution Log — 3-OS CI/Release Workflows & `dive-windows` W1 Live Capture
+
+### Completed Capabilities
+- `.github/workflows/ci.yml`: 3-OS matrix (`macos-latest`, `windows-latest`, `ubuntu-24.04`) with `permissions: contents: read`, Node 22 frontend Vitest/build, `cargo fmt --check`, `clippy --workspace --all-targets -- -D warnings`, `xtask verify-schemas`, `cargo test --workspace`, `matedive-cli smoke`, and `matedive-cli doctor --json`.
+- `.github/workflows/release.yml`: tag/`workflow_dispatch` 3-OS Tauri bundle build (`app,dmg` / `msi,nsis` / `deb,appimage`), `if-no-files-found: error`, least-privilege `permissions` (`contents: read` workflow, `contents: write` scoped only to `publish-checksums`), and fixed `SHA256SUMS` generation outside `artifacts/` before `mv` to prevent self-hashing.
+- `crates/dive-windows/Cargo.toml` & `crates/dive-windows/src/win_capture.rs` (`#[cfg(target_os = "windows")]`):
+  - Added pure-Rust target-gated `windows-sys = "0.101"` and `parking_lot`.
+  - Implemented `enumerate_monitors()` (Effective DPI via `GetDpiForMonitor`, `display::effective_dpi_scale`, `sort_displays_primary_first`, `lparam == 0` guard).
+  - Implemented RAII GDI `ScreenDc`, `MemDc`, and `DibSection` (`HGDI_ERROR`, null `raw_bits` `DeleteObject`, `isize::try_from(byte_len)` bounds) + `capture_rect_bgra()` top-down 32bpp DIB `BitBlt(SRCCOPY | CAPTUREBLT)` + `GdiFlush()`.
+  - Implemented `LiveWindowsCapture` (`CaptureBackend`) with `CaptureScope::Private` fail-closed refusal, `Mapping::rect_to_shot` secure-rect masking, `ChangeGate`, and `encode_bgra_jpeg`.
+  - Implemented `exclude_hwnd_from_capture(hwnd)` (`SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` + readback verification) and wired into `apps/desktop/src-tauri/src/lib.rs` for `"main"`/`"overlay"` on Windows with warning log on failure.
+  - Added unit tests in `win_capture.rs` (`rejects_empty_and_overflow_capture_rects_and_null_hwnd`, `private_scope_fails_closed`) and gated `b.capture.grab` assertion in `uia.rs` for Windows CI compatibility.
+
+### Verification Evidence (R48)
+- `yaml.safe_load` on `.github/workflows/{ci,release}.yml`: **YAML OK**.
+- `cargo check --target x86_64-pc-windows-msvc --all-targets -p dive-windows`: **PASS** (2.46s, zero errors/warnings). *(Note: macOS host cross-check only; native Windows runtime execution runs in GitHub Actions `windows-latest`.)*
+- `cargo run -p xtask -- check`: **PASS**.
+- `cargo test -p dive-windows`: **6/6 passed**; `cargo test -p matedive-desktop`: **16/16 passed** (prior full workspace run: 181/181, `xtask verify-schemas` 4/4 + 3/3, `smoke` OK).
+
+### Adversarial Review Summary (R48)
+Independent reviewer subagent (`R48 Adversarial Reviewer`) initially returned **NO-GO** (1 P0 / 3 P1 / 3 P2). Fixed P0 (`uia.rs` Windows CI test assertion), P1 #2 (`SHA256SUMS` self-hash, least-privilege permissions, `if-no-files-found: error`), P1 #3 (`CaptureScope::Private` fail-closed), and P2s (`Mapping::rect_to_shot`, `isize::try_from`, `HGDI_ERROR`, null `raw_bits` cleanup, `lparam == 0`, unused `bytes` dep, unit tests, warning log). P1 #4 (sharing `secure_rects` across UIA, `LiveWindowsCapture`, and `AppState`) is queued for R50 when live UIA lands. Re-review returned **Verdict: GO (0 P0 / 0 P1)**.
+
+### Next Round (R49)
+Implement `dive-windows` W2 (`win_input.rs` live `SendInput`/UIPI/clipboard/`ShellExecuteW`/process probe + `win_hooks.rs` `WH_MOUSE_LL`/`WH_KEYBOARD_LL` physical takeover & double-Esc kill switch wired into `windows_backends()` & `src-tauri`).

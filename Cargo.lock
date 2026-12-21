@@ -1438,7 +1438,9 @@ dependencies = [
  "dive-capture",
  "dive-protocol",
  "dive-safety",
+ "parking_lot 0.13.0",
  "serde",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
