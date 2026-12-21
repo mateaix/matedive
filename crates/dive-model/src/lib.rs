@@ -3,6 +3,7 @@
 //! `FallbackDecider`, `StreamGuard` chunk deduplication, `LocalDecider`, and offline fakes.
 
 pub mod anthropic;
+pub mod catalog;
 pub mod config;
 pub mod decider;
 pub mod gemini;
@@ -10,6 +11,13 @@ pub mod openai;
 pub mod sse;
 
 pub use anthropic::AnthropicProvider;
+pub use catalog::{
+    EnvPresetHint, LocalEngineDiscovery, ModelRoutes, PROVIDER_PRESETS, PresetRegion, ProbeResult,
+    ProviderPreset, ProviderProfile, RoleRoute, SecretSource, default_env_var_for_profile,
+    detect_env_presets, discover_local_engines, explicit_env_var_for_profile, find_preset,
+    is_loopback_base_url, matches_trusted_origin, probe_provider, validate_credential_name,
+    validate_env_var_name, validate_profile_id,
+};
 pub use config::{ProviderConfig, ProviderKind, RedactedSecret, build_provider, scrub_secret};
 pub use decider::{FallbackDecider, StructuredDecider};
 pub use gemini::GeminiProvider;

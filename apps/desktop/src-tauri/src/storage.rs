@@ -1,12 +1,92 @@
 use dive_live::LiveKind;
-use dive_model::ProviderKind;
+use dive_model::{
+    ModelRoutes, ProviderKind, ProviderProfile, RoleRoute, SecretSource,
+    default_env_var_for_profile, explicit_env_var_for_profile, find_preset, matches_trusted_origin,
+    validate_credential_name,
+};
 use dive_protocol::Locale;
+#[cfg(any(not(target_os = "macos"), test))]
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+#[cfg(any(not(target_os = "macos"), test))]
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
+#[cfg(any(not(target_os = "macos"), test))]
+const MAX_CREDS_BYTES: usize = 64 * 1024;
 #[cfg(target_os = "macos")]
 const KEYCHAIN_SERVICE: &str = "dev.matedive.desktop";
+#[cfg(any(not(target_os = "macos"), test))]
+static CRED_FILE_LOCK: Mutex<()> = Mutex::new(());
+
+pub const LEGACY_CRED_PROVIDER: &str = "legacy-provider";
+pub const LEGACY_CRED_STT: &str = "legacy-stt";
+pub const LEGACY_CRED_LIVE: &str = "legacy-live";
+
+/// Cross-platform private JSON credential map backed by `dive_safety::private_fs`.
+/// Used on Windows/Linux for persistent API keys (avoiding silent key loss) and unit-tested
+/// on every platform. Serializes RMW mutations via `CRED_FILE_LOCK` and fails closed on
+/// read/parse errors so corrupt or transiently locked files are never wiped.
+#[cfg(any(not(target_os = "macos"), test))]
+#[derive(Debug, Clone)]
+pub struct PrivateCredentialFile {
+    path: PathBuf,
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+impl PrivateCredentialFile {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    fn try_load_map(&self) -> Result<BTreeMap<String, String>, String> {
+        let Some(bytes) =
+            dive_safety::private_fs::read_bounded_private(&self.path, MAX_CREDS_BYTES)?
+        else {
+            return Ok(BTreeMap::new());
+        };
+        serde_json::from_slice(&bytes)
+            .map_err(|_| "credentials file is corrupt; refusing to overwrite".to_string())
+    }
+
+    fn save_map(&self, map: &BTreeMap<String, String>) -> Result<(), String> {
+        let data = serde_json::to_vec_pretty(map)
+            .map_err(|e| format!("failed to serialize credentials: {e}"))?;
+        dive_safety::private_fs::write_atomic_private(&self.path, &data, MAX_CREDS_BYTES)
+    }
+
+    pub fn get(&self, key: &str) -> Option<String> {
+        let _guard = CRED_FILE_LOCK.lock();
+        let map = self.try_load_map().ok()?;
+        map.get(key).filter(|v| !v.trim().is_empty()).cloned()
+    }
+
+    pub fn set(&self, key: &str, value: &str) -> Result<(), String> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let _guard = CRED_FILE_LOCK.lock();
+        let mut map = self.try_load_map()?;
+        map.insert(key.to_string(), trimmed.to_string());
+        self.save_map(&map)
+    }
+
+    pub fn delete(&self, key: &str) -> Result<(), String> {
+        let _guard = CRED_FILE_LOCK.lock();
+        let mut map = self.try_load_map()?;
+        if map.remove(key).is_some() {
+            self.save_map(&map)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn credentials_path() -> Option<PathBuf> {
+    data_dir().map(|d| d.join("credentials.json"))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecretSlot {
@@ -16,7 +96,6 @@ pub enum SecretSlot {
 }
 
 impl SecretSlot {
-    #[cfg(target_os = "macos")]
     fn account_name(self) -> &'static str {
         match self {
             Self::Provider => "provider-api-key",
@@ -39,8 +118,7 @@ pub fn get_secret(slot: SecretSlot) -> Option<String> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = slot;
-        None
+        credentials_path().and_then(|p| PrivateCredentialFile::new(p).get(slot.account_name()))
     }
 }
 
@@ -60,8 +138,9 @@ pub fn set_secret(slot: SecretSlot, value: &str) -> Result<(), String> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (slot, trimmed);
-        Ok(())
+        let path =
+            credentials_path().ok_or_else(|| "unable to resolve data directory".to_string())?;
+        PrivateCredentialFile::new(path).set(slot.account_name(), trimmed)
     }
 }
 
@@ -75,8 +154,127 @@ pub fn delete_secret(slot: SecretSlot) {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = slot;
+        if let Some(p) = credentials_path() {
+            let _ = PrivateCredentialFile::new(p).delete(slot.account_name());
+        }
     }
+}
+
+fn legacy_slot_for_name(name: &str) -> Option<SecretSlot> {
+    match name {
+        LEGACY_CRED_PROVIDER => Some(SecretSlot::Provider),
+        LEGACY_CRED_STT => Some(SecretSlot::Stt),
+        LEGACY_CRED_LIVE => Some(SecretSlot::Live),
+        _ => None,
+    }
+}
+
+pub fn get_named_secret(name: &str) -> Option<String> {
+    validate_credential_name(name).ok()?;
+    if let Some(slot) = legacy_slot_for_name(name) {
+        return get_secret(slot);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let account = format!("cred:{name}");
+        let bytes =
+            security_framework::passwords::get_generic_password(KEYCHAIN_SERVICE, &account).ok()?;
+        let s = String::from_utf8(bytes).ok()?;
+        if s.trim().is_empty() { None } else { Some(s) }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let key = format!("cred:{name}");
+        credentials_path().and_then(|p| PrivateCredentialFile::new(p).get(&key))
+    }
+}
+
+#[expect(dead_code)]
+pub fn set_named_secret(name: &str, value: &str) -> Result<(), String> {
+    validate_credential_name(name)?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if let Some(slot) = legacy_slot_for_name(name) {
+        return set_secret(slot, trimmed);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let account = format!("cred:{name}");
+        security_framework::passwords::set_generic_password(
+            KEYCHAIN_SERVICE,
+            &account,
+            trimmed.as_bytes(),
+        )
+        .map_err(|e| format!("keychain write failed: {e}"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let key = format!("cred:{name}");
+        let path =
+            credentials_path().ok_or_else(|| "unable to resolve data directory".to_string())?;
+        PrivateCredentialFile::new(path).set(&key, trimmed)
+    }
+}
+
+#[expect(dead_code)]
+pub fn delete_named_secret(name: &str) {
+    if validate_credential_name(name).is_err() {
+        return;
+    }
+    if let Some(slot) = legacy_slot_for_name(name) {
+        delete_secret(slot);
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let account = format!("cred:{name}");
+        let _ = security_framework::passwords::delete_generic_password(KEYCHAIN_SERVICE, &account);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let key = format!("cred:{name}");
+        if let Some(p) = credentials_path() {
+            let _ = PrivateCredentialFile::new(p).delete(&key);
+        }
+    }
+}
+
+/// Resolves a profile's API key strictly in order:
+/// 1. Explicit `profile.api_key_env` (`EnvVar`)
+/// 2. Named OS Keychain / private credential file (`Keychain` | `PrivateFile`)
+/// 3. Origin-guarded implicit preset default env var (`EnvVar`)
+/// 4. Loopback endpoint (`Keyless`)
+/// 5. Otherwise (`Missing`)
+#[expect(dead_code)]
+pub fn resolve_profile_secret(profile: &ProviderProfile) -> (Option<String>, SecretSource) {
+    if let Some(explicit_env) = explicit_env_var_for_profile(profile)
+        && let Ok(val) = std::env::var(&explicit_env)
+        && !val.trim().is_empty()
+    {
+        return (Some(val.trim().to_string()), SecretSource::EnvVar);
+    }
+    if let Some(cred) = profile.credential_name.as_deref()
+        && let Some(val) = get_named_secret(cred)
+    {
+        let src = if cfg!(target_os = "macos") {
+            SecretSource::Keychain
+        } else {
+            SecretSource::PrivateFile
+        };
+        return (Some(val), src);
+    }
+    if let Some(env_var) = default_env_var_for_profile(profile)
+        && let Ok(val) = std::env::var(&env_var)
+        && !val.trim().is_empty()
+    {
+        return (Some(val.trim().to_string()), SecretSource::EnvVar);
+    }
+    if profile.is_loopback() {
+        return (None, SecretSource::Keyless);
+    }
+    (None, SecretSource::Missing)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +322,159 @@ pub struct PersistedSettings {
     pub live: Option<PersistedLive>,
     #[serde(default)]
     pub hotkeys: Option<PersistedHotkeys>,
+    #[serde(default)]
+    pub providers: Vec<ProviderProfile>,
+    #[serde(default)]
+    pub routes: ModelRoutes,
+}
+
+impl PersistedSettings {
+    /// One-time non-destructive migration from legacy single-slot `provider`/`stt`/`live`
+    /// fields into multi-provider `providers` + `routes` while preserving existing Keychain
+    /// / credential slots (`legacy-provider`, `legacy-stt`, `legacy-live`).
+    pub fn migrate_legacy_if_needed(&mut self) -> bool {
+        if !self.providers.is_empty() {
+            return false;
+        }
+        let mut migrated = false;
+        if let Some(pp) = &self.provider {
+            let preset_id = match pp.kind {
+                ProviderKind::Openai => Some("openai"),
+                ProviderKind::Anthropic => Some("anthropic"),
+                ProviderKind::Gemini => Some("gemini"),
+                ProviderKind::OpenaiCompat => None,
+            }
+            .map(str::to_string);
+            let effective_base = pp
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| pp.kind.default_base_url());
+            let is_local = dive_model::is_loopback_base_url(effective_base);
+            let name = preset_id
+                .as_deref()
+                .and_then(find_preset)
+                .map(|p| p.name.to_string())
+                .unwrap_or_else(|| pp.kind.as_str().to_string());
+            self.providers.push(ProviderProfile {
+                id: "legacy-brain".to_string(),
+                name,
+                preset_id,
+                kind: pp.kind,
+                base_url: pp.base_url.clone(),
+                default_model: pp.model.clone(),
+                models: vec![pp.model.clone()],
+                credential_name: Some(LEGACY_CRED_PROVIDER.to_string()),
+                api_key_env: None,
+                is_local,
+                coordinate_space: None,
+            });
+            self.routes.brain = RoleRoute::Profile {
+                provider_id: "legacy-brain".to_string(),
+                model: Some(pp.model.clone()),
+            };
+            migrated = true;
+        }
+        if let Some(ps) = &self.stt {
+            let clean_url = ps.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let is_trusted_openai =
+                clean_url.is_none_or(|u| matches_trusted_origin(u, "https://api.openai.com/v1"));
+            let kind =
+                if is_trusted_openai { ProviderKind::Openai } else { ProviderKind::OpenaiCompat };
+            let is_local = clean_url.is_some_and(dive_model::is_loopback_base_url);
+            self.providers.push(ProviderProfile {
+                id: "legacy-stt".to_string(),
+                name: "Legacy STT".to_string(),
+                preset_id: is_trusted_openai.then(|| "openai".to_string()),
+                kind,
+                base_url: ps.base_url.clone(),
+                default_model: ps.model.clone(),
+                models: vec![ps.model.clone()],
+                credential_name: Some(LEGACY_CRED_STT.to_string()),
+                api_key_env: None,
+                is_local,
+                coordinate_space: None,
+            });
+            self.routes.stt = RoleRoute::Profile {
+                provider_id: "legacy-stt".to_string(),
+                model: Some(ps.model.clone()),
+            };
+            migrated = true;
+        }
+        if let Some(pl) = &self.live {
+            let clean_url = pl.url.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let (kind, preset_id, name, base_url, is_local) = match (pl.kind, clean_url) {
+                (LiveKind::GeminiLive, None) => (
+                    ProviderKind::Gemini,
+                    Some("gemini".to_string()),
+                    "Gemini Live".to_string(),
+                    Some("https://generativelanguage.googleapis.com".to_string()),
+                    false,
+                ),
+                (LiveKind::OpenaiRealtime, None) => (
+                    ProviderKind::Openai,
+                    Some("openai".to_string()),
+                    "OpenAI Realtime".to_string(),
+                    Some("https://api.openai.com/v1".to_string()),
+                    false,
+                ),
+                (LiveKind::GeminiLive, Some(u))
+                    if matches_trusted_origin(u, "https://generativelanguage.googleapis.com")
+                        || matches_trusted_origin(u, "wss://generativelanguage.googleapis.com") =>
+                {
+                    (
+                        ProviderKind::Gemini,
+                        Some("gemini".to_string()),
+                        "Gemini Live".to_string(),
+                        Some(u.to_string()),
+                        false,
+                    )
+                }
+                (LiveKind::OpenaiRealtime, Some(u))
+                    if matches_trusted_origin(u, "https://api.openai.com/v1")
+                        || matches_trusted_origin(u, "wss://api.openai.com/v1/realtime") =>
+                {
+                    (
+                        ProviderKind::Openai,
+                        Some("openai".to_string()),
+                        "OpenAI Realtime".to_string(),
+                        Some(u.to_string()),
+                        false,
+                    )
+                }
+                (live_kind, Some(u)) => (
+                    ProviderKind::OpenaiCompat,
+                    None,
+                    match live_kind {
+                        LiveKind::GeminiLive => "Gemini Live (Custom)".to_string(),
+                        LiveKind::OpenaiRealtime => "OpenAI Realtime (Custom)".to_string(),
+                    },
+                    Some(u.to_string()),
+                    dive_model::is_loopback_base_url(u),
+                ),
+            };
+            self.providers.push(ProviderProfile {
+                id: "legacy-live".to_string(),
+                name,
+                preset_id,
+                kind,
+                base_url,
+                default_model: pl.model.clone(),
+                models: vec![pl.model.clone()],
+                credential_name: Some(LEGACY_CRED_LIVE.to_string()),
+                api_key_env: None,
+                is_local,
+                coordinate_space: None,
+            });
+            self.routes.live = RoleRoute::Profile {
+                provider_id: "legacy-live".to_string(),
+                model: Some(pl.model.clone()),
+            };
+            migrated = true;
+        }
+        migrated
+    }
 }
 
 pub fn data_dir() -> Option<PathBuf> {
@@ -204,6 +555,8 @@ mod tests {
                 hold_to_talk: "Ctrl+Shift+M".into(),
                 emergency_stop: "Alt+Shift+Esc".into(),
             }),
+            providers: vec![],
+            routes: ModelRoutes::default(),
         };
         save_settings_to(&path, &settings).unwrap();
         let raw = std::fs::read_to_string(&path).unwrap();
@@ -220,6 +573,65 @@ mod tests {
 
         assert_eq!(load_settings_from(&path), settings);
         assert!(held_journal_dir().is_some_and(|p| p.ends_with("MateDive/held_journal")));
+
+        // Legacy migration synthesizes profiles + routes without losing config or writing keys.
+        let mut migrated = settings.clone();
+        assert!(migrated.migrate_legacy_if_needed());
+        assert_eq!(migrated.providers.len(), 3);
+        assert!(!migrated.migrate_legacy_if_needed());
+        assert!(matches!(migrated.routes.brain, RoleRoute::Profile { .. }));
+        assert!(matches!(migrated.routes.stt, RoleRoute::Profile { .. }));
+        assert!(matches!(migrated.routes.live, RoleRoute::Profile { .. }));
+        save_settings_to(&path, &migrated).unwrap();
+        let raw_migrated = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw_migrated.contains("sk-"));
+
+        // PrivateCredentialFile round-trip, permissions, delete, and symlink rejection.
+        let cred_path = dir.join("credentials.json");
+        let store = PrivateCredentialFile::new(cred_path.clone());
+        store.set("cred:openai", "sk-test-roundtrip").unwrap();
+        assert_eq!(store.get("cred:openai").as_deref(), Some("sk-test-roundtrip"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&cred_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // Corrupt JSON must fail closed without wiping stored credentials.
+        let corrupt_path = dir.join("corrupt.json");
+        std::fs::write(&corrupt_path, b"{not json").unwrap();
+        assert!(PrivateCredentialFile::new(corrupt_path.clone()).set("cred:a", "secret").is_err());
+        assert_eq!(std::fs::read(&corrupt_path).unwrap(), b"{not json");
+
+        // Custom legacy STT/Live URLs preserve their host and never promote to cloud preset.
+        let mut custom_legacy = settings.clone();
+        custom_legacy.stt = Some(PersistedStt {
+            model: "whisper-local".into(),
+            base_url: Some("http://127.0.0.1:8080/v1".into()),
+        });
+        custom_legacy.live = Some(PersistedLive {
+            kind: LiveKind::GeminiLive,
+            model: "gemini-custom".into(),
+            url: Some("wss://proxy.example.com/ws".into()),
+            voice: None,
+        });
+        assert!(custom_legacy.migrate_legacy_if_needed());
+        let stt_prof = custom_legacy.providers.iter().find(|p| p.id == "legacy-stt").unwrap();
+        assert_eq!(stt_prof.kind, ProviderKind::OpenaiCompat);
+        assert!(stt_prof.is_local);
+        let live_prof = custom_legacy.providers.iter().find(|p| p.id == "legacy-live").unwrap();
+        assert_eq!(live_prof.base_url.as_deref(), Some("wss://proxy.example.com/ws"));
+        assert_eq!(live_prof.preset_id, None);
+        assert_eq!(live_prof.kind, ProviderKind::OpenaiCompat);
+
+        store.delete("cred:openai").unwrap();
+        assert_eq!(store.get("cred:openai"), None);
+        #[cfg(unix)]
+        {
+            let sym_cred = dir.join("sym_cred.json");
+            std::os::unix::fs::symlink(&cred_path, &sym_cred).unwrap();
+            assert!(PrivateCredentialFile::new(sym_cred).set("cred:x", "secret").is_err());
+        }
 
         // Unknown field (e.g. injected api_key) must fall back to Default cleanly.
         std::fs::write(&path, r#"{"keep_local":true,"api_key":"leaked"}"#).unwrap();

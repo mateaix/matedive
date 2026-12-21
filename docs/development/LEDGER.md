@@ -1973,3 +1973,36 @@ Independent reviewer subagent (`Grand Final R47-R52 Adversarial Reviewer`) audit
 - Wayland pointer/keyboard injection remains fail-closed pending RemoteDesktop/EIS Portal consent.
 - Minor P2 cleanup candidates: `SharedAx` deduplication & stale fallback docstrings in `dive-linux/src/atspi.rs`, `thread::spawn` result handling, and adaptive worker queue wait timeout.
 
+## R53 Execution Log — `dive-model` Preset Catalog, Probe/Discovery & Cross-Platform Named Secret Store
+
+### Design Baseline ("DeskDive Kernel + MateOne UX")
+Clean-room MIT fusion informed by architectural comparison against DeskDive (two-layer `providers` pool + role `routing`, cross-platform fail-closed credentials) and MateOne (curated Global/China/Local preset gallery, live model probing, local-engine auto-discovery) without copying code or introducing Java/DB/external crates.
+
+### Completed Capabilities
+- `crates/dive-model/src/catalog.rs` & `lib.rs`:
+  - Curated 14-preset catalog (`PROVIDER_PRESETS`: 5 Global `openai`/`anthropic`/`gemini`/`openrouter`/`xai`, 6 China `deepseek`/`bailian`/`zhipu`/`moonshot`/`volcengine`/`siliconflow`, 3 Local `ollama`/`lmstudio`/`vllm`).
+  - Secret-free `ProviderProfile`, `RoleRoute` (`Disabled`/`Local`/`Passthrough`/`Profile`), and `ModelRoutes` (`#[serde(deny_unknown_fields)]`).
+  - Strict validators (`validate_profile_id`, `validate_env_var_name`, `validate_credential_name`) rejecting secret-shaped IDs.
+  - Strict origin-guarded env resolution (`strict_origin` + `matches_trusted_origin` comparing `(scheme, host, port_or_known_default)` with empty userinfo/query/fragment and at most one trailing dot).
+  - Real async `probe_provider` (SSRF/HTTPS guard, `redirect::Policy::none()`, `no_proxy()` on loopback, 2 MiB streaming cap, JSON `data`/`models` array validation preventing HTML 200 false positives, secret trimming & scrubbing on all errors).
+  - Concurrent loopback `discover_local_engines()` (Ollama `11434`, LM Studio `1234`, 1.5s timeout) and secret-free `detect_env_presets()`.
+- `apps/desktop/src-tauri/src/storage.rs`:
+  - Cross-platform `PrivateCredentialFile` (`dive_safety::private_fs`, `try_load_map` failing closed on read/corrupt JSON without wiping existing keys, `CRED_FILE_LOCK` serializing RMW mutations, atomic `0o600` on Unix) wired on Windows/Linux to fix silent key loss.
+  - Named credential helpers (`get_named_secret`, `set_named_secret`, `delete_named_secret`, `resolve_profile_secret` with precedence `explicit api_key_env > Keychain/PrivateFile > origin-guarded implicit preset env > Keyless > Missing`).
+  - Non-destructive `PersistedSettings::migrate_legacy_if_needed()` preserving custom STT/Live URLs as `OpenaiCompat`, deriving `is_local` from effective base URL, and mapping legacy Keychain slots (`legacy-provider`/`legacy-stt`/`legacy-live`).
+
+### Verification Evidence (R53)
+- `cargo fmt --all`: **PASS**.
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings).
+- `cargo test -p dive-model`: **11/11 passed**.
+- `cargo test -p matedive-desktop`: **16/16 passed**.
+- `cargo check --target x86_64-pc-windows-msvc --all-targets -p dive-windows`: **PASS** (`0.33s`).
+- `cargo check --target x86_64-unknown-linux-gnu --all-targets -p dive-linux`: **PASS** (`0.19s`).
+- `matedive-cli smoke`: **OK**.
+
+### Adversarial Review Summary (R53)
+Independent reviewer subagent (`R53 Adversarial Reviewer`) initially returned **NO-GO (0 P0 / 3 P1 / 7 P2)**. Fixed all 3 P1 findings (`PrivateCredentialFile` `try_load_map` + `CRED_FILE_LOCK`; `strict_origin` + `matches_trusted_origin` blocking scheme downgrade/port/userinfo/`..`; legacy migration preserving custom STT/Live URLs and `OpenaiCompat`) plus P2s (Keychain precedence over implicit preset env, API key trim, JSON array check in probe, 2 MiB probe cap). Re-review returned **Verdict: GO (0 P0 / 0 P1 / 0 blocking P2)**.
+
+### Next Round (R54)
+Wire `apps/desktop/src-tauri/src/model_hub.rs` & `lib.rs` IPC commands (`get_model_hub_state`, `upsert_provider_profile`, `delete_provider_profile`, `set_model_routes`, `probe_provider_profile`, `discover_local_models`), shared-key multi-role hydration (`brain`/`live`/`stt`/`decider`), and `keep_local` / `allowed_providers` governance guards.
+
