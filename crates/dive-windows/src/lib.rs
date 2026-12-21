@@ -9,12 +9,22 @@ pub mod keys;
 pub mod uia;
 #[cfg(target_os = "windows")]
 pub mod win_capture;
+#[cfg(target_os = "windows")]
+pub mod win_hooks;
+#[cfg(target_os = "windows")]
+pub mod win_input;
 
 use dive_protocol::Platform;
 
 #[cfg(target_os = "windows")]
 pub use win_capture::{
     LiveWindowsCapture, capture_rect_bgra, enumerate_monitors, exclude_hwnd_from_capture,
+};
+#[cfg(target_os = "windows")]
+pub use win_hooks::{WindowsHookCallback, WindowsInputHookHandle};
+#[cfg(target_os = "windows")]
+pub use win_input::{
+    LiveWindowsInput, LiveWindowsProcessProbe, WINDOWS_EVENT_TAG, current_process_integrity_rid,
 };
 
 #[cfg(not(target_os = "windows"))]
@@ -34,7 +44,7 @@ pub use elevation::{
 pub use keys::{is_modifier_vk, virtual_key};
 pub use uia::{
     WindowsAccessibility, WindowsCapture, WindowsInput, WindowsProcessProbe, is_uia_element_secure,
-    normalize_uia_role, windows_backends,
+    normalize_uia_role, windows_backends, windows_backends_with_hook,
 };
 
 pub const WINDOWS_DRIVE_TYPE_CHAR_LIMIT: usize = 1000;

@@ -149,19 +149,33 @@ impl ProcessProbe for WindowsProcessProbe {
     }
 }
 
-/// Constructs truthful `Backends` for Windows hosts (live GDI capture on Windows,
-/// fail-closed stubs for unbound OS hooks and cross-host tests).
+/// Constructs truthful `Backends` for Windows hosts (live GDI capture, `SendInput`,
+/// UIPI gate, clipboard readback, and `GetProcessTimes` probe on Windows; fail-closed
+/// stubs on non-Windows hosts so cross-host unit tests remain valid).
 pub fn windows_backends() -> Backends {
+    windows_backends_with_hook(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)))
+}
+
+/// Constructs Windows `Backends` sharing a live `hook_active` flag with `WindowsInputHookHandle`.
+pub fn windows_backends_with_hook(
+    hook_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Backends {
     #[cfg(target_os = "windows")]
-    let capture: Box<dyn CaptureBackend> =
-        Box::new(crate::win_capture::LiveWindowsCapture::default());
+    {
+        let capture = Box::new(crate::win_capture::LiveWindowsCapture::default());
+        let input = Box::new(crate::win_input::LiveWindowsInput::new(hook_active));
+        let probe = Box::new(crate::win_input::LiveWindowsProcessProbe);
+        Backends { capture, ax: Box::new(WindowsAccessibility), input, probe }
+    }
     #[cfg(not(target_os = "windows"))]
-    let capture: Box<dyn CaptureBackend> = Box::new(WindowsCapture);
-    Backends {
-        capture,
-        ax: Box::new(WindowsAccessibility),
-        input: Box::new(WindowsInput),
-        probe: Box::new(WindowsProcessProbe),
+    {
+        let _ = hook_active;
+        Backends {
+            capture: Box::new(WindowsCapture),
+            ax: Box::new(WindowsAccessibility),
+            input: Box::new(WindowsInput),
+            probe: Box::new(WindowsProcessProbe),
+        }
     }
 }
 
@@ -187,13 +201,19 @@ mod tests {
         let b = windows_backends();
         let caps = b.input.capabilities();
         assert_eq!(caps.platform, Platform::Windows);
-        assert!(!caps.supports_physical_pointer);
-        assert!(b.input.physical_pointer_refusal().is_some());
+        assert!(!WindowsInput.capabilities().supports_physical_pointer);
+        assert!(WindowsInput.physical_pointer_refusal().is_some());
+        assert!(WindowsInput.execute(Mode::Drive, &[]).is_err());
+        assert_eq!(WindowsInput.execute(Mode::DryRun, &[]).unwrap(), ObservedVia::DryRun);
         assert!(b.ax.is_focused_secure().is_err());
         assert!(WindowsCapture.grab(CaptureScope::FullScreen).is_err());
         #[cfg(not(target_os = "windows"))]
-        assert!(b.capture.grab(CaptureScope::FullScreen).is_err());
+        {
+            assert!(!caps.supports_physical_pointer);
+            assert!(b.input.physical_pointer_refusal().is_some());
+            assert!(b.capture.grab(CaptureScope::FullScreen).is_err());
+            assert!(b.input.execute(Mode::Drive, &[]).is_err());
+        }
         assert_eq!(b.input.execute(Mode::DryRun, &[]).unwrap(), ObservedVia::DryRun);
-        assert!(b.input.execute(Mode::Drive, &[]).is_err());
     }
 }

@@ -255,6 +255,10 @@ pub struct AppState {
     pub talk: Arc<TalkGuard>,
     #[cfg(target_os = "macos")]
     pub _event_tap: Mutex<Option<dive_macos::MacInputTap>>,
+    #[cfg(target_os = "windows")]
+    pub _win_hook: Mutex<Option<dive_windows::WindowsInputHookHandle>>,
+    #[cfg(target_os = "windows")]
+    pub win_hook_active: Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub(crate) fn projected_secure_rects(
@@ -1980,8 +1984,12 @@ pub fn run() {
     #[cfg(target_os = "macos")]
     let (backends, secure_rects) = dive_macos::mac_backends();
     #[cfg(target_os = "windows")]
-    let (backends, secure_rects) =
-        (dive_windows::windows_backends(), Arc::new(Mutex::new(Vec::new())));
+    let win_hook_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(target_os = "windows")]
+    let (backends, secure_rects) = (
+        dive_windows::windows_backends_with_hook(win_hook_active.clone()),
+        Arc::new(Mutex::new(Vec::new())),
+    );
     #[cfg(target_os = "linux")]
     let (backends, secure_rects) = (dive_linux::linux_backends(), Arc::new(Mutex::new(Vec::new())));
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -2077,6 +2085,10 @@ pub fn run() {
             talk: talk.clone(),
             #[cfg(target_os = "macos")]
             _event_tap: Mutex::new(None),
+            #[cfg(target_os = "windows")]
+            _win_hook: Mutex::new(None),
+            #[cfg(target_os = "windows")]
+            win_hook_active,
         })
         .setup(move |app| {
             #[cfg(target_os = "macos")]
@@ -2169,6 +2181,56 @@ pub fn run() {
                             );
                         }
                     }
+                }
+                let agent_busy = session.agent_busy.clone();
+                let sess = session.clone();
+                let ov = overlay.clone();
+                let h2 = handle.clone();
+                let talk_tap = talk.clone();
+                let voice_tap = voice.clone();
+                let cb: dive_windows::WindowsHookCallback = Arc::new(move |action| match action {
+                    dive_safety::InterruptAction::KillAll => {
+                        sess.emergency_stop_sync("Esc pressed twice");
+                        sess.governance.clear_queued_tasks();
+                        talk_tap.force_clear();
+                        voice_tap.stop_all();
+                        let h3 = h2.clone();
+                        let sess2 = sess.clone();
+                        let _ = h2.run_on_main_thread(move || {
+                            let st = h3.state::<AppState>();
+                            st.live.stop_sync();
+                            st.overlay.cancel_confirm("Emergency stop (Esc ×2)");
+                            st.overlay.clear_annotations();
+                            st.overlay.set_state(
+                                BuddyVisualState::Error,
+                                Some("Emergency stop (Esc ×2)".into()),
+                            );
+                            reset_click_through(&h3);
+                            tauri::async_runtime::spawn(async move {
+                                sess2.record_emergency_stop_audit("Esc pressed twice").await;
+                            });
+                        });
+                    }
+                    dive_safety::InterruptAction::Interrupt => {
+                        sess.trigger_user_takeover();
+                        let ov2 = ov.clone();
+                        let h3 = h2.clone();
+                        let _ = h2.run_on_main_thread(move || {
+                            ov2.cancel_confirm("User took over");
+                            ov2.set_state(
+                                BuddyVisualState::WaitingForUser,
+                                Some("Paused — user took over".into()),
+                            );
+                            reset_click_through(&h3);
+                            let _ = tauri::Emitter::emit(&h3, "session://takeover", true);
+                        });
+                    }
+                    dive_safety::InterruptAction::Ignore => {}
+                });
+                let flag = app.state::<AppState>().win_hook_active.clone();
+                match dive_windows::WindowsInputHookHandle::start(agent_busy, flag, cb) {
+                    Ok(h) => *app.state::<AppState>()._win_hook.lock() = Some(h),
+                    Err(e) => eprintln!("warning: windows input hook failed to start: {e}"),
                 }
             }
             Ok(())

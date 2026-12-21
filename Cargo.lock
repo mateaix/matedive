@@ -1440,6 +1440,7 @@ dependencies = [
  "dive-safety",
  "parking_lot 0.13.0",
  "serde",
+ "unicode-normalization",
  "windows-sys 0.101.0",
 ]
 

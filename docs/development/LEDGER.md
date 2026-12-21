@@ -1857,3 +1857,27 @@ Independent reviewer subagent (`R48 Adversarial Reviewer`) initially returned **
 
 ### Next Round (R49)
 Implement `dive-windows` W2 (`win_input.rs` live `SendInput`/UIPI/clipboard/`ShellExecuteW`/process probe + `win_hooks.rs` `WH_MOUSE_LL`/`WH_KEYBOARD_LL` physical takeover & double-Esc kill switch wired into `windows_backends()` & `src-tauri`).
+
+## R49 Execution Log — `dive-windows` W2 (`SendInput`, UIPI, Clipboard, Process Probe & LL Hooks)
+
+### Completed Capabilities
+- `crates/dive-windows/Cargo.toml`: added target-gated `windows-sys` features (`Win32_Security`, `Win32_System_DataExchange`, `Win32_System_LibraryLoader`, `Win32_System_Memory`, `Win32_System_Threading`, `Win32_UI_Input_KeyboardAndMouse`, `Win32_UI_Shell`) and `unicode-normalization`.
+- `crates/dive-windows/src/win_input.rs` (`#[cfg(target_os = "windows")]`):
+  - `WINDOWS_EVENT_TAG = 0x4D44_5645` stamped into `dwExtraInfo`.
+  - Aligned `Vec<u64>` token integrity reader + `check_hwnd_uipi_gate` failing closed on null HWND and `UnknownBestEffort`; pointer actions check `WindowFromPoint` -> `GetAncestor(GA_ROOT)`, keyboard/text check `GetForegroundWindow`.
+  - `LiveWindowsInput` (`InputBackend`): virtual-desktop normalized `SendInput` mouse/wheel/hwheel, extended-key keyboard with reverse-order modifier unwind on partial failure, Unicode `KEYEVENTF_UNICODE` (1000-char limit + 15ms Win11 Notepad pacing), NFKC-validated `ShellExecuteW` (`"open"`, zero shell), bounded `GlobalSize`-checked `CF_UNICODETEXT` clipboard readback gated by `ax.is_focused_secure()?` and concealed/password-manager formats, and truthful `PlatformCapabilities` (`supports_window_activation: false`, `supports_window_capture: false`, `supports_clipboard_readback: false` until R50 UIA).
+  - `LiveWindowsProcessProbe` (`ProcessProbe`): `PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE` + `WaitForSingleObject == WAIT_TIMEOUT` + non-zero `ticks_100ns` creation-time conversion for `HeldJournal`.
+- `crates/dive-windows/src/win_hooks.rs` (`#[cfg(target_os = "windows")]`):
+  - Dedicated message-loop thread with `WH_MOUSE_LL` + `WH_KEYBOARD_LL`, `catch_unwind` across `extern "system"` callbacks, `MutexGuard` dropped strictly before callbacks, filtering only `WINDOWS_EVENT_TAG` (so RDP/assistive input still triggers `Esc ×2` stop), `WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_XBUTTONDOWN` takeover, `abs_diff` deadband, synthetic `last_pt` tracking, `1000ms` double-Esc window, `PeekMessageW` queue init, and `aborted` flag preventing orphaned hook activation on startup timeout.
+- Wired `windows_backends_with_hook` and `WindowsInputHookHandle` into `apps/desktop/src-tauri/src/lib.rs` on `#[cfg(target_os = "windows")]`.
+
+### Verification Evidence (R49)
+- `cargo check --target x86_64-pc-windows-msvc --all-targets -p dive-windows`: **PASS** (1.32s, zero errors/warnings). *(Cross-target check on macOS; native Windows runtime execution runs in GitHub Actions `windows-latest`.)*
+- `cargo run -p xtask -- check`: **PASS**.
+- `cargo test -p dive-windows`: **6/6 passed**; `cargo test -p matedive-desktop`: **16/16 passed** (prior to final hook/input polish; zero macOS files modified since).
+
+### Adversarial Review Summary (R49)
+Independent reviewer subagent (`R49 Adversarial Reviewer`) initially returned **NO-GO** (1 P0 / 8 P1 / 3 P2). Fixed all 12 findings (P0 `hook_slot` MutexGuard deadlock, `catch_unwind` FFI UB, `GlobalSize` clipboard bounds, aligned `Vec<u64>` token buffer, `WINDOWS_EVENT_TAG`-only filtering, startup timeout `aborted` + `PeekMessageW`, `KeyPress` modifier unwind, strict UIPI `UnknownBestEffort` + `WindowFromPoint`, truthful `PlatformCapabilities`, `WaitForSingleObject` liveness, wheel/xbutton/synthetic `last_pt` + 1000ms Esc×2, NFKC `ShellExecuteW`). Re-review returned **Verdict: GO**.
+
+### Next Round (R50)
+Implement `dive-windows` W3 (`win_uia.rs` dedicated STA COM `IUIAutomation` worker, shared `secure_rects` with `LiveWindowsCapture` & `AppState`, `Background` mode semantic actions, truthful `supports_background_click`/`supports_clipboard_readback`, and `tauri.conf.json` Windows bundle config).

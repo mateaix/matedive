@@ -1,0 +1,622 @@
+//! Live Win32 input injection (`SendInput`), UIPI integrity gate, clipboard readback
+//! (password-manager & concealed format guarded), `ShellExecuteW` app/URL opener, and
+//! `GetProcessTimes` process probe for crash-safe `HeldJournal` recovery.
+
+use crate::{WINDOWS_DRIVE_TYPE_CHAR_LIMIT, elevation, keys};
+use dive_action::{
+    AccessibilityBackend, HeldState, InputBackend, PlannedEvent, PlatformCapabilities, ProcessProbe,
+};
+use dive_protocol::{Mode, MouseButton, ObservedVia, Platform, links::validate_open_target};
+use std::ffi::OsStr;
+use std::mem::size_of;
+use std::os::windows::ffi::OsStrExt;
+use std::ptr::{null, null_mut};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use unicode_normalization::UnicodeNormalization;
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, POINT, WAIT_TIMEOUT};
+use windows_sys::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
+    TOKEN_QUERY, TokenIntegrityLevel,
+};
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW,
+};
+use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
+};
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GA_ROOT, GetAncestor, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNORMAL,
+    WindowFromPoint,
+};
+
+/// Synthetic event marker stamped into `MOUSEINPUT.dwExtraInfo` and `KEYBDINPUT.dwExtraInfo`
+/// so low-level hooks ignore MateDive's own injected events.
+pub const WINDOWS_EVENT_TAG: usize = 0x4D44_5645; // "MDVE"
+
+const CF_UNICODETEXT: u32 = 13;
+const WHEEL_DELTA: i32 = 120;
+// Empirically required so Win11 Notepad does not drop/repeat characters on VK_UNICODE bursts.
+const UNICODE_CHAR_PACING: Duration = Duration::from_millis(15);
+
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn read_token_integrity_rid(process: HANDLE) -> Option<u32> {
+    let mut token: HANDLE = null_mut();
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 || token.is_null() {
+        return None;
+    }
+    let _tok_guard = OwnedHandle(token);
+
+    let mut needed = 0u32;
+    let _ = unsafe { GetTokenInformation(token, TokenIntegrityLevel, null_mut(), 0, &mut needed) };
+    let needed_usize = needed as usize;
+    if needed_usize < size_of::<TOKEN_MANDATORY_LABEL>() || needed_usize > 4096 {
+        return None;
+    }
+    // Use `Vec<u64>` so buffer is guaranteed >= 8-byte aligned for `TOKEN_MANDATORY_LABEL`.
+    let mut aligned_buf = vec![0u64; needed_usize.div_ceil(size_of::<u64>())];
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            aligned_buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
+        return None;
+    }
+    if (needed as usize) < size_of::<TOKEN_MANDATORY_LABEL>() {
+        return None;
+    }
+    let tml = unsafe { &*(aligned_buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()) };
+    if tml.Label.Sid.is_null() {
+        return None;
+    }
+    let count_ptr = unsafe { GetSidSubAuthorityCount(tml.Label.Sid) };
+    if count_ptr.is_null() {
+        return None;
+    }
+    let count = unsafe { *count_ptr };
+    if count == 0 {
+        return None;
+    }
+    let rid_ptr = unsafe { GetSidSubAuthority(tml.Label.Sid, u32::from(count - 1)) };
+    if rid_ptr.is_null() {
+        return None;
+    }
+    Some(unsafe { *rid_ptr })
+}
+
+pub fn current_process_integrity_rid() -> Option<u32> {
+    let proc = unsafe { GetCurrentProcess() };
+    read_token_integrity_rid(proc)
+}
+
+pub fn target_hwnd_integrity_rid(hwnd: HWND) -> Option<u32> {
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut pid = 0u32;
+    let _tid = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    if pid == 0 {
+        return None;
+    }
+    let proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if proc.is_null() {
+        return None;
+    }
+    let _proc_guard = OwnedHandle(proc);
+    read_token_integrity_rid(proc)
+}
+
+fn check_hwnd_uipi_gate(hwnd: HWND) -> Result<(), String> {
+    if hwnd.is_null() {
+        return Err("UIPI check failed closed: no target window (secure desktop or locked)".into());
+    }
+    let caller = current_process_integrity_rid();
+    let target = target_hwnd_integrity_rid(hwnd);
+    match elevation::evaluate_integrity_gate(caller, target)? {
+        elevation::IntegrityDecision::Permitted => Ok(()),
+        elevation::IntegrityDecision::UnknownBestEffort => {
+            Err("UIPI check failed closed: target or caller integrity level unreadable".to_string())
+        }
+    }
+}
+
+fn check_foreground_uipi_gate() -> Result<(), String> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    check_hwnd_uipi_gate(hwnd)
+}
+
+fn check_point_uipi_gate(x: f64, y: f64) -> Result<(), String> {
+    if !x.is_finite() || !y.is_finite() {
+        return Err("pointer coordinates must be finite".to_string());
+    }
+    let pt = POINT { x: x.round() as i32, y: y.round() as i32 };
+    let hwnd = unsafe { WindowFromPoint(pt) };
+    let root = if hwnd.is_null() { null_mut() } else { unsafe { GetAncestor(hwnd, GA_ROOT) } };
+    let target = if root.is_null() { hwnd } else { root };
+    check_hwnd_uipi_gate(target)
+}
+
+fn is_extended_vk(vk: u16) -> bool {
+    // Arrows, Home/End, PageUp/PageDown, Insert, Delete, R-Ctrl, R-Alt, L/R-Win
+    matches!(vk, 0x21..=0x28 | 0x2D | 0x2E | 0x5B | 0x5C | 0xA3 | 0xA5)
+}
+
+fn normalize_virtual_desktop(x: f64, y: f64) -> Result<(i32, i32), String> {
+    if !x.is_finite() || !y.is_finite() {
+        return Err("pointer coordinates must be finite".to_string());
+    }
+    let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+    let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+    if vw <= 1 || vh <= 1 {
+        return Err("virtual screen metrics unavailable".to_string());
+    }
+    let nx =
+        (((x - f64::from(vx)) * 65535.0) / f64::from(vw - 1)).round().clamp(0.0, 65535.0) as i32;
+    let ny =
+        (((y - f64::from(vy)) * 65535.0) / f64::from(vh - 1)).round().clamp(0.0, 65535.0) as i32;
+    Ok((nx, ny))
+}
+
+fn send_inputs(inputs: &[INPUT]) -> Result<(), String> {
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    let count = u32::try_from(inputs.len()).map_err(|_| "input batch too large")?;
+    let sent = unsafe { SendInput(count, inputs.as_ptr(), size_of::<INPUT>() as i32) };
+    if sent != count {
+        return Err(format!("SendInput dispatched {sent}/{count} events"));
+    }
+    Ok(())
+}
+
+fn mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: u32) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: mouse_data,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: WINDOWS_EVENT_TAG,
+            },
+        },
+    }
+}
+
+fn key_input(vk: u16, scan: u16, flags: u32) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: WINDOWS_EVENT_TAG,
+            },
+        },
+    }
+}
+
+fn button_flags(btn: MouseButton, down: bool) -> u32 {
+    match (btn, down) {
+        (MouseButton::Left, true) => MOUSEEVENTF_LEFTDOWN,
+        (MouseButton::Left, false) => MOUSEEVENTF_LEFTUP,
+        (MouseButton::Right, true) => MOUSEEVENTF_RIGHTDOWN,
+        (MouseButton::Right, false) => MOUSEEVENTF_RIGHTUP,
+        (MouseButton::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
+        (MouseButton::Middle, false) => MOUSEEVENTF_MIDDLEUP,
+    }
+}
+
+fn post_unicode_text(text: &str) -> Result<(), String> {
+    if text.chars().count() > WINDOWS_DRIVE_TYPE_CHAR_LIMIT {
+        return Err(format!("text exceeds Windows typing limit ({WINDOWS_DRIVE_TYPE_CHAR_LIMIT})"));
+    }
+    for unit in text.encode_utf16() {
+        let pair = [
+            key_input(0, unit, KEYEVENTF_UNICODE),
+            key_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
+        ];
+        send_inputs(&pair)?;
+        std::thread::sleep(UNICODE_CHAR_PACING);
+    }
+    Ok(())
+}
+
+fn post_key_edge(canonical: &str, down: bool) -> Result<(), String> {
+    let vk = keys::virtual_key(canonical)
+        .ok_or_else(|| format!("unmapped Windows virtual key: {canonical}"))?;
+    let mut flags = 0u32;
+    if is_extended_vk(vk) {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if !down {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    send_inputs(&[key_input(vk, 0, flags)])
+}
+
+fn open_target_shell_execute(raw: &str) -> Result<(), String> {
+    let folded: String = raw.trim().nfkc().collect();
+    validate_open_target(&folded).map_err(|e| format!("open target denied: {e}"))?;
+    let op = to_wide_null("open");
+    let target = to_wide_null(&folded);
+    let rc = unsafe {
+        ShellExecuteW(null_mut(), op.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL)
+    };
+    // ShellExecuteW returns > 32 on success.
+    if (rc as isize) <= 32 {
+        return Err(format!("ShellExecuteW failed (code={})", rc as isize));
+    }
+    Ok(())
+}
+
+struct ClipboardGuard;
+
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseClipboard();
+        }
+    }
+}
+
+struct GlobalLockGuard(*mut core::ffi::c_void);
+
+impl Drop for GlobalLockGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = GlobalUnlock(self.0);
+            }
+        }
+    }
+}
+
+fn has_concealed_clipboard_format() -> bool {
+    const EXCLUDED_FORMATS: [&str; 3] = [
+        "ExcludeClipboardContentFromMonitorProcessing",
+        "CanIncludeInClipboardHistory",
+        "Clipboard Viewer Ignore",
+    ];
+    for name in EXCLUDED_FORMATS {
+        let wide = to_wide_null(name);
+        let fmt = unsafe { RegisterClipboardFormatW(wide.as_ptr()) };
+        if fmt != 0 && unsafe { IsClipboardFormatAvailable(fmt) } != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Truncates `text` to at most `max_bytes` on a UTF-8 char boundary.
+pub fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
+    let mut end = text.len().min(max_bytes);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+/// Live Windows `InputBackend` backed by `SendInput`, UIPI checks, `ShellExecuteW`,
+/// and privacy-gated `CF_UNICODETEXT` clipboard readback.
+pub struct LiveWindowsInput {
+    hook_active: Arc<AtomicBool>,
+}
+
+impl Default for LiveWindowsInput {
+    fn default() -> Self {
+        Self::new(Arc::new(AtomicBool::new(false)))
+    }
+}
+
+impl LiveWindowsInput {
+    pub fn new(hook_active: Arc<AtomicBool>) -> Self {
+        Self { hook_active }
+    }
+}
+
+impl InputBackend for LiveWindowsInput {
+    fn capabilities(&self) -> PlatformCapabilities {
+        PlatformCapabilities {
+            platform: Platform::Windows,
+            supports_background_click: false,
+            supports_window_activation: false,
+            supports_physical_pointer: true,
+            // Flipped to `true` once live UIA `is_focused_secure()` is wired in R50.
+            supports_clipboard_readback: false,
+            supports_global_input_tap: self.hook_active.load(Ordering::SeqCst),
+            supports_window_capture: false,
+            display_server: Some("win32".to_string()),
+        }
+    }
+
+    fn execute(&self, mode: Mode, events: &[PlannedEvent]) -> Result<ObservedVia, String> {
+        match mode {
+            Mode::DryRun => Ok(ObservedVia::DryRun),
+            Mode::Guide => Ok(ObservedVia::Overlay),
+            Mode::Background => {
+                Err("windows background UIA mode is not wired yet (planned for R50)".to_string())
+            }
+            Mode::Drive => {
+                for ev in events {
+                    match ev {
+                        PlannedEvent::Move { x, y } => {
+                            check_point_uipi_gate(*x, *y)?;
+                            let (nx, ny) = normalize_virtual_desktop(*x, *y)?;
+                            send_inputs(&[mouse_input(
+                                nx,
+                                ny,
+                                0,
+                                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                            )])?;
+                        }
+                        PlannedEvent::MouseDown { x, y, button } => {
+                            check_point_uipi_gate(*x, *y)?;
+                            let (nx, ny) = normalize_virtual_desktop(*x, *y)?;
+                            let move_ev = mouse_input(
+                                nx,
+                                ny,
+                                0,
+                                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                            );
+                            let down_ev = mouse_input(0, 0, 0, button_flags(*button, true));
+                            send_inputs(&[move_ev, down_ev])?;
+                        }
+                        PlannedEvent::MouseDrag { x, y, button: _ } => {
+                            check_point_uipi_gate(*x, *y)?;
+                            let (nx, ny) = normalize_virtual_desktop(*x, *y)?;
+                            send_inputs(&[mouse_input(
+                                nx,
+                                ny,
+                                0,
+                                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                            )])?;
+                        }
+                        PlannedEvent::MouseUp { x, y, button } => {
+                            let (nx, ny) = normalize_virtual_desktop(*x, *y)?;
+                            let move_ev = mouse_input(
+                                nx,
+                                ny,
+                                0,
+                                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                            );
+                            let up_ev = mouse_input(0, 0, 0, button_flags(*button, false));
+                            send_inputs(&[move_ev, up_ev])?;
+                        }
+                        PlannedEvent::Scroll { x, y, dx_lines, dy_lines } => {
+                            check_point_uipi_gate(*x, *y)?;
+                            let (nx, ny) = normalize_virtual_desktop(*x, *y)?;
+                            let mut batch = vec![mouse_input(
+                                nx,
+                                ny,
+                                0,
+                                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                            )];
+                            if *dy_lines != 0 {
+                                let delta = dy_lines.saturating_mul(-WHEEL_DELTA) as u32;
+                                batch.push(mouse_input(0, 0, delta, MOUSEEVENTF_WHEEL));
+                            }
+                            if *dx_lines != 0 {
+                                let delta = dx_lines.saturating_mul(WHEEL_DELTA) as u32;
+                                batch.push(mouse_input(0, 0, delta, MOUSEEVENTF_HWHEEL));
+                            }
+                            send_inputs(&batch)?;
+                        }
+                        PlannedEvent::TypeChunk { text, .. } => {
+                            check_foreground_uipi_gate()?;
+                            post_unicode_text(text.as_str())?;
+                        }
+                        PlannedEvent::KeyPress { combo } => {
+                            check_foreground_uipi_gate()?;
+                            let mut pressed_mods: Vec<&str> =
+                                Vec::with_capacity(combo.modifiers.len());
+                            let res = (|| -> Result<(), String> {
+                                for m in &combo.modifiers {
+                                    post_key_edge(m, true)?;
+                                    pressed_mods.push(m.as_str());
+                                }
+                                post_key_edge(&combo.key, true)?;
+                                let _ = post_key_edge(&combo.key, false);
+                                Ok(())
+                            })();
+                            for m in pressed_mods.into_iter().rev() {
+                                let _ = post_key_edge(m, false);
+                            }
+                            res?;
+                        }
+                        PlannedEvent::KeyDown { key } => {
+                            check_foreground_uipi_gate()?;
+                            post_key_edge(key, true)?;
+                        }
+                        PlannedEvent::KeyUp { key } => {
+                            post_key_edge(key, false)?;
+                        }
+                        PlannedEvent::ElementPress { .. }
+                        | PlannedEvent::ElementFocus { .. }
+                        | PlannedEvent::ElementType { .. } => {
+                            return Err(
+                                "windows UIA semantic actions are not wired yet (planned for R50)"
+                                    .to_string(),
+                            );
+                        }
+                        PlannedEvent::OpenTarget { target } => {
+                            open_target_shell_execute(target)?;
+                        }
+                        PlannedEvent::WaitMs { ms } => {
+                            std::thread::sleep(Duration::from_millis((*ms).min(10_000)));
+                        }
+                        PlannedEvent::Noop => {}
+                    }
+                }
+                Ok(ObservedVia::HidEvents)
+            }
+        }
+    }
+
+    fn release_all(&self, held: &mut HeldState) {
+        for ev in held.let_go_events() {
+            match ev {
+                PlannedEvent::MouseUp { x, y, button } => {
+                    if let Ok((nx, ny)) = normalize_virtual_desktop(x, y) {
+                        let _ = send_inputs(&[
+                            mouse_input(
+                                nx,
+                                ny,
+                                0,
+                                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                            ),
+                            mouse_input(0, 0, 0, button_flags(button, false)),
+                        ]);
+                    }
+                }
+                PlannedEvent::KeyUp { key } => {
+                    let _ = post_key_edge(&key, false);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn read_clipboard_text(
+        &self,
+        ax: &dyn AccessibilityBackend,
+        max_bytes: usize,
+    ) -> Result<Option<String>, String> {
+        // Fail closed if focused element is secure or cannot be queried.
+        if ax.is_focused_secure()? {
+            return Err("focused UI element is secure or sensitive".to_string());
+        }
+        if max_bytes == 0 {
+            return Ok(Some(String::new()));
+        }
+        if unsafe { OpenClipboard(null_mut()) } == 0 {
+            return Err("OpenClipboard failed".to_string());
+        }
+        let _cb = ClipboardGuard;
+        if has_concealed_clipboard_format() {
+            return Err("clipboard contains concealed or password-manager data".to_string());
+        }
+        if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) } == 0 {
+            return Ok(None);
+        }
+        let handle = unsafe { GetClipboardData(CF_UNICODETEXT) };
+        if handle.is_null() {
+            return Ok(None);
+        }
+        let global_bytes = unsafe { GlobalSize(handle) };
+        let global_units = global_bytes / size_of::<u16>();
+        if global_units == 0 {
+            return Ok(Some(String::new()));
+        }
+        let ptr = unsafe { GlobalLock(handle) };
+        if ptr.is_null() {
+            return Err("GlobalLock failed on clipboard handle".to_string());
+        }
+        let _lock = GlobalLockGuard(handle);
+        let wide_ptr = ptr.cast::<u16>();
+        let max_units = max_bytes.saturating_mul(2).clamp(1, 262_144).min(global_units);
+        let mut len = 0usize;
+        while len < max_units {
+            if unsafe { *wide_ptr.add(len) } == 0 {
+                break;
+            }
+            len += 1;
+        }
+        let units = unsafe { std::slice::from_raw_parts(wide_ptr, len) };
+        let decoded = String::from_utf16_lossy(units);
+        Ok(Some(truncate_utf8_bytes(&decoded, max_bytes)))
+    }
+}
+
+/// Live Windows `ProcessProbe` reading process creation time in microseconds via `GetProcessTimes`.
+/// Checks liveness via `WaitForSingleObject(handle, 0) == WAIT_TIMEOUT` so exited processes
+/// with open handles are never reported as alive.
+#[derive(Default)]
+pub struct LiveWindowsProcessProbe;
+
+impl ProcessProbe for LiveWindowsProcessProbe {
+    fn start_time_us(&self, pid: u32) -> Option<i64> {
+        if pid == 0 {
+            return None;
+        }
+        let handle =
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        let _guard = OwnedHandle(handle);
+        if unsafe { WaitForSingleObject(handle, 0) } != WAIT_TIMEOUT {
+            return None;
+        }
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        if unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) } == 0
+        {
+            return None;
+        }
+        let ticks_100ns =
+            (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+        if ticks_100ns == 0 {
+            return None;
+        }
+        // Convert 100ns intervals since 1601-01-01 to Unix epoch microseconds.
+        const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+        let unix_100ns = ticks_100ns.saturating_sub(WINDOWS_TO_UNIX_EPOCH_100NS);
+        i64::try_from(unix_100ns / 10).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncates_utf8_cleanly_and_marks_extended_keys() {
+        assert_eq!(truncate_utf8_bytes("hello", 3), "hel");
+        assert_eq!(truncate_utf8_bytes("你好世界", 5), "你");
+        assert!(is_extended_vk(0x25));
+        assert!(is_extended_vk(0x2E));
+        assert!(!is_extended_vk(0x41));
+    }
+}
