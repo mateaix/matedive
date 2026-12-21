@@ -385,6 +385,7 @@ fn open_macos_privacy_pane(
     {
         let url = dive_macos::privacy_pane_url(&pane)
             .ok_or_else(|| "disallowed privacy pane".to_string())?;
+        let _ = dive_macos::request_permission_for_pane(&pane);
         app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())?;
         Ok(())
     }

@@ -108,7 +108,7 @@ enum CommandOutcome {
 struct TurnExecState<'a> {
     scope: dive_capture::CaptureScope,
     turns: u32,
-    frame: &'a dive_capture::Frame,
+    frame: Option<&'a dive_capture::Frame>,
     latest_table: Option<&'a ElementTable>,
     records: &'a mut Vec<DispatchRecord>,
     turn_summaries: &'a mut Vec<String>,
@@ -774,6 +774,27 @@ impl Brain {
         }
         let is_done = matches!(cmd, Command::Done { .. });
 
+        // Fail closed when Screen Recording permission is unavailable: only pure conversational
+        // `Say`/`Done` commands may proceed; every screen/input/draw/inspect command is denied.
+        if state.frame.is_none() && !matches!(cmd, Command::Say { .. } | Command::Done { .. }) {
+            let deny = Verdict::Deny { reason: "screen recording permission required".to_string() };
+            let summary = safe_command_summary(&cmd);
+            self.emit(HarnessEvent::CommandEvaluated {
+                summary,
+                verdict: deny.clone(),
+                executed: false,
+                target: cmd.target_point(),
+            });
+            state.records.push(DispatchRecord {
+                command: cmd,
+                verdict: deny,
+                executed: false,
+                via: None,
+            });
+            self.emit(HarnessEvent::Finished { status: RunStatus::Denied, turns: state.turns });
+            return Err("screen recording permission required".to_string());
+        }
+
         // Point-grounding check: fail closed if a raw click/double hits a secure field,
         // and in Background mode upgrade single left-click on a pressable AX element
         // (preferring exact `grounded_el` from Tier 1/2 to avoid Norm1000 rounding loss).
@@ -861,7 +882,7 @@ impl Brain {
             });
             return Ok(CommandOutcome::Stuck);
         }
-        let frame_for_decider = state.frame.clone();
+        let frame_for_decider = state.frame.cloned();
         let mut rec = self
             .session
             .dispatch_with_escalation(
@@ -870,7 +891,7 @@ impl Brain {
                 Some(|c: &Command| {
                     let c = c.clone();
                     let f = frame_for_decider.clone();
-                    async move { self.check_decider(&c, Some(&f)).await }
+                    async move { self.check_decider(&c, f.as_ref()).await }
                 }),
             )
             .await;
@@ -902,8 +923,7 @@ impl Brain {
             if let Some(rcmd) = retry_cmd {
                 summary = safe_command_summary(&rcmd);
                 target = rcmd.target_point();
-                let retry_frame =
-                    self.session.frames.latest().unwrap_or_else(|| state.frame.clone());
+                let retry_frame = self.session.frames.latest().or_else(|| state.frame.cloned());
                 rec = self
                     .session
                     .dispatch_with_escalation(
@@ -912,7 +932,7 @@ impl Brain {
                         Some(|c: &Command| {
                             let c = c.clone();
                             let f = retry_frame.clone();
-                            async move { self.check_decider(&c, Some(&f)).await }
+                            async move { self.check_decider(&c, f.as_ref()).await }
                         }),
                     )
                     .await;
@@ -958,8 +978,7 @@ impl Brain {
                     .iter()
                     .any(|r| r.contains(live_el.frame.center()))
             {
-                let retry_frame =
-                    self.session.frames.latest().unwrap_or_else(|| state.frame.clone());
+                let retry_frame = self.session.frames.latest().or_else(|| state.frame.cloned());
                 let focus_rec = self
                     .session
                     .dispatch_with_escalation(
@@ -968,7 +987,7 @@ impl Brain {
                         Some(|c: &Command| {
                             let c = c.clone();
                             let f = retry_frame.clone();
-                            async move { self.check_decider(&c, Some(&f)).await }
+                            async move { self.check_decider(&c, f.as_ref()).await }
                         }),
                     )
                     .await;
@@ -991,7 +1010,7 @@ impl Brain {
                             Some(|c: &Command| {
                                 let c = c.clone();
                                 let f = retry_frame.clone();
-                                async move { self.check_decider(&c, Some(&f)).await }
+                                async move { self.check_decider(&c, f.as_ref()).await }
                             }),
                         )
                         .await;
@@ -1030,7 +1049,10 @@ impl Brain {
                     self.emit(HarnessEvent::SpeakRequested { text: safe });
                 }
                 Command::Inspect { rect } => {
-                    let jpeg_bytes = state.frame.jpeg.clone();
+                    let Some(cur_frame) = state.frame else {
+                        return Err("screen recording permission required".to_string());
+                    };
+                    let jpeg_bytes = cur_frame.jpeg.clone();
                     let r = *rect;
                     let crop_res = tokio::task::spawn_blocking(move || {
                         dive_vision::crop_and_zoom_jpeg(&jpeg_bytes, r, 640)
@@ -1041,11 +1063,11 @@ impl Brain {
                     match crop_res {
                         Ok((zjpeg, zw, zh)) => {
                             *state.pending_inspect = Some(dive_capture::Frame {
-                                seq: state.frame.seq,
+                                seq: cur_frame.seq,
                                 width: zw,
                                 height: zh,
-                                captured_at: state.frame.captured_at,
-                                display: state.frame.display.clone(),
+                                captured_at: cur_frame.captured_at,
+                                display: cur_frame.display.clone(),
                                 changed: true,
                                 changed_rect: None,
                                 jpeg: bytes::Bytes::from(zjpeg),
@@ -1244,16 +1266,50 @@ impl Brain {
         let _steer_clear = SteerClearGuard(&self.session);
 
         let scope = self.session.scope();
-        self.session.observe_once(scope)?;
-        let latest = self.session.frames.latest().ok_or("no frame captured")?;
-        let center_x = (latest.width / 2) as f64;
-        let center_y = (latest.height / 2) as f64;
+        let screen_unavailable = match self.session.observe_once(scope) {
+            Ok(()) => false,
+            Err(err) if err.to_ascii_lowercase().contains("screen recording permission") => true,
+            Err(err) => return Err(err),
+        };
+        let (latest_opt, center_x, center_y) = if screen_unavailable {
+            let (cx, cy) = self
+                .session
+                .backends
+                .capture
+                .displays()
+                .into_iter()
+                .next()
+                .map(|d| (d.width_pt / 2.0, d.height_pt / 2.0))
+                .unwrap_or((640.0, 400.0));
+            (None, cx, cy)
+        } else {
+            let latest = self.session.frames.latest().ok_or("no frame captured")?;
+            let cx = (latest.width / 2) as f64;
+            let cy = (latest.height / 2) as f64;
+            (Some(latest), cx, cy)
+        };
 
         // Channel 1: zero-LLM instant command fast path (SafetyGate runs before optional Decider).
+        // When Screen Recording permission is unavailable, fail closed on instant desktop commands
+        // instead of executing them with synthetic coordinates or stale element tables.
         if let Some(cmd) = match_instant(prompt, self.session.platform, center_x, center_y) {
+            if screen_unavailable {
+                let deny =
+                    Verdict::Deny { reason: "screen recording permission required".to_string() };
+                let summary = safe_command_summary(&cmd);
+                let target = cmd.target_point();
+                self.emit(HarnessEvent::CommandEvaluated {
+                    summary,
+                    verdict: deny,
+                    executed: false,
+                    target,
+                });
+                self.emit(HarnessEvent::Finished { status: RunStatus::Denied, turns: 0 });
+                return Err("screen recording permission required".to_string());
+            }
             let target = cmd.target_point();
             let summary = safe_command_summary(&cmd);
-            let frame_opt = Some(latest.clone());
+            let frame_opt = latest_opt.clone();
             let rec = self
                 .session
                 .dispatch_with_escalation(
@@ -1340,10 +1396,14 @@ impl Brain {
         let mut pending_inspect: Option<dive_capture::Frame> = None;
         let mut repeat_guard = crate::guards::RepeatGuard::new();
         let mut progress_guard = crate::guards::ProgressGuard::new();
-        let mut prev_el_count =
-            self.session.elements.latest().map(|t| t.elements.len()).unwrap_or(0);
+        let mut prev_el_count = if screen_unavailable {
+            0
+        } else {
+            self.session.elements.latest().map(|t| t.elements.len()).unwrap_or(0)
+        };
 
-        while turns < self.max_turns {
+        let effective_max_turns = if screen_unavailable { 1 } else { self.max_turns };
+        while turns < effective_max_turns {
             if self.session.kill_switch.is_killed() || self.session.is_interrupted() {
                 self.session.release_all_inputs();
                 self.emit(HarnessEvent::Finished { status: RunStatus::Stopped, turns });
@@ -1357,57 +1417,68 @@ impl Brain {
             }
             turns += 1;
 
-            let frame = self.session.frames.latest().ok_or("no frame")?;
-            let send_frame = if let Some(max_edge) = self.provider.vision_max_edge()
-                && frame.width.max(frame.height) > max_edge
-            {
-                let raw_jpeg = frame.jpeg.clone();
-                let scaled = tokio::task::spawn_blocking(move || {
-                    dive_vision::downscale_jpeg_max_edge(&raw_jpeg, max_edge)
-                })
-                .await;
-                let scaled_opt = match scaled {
-                    Ok(Ok(opt)) => opt,
-                    Ok(Err(err)) => {
-                        self.emit(HarnessEvent::Status {
-                            status: "downscale_skipped",
-                            detail: Some(format!(
-                                "vision downscale failed ({err}); using original"
-                            )),
-                        });
-                        None
-                    }
-                    Err(_) => None,
-                };
-                if let Some((scaled_jpeg, sw, sh)) = scaled_opt {
-                    dive_capture::Frame {
-                        seq: frame.seq,
-                        width: sw,
-                        height: sh,
-                        captured_at: frame.captured_at,
-                        display: frame.display.clone(),
-                        changed: frame.changed,
-                        changed_rect: frame.changed_rect,
-                        jpeg: bytes::Bytes::from(scaled_jpeg),
+            let frame_opt = if screen_unavailable {
+                None
+            } else {
+                Some(self.session.frames.latest().ok_or("no frame")?)
+            };
+            let send_frame_opt = if let Some(frame) = frame_opt.as_ref() {
+                if let Some(max_edge) = self.provider.vision_max_edge()
+                    && frame.width.max(frame.height) > max_edge
+                {
+                    let raw_jpeg = frame.jpeg.clone();
+                    let scaled = tokio::task::spawn_blocking(move || {
+                        dive_vision::downscale_jpeg_max_edge(&raw_jpeg, max_edge)
+                    })
+                    .await;
+                    let scaled_opt = match scaled {
+                        Ok(Ok(opt)) => opt,
+                        Ok(Err(err)) => {
+                            self.emit(HarnessEvent::Status {
+                                status: "downscale_skipped",
+                                detail: Some(format!(
+                                    "vision downscale failed ({err}); using original"
+                                )),
+                            });
+                            None
+                        }
+                        Err(_) => None,
+                    };
+                    if let Some((scaled_jpeg, sw, sh)) = scaled_opt {
+                        Some(dive_capture::Frame {
+                            seq: frame.seq,
+                            width: sw,
+                            height: sh,
+                            captured_at: frame.captured_at,
+                            display: frame.display.clone(),
+                            changed: frame.changed,
+                            changed_rect: frame.changed_rect,
+                            jpeg: bytes::Bytes::from(scaled_jpeg),
+                        })
+                    } else {
+                        Some(frame.clone())
                     }
                 } else {
-                    frame.clone()
+                    Some(frame.clone())
                 }
             } else {
-                frame.clone()
+                None
             };
-            let (coord_scale_x, coord_scale_y) = if self.provider.coordinate_space()
-                == CoordinateSpace::Pixel
-                && send_frame.width > 0
-                && send_frame.height > 0
-                && (send_frame.width != frame.width || send_frame.height != frame.height)
+            let (coord_scale_x, coord_scale_y) = match (frame_opt.as_ref(), send_frame_opt.as_ref())
             {
-                (
-                    frame.width as f64 / send_frame.width as f64,
-                    frame.height as f64 / send_frame.height as f64,
-                )
-            } else {
-                (1.0, 1.0)
+                (Some(frame), Some(send_frame))
+                    if self.provider.coordinate_space() == CoordinateSpace::Pixel
+                        && send_frame.width > 0
+                        && send_frame.height > 0
+                        && (send_frame.width != frame.width
+                            || send_frame.height != frame.height) =>
+                {
+                    (
+                        frame.width as f64 / send_frame.width as f64,
+                        frame.height as f64 / send_frame.height as f64,
+                    )
+                }
+                _ => (1.0, 1.0),
             };
             // Re-check keep_local egress policy & governance provider allowlist on EVERY turn
             // in case user toggled privacy or remote governance tightened policy mid-run.
@@ -1444,11 +1515,13 @@ impl Brain {
                     pending_confirm: None,
                 });
             }
-            let latest_table = self.session.elements.latest();
+            let latest_table =
+                if screen_unavailable { None } else { self.session.elements.latest() };
             let els = latest_table.as_ref().map(|t| t.elements.clone()).unwrap_or_default();
-            let frame_map = latest_table
-                .as_ref()
-                .and_then(|t| t.display.as_ref().map(|d| (d, send_frame.width, send_frame.height)));
+            let frame_map = match (latest_table.as_ref(), send_frame_opt.as_ref()) {
+                (Some(t), Some(sf)) => t.display.as_ref().map(|d| (d, sf.width, sf.height)),
+                _ => None,
+            };
             let mut sys_prompt = build_system_prompt_with_frame(
                 self.session.mode(),
                 self.session.platform,
@@ -1457,7 +1530,10 @@ impl Brain {
                 &els,
                 frame_map,
             );
-            if let Some(notes_block) =
+            if screen_unavailable {
+                sys_prompt.push_str("\n\n");
+                sys_prompt.push_str(crate::prompt::SCREEN_UNAVAILABLE_PROMPT_NOTE);
+            } else if let Some(notes_block) =
                 self.session.notes.prompt_block(&self.session.active_app_key())
             {
                 sys_prompt.push_str("\n\n");
@@ -1467,9 +1543,14 @@ impl Brain {
             messages.push(Message { role: Role::System, content: sys_prompt });
             messages.extend(history.iter().cloned());
 
-            let mut images = vec![send_frame.clone()];
-            if let Some(zoom_frame) = pending_inspect.take() {
-                images.push(zoom_frame);
+            let mut images = Vec::new();
+            if let Some(send_frame) = send_frame_opt.as_ref() {
+                images.push(send_frame.clone());
+                if let Some(zoom_frame) = pending_inspect.take() {
+                    images.push(zoom_frame);
+                }
+            } else {
+                pending_inspect.take();
             }
             let est_input_tokens = if !self.provider.is_offline() {
                 let msg_chars: u64 = messages.iter().map(|m| m.content.len() as u64).sum();
@@ -1509,8 +1590,8 @@ impl Brain {
             let mut guard = StreamGuard::new();
             let mut parser = LineParser::new();
             let ctx = ParseContext {
-                frame_width: frame.width,
-                frame_height: frame.height,
+                frame_width: frame_opt.as_ref().map(|f| f.width).unwrap_or(0),
+                frame_height: frame_opt.as_ref().map(|f| f.height).unwrap_or(0),
                 space: self.provider.coordinate_space(),
                 platform: self.session.platform,
                 elements: &els,
@@ -1619,8 +1700,38 @@ impl Brain {
                         break;
                     }
                     if self.speculative_streaming {
+                        if screen_unavailable
+                            && let Some((denied_cmd, _, _)) =
+                                chunk_batch.iter().find(|(c, _, _)| {
+                                    !matches!(c, Command::Say { .. } | Command::Done { .. })
+                                })
+                        {
+                            let deny = Verdict::Deny {
+                                reason: "screen recording permission required".to_string(),
+                            };
+                            self.emit(HarnessEvent::CommandEvaluated {
+                                summary: safe_command_summary(denied_cmd),
+                                verdict: deny,
+                                executed: false,
+                                target: denied_cmd.target_point(),
+                            });
+                            drop(stream);
+                            if !self.provider.is_offline() {
+                                self.session.budget.record_usage(
+                                    est_input_tokens,
+                                    streamed_bytes.div_ceil(4),
+                                    crate::guards::DEFAULT_REMOTE_INPUT_MICRO_PER_1K,
+                                    crate::guards::DEFAULT_REMOTE_OUTPUT_MICRO_PER_1K,
+                                );
+                            }
+                            self.emit(HarnessEvent::Finished { status: RunStatus::Denied, turns });
+                            return Err("screen recording permission required".to_string());
+                        }
                         for (raw_cmd, gn, already_scaled) in chunk_batch {
-                            let cmd = if !already_scaled && gn.is_none() {
+                            let cmd = if !already_scaled
+                                && gn.is_none()
+                                && let Some(frame) = frame_opt.as_ref()
+                            {
                                 scale_command_from_send_frame(
                                     raw_cmd,
                                     coord_scale_x,
@@ -1634,7 +1745,7 @@ impl Brain {
                             let mut exec_state = TurnExecState {
                                 scope,
                                 turns,
-                                frame: &frame,
+                                frame: frame_opt.as_ref(),
                                 latest_table: latest_table.as_ref(),
                                 records: &mut records,
                                 turn_summaries: &mut turn_summaries,
@@ -1805,8 +1916,36 @@ impl Brain {
                     }
                 }
 
+                if screen_unavailable
+                    && let Some((denied_cmd, _, _)) = validated_cmds
+                        .iter()
+                        .find(|(c, _, _)| !matches!(c, Command::Say { .. } | Command::Done { .. }))
+                {
+                    let deny = Verdict::Deny {
+                        reason: "screen recording permission required".to_string(),
+                    };
+                    let summary = safe_command_summary(denied_cmd);
+                    self.emit(HarnessEvent::CommandEvaluated {
+                        summary,
+                        verdict: deny.clone(),
+                        executed: false,
+                        target: denied_cmd.target_point(),
+                    });
+                    records.push(DispatchRecord {
+                        command: denied_cmd.clone(),
+                        verdict: deny,
+                        executed: false,
+                        via: None,
+                    });
+                    self.emit(HarnessEvent::Finished { status: RunStatus::Denied, turns });
+                    return Err("screen recording permission required".to_string());
+                }
+
                 for (raw_cmd, grounded_el, already_scaled) in validated_cmds {
-                    let cmd = if !already_scaled && grounded_el.is_none() {
+                    let cmd = if !already_scaled
+                        && grounded_el.is_none()
+                        && let Some(frame) = frame_opt.as_ref()
+                    {
                         scale_command_from_send_frame(
                             raw_cmd,
                             coord_scale_x,
@@ -1820,7 +1959,7 @@ impl Brain {
                     let mut exec_state = TurnExecState {
                         scope,
                         turns,
-                        frame: &frame,
+                        frame: frame_opt.as_ref(),
                         latest_table: latest_table.as_ref(),
                         records: &mut records,
                         turn_summaries: &mut turn_summaries,
@@ -1897,6 +2036,19 @@ impl Brain {
                 self.emit(HarnessEvent::Finished { status: RunStatus::Completed, turns });
                 return Ok(RunReport {
                     status: RunStatus::Completed,
+                    used_instant_channel: false,
+                    turns,
+                    records,
+                    pending_confirm: None,
+                });
+            }
+
+            if screen_unavailable {
+                let status =
+                    if executed_count > 0 { RunStatus::Completed } else { RunStatus::Stuck };
+                self.emit(HarnessEvent::Finished { status: status.clone(), turns });
+                return Ok(RunReport {
+                    status,
                     used_instant_channel: false,
                     turns,
                     records,
@@ -3847,5 +3999,343 @@ mod tests {
             .to_global(recorded[0].0, recorded[0].1);
         assert!((logical.x - 640.0).abs() < 1.0, "got logical x={}", logical.x);
         assert!((logical.y - 360.0).abs() < 1.0, "got logical y={}", logical.y);
+    }
+
+    #[tokio::test]
+    async fn text_only_fallback_allows_say_and_done_when_screen_recording_denied() {
+        struct DeniedCapture;
+        impl dive_capture::CaptureBackend for DeniedCapture {
+            fn displays(&self) -> Vec<dive_protocol::DisplayGeometry> {
+                Vec::new()
+            }
+            fn grab(
+                &self,
+                _scope: dive_capture::CaptureScope,
+            ) -> Result<dive_capture::Frame, String> {
+                Err("screen recording permission required".to_string())
+            }
+        }
+        struct TextOnlyProvider {
+            saw_images: Arc<parking_lot::Mutex<Option<usize>>>,
+            reply: String,
+        }
+        #[async_trait::async_trait]
+        impl dive_model::Provider for TextOnlyProvider {
+            fn name(&self) -> &str {
+                "test-text-only"
+            }
+            async fn stream(
+                &self,
+                req: dive_model::StreamRequest,
+            ) -> Result<dive_model::ProviderStream, dive_model::ProviderError> {
+                *self.saw_images.lock() = Some(req.images.len());
+                Ok(Box::pin(futures_util::stream::iter(vec![
+                    Ok(dive_model::StreamChunk::Plain(self.reply.clone())),
+                    Ok(dive_model::StreamChunk::Done { truncated: false }),
+                ])))
+            }
+        }
+
+        let mut backends = fake_backends();
+        backends.capture = Box::new(DeniedCapture);
+        let session = Arc::new(Session::new(backends, Arc::new(LocalGovernance::new(None))));
+        let saw_images = Arc::new(parking_lot::Mutex::new(None));
+        let provider = Arc::new(TextOnlyProvider {
+            saw_images: saw_images.clone(),
+            reply: "say \"我是 MateDive\"\ndone \"已回答\"\n".to_string(),
+        });
+        let brain = Brain::new(session, provider, 4).with_settle_delay(Duration::ZERO);
+        let rep = brain.run("你是谁").await.unwrap();
+        assert_eq!(rep.status, RunStatus::Completed);
+        assert_eq!(*saw_images.lock(), Some(0));
+        assert_eq!(rep.turns, 1);
+        assert_eq!(rep.records.len(), 2);
+        assert!(rep.records.iter().all(|r| r.executed && matches!(r.verdict, Verdict::Allow)));
+    }
+
+    #[tokio::test]
+    async fn text_only_fallback_fails_closed_on_screen_commands_when_screen_recording_denied() {
+        struct DeniedCapture;
+        impl dive_capture::CaptureBackend for DeniedCapture {
+            fn displays(&self) -> Vec<dive_protocol::DisplayGeometry> {
+                Vec::new()
+            }
+            fn grab(
+                &self,
+                _scope: dive_capture::CaptureScope,
+            ) -> Result<dive_capture::Frame, String> {
+                Err("screen recording permission required".to_string())
+            }
+        }
+        struct ClickProvider;
+        #[async_trait::async_trait]
+        impl dive_model::Provider for ClickProvider {
+            fn name(&self) -> &str {
+                "test-click"
+            }
+            async fn stream(
+                &self,
+                _req: dive_model::StreamRequest,
+            ) -> Result<dive_model::ProviderStream, dive_model::ProviderError> {
+                Ok(Box::pin(futures_util::stream::iter(vec![
+                    Ok(dive_model::StreamChunk::Plain("click 100 100\n".to_string())),
+                    Ok(dive_model::StreamChunk::Done { truncated: false }),
+                ])))
+            }
+        }
+        struct CountInput(Arc<std::sync::atomic::AtomicUsize>);
+        impl dive_action::InputBackend for CountInput {
+            fn capabilities(&self) -> dive_action::PlatformCapabilities {
+                dive_action::PlatformCapabilities {
+                    platform: dive_protocol::Platform::current(),
+                    supports_background_click: true,
+                    supports_window_activation: true,
+                    supports_physical_pointer: true,
+                    supports_clipboard_readback: false,
+                    supports_global_input_tap: false,
+                    supports_window_capture: true,
+                    display_server: None,
+                }
+            }
+            fn execute(
+                &self,
+                _mode: Mode,
+                _events: &[dive_action::PlannedEvent],
+            ) -> Result<dive_protocol::ObservedVia, String> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(dive_protocol::ObservedVia::HidEvents)
+            }
+            fn release_all(&self, _held: &mut dive_action::HeldState) {}
+        }
+
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut backends = fake_backends();
+        backends.capture = Box::new(DeniedCapture);
+        backends.input = Box::new(CountInput(count.clone()));
+        let session = Arc::new(Session::new(backends, Arc::new(LocalGovernance::new(None))));
+        session.set_drive_consent(true);
+        session.set_mode(Mode::Drive).await.unwrap();
+        let brain =
+            Brain::new(session, Arc::new(ClickProvider), 4).with_settle_delay(Duration::ZERO);
+        let err = brain.run("click button").await.unwrap_err();
+        assert_eq!(err, "screen recording permission required");
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn non_permission_capture_error_still_fails_closed_before_provider() {
+        struct DeadTargetCapture;
+        impl dive_capture::CaptureBackend for DeadTargetCapture {
+            fn displays(&self) -> Vec<dive_protocol::DisplayGeometry> {
+                Vec::new()
+            }
+            fn grab(
+                &self,
+                _scope: dive_capture::CaptureScope,
+            ) -> Result<dive_capture::Frame, String> {
+                Err("target process exited or PID was reused".to_string())
+            }
+        }
+        struct AssertNotCalledProvider(Arc<std::sync::atomic::AtomicBool>);
+        #[async_trait::async_trait]
+        impl dive_model::Provider for AssertNotCalledProvider {
+            fn name(&self) -> &str {
+                "test-not-called"
+            }
+            async fn stream(
+                &self,
+                _req: dive_model::StreamRequest,
+            ) -> Result<dive_model::ProviderStream, dive_model::ProviderError> {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(Box::pin(futures_util::stream::iter(vec![])))
+            }
+        }
+
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut backends = fake_backends();
+        backends.capture = Box::new(DeadTargetCapture);
+        let session = Arc::new(Session::new(backends, Arc::new(LocalGovernance::new(None))));
+        let brain = Brain::new(session, Arc::new(AssertNotCalledProvider(called.clone())), 4)
+            .with_settle_delay(Duration::ZERO);
+        let err = brain.run("你是谁").await.unwrap_err();
+        assert_eq!(err, "target process exited or PID was reused");
+        assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn instant_command_fails_closed_when_screen_recording_denied() {
+        struct DeniedCapture;
+        impl dive_capture::CaptureBackend for DeniedCapture {
+            fn displays(&self) -> Vec<dive_protocol::DisplayGeometry> {
+                Vec::new()
+            }
+            fn grab(
+                &self,
+                _scope: dive_capture::CaptureScope,
+            ) -> Result<dive_capture::Frame, String> {
+                Err("screen recording permission required".to_string())
+            }
+        }
+        struct AssertNotCalledProvider(Arc<std::sync::atomic::AtomicBool>);
+        #[async_trait::async_trait]
+        impl dive_model::Provider for AssertNotCalledProvider {
+            fn name(&self) -> &str {
+                "test-not-called-instant"
+            }
+            async fn stream(
+                &self,
+                _req: dive_model::StreamRequest,
+            ) -> Result<dive_model::ProviderStream, dive_model::ProviderError> {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(Box::pin(futures_util::stream::iter(vec![])))
+            }
+        }
+        struct CountInput(Arc<std::sync::atomic::AtomicUsize>);
+        impl dive_action::InputBackend for CountInput {
+            fn capabilities(&self) -> dive_action::PlatformCapabilities {
+                dive_action::PlatformCapabilities {
+                    platform: dive_protocol::Platform::current(),
+                    supports_background_click: true,
+                    supports_window_activation: true,
+                    supports_physical_pointer: true,
+                    supports_clipboard_readback: false,
+                    supports_global_input_tap: false,
+                    supports_window_capture: true,
+                    display_server: None,
+                }
+            }
+            fn execute(
+                &self,
+                _mode: Mode,
+                _events: &[dive_action::PlannedEvent],
+            ) -> Result<dive_protocol::ObservedVia, String> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(dive_protocol::ObservedVia::HidEvents)
+            }
+            fn release_all(&self, _held: &mut dive_action::HeldState) {}
+        }
+
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut backends = fake_backends();
+        backends.capture = Box::new(DeniedCapture);
+        backends.input = Box::new(CountInput(count.clone()));
+        let session = Arc::new(Session::new(backends, Arc::new(LocalGovernance::new(None))));
+        session.set_drive_consent(true);
+        session.set_mode(Mode::Drive).await.unwrap();
+        let brain = Brain::new(session, Arc::new(AssertNotCalledProvider(called.clone())), 4)
+            .with_settle_delay(Duration::ZERO);
+        for cmd in ["scroll down", "press enter", "open Safari"] {
+            let err = brain.run(cmd).await.unwrap_err();
+            assert_eq!(err, "screen recording permission required", "cmd={cmd}");
+        }
+        assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn mixed_say_and_click_emits_no_speech_and_ignores_stale_cache_when_screen_denied() {
+        struct DeniedCapture;
+        impl dive_capture::CaptureBackend for DeniedCapture {
+            fn displays(&self) -> Vec<dive_protocol::DisplayGeometry> {
+                Vec::new()
+            }
+            fn grab(
+                &self,
+                _scope: dive_capture::CaptureScope,
+            ) -> Result<dive_capture::Frame, String> {
+                Err("screen recording permission required".to_string())
+            }
+        }
+        struct InspectProvider {
+            saw_images: Arc<parking_lot::Mutex<Option<usize>>>,
+            saw_stale_label: Arc<std::sync::atomic::AtomicBool>,
+        }
+        #[async_trait::async_trait]
+        impl dive_model::Provider for InspectProvider {
+            fn name(&self) -> &str {
+                "test-mixed"
+            }
+            async fn stream(
+                &self,
+                req: dive_model::StreamRequest,
+            ) -> Result<dive_model::ProviderStream, dive_model::ProviderError> {
+                *self.saw_images.lock() = Some(req.images.len());
+                if req.messages.iter().any(|m| m.content.contains("STALE_SECRET_BTN")) {
+                    self.saw_stale_label.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(Box::pin(futures_util::stream::iter(vec![
+                    Ok(dive_model::StreamChunk::Plain(
+                        "say \"OK clicking\"\nclick 100 100\n".to_string(),
+                    )),
+                    Ok(dive_model::StreamChunk::Done { truncated: false }),
+                ])))
+            }
+        }
+
+        let backends = {
+            let mut b = fake_backends();
+            b.capture = Box::new(DeniedCapture);
+            b
+        };
+        let session = Arc::new(Session::new(backends, Arc::new(LocalGovernance::new(None))));
+        // Seed stale cached frame & AX element table from an earlier run.
+        session.frames.push(dive_capture::Frame {
+            seq: 99,
+            width: 800,
+            height: 600,
+            captured_at: std::time::Instant::now(),
+            display: None,
+            changed: true,
+            changed_rect: None,
+            jpeg: bytes::Bytes::from_static(b"stale"),
+        });
+        session.elements.push(dive_grounding::ElementTable {
+            id: "stale-99".into(),
+            frame_seq: 99,
+            width: 800,
+            height: 600,
+            display: None,
+            elements: vec![dive_protocol::AxElement {
+                n: 1,
+                role: "AXButton".into(),
+                title: Some("STALE_SECRET_BTN".into()),
+                label: None,
+                placeholder: None,
+                id: None,
+                value: None,
+                help: None,
+                ancestor: None,
+                dialog: None,
+                frame: dive_protocol::Rect::new(10.0, 10.0, 80.0, 30.0),
+                enabled: true,
+                layer: None,
+            }],
+        });
+
+        let saw_images = Arc::new(parking_lot::Mutex::new(None));
+        let saw_stale = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let spoke = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let spoke_obs = spoke.clone();
+        let brain = Brain::new(
+            session,
+            Arc::new(InspectProvider {
+                saw_images: saw_images.clone(),
+                saw_stale_label: saw_stale.clone(),
+            }),
+            4,
+        )
+        .with_settle_delay(Duration::ZERO)
+        .with_observer(Arc::new(move |ev| {
+            if matches!(ev, HarnessEvent::SpeakRequested { .. }) {
+                spoke_obs.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }));
+
+        let err = brain.run("say hi and click").await.unwrap_err();
+        assert_eq!(err, "screen recording permission required");
+        assert_eq!(*saw_images.lock(), Some(0));
+        assert!(!saw_stale.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!spoke.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

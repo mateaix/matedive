@@ -31,14 +31,73 @@ pub fn privacy_pane_url(pane: &str) -> Option<&'static str> {
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: *const std::ffi::c_void) -> bool;
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    static kCFBooleanTrue: *const std::ffi::c_void;
+    static kCFTypeDictionaryKeyCallBacks: u8;
+    static kCFTypeDictionaryValueCallBacks: u8;
+    fn CFDictionaryCreate(
+        allocator: *const std::ffi::c_void,
+        keys: *const *const std::ffi::c_void,
+        values: *const *const std::ffi::c_void,
+        num_values: isize,
+        key_callbacks: *const std::ffi::c_void,
+        value_callbacks: *const std::ffi::c_void,
+    ) -> *const std::ffi::c_void;
+    fn CFRelease(cf: *const std::ffi::c_void);
 }
 
 #[cfg(target_os = "macos")]
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
     fn CGPreflightListenEventAccess() -> bool;
+    fn CGRequestListenEventAccess() -> bool;
     fn CGPreflightPostEventAccess() -> bool;
+}
+
+/// Actively requests/registers the macOS TCC permission for an allowlisted privacy pane key
+/// so MateDive appears in System Settings instead of requiring manual `+` addition.
+/// Returns `false` for unrecognized pane keys or on non-macOS platforms.
+pub fn request_permission_for_pane(pane: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        match pane {
+            "screen" => unsafe { CGRequestScreenCaptureAccess() },
+            "input" => unsafe { CGRequestListenEventAccess() },
+            "accessibility" => unsafe {
+                let key =
+                    objc2_core_foundation::CFString::from_static_str("AXTrustedCheckOptionPrompt");
+                let keys = [(&*key as *const objc2_core_foundation::CFString).cast()];
+                let values = [kCFBooleanTrue];
+                let dict = CFDictionaryCreate(
+                    std::ptr::null(),
+                    keys.as_ptr(),
+                    values.as_ptr(),
+                    1,
+                    (&raw const kCFTypeDictionaryKeyCallBacks).cast(),
+                    (&raw const kCFTypeDictionaryValueCallBacks).cast(),
+                );
+                if dict.is_null() {
+                    return AXIsProcessTrusted();
+                }
+                let trusted = AXIsProcessTrustedWithOptions(dict);
+                CFRelease(dict);
+                trusted
+            },
+            _ => false,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pane;
+        false
+    }
 }
 
 /// Non-prompting check of current macOS TCC permissions.
@@ -72,5 +131,12 @@ mod tests {
         assert!(privacy_pane_url("microphone").is_some());
         assert!(privacy_pane_url("javascript:alert(1)").is_none());
         assert!(privacy_pane_url("https://evil.test").is_none());
+    }
+
+    #[test]
+    fn request_permission_rejects_unknown_pane() {
+        assert!(!request_permission_for_pane("unknown"));
+        assert!(!request_permission_for_pane("javascript:alert(1)"));
+        assert!(!request_permission_for_pane(""));
     }
 }

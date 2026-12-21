@@ -3,6 +3,10 @@ use dive_protocol::{AxElement, CoordinateSpace, DisplayGeometry, Locale, Mapping
 pub const MAX_PROMPT_ELEMENTS: usize = 120;
 const MAX_FIELD_CHARS: usize = 80;
 
+/// Appended to the system prompt when Screen Recording permission is unavailable so the
+/// model stays strictly in text-only conversational mode (`say`/`done` only).
+pub const SCREEN_UNAVAILABLE_PROMPT_NOTE: &str = "IMPORTANT: Screen capture is currently unavailable because Screen Recording permission has not been granted. You have NO screenshot and NO screen context. Do NOT emit any mouse, keyboard, click, type, press, focus, scroll, drag, open, draw, point, copy, note, or inspect commands — they will be denied. Reply ONLY using `say \"...\"` and/or `done \"...\"` in the user's language. For desktop tasks requiring the screen, explain that Screen Recording permission must be granted in System Settings first.";
+
 /// Strips control chars/newlines and angle brackets from untrusted UI labels so an
 /// adversarial window title or button label cannot break prompt structure or inject commands.
 pub fn sanitize_untrusted(raw: &str) -> String {

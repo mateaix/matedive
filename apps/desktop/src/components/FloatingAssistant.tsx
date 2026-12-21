@@ -80,6 +80,11 @@ export function FloatingAssistant() {
   const [attached, setAttached] = useState(false);
   const [prompt, setPrompt] = useState('');
   const [output, setOutput] = useState('');
+  const [outputTone, setOutputTone] = useState<'info' | 'error'>('info');
+  const [outputAction, setOutputAction] = useState<{
+    pane: 'screen' | 'accessibility' | 'input';
+    labelKey: string;
+  } | null>(null);
   const [visualState, setVisualState] = useState<BuddyVisualState>('idle');
   const [perms, setPerms] = useState<MacPermissions | null>(null);
   const [windows, setWindows] = useState<WindowInfo[]>([]);
@@ -296,7 +301,7 @@ export function FloatingAssistant() {
     });
     void listen<string>('voice://error', (ev) => {
       if (cancelled) return;
-      setOutput(tRef.current('command.error', { error: String(ev.payload) }));
+      showError(ev.payload);
     }).then((fn) => {
       if (cancelled) fn();
       else unlistenErr = fn;
@@ -400,7 +405,7 @@ export function FloatingAssistant() {
       setLiveOpen(false);
     } catch (err) {
       setLiveApiKey('');
-      setOutput(t('command.error', { error: String(err) }));
+      showError(err);
     } finally {
       saveLiveBusyRef.current = false;
     }
@@ -422,7 +427,7 @@ export function FloatingAssistant() {
         );
       }
     } catch (err) {
-      setOutput(t('command.error', { error: String(err) }));
+      showError(err);
     } finally {
       liveBusyRef.current = false;
     }
@@ -433,7 +438,7 @@ export function FloatingAssistant() {
     try {
       await invoke('live_interrupt');
     } catch (err) {
-      setOutput(t('command.error', { error: String(err) }));
+      showError(err);
     }
   };
 
@@ -449,7 +454,7 @@ export function FloatingAssistant() {
         await refresh();
       }
     } catch (err) {
-      setOutput(t('command.error', { error: String(err) }));
+      showError(err);
     } finally {
       mcpBusyRef.current = false;
     }
@@ -467,7 +472,7 @@ export function FloatingAssistant() {
         await refresh();
       }
     } catch (err) {
-      setOutput(t('command.error', { error: String(err) }));
+      showError(err);
     } finally {
       govBusyRef.current = false;
     }
@@ -479,7 +484,7 @@ export function FloatingAssistant() {
       await invoke('set_mode', { mode });
       await refresh();
     } catch (err) {
-      setOutput(t('command.error', { error: String(err) }));
+      showError(err);
     }
   };
 
@@ -489,7 +494,7 @@ export function FloatingAssistant() {
       await invoke('set_drive_consent', { consent });
       await refresh();
     } catch (err) {
-      setOutput(t('command.error', { error: String(err) }));
+      showError(err);
     }
   };
 
@@ -499,7 +504,7 @@ export function FloatingAssistant() {
       await invoke('set_keep_local', { enabled });
       await refresh();
     } catch (err) {
-      setOutput(t('command.error', { error: String(err) }));
+      showError(err);
     }
   };
 
@@ -509,15 +514,53 @@ export function FloatingAssistant() {
     setReplyingApproval(true);
     try {
       const res = await invoke<string>('reply_pending_approval', { confirmId, approved });
-      setOutput(res);
+      showInfo(res);
       await refresh();
     } catch (err) {
-      setOutput(t('command.error', { error: String(err) }));
+      showError(err);
     } finally {
       replyingApprovalRef.current = false;
       setReplyingApproval(false);
     }
   };
+
+  const clearOutputMeta = useCallback(() => {
+    setOutputTone('info');
+    setOutputAction(null);
+  }, []);
+
+  const showInfo = useCallback((text: string) => {
+    setOutputTone('info');
+    setOutputAction(null);
+    setOutput(text);
+  }, []);
+
+  const showError = useCallback((raw: unknown) => {
+    const msg = String(raw);
+    const lower = msg.toLowerCase();
+    setOutputTone('error');
+    if (lower.includes('no model provider configured')) {
+      setOutput(tRef.current('command.noProvider'));
+      setOutputAction(null);
+    } else if (lower.includes('screen recording permission')) {
+      setOutput(tRef.current('command.errScreenPermission'));
+      setOutputAction(
+        statusRef.current?.platform === 'macos'
+          ? { pane: 'screen', labelKey: 'command.openScreenSettings' }
+          : null,
+      );
+    } else if (lower.includes('accessibility') && lower.includes('permission')) {
+      setOutput(tRef.current('command.errAccessibilityPermission'));
+      setOutputAction(
+        statusRef.current?.platform === 'macos'
+          ? { pane: 'accessibility', labelKey: 'command.openAccessibilitySettings' }
+          : null,
+      );
+    } else {
+      setOutput(tRef.current('command.error', { error: msg }));
+      setOutputAction(null);
+    }
+  }, []);
 
   const handleRun = async (textToRun: string) => {
     const trimmed = textToRun.trim();
@@ -525,6 +568,7 @@ export function FloatingAssistant() {
     setExpanded(true);
     setDeckTab('session');
     if (!isTauriHost()) {
+      clearOutputMeta();
       setOutput(t('status.browserPreview'));
       return;
     }
@@ -532,9 +576,10 @@ export function FloatingAssistant() {
       try {
         const count = await invoke<number>('steer_agent_task', { text: trimmed });
         setPrompt('');
+        clearOutputMeta();
         setOutput(t('hud.steered', { count }));
       } catch (err) {
-        setOutput(t('command.error', { error: String(err) }));
+        showError(err);
         await refresh();
       }
       return;
@@ -544,6 +589,7 @@ export function FloatingAssistant() {
     setRunning(true);
     setPrompt('');
     setVisualState('working');
+    clearOutputMeta();
     setOutput(t('command.running'));
     try {
       const runPromise = invoke<AgentRunResult>('run_agent_prompt', { text: trimmed });
@@ -551,14 +597,42 @@ export function FloatingAssistant() {
       void refresh();
       const res = await runPromise;
       const reply = res.reply_text?.trim() ?? '';
+      const isFailure = res.status === 'Denied' || res.status === 'Stopped' || res.status === 'Stuck';
       if (reply.length > 0 && res.status === 'Completed') {
+        clearOutputMeta();
         setOutput(reply);
       } else {
         const head = `${res.status} (${res.used_instant_channel ? 'instant' : `turns=${res.turns}`})`;
         const tail = res.summary_lines.length > 0 ? ` · ${res.summary_lines.join('; ')}` : '';
-        setOutput(reply.length > 0 ? `${reply}\n${head}${tail}` : `${head}${tail}`);
+        const tailLower = tail.toLowerCase();
+        if (isFailure && tailLower.includes('screen recording permission')) {
+          setOutputTone('error');
+          setOutput(t('command.errScreenPermission'));
+          setOutputAction(
+            statusRef.current?.platform === 'macos'
+              ? { pane: 'screen', labelKey: 'command.openScreenSettings' }
+              : null,
+          );
+        } else if (
+          isFailure &&
+          tailLower.includes('accessibility') &&
+          tailLower.includes('permission')
+        ) {
+          setOutputTone('error');
+          setOutput(t('command.errAccessibilityPermission'));
+          setOutputAction(
+            statusRef.current?.platform === 'macos'
+              ? { pane: 'accessibility', labelKey: 'command.openAccessibilitySettings' }
+              : null,
+          );
+        } else {
+          const text = reply.length > 0 ? `${reply}\n${head}${tail}` : `${head}${tail}`;
+          setOutputTone(isFailure ? 'error' : 'info');
+          setOutputAction(null);
+          setOutput(text);
+        }
       }
-      if (res.status === 'Denied' || res.status === 'Stopped' || res.status === 'Stuck') {
+      if (isFailure) {
         setVisualState('error');
       } else if (res.status === 'NeedsConfirm') {
         setVisualState('waiting-for-user');
@@ -568,13 +642,11 @@ export function FloatingAssistant() {
       await refresh();
     } catch (err) {
       const msg = String(err);
-      if (msg.includes('no model provider configured')) {
-        setOutput(t('command.noProvider'));
+      showError(msg);
+      if (msg.toLowerCase().includes('no model provider configured')) {
         setExpanded(true);
         setDeckTab('session');
         if (!discovery) void handleScanModels();
-      } else {
-        setOutput(t('command.error', { error: msg }));
       }
       if (!msg.includes('already active')) {
         setVisualState('error');
@@ -705,7 +777,7 @@ export function FloatingAssistant() {
 
   const handleTalk = async (active: boolean) => {
     if (!isTauriHost()) {
-      setOutput(t('status.browserPreview'));
+      showInfo(t('status.browserPreview'));
       return;
     }
     if (active) {
@@ -738,7 +810,7 @@ export function FloatingAssistant() {
         talkTokenRef.current = null;
         void refreshMicrophone();
         setVisualState('error');
-        setOutput(t('command.error', { error: String(err) }));
+        showError(err);
       }
     } else {
       if (!talkHeldRef.current || talkStoppingRef.current) return;
@@ -753,11 +825,11 @@ export function FloatingAssistant() {
         const res = await invoke<TranscriptResult>('voice_stop_and_transcribe', { token });
         if (gesture !== talkGestureRef.current || (BigInt(token) >> 2n) <= talkCancelledThroughRef.current || res.cancelled) return;
         if (res.stopped) {
-          setOutput(t('voice.stopped'));
+          showInfo(t('voice.stopped'));
           setVisualState('error');
           await refresh();
         } else if (res.silence || !res.transcript.trim()) {
-          setOutput(t('voice.silence'));
+          showInfo(t('voice.silence'));
           setVisualState('idle');
         } else {
           setPrompt(res.transcript);
@@ -765,7 +837,7 @@ export function FloatingAssistant() {
         }
       } catch (err) {
         if (gesture === talkGestureRef.current) {
-          setOutput(t('command.error', { error: String(err) }));
+          showError(err);
           setVisualState('error');
         }
       } finally {
@@ -795,7 +867,7 @@ export function FloatingAssistant() {
       setVoiceOpen(false);
     } catch (err) {
       setSttApiKey('');
-      setOutput(t('command.error', { error: String(err) }));
+      showError(err);
     } finally {
       saveSttBusyRef.current = false;
     }
@@ -807,7 +879,7 @@ export function FloatingAssistant() {
       await invoke('voice_stop_speaking');
       await refresh();
     } catch (err) {
-      setOutput(t('command.error', { error: String(err) }));
+      showError(err);
     }
   };
 
@@ -872,9 +944,7 @@ export function FloatingAssistant() {
 
   const openPrivacy = (pane: 'screen' | 'accessibility' | 'input') => {
     if (isTauriHost()) {
-      void invoke('open_macos_privacy_pane', { pane }).catch((err) =>
-        setOutput(t('command.error', { error: String(err) })),
-      );
+      void invoke('open_macos_privacy_pane', { pane }).catch((err) => showError(err));
     }
   };
 
@@ -885,7 +955,7 @@ export function FloatingAssistant() {
       const pid = value ? Number(value) : null;
       await invoke('set_target_window', { pid });
     } catch (err) {
-      setOutput(t('command.error', { error: String(err) }));
+      showError(err);
     }
   };
 
@@ -894,7 +964,7 @@ export function FloatingAssistant() {
     try {
       setObserveInfo(await invoke<ObserveSummary>('probe_observe_once'));
     } catch (err) {
-      setOutput(t('command.error', { error: String(err) }));
+      showError(err);
     }
   };
 
@@ -904,14 +974,14 @@ export function FloatingAssistant() {
     setTakeoverBusy(true);
     try {
       const res = await invoke<AgentRunResult>('resume_agent_task');
-      setOutput(
+      showInfo(
         res.summary_lines.length > 0
           ? `${t('takeover.resumed')} ${res.status}: ${res.summary_lines.join(' | ')}`
           : t('takeover.resumed'),
       );
       await refresh();
     } catch (err) {
-      setOutput(t('command.error', { error: String(err) }));
+      showError(err);
       await refresh();
     } finally {
       takeoverBusyRef.current = false;
@@ -928,7 +998,7 @@ export function FloatingAssistant() {
       setVisualState('idle');
       await refresh();
     } catch (err) {
-      setOutput(t('command.error', { error: String(err) }));
+      showError(err);
       await refresh();
     } finally {
       takeoverBusyRef.current = false;
@@ -1039,11 +1109,17 @@ export function FloatingAssistant() {
                 target={targetLabel}
                 output={output}
                 working={running || Boolean(status?.agent_busy)}
+                outputTone={outputTone}
+                outputAction={
+                  outputAction
+                    ? { label: t(outputAction.labelKey), onClick: () => openPrivacy(outputAction.pane) }
+                    : null
+                }
                 hub={hubState}
                 discovery={discovery}
                 onQuickConnect={async (input) => {
                   const warn = await handleUpsertProfile(input, false);
-                  if (warn) setOutput(warn);
+                  if (warn) showInfo(warn);
                 }}
                 onOpenModelHub={() => {
                   setDeckTab('settings');
@@ -1088,13 +1164,13 @@ export function FloatingAssistant() {
             if (!isTauriHost()) return;
             void invoke('clear_run_history')
               .then(() => refresh())
-              .catch((err) => setOutput(t('command.error', { error: String(err) })));
+              .catch((err) => showError(err));
           }}
           onClearNotes={(appKey) => {
             if (!isTauriHost()) return;
             void invoke('clear_app_notes', { appKey: appKey ?? null })
               .then(() => refresh())
-              .catch((err) => setOutput(t('command.error', { error: String(err) })));
+              .catch((err) => showError(err));
           }}
           onRefresh={() => void refresh()}
           t={t}
@@ -1223,7 +1299,7 @@ export function FloatingAssistant() {
             if (!isTauriHost()) return;
             const updated = await invoke<HotkeyStatus>('update_hotkeys', next);
             setHotkeys(updated);
-            setOutput(t('hotkey.saved'));
+            showInfo(t('hotkey.saved'));
           }}
           t={t}
         />

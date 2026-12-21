@@ -1,5 +1,13 @@
 import { useRef, useState } from 'react';
-import { ArrowUpRight, CornerDownLeft, AppWindow, Loader2, Sparkles, Zap } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowUpRight,
+  CornerDownLeft,
+  AppWindow,
+  Loader2,
+  Sparkles,
+  Zap,
+} from 'lucide-react';
 import {
   inferPresetIdFromApiKey,
   pickPreferredBrainModel,
@@ -18,6 +26,8 @@ interface IntentOverviewProps {
   target: string;
   output: string;
   working?: boolean;
+  outputTone?: 'info' | 'error';
+  outputAction?: { label: string; onClick: () => void } | null;
   hub: ModelHubState | null;
   discovery: DiscoveryReport | null;
   onQuickConnect: (input: UpsertProviderInput) => Promise<void>;
@@ -33,6 +43,8 @@ export function IntentOverview({
   target,
   output,
   working = false,
+  outputTone = 'info',
+  outputAction = null,
   hub,
   discovery,
   onQuickConnect,
@@ -160,11 +172,35 @@ export function IntentOverview({
       </div>
 
       {output && (
-        <div className={`deck-output${working ? ' deck-output--working' : ''}`} role="status">
-          {working && (
-            <Loader2 aria-hidden="true" size={14} className="mt-0.5 shrink-0 animate-spin text-sky-300" />
-          )}
-          <span>{output}</span>
+        <div
+          className={`deck-output${working ? ' deck-output--working' : outputTone === 'error' ? ' deck-output--error' : ''}`}
+          role={!working && outputTone === 'error' ? 'alert' : 'status'}
+        >
+          {working ? (
+            <Loader2
+              aria-hidden="true"
+              size={14}
+              className="mt-0.5 shrink-0 animate-spin text-sky-300"
+            />
+          ) : outputTone === 'error' ? (
+            <AlertTriangle
+              aria-hidden="true"
+              size={14}
+              className="mt-0.5 shrink-0 text-rose-300"
+            />
+          ) : null}
+          <div className="min-w-0 flex-1 space-y-2">
+            <div>{output}</div>
+            {!working && outputAction && (
+              <button
+                type="button"
+                className="deck-output-action"
+                onClick={outputAction.onClick}
+              >
+                {outputAction.label}
+              </button>
+            )}
+          </div>
         </div>
       )}
 

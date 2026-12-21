@@ -25,7 +25,9 @@ pub use clipboard::{
     truncate_utf8_bytes,
 };
 pub use input::MacInput;
-pub use permissions::{MacPermissions, check_permissions, privacy_pane_url};
+pub use permissions::{
+    MacPermissions, check_permissions, privacy_pane_url, request_permission_for_pane,
+};
 pub use process::{FrontmostApp, MacProcessProbe, frontmost_app};
 pub use tap::{MacInputTap, TapCallback};
 pub use window::{OverlayLayer, notch_safe_panel_origin, quartz_to_appkit_y};
