@@ -12,9 +12,10 @@ pub mod sse;
 
 pub use anthropic::AnthropicProvider;
 pub use catalog::{
-    EnvPresetHint, LocalEngineDiscovery, ModelRoutes, PROVIDER_PRESETS, PresetRegion, ProbeResult,
-    ProviderPreset, ProviderProfile, RoleRoute, SecretSource, default_env_var_for_profile,
-    detect_env_presets, discover_local_engines, explicit_env_var_for_profile, find_preset,
+    EnvPresetHint, LocalEngineDiscovery, ModelDescriptor, ModelRoutes, PROVIDER_PRESETS,
+    PresetRegion, ProbeResult, ProbeStage, ProbeStatus, ProviderPreset, ProviderProfile, RoleRoute,
+    SecretSource, classify_model, default_env_var_for_profile, detect_env_presets,
+    discover_local_engines, explicit_env_var_for_profile, filter_models_for_brain, find_preset,
     is_loopback_base_url, matches_trusted_origin, probe_provider, validate_credential_name,
     validate_env_var_name, validate_profile_id,
 };

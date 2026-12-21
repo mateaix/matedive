@@ -73,6 +73,8 @@ pub struct UpsertProviderInput {
     pub is_local: bool,
     #[serde(default)]
     pub coordinate_space: Option<CoordinateSpace>,
+    #[serde(default)]
+    pub auto_wire_roles: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -162,7 +164,8 @@ fn live_ws_url_for_profile(
     live_kind: LiveKind,
 ) -> Result<Option<String>, String> {
     let base = profile.effective_base_url();
-    if base.starts_with("wss://") || base.starts_with("ws://") {
+    let lower = base.to_ascii_lowercase();
+    if lower.starts_with("wss://") || lower.starts_with("ws://") {
         return Ok(Some(base.to_string()));
     }
     let trusted_http = match live_kind {
@@ -203,7 +206,13 @@ fn check_policy_allowed(
         });
         let trusted_preset = preset_id
             .and_then(find_preset)
-            .filter(|p| matches_trusted_origin(effective_base_url, p.default_base_url))
+            .filter(|p| {
+                matches_trusted_origin(effective_base_url, p.default_base_url)
+                    || live_kind.is_some_and(|lk| {
+                        p.live_kind == live_id
+                            && matches_trusted_origin(effective_base_url, lk.default_ws_url())
+                    })
+            })
             .map(|p| p.id);
         let ok = allowed.iter().any(|entry| {
             let e = entry.trim();
@@ -217,6 +226,99 @@ fn check_policy_allowed(
         }
     }
     Ok(())
+}
+
+/// Computes atomic 1-click route assignments for a newly added/updated profile when
+/// `auto_wire_roles` is requested. Never overwrites existing non-disabled role assignments
+/// (except Brain when `is_first_provider` is true), never mutates `live` while a live session
+/// is active, and only auto-wires Live/STT for presets on their trusted origin.
+fn compute_auto_wired_routes(
+    current: &ModelRoutes,
+    profile: &ProviderProfile,
+    is_first_provider: bool,
+    keep_local: bool,
+    allowed_providers: Option<&[String]>,
+    live_is_active: bool,
+) -> ModelRoutes {
+    if live_is_active {
+        return current.clone();
+    }
+    let mut next = current.clone();
+    let eff_base = profile.effective_base_url();
+
+    if (next.brain == RoleRoute::Disabled || is_first_provider)
+        && check_policy_allowed(
+            profile.preset_id.as_deref(),
+            profile.kind,
+            None,
+            &profile.default_model,
+            eff_base,
+            keep_local,
+            allowed_providers,
+        )
+        .is_ok()
+    {
+        next.brain = RoleRoute::Profile { provider_id: profile.id.clone(), model: None };
+    }
+
+    let trusted_preset = profile
+        .preset_id
+        .as_deref()
+        .and_then(find_preset)
+        .filter(|p| matches_trusted_origin(eff_base, p.default_base_url));
+
+    if let Some(preset) = trusted_preset {
+        if !live_is_active
+            && next.live == RoleRoute::Disabled
+            && let (Some(live_kind), Some(live_model)) =
+                (derive_live_kind(profile), preset.live_model)
+            && live_ws_url_for_profile(profile, live_kind).is_ok()
+            && check_policy_allowed(
+                profile.preset_id.as_deref(),
+                profile.kind,
+                Some(live_kind),
+                live_model,
+                live_kind.default_ws_url(),
+                keep_local,
+                allowed_providers,
+            )
+            .is_ok()
+        {
+            next.live = RoleRoute::Profile {
+                provider_id: profile.id.clone(),
+                model: Some(live_model.to_string()),
+            };
+        }
+
+        if next.stt == RoleRoute::Disabled {
+            if let Some(stt_model) = preset.stt_model {
+                if profile.kind != ProviderKind::Anthropic
+                    && profile.kind != ProviderKind::Gemini
+                    && check_policy_allowed(
+                        profile.preset_id.as_deref(),
+                        profile.kind,
+                        None,
+                        stt_model,
+                        eff_base,
+                        keep_local,
+                        allowed_providers,
+                    )
+                    .is_ok()
+                {
+                    next.stt = RoleRoute::Profile {
+                        provider_id: profile.id.clone(),
+                        model: Some(stt_model.to_string()),
+                    };
+                }
+            } else if preset.id == "gemini"
+                && matches!(&next.live, RoleRoute::Profile { provider_id, .. } if provider_id == &profile.id)
+            {
+                next.stt = RoleRoute::Passthrough;
+            }
+        }
+    }
+
+    next
 }
 
 fn profile_to_view(profile: &ProviderProfile) -> ProviderProfileView {
@@ -662,7 +764,8 @@ pub async fn upsert_provider_profile(
         .unwrap_or_else(|| input.kind.default_base_url());
     let is_local = input.is_local || is_loopback_base_url(candidate_base);
 
-    if candidate_base.starts_with("http://") || candidate_base.starts_with("https://") {
+    let candidate_base_lower = candidate_base.to_ascii_lowercase();
+    if candidate_base_lower.starts_with("http://") || candidate_base_lower.starts_with("https://") {
         let check_cfg = ProviderConfig {
             kind: input.kind,
             model: default_model.clone(),
@@ -672,7 +775,22 @@ pub async fn upsert_provider_profile(
             coordinate_space: input.coordinate_space,
         };
         check_cfg.validate_url().map_err(|e| e.to_string())?;
-    } else if !candidate_base.starts_with("wss://") && !candidate_base.starts_with("ws://") {
+    } else if candidate_base_lower.starts_with("wss://")
+        || candidate_base_lower.starts_with("ws://")
+    {
+        let check_live = LiveConfig {
+            kind: match input.kind {
+                ProviderKind::Gemini => LiveKind::GeminiLive,
+                _ => LiveKind::OpenaiRealtime,
+            },
+            model: "validate".to_string(),
+            url: Some(candidate_base.to_string()),
+            api_key: None,
+            voice: None,
+            system_instruction: None,
+        };
+        check_live.validate_ws_url().map_err(|e| e.to_string())?;
+    } else {
         return Err("base URL must use https://, wss://, or loopback http://".to_string());
     }
 
@@ -728,6 +846,23 @@ pub async fn upsert_provider_profile(
         coordinate_space: input.coordinate_space,
     };
 
+    let is_first_provider = existing_profiles.is_empty();
+    let keep_local = state.session.keep_local();
+    let policy = dive_governance::PolicyEngine::effective_policy(&*state.session.governance).await;
+    let next_routes = if input.auto_wire_roles {
+        compute_auto_wired_routes(
+            &routes,
+            &profile,
+            is_first_provider,
+            keep_local,
+            policy.allowed_providers.as_deref(),
+            state.live.is_active(),
+        )
+    } else {
+        routes.clone()
+    };
+    let routes_changed = next_routes != routes;
+
     let mut next_profiles = existing_profiles;
     if let Some(slot) = next_profiles.iter_mut().find(|p| p.id == id) {
         *slot = profile;
@@ -736,14 +871,12 @@ pub async fn upsert_provider_profile(
     }
 
     // Validate active routes with the in-memory secret override BEFORE touching Keychain!
-    let referenced = matches!(&routes.brain, RoleRoute::Profile { provider_id, .. } if provider_id == &id)
-        || matches!(&routes.live, RoleRoute::Profile { provider_id, .. } if provider_id == &id)
-        || matches!(&routes.stt, RoleRoute::Profile { provider_id, .. } if provider_id == &id)
-        || matches!(&routes.decider, RoleRoute::Profile { provider_id, .. } if provider_id == &id);
+    let referenced = routes_changed
+        || matches!(&next_routes.brain, RoleRoute::Profile { provider_id, .. } if provider_id == &id)
+        || matches!(&next_routes.live, RoleRoute::Profile { provider_id, .. } if provider_id == &id)
+        || matches!(&next_routes.stt, RoleRoute::Profile { provider_id, .. } if provider_id == &id)
+        || matches!(&next_routes.decider, RoleRoute::Profile { provider_id, .. } if provider_id == &id);
     let prepared_opt = if referenced {
-        let keep_local = state.session.keep_local();
-        let policy =
-            dive_governance::PolicyEngine::effective_policy(&*state.session.governance).await;
         let override_arg = new_secret.as_ref().map(|_| (id.as_str(), &new_secret));
         let override_or_cleared = if new_secret.is_some() {
             override_arg
@@ -753,7 +886,7 @@ pub async fn upsert_provider_profile(
             None
         };
         Some(prepare_routes(
-            &routes,
+            &next_routes,
             &next_profiles,
             keep_local,
             policy.allowed_providers.as_deref(),
@@ -773,6 +906,9 @@ pub async fn upsert_provider_profile(
     let save_res = {
         let mut s = state.settings.lock();
         s.providers = next_profiles;
+        if routes_changed {
+            s.routes = next_routes;
+        }
         sync_legacy_mirrors(&mut s);
         storage::save_settings(&s)
     };
@@ -987,6 +1123,49 @@ pub async fn probe_provider_profile(
     Ok(probe_provider(&cfg).await)
 }
 
+#[tauri::command]
+pub async fn probe_live_route(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    provider_id: String,
+    model: Option<String>,
+) -> Result<dive_live::LiveProbeResult, String> {
+    require_window(&window, "main")?;
+    let prof = {
+        let s = state.settings.lock();
+        find_profile(&s.providers, provider_id.trim())?.clone()
+    };
+    let live_kind = derive_live_kind(&prof).ok_or_else(|| {
+        format!("provider '{}' does not support a live realtime protocol", prof.id)
+    })?;
+    let ws_url = live_ws_url_for_profile(&prof, live_kind)?;
+    let eff_url = ws_url.as_deref().unwrap_or_else(|| live_kind.default_ws_url());
+    let eff_model = effective_model_for_route(&prof, &model);
+
+    let keep_local = state.session.keep_local();
+    let policy = dive_governance::PolicyEngine::effective_policy(&*state.session.governance).await;
+    check_policy_allowed(
+        prof.preset_id.as_deref(),
+        prof.kind,
+        Some(live_kind),
+        &eff_model,
+        eff_url,
+        keep_local,
+        policy.allowed_providers.as_deref(),
+    )?;
+
+    let secret = storage::resolve_profile_secret(&prof).0;
+    let cfg = LiveConfig {
+        kind: live_kind,
+        model: eff_model,
+        url: ws_url,
+        api_key: secret.map(LiveSecret::new),
+        voice: None,
+        system_instruction: None,
+    };
+    Ok(dive_live::probe_live_ws(cfg).await)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1100,5 +1279,112 @@ mod tests {
         let mut copy = ollama.clone();
         copy.id = "local-2".into();
         assert!(is_credential_shared(&[ollama, copy], "shared-key", "local"));
+    }
+
+    #[test]
+    fn case_insensitive_ws_policy_and_auto_wire_roles() {
+        let mut ws_oa = sample_openai();
+        ws_oa.base_url = Some("WSS://api.openai.com/v1/realtime".into());
+        assert_eq!(
+            live_ws_url_for_profile(&ws_oa, LiveKind::OpenaiRealtime).unwrap().as_deref(),
+            Some("WSS://api.openai.com/v1/realtime")
+        );
+        let allow_openai = vec!["openai".to_string()];
+        assert!(
+            check_policy_allowed(
+                ws_oa.preset_id.as_deref(),
+                ws_oa.kind,
+                Some(LiveKind::OpenaiRealtime),
+                "gpt-4o-realtime-preview",
+                "wss://api.openai.com/v1/realtime",
+                false,
+                Some(&allow_openai),
+            )
+            .is_ok()
+        );
+        // Spoofed preset_id with malicious wss:// host must NOT match trusted_preset.
+        assert!(
+            check_policy_allowed(
+                Some("openai"),
+                ProviderKind::OpenaiCompat,
+                Some(LiveKind::OpenaiRealtime),
+                "gpt-4o-realtime-preview",
+                "wss://evil.example.com/v1/realtime",
+                false,
+                Some(&allow_openai),
+            )
+            .is_err()
+        );
+
+        // Auto-wire OpenAI -> Brain + Live + STT
+        let oa = sample_openai();
+        let wired_oa =
+            compute_auto_wired_routes(&ModelRoutes::default(), &oa, true, false, None, false);
+        assert_eq!(wired_oa.brain, RoleRoute::Profile { provider_id: "oa".into(), model: None });
+        assert_eq!(
+            wired_oa.live,
+            RoleRoute::Profile {
+                provider_id: "oa".into(),
+                model: Some("gpt-4o-realtime-preview".into())
+            }
+        );
+        assert_eq!(
+            wired_oa.stt,
+            RoleRoute::Profile {
+                provider_id: "oa".into(),
+                model: Some("gpt-4o-mini-transcribe".into())
+            }
+        );
+
+        // Auto-wire Gemini -> Brain + Live + Passthrough STT
+        let gem = ProviderProfile {
+            id: "gem".into(),
+            name: "Google Gemini".into(),
+            preset_id: Some("gemini".into()),
+            kind: ProviderKind::Gemini,
+            base_url: Some("https://generativelanguage.googleapis.com".into()),
+            default_model: "gemini-2.5-flash".into(),
+            models: vec!["gemini-2.5-flash".into()],
+            credential_name: None,
+            api_key_env: None,
+            is_local: false,
+            coordinate_space: Some(CoordinateSpace::Norm1000),
+        };
+        let wired_gem =
+            compute_auto_wired_routes(&ModelRoutes::default(), &gem, true, false, None, false);
+        assert_eq!(wired_gem.stt, RoleRoute::Passthrough);
+        assert!(
+            matches!(wired_gem.live, RoleRoute::Profile { provider_id, .. } if provider_id == "gem")
+        );
+
+        // Auto-wire while live is active leaves ALL routes untouched (prevents partial mutation error).
+        let wired_busy =
+            compute_auto_wired_routes(&ModelRoutes::default(), &gem, true, false, None, true);
+        assert_eq!(wired_busy, ModelRoutes::default());
+        let wired_busy_oa =
+            compute_auto_wired_routes(&ModelRoutes::default(), &oa, true, false, None, true);
+        assert_eq!(wired_busy_oa, ModelRoutes::default());
+
+        // Auto-wire Anthropic -> Brain only
+        let anth = ProviderProfile {
+            id: "claude".into(),
+            name: "Anthropic".into(),
+            preset_id: Some("anthropic".into()),
+            kind: ProviderKind::Anthropic,
+            base_url: Some("https://api.anthropic.com".into()),
+            default_model: "claude-sonnet-4-5".into(),
+            models: vec!["claude-sonnet-4-5".into()],
+            credential_name: None,
+            api_key_env: None,
+            is_local: false,
+            coordinate_space: None,
+        };
+        let wired_anth =
+            compute_auto_wired_routes(&ModelRoutes::default(), &anth, true, false, None, false);
+        assert!(
+            matches!(wired_anth.brain, RoleRoute::Profile { provider_id, .. } if provider_id == "claude")
+        );
+        assert_eq!(wired_anth.live, RoleRoute::Disabled);
+        assert_eq!(wired_anth.stt, RoleRoute::Disabled);
     }
 }

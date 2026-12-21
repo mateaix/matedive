@@ -11,7 +11,10 @@ import {
 } from 'lucide-react';
 import {
   buildQuickSwitchBrainOptions,
+  classifyModelForRole,
+  filterModelsForBrain,
   isProfileBlockedByPolicy,
+  probeStageLabel,
   profileSupportsLive,
   profileSupportsStt,
   rolesForProfile,
@@ -20,7 +23,9 @@ import {
 } from '../../lib/modelHub';
 import type {
   DiscoveryReport,
+  LiveProbeResult,
   LocalEngineDiscovery,
+  ModelDescriptor,
   ModelHubState,
   ModelRoutes,
   ProbeProfileInput,
@@ -48,6 +53,7 @@ interface ProviderPanelProps {
   onDelete: (providerId: string) => Promise<void>;
   onSetRoutes: (routes: ModelRoutes) => Promise<void>;
   onProbe: (input: ProbeProfileInput) => Promise<ProbeResult>;
+  onProbeLive: (providerId: string, model: string | null) => Promise<LiveProbeResult>;
   onQuickSwitchBrain: (providerId: string) => Promise<void>;
   t: TranslateFn;
 }
@@ -64,12 +70,14 @@ export function ProviderPanel({
   onDelete,
   onSetRoutes,
   onProbe,
+  onProbeLive,
   onQuickSwitchBrain,
   t,
 }: ProviderPanelProps) {
   const bodyId = useId();
   const deciderId = useId();
   const probeSeqRef = useRef(0);
+  const liveProbeSeqRef = useRef(0);
 
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -86,6 +94,12 @@ export function ProviderPanel({
   const [hasExistingSecret, setHasExistingSecret] = useState(false);
   const [probing, setProbing] = useState(false);
   const [probeResult, setProbeResult] = useState<ProbeResult | null>(null);
+  const [probeDescriptors, setProbeDescriptors] = useState<ModelDescriptor[] | undefined>(
+    undefined,
+  );
+  const [autoWireRoles, setAutoWireRoles] = useState(true);
+  const [liveProbing, setLiveProbing] = useState(false);
+  const [liveProbeResult, setLiveProbeResult] = useState<LiveProbeResult | null>(null);
   const [cardProbeMsg, setCardProbeMsg] = useState<Record<string, ProbeResult>>({});
   const [cardProbingIds, setCardProbingIds] = useState<Record<string, boolean>>({});
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -108,6 +122,7 @@ export function ProviderPanel({
 
   const resetEditor = () => {
     probeSeqRef.current += 1;
+    liveProbeSeqRef.current += 1;
     setEditingId(null);
     setPresetId(null);
     setName('');
@@ -122,6 +137,10 @@ export function ProviderPanel({
     setHasExistingSecret(false);
     setProbing(false);
     setProbeResult(null);
+    setProbeDescriptors(undefined);
+    setAutoWireRoles(true);
+    setLiveProbing(false);
+    setLiveProbeResult(null);
     setError(null);
   };
 
@@ -142,6 +161,16 @@ export function ProviderPanel({
       decider: routes.decider.type === 'profile' ? (routes.decider.model ?? '') : '',
     });
   }, [routes.brain, routes.live, routes.stt, routes.decider]);
+
+  const liveRouteKey =
+    routes.live.type === 'profile'
+      ? `profile:${routes.live.provider_id}:${routes.live.model ?? ''}`
+      : routes.live.type;
+  useEffect(() => {
+    liveProbeSeqRef.current += 1;
+    setLiveProbing(false);
+    setLiveProbeResult(null);
+  }, [liveRouteKey]);
 
   const activeBrainId = routes.brain.type === 'profile' ? routes.brain.provider_id : '';
   const quickOptions = buildQuickSwitchBrainOptions(
@@ -171,6 +200,8 @@ export function ProviderPanel({
     setHasExistingSecret(false);
     setProbing(false);
     setProbeResult(null);
+    setProbeDescriptors(undefined);
+    setAutoWireRoles(Boolean(preset.live_model || preset.stt_model));
     setError(null);
   };
 
@@ -190,6 +221,8 @@ export function ProviderPanel({
     setHasExistingSecret(prof.has_secret);
     setProbing(false);
     setProbeResult(null);
+    setProbeDescriptors(undefined);
+    setAutoWireRoles(false);
     setError(null);
     setEditorOpen(true);
   };
@@ -211,9 +244,13 @@ export function ProviderPanel({
       });
       if (probeSeqRef.current !== mySeq) return;
       setProbeResult(res);
+      setProbeDescriptors(res.model_descriptors);
       if (res.ok && res.models.length > 0) {
         setModelChoices(res.models);
-        if (!model.trim()) setModel(res.models[0] ?? '');
+        const brainCandidates = filterModelsForBrain(res.models, res.model_descriptors);
+        if (!model.trim()) {
+          setModel(brainCandidates[0]?.id ?? res.models[0] ?? '');
+        }
       }
     } catch (err) {
       if (probeSeqRef.current !== mySeq) return;
@@ -275,6 +312,7 @@ export function ProviderPanel({
         providers.map((p) => p.id),
       );
     const shouldActivateBrain = editingId === null && routes.brain.type !== 'profile';
+    const useAtomicAutoWire = editingId === null && autoWireRoles;
     try {
       const routeWarning = await onUpsert(
         {
@@ -291,8 +329,9 @@ export function ProviderPanel({
           api_key_env: apiKeyEnv.trim() || null,
           is_local: isLocal,
           coordinate_space: coordinateSpace,
+          auto_wire_roles: useAtomicAutoWire,
         },
-        shouldActivateBrain,
+        useAtomicAutoWire ? false : shouldActivateBrain,
       );
       setApiKey('');
       setEditorOpen(false);
@@ -332,8 +371,9 @@ export function ProviderPanel({
           api_key_env: null,
           is_local: preset?.is_local ?? true,
           coordinate_space: preset?.coordinate_space ?? 'pixel',
+          auto_wire_roles: true,
         },
-        routes.brain.type !== 'profile',
+        false,
       );
       if (routeWarning) setError(routeWarning);
     } catch (err) {
@@ -369,8 +409,9 @@ export function ProviderPanel({
           api_key_env: null,
           is_local: preset.is_local,
           coordinate_space: preset.coordinate_space,
+          auto_wire_roles: true,
         },
-        routes.brain.type !== 'profile',
+        false,
       );
       if (routeWarning) setError(routeWarning);
     } catch (err) {
@@ -401,6 +442,65 @@ export function ProviderPanel({
       provider_id: current.provider_id,
       model: nextModel,
     });
+  };
+
+  const handleProbeLive = async (providerId: string, liveModel: string | null) => {
+    const mySeq = ++liveProbeSeqRef.current;
+    setLiveProbing(true);
+    setLiveProbeResult(null);
+    setError(null);
+    try {
+      const res = await onProbeLive(providerId, liveModel);
+      if (liveProbeSeqRef.current !== mySeq) return;
+      setLiveProbeResult(res);
+    } catch (err) {
+      if (liveProbeSeqRef.current !== mySeq) return;
+      setError(String(err));
+    } finally {
+      if (liveProbeSeqRef.current === mySeq) {
+        setLiveProbing(false);
+      }
+    }
+  };
+
+  const renderProbeBanner = (res: ProbeResult | LiveProbeResult, isWs = false) => {
+    const tone =
+      res.status === 'ok'
+        ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200'
+        : res.status === 'auth_required'
+          ? 'border-amber-500/35 bg-amber-500/10 text-amber-200'
+          : 'border-rose-500/35 bg-rose-500/10 text-rose-200';
+    const stageChip = res.http_status
+      ? `${probeStageLabel(res.stage)} ${res.http_status}`
+      : probeStageLabel(res.stage);
+    const modelCount = 'models' in res ? res.models.length : 0;
+    return (
+      <div
+        role="status"
+        aria-live="polite"
+        className={`rounded-md border px-2 py-1 text-[9px] ${tone}`}
+      >
+        <div className="flex flex-wrap items-center gap-1.5 font-mono">
+          {res.status === 'ok' ? (
+            <span>
+              {isWs
+                ? t('models.liveProbeOk', { ms: res.latency_ms })
+                : t('models.probeOk', { ms: res.latency_ms, count: modelCount })}
+            </span>
+          ) : res.status === 'auth_required' ? (
+            <span>
+              {t('models.probeAuthRequired', { status: res.http_status ?? 401 })}
+            </span>
+          ) : (
+            <>
+              <span className="rounded bg-black/30 px-1 py-0.5 text-[8px]">{stageChip}</span>
+              <span className="truncate">{t('models.probeFail', { error: res.error ?? 'error' })}</span>
+            </>
+          )}
+        </div>
+        {res.hint && <p className="mt-0.5 text-[9px] opacity-90">{res.hint}</p>}
+      </div>
+    );
   };
 
   const savedPresetIds = new Set(
@@ -442,6 +542,13 @@ export function ProviderPanel({
         : null;
     const draftVal = modelDrafts[role] ?? '';
     const datalistId = `${bodyId}-models-${role}`;
+    const roleModelValue =
+      draftVal.trim() ||
+      (current.type === 'profile' ? (activeProf?.default_model ?? '') : '');
+    const brainTextOnlyWarn =
+      role === 'brain' &&
+      roleModelValue.length > 0 &&
+      classifyModelForRole(roleModelValue).text_only_warning;
 
     return (
       <div key={role} className="space-y-1">
@@ -536,7 +643,25 @@ export function ProviderPanel({
                 <option key={m} value={m} />
               ))}
             </datalist>
+            {role === 'live' && (
+              <button
+                type="button"
+                disabled={liveProbing}
+                onClick={() =>
+                  void handleProbeLive(current.provider_id, draftVal.trim() || null)
+                }
+                className="shrink-0 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[9px] text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+              >
+                {liveProbing ? '…' : t('models.testWs')}
+              </button>
+            )}
           </div>
+        )}
+        {current.type === 'profile' && activeProf && brainTextOnlyWarn && (
+          <p className="pl-[54px] text-[9px] text-amber-300">{t('models.textOnlyWarning')}</p>
+        )}
+        {role === 'live' && current.type === 'profile' && liveProbeResult && (
+          <div className="pl-[54px]">{renderProbeBanner(liveProbeResult, true)}</div>
         )}
       </div>
     );
@@ -774,15 +899,23 @@ export function ProviderPanel({
                           role="status"
                           aria-live="polite"
                           className={`ml-auto font-mono text-[8px] ${
-                            probed.ok ? 'text-emerald-300' : 'text-rose-300'
+                            probed.status === 'ok'
+                              ? 'text-emerald-300'
+                              : probed.status === 'auth_required'
+                                ? 'text-amber-300'
+                                : 'text-rose-300'
                           }`}
                         >
-                          {probed.ok
+                          {probed.status === 'ok'
                             ? t('models.probeOk', {
                                 ms: probed.latency_ms,
                                 count: probed.models.length,
                               })
-                            : t('models.probeFail', { error: probed.error ?? 'error' })}
+                            : probed.status === 'auth_required'
+                              ? t('models.probeAuthRequired', { status: probed.http_status ?? 401 })
+                              : `${probeStageLabel(probed.stage)}: ${t('models.probeFail', {
+                                  error: probed.error ?? 'error',
+                                })}`}
                         </span>
                       )}
                     </div>
@@ -856,21 +989,41 @@ export function ProviderPanel({
                   {probing ? t('models.probing') : t('models.probe')}
                 </button>
               </div>
-              {probeResult && (
-                <p
-                  role="status"
-                  aria-live="polite"
-                  className={`font-mono text-[9px] ${
-                    probeResult.ok ? 'text-emerald-300' : 'text-rose-300'
-                  }`}
-                >
-                  {probeResult.ok
-                    ? t('models.probeOk', {
-                        ms: probeResult.latency_ms,
-                        count: probeResult.models.length,
-                      })
-                    : t('models.probeFail', { error: probeResult.error ?? 'error' })}
+              {probeResult && renderProbeBanner(probeResult)}
+              {model.trim() && classifyModelForRole(model).text_only_warning && (
+                <p className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[9px] text-amber-200">
+                  {t('models.textOnlyWarning')}
                 </p>
+              )}
+              {probeResult?.ok && modelChoices.length > 0 && (
+                <div className="flex flex-wrap gap-1">
+                  {filterModelsForBrain(modelChoices, probeDescriptors)
+                    .slice(0, 8)
+                    .map((desc) => (
+                      <button
+                        key={desc.id}
+                        type="button"
+                        onClick={() => setModel(desc.id)}
+                        className={`flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[8px] ${
+                          model === desc.id
+                            ? 'border-sky-400 bg-sky-500/20 text-sky-100'
+                            : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500'
+                        }`}
+                      >
+                        <span>{desc.id}</span>
+                        {desc.vision && (
+                          <span className="rounded bg-emerald-500/20 px-1 text-[7px] text-emerald-200">
+                            {t('models.capVision')}
+                          </span>
+                        )}
+                        {desc.live && (
+                          <span className="rounded bg-sky-500/20 px-1 text-[7px] text-sky-200">
+                            {t('models.capLive')}
+                          </span>
+                        )}
+                      </button>
+                    ))}
+                </div>
               )}
               <div className="grid grid-cols-2 gap-1.5">
                 <input
@@ -892,6 +1045,17 @@ export function ProviderPanel({
                   className="rounded-md border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[10px] text-slate-100 placeholder:text-slate-500"
                 />
               </div>
+              {editingId === null && (presetId === 'openai' || presetId === 'gemini') && (
+                <label className="flex items-center gap-1.5 text-[9px] text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={autoWireRoles}
+                    onChange={(e) => setAutoWireRoles(e.target.checked)}
+                    className="h-3 w-3 rounded border-slate-600 bg-slate-900"
+                  />
+                  <span>{t('models.autoWireSuite')}</span>
+                </label>
+              )}
               <div className="flex justify-end gap-1.5">
                 <button
                   type="button"

@@ -478,12 +478,248 @@ pub fn default_env_var_for_profile(profile: &ProviderProfile) -> Option<String> 
     explicit_env_var_for_profile(profile).or_else(|| implicit_preset_env_var(profile))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeStatus {
+    Ok,
+    AuthRequired,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeStage {
+    Endpoint,
+    Dns,
+    Tcp,
+    Tls,
+    Http,
+    Websocket,
+    Timeout,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelDescriptor {
+    pub id: String,
+    pub vision: bool,
+    pub live: bool,
+    pub stt: bool,
+    pub text_only_warning: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeResult {
     pub ok: bool,
+    pub status: ProbeStatus,
+    pub stage: ProbeStage,
+    pub http_status: Option<u16>,
     pub latency_ms: u64,
     pub models: Vec<String>,
+    #[serde(default)]
+    pub model_descriptors: Vec<ModelDescriptor>,
     pub error: Option<String>,
+    pub hint: Option<String>,
+}
+
+fn is_excluded_non_chat_model(lower: &str) -> bool {
+    const EXCLUDED: &[&str] = &[
+        "embedding",
+        "text-embedding",
+        "embed-",
+        "bge-",
+        "rerank",
+        "moderation",
+        "tts-",
+        "-tts",
+        "dall-e",
+        "imagen",
+        "whisper",
+        "transcribe",
+        "sora",
+        "veo",
+        "paraformer",
+        "sensevoice",
+        "omni-moderation",
+    ];
+    EXCLUDED.iter().any(|tok| lower.contains(tok))
+}
+
+/// Classifies a model ID into lightweight UI capability tags and non-blocking warnings.
+/// Unknown custom model IDs remain neutral (`vision: false, text_only_warning: false`).
+pub fn classify_model(model_id: &str) -> ModelDescriptor {
+    let id = model_id.trim().to_string();
+    let lower = id.to_ascii_lowercase();
+
+    let stt = lower.contains("whisper")
+        || lower.contains("transcribe")
+        || lower.contains("asr")
+        || lower.contains("paraformer")
+        || lower.contains("sensevoice");
+
+    let live = lower.contains("realtime")
+        || lower.contains("native-audio")
+        || lower.contains("-live")
+        || lower.starts_with("live-")
+        || lower.contains("gemini-2.0-flash-live")
+        || lower.contains("gemini-2.5-flash-native-audio");
+
+    let has_vision_token = lower.contains("gpt-4o")
+        || lower.contains("gpt-4.1")
+        || lower.contains("gpt-5")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+        || lower.contains("/o3")
+        || lower.contains("/o4")
+        || lower.contains("claude-3")
+        || lower.contains("claude-4")
+        || lower.contains("claude-sonnet")
+        || lower.contains("claude-opus")
+        || lower.contains("claude-haiku")
+        || lower.contains("gemini-")
+        || lower.contains("-vl")
+        || lower.contains("vl-")
+        || lower.contains("qwen2.5-vl")
+        || lower.contains("qwen3-vl")
+        || lower.contains("qvq")
+        || lower.contains("glm-4v")
+        || lower.contains("glm-4.5v")
+        || lower.contains("glm-4.6v")
+        || lower.contains("vision")
+        || lower.contains("doubao-seed")
+        || lower.contains("kimi-k2.5")
+        || lower.contains("pixtral")
+        || lower.contains("llava")
+        || lower.contains("minicpm-v")
+        || lower.contains("internvl")
+        || lower.contains("gemma3")
+        || lower.contains("gemma-3")
+        || lower.contains("llama-4")
+        || lower.contains("-omni");
+
+    let excluded_non_vision = is_excluded_non_chat_model(&lower)
+        || lower.contains("o1-mini")
+        || lower.contains("o3-mini");
+
+    let vision = has_vision_token && !excluded_non_vision && !stt;
+
+    let known_text_only = !vision
+        && !stt
+        && (lower.contains("deepseek-chat")
+            || lower.contains("deepseek-reasoner")
+            || lower.contains("deepseek-r1")
+            || lower.contains("deepseek-v3")
+            || lower.contains("qwen-turbo")
+            || lower.contains("qwen-plus")
+            || lower.contains("qwen-max")
+            || lower.contains("glm-4-flash")
+            || lower.contains("glm-4-plus")
+            || lower.contains("glm-4-air")
+            || lower.contains("o1-mini")
+            || lower.contains("o3-mini")
+            || (lower.contains("llama3") && !lower.contains("vision"))
+            || (lower.contains("llama-3") && !lower.contains("vision"))
+            || (lower.contains("mistral")
+                && !lower.contains("vision")
+                && !lower.contains("pixtral")));
+
+    ModelDescriptor { id, vision, live, stt, text_only_warning: known_text_only }
+}
+
+/// Filters a model list to usable chat/Brain candidates (excluding embeddings, TTS, STT,
+/// moderation, rerank, and image/video-generation models) and attaches capability metadata.
+pub fn filter_models_for_brain(models: &[String]) -> Vec<ModelDescriptor> {
+    models
+        .iter()
+        .filter(|m| !is_excluded_non_chat_model(&m.to_ascii_lowercase()))
+        .map(|m| classify_model(m))
+        .collect()
+}
+
+fn error_chain_lower(err: &dyn std::error::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        parts.push(src.to_string());
+        cur = src.source();
+    }
+    parts.join(" | ").to_ascii_lowercase()
+}
+
+fn classify_reqwest_error(
+    err: &reqwest::Error,
+    is_loopback: bool,
+    secret: Option<&str>,
+) -> (ProbeStage, String) {
+    if err.is_timeout() {
+        return (
+            ProbeStage::Timeout,
+            "Endpoint timed out; check network/proxy settings or increase timeout.".to_string(),
+        );
+    }
+    let chain = scrub_secret(&error_chain_lower(err), secret);
+    if chain.contains("dns error")
+        || chain.contains("failed to lookup")
+        || chain.contains("no such host")
+        || chain.contains("name or service not known")
+        || chain.contains("nodename nor servname")
+    {
+        return (
+            ProbeStage::Dns,
+            "Hostname could not be resolved; check the Base URL and DNS/proxy settings."
+                .to_string(),
+        );
+    }
+    if chain.contains("tls")
+        || chain.contains("certificate")
+        || chain.contains("rustls")
+        || chain.contains("ssl")
+        || chain.contains("invalid peer")
+    {
+        return (
+            ProbeStage::Tls,
+            "TLS certificate handshake failed; check system certificates or corporate proxy."
+                .to_string(),
+        );
+    }
+    if err.is_connect()
+        || chain.contains("connection refused")
+        || chain.contains("connect error")
+        || chain.contains("connection reset")
+    {
+        let hint = if is_loopback {
+            "Local server is not running on this port. Start Ollama / LM Studio / vLLM and retry."
+        } else {
+            "TCP connection refused by endpoint host."
+        };
+        return (ProbeStage::Tcp, hint.to_string());
+    }
+    (
+        ProbeStage::Http,
+        "Request failed before receiving a valid HTTP response; verify Base URL and connectivity."
+            .to_string(),
+    )
+}
+
+fn failed_probe(
+    stage: ProbeStage,
+    status: ProbeStatus,
+    http_status: Option<u16>,
+    latency_ms: u64,
+    error: String,
+    hint: String,
+    secret: Option<&str>,
+) -> ProbeResult {
+    ProbeResult {
+        ok: false,
+        status,
+        stage,
+        http_status,
+        latency_ms,
+        models: Vec::new(),
+        model_descriptors: Vec::new(),
+        error: Some(scrub_secret(&error, secret)),
+        hint: Some(scrub_secret(&hint, secret)),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -568,23 +804,31 @@ pub async fn probe_provider(cfg: &ProviderConfig) -> ProbeResult {
     let url = match cfg.validate_url() {
         Ok(u) => u,
         Err(e) => {
-            return ProbeResult {
-                ok: false,
-                latency_ms: 0,
-                models: Vec::new(),
-                error: Some(scrub_secret(&e.to_string(), secret)),
-            };
+            return failed_probe(
+                ProbeStage::Endpoint,
+                ProbeStatus::Failed,
+                None,
+                0,
+                e.to_string(),
+                "Use https:// for remote endpoints or http://127.0.0.1 for local engines."
+                    .to_string(),
+                secret,
+            );
         }
     };
+    let is_loopback = is_loopback_url(&url);
     let client = match build_http_client(&url, cfg.timeout_secs.min(15)) {
         Ok(c) => c,
         Err(e) => {
-            return ProbeResult {
-                ok: false,
-                latency_ms: 0,
-                models: Vec::new(),
-                error: Some(scrub_secret(&e.to_string(), secret)),
-            };
+            return failed_probe(
+                ProbeStage::Endpoint,
+                ProbeStatus::Failed,
+                None,
+                0,
+                e.to_string(),
+                "Could not initialize HTTP client for this endpoint.".to_string(),
+                secret,
+            );
         }
     };
     let endpoint = models_endpoint_url(cfg.kind, &url);
@@ -609,48 +853,111 @@ pub async fn probe_provider(cfg: &ProviderConfig) -> ProbeResult {
     let resp = match req.send().await {
         Ok(r) => r,
         Err(e) => {
-            return ProbeResult {
-                ok: false,
-                latency_ms: start.elapsed().as_millis() as u64,
-                models: Vec::new(),
-                error: Some(scrub_secret(&e.to_string(), secret)),
-            };
+            let (stage, hint) = classify_reqwest_error(&e, is_loopback, secret);
+            return failed_probe(
+                stage,
+                ProbeStatus::Failed,
+                None,
+                start.elapsed().as_millis() as u64,
+                e.to_string(),
+                hint,
+                secret,
+            );
         }
     };
     let latency_ms = start.elapsed().as_millis() as u64;
     let status = resp.status();
+    let code = status.as_u16();
     if status.is_redirection() {
-        return ProbeResult {
-            ok: false,
+        return failed_probe(
+            ProbeStage::Http,
+            ProbeStatus::Failed,
+            Some(code),
             latency_ms,
-            models: Vec::new(),
-            error: Some(format!("HTTP {} redirect blocked", status.as_u16())),
-        };
+            format!("HTTP {code} redirect blocked"),
+            "Redirects are blocked for security; configure the final endpoint URL directly."
+                .to_string(),
+            secret,
+        );
     }
     if !status.is_success() {
         let snippet: String =
             scrub_secret(&read_error_snippet(resp).await, secret).chars().take(200).collect();
         let err = if snippet.is_empty() {
-            format!("HTTP {}", status.as_u16())
+            format!("HTTP {code}")
         } else {
-            format!("HTTP {}: {snippet}", status.as_u16())
+            format!("HTTP {code}: {snippet}")
         };
-        return ProbeResult { ok: false, latency_ms, models: Vec::new(), error: Some(err) };
+        let (probe_status, hint) = match code {
+            401 | 403 => (
+                ProbeStatus::AuthRequired,
+                "Endpoint is reachable, but API key is missing, invalid, or lacks permission."
+                    .to_string(),
+            ),
+            404 => (
+                ProbeStatus::Failed,
+                "Models endpoint not found (404); verify the Base URL path (e.g. /v1).".to_string(),
+            ),
+            429 => (
+                ProbeStatus::Failed,
+                "Rate limited or quota exhausted (429); check billing or quota.".to_string(),
+            ),
+            500..=599 => (ProbeStatus::Failed, "Upstream server error; retry shortly.".to_string()),
+            _ => (
+                ProbeStatus::Failed,
+                "Unexpected HTTP error from endpoint; verify Base URL and API protocol."
+                    .to_string(),
+            ),
+        };
+        return failed_probe(
+            ProbeStage::Http,
+            probe_status,
+            Some(code),
+            latency_ms,
+            err,
+            hint,
+            secret,
+        );
     }
     let body = match read_bounded_bytes(resp, MAX_PROBE_BODY_BYTES).await {
         Ok(b) => b,
         Err(e) => {
-            return ProbeResult {
-                ok: false,
+            return failed_probe(
+                ProbeStage::Http,
+                ProbeStatus::Failed,
+                Some(code),
                 latency_ms,
-                models: Vec::new(),
-                error: Some(scrub_secret(&e.to_string(), secret)),
-            };
+                e.to_string(),
+                "Response body exceeded size limit or dropped mid-stream.".to_string(),
+                secret,
+            );
         }
     };
     match parse_probe_models(cfg.kind, &body) {
-        Ok(models) => ProbeResult { ok: true, latency_ms, models, error: None },
-        Err(err) => ProbeResult { ok: false, latency_ms, models: Vec::new(), error: Some(err) },
+        Ok(models) => {
+            let model_descriptors = models.iter().map(|m| classify_model(m)).collect();
+            ProbeResult {
+                ok: true,
+                status: ProbeStatus::Ok,
+                stage: ProbeStage::Http,
+                http_status: Some(code),
+                latency_ms,
+                models,
+                model_descriptors,
+                error: None,
+                hint: None,
+            }
+        }
+        Err(err) => failed_probe(
+            ProbeStage::Http,
+            ProbeStatus::Failed,
+            Some(code),
+            latency_ms,
+            err,
+            "Response was not a valid models list JSON; verify Base URL and provider protocol."
+                .to_string(),
+            secret,
+        ),
     }
 }
 
@@ -805,7 +1112,11 @@ mod tests {
         cfg.base_url = Some(format!("{url}/v1"));
         let res = probe_provider(&cfg).await;
         assert!(res.ok);
+        assert_eq!(res.status, ProbeStatus::Ok);
+        assert_eq!(res.stage, ProbeStage::Http);
+        assert_eq!(res.http_status, Some(200));
         assert_eq!(res.models, vec!["gpt-4o", "gpt-4o-mini"]);
+        assert!(res.model_descriptors.iter().all(|d| d.vision));
 
         // Anthropic
         let url_a =
@@ -815,6 +1126,7 @@ mod tests {
         cfg_a.api_key = Some(crate::config::RedactedSecret::new("ant-test-secret"));
         let res_a = probe_provider(&cfg_a).await;
         assert!(res_a.ok);
+        assert_eq!(res_a.status, ProbeStatus::Ok);
         assert_eq!(res_a.models, vec!["claude-sonnet-4-5"]);
 
         // Gemini strips "models/" prefix
@@ -829,7 +1141,7 @@ mod tests {
         assert!(res_g.ok);
         assert_eq!(res_g.models, vec!["gemini-2.5-flash"]);
 
-        // 401 scrubs secret
+        // 401 classifies as AuthRequired and scrubs secret
         let url_401 = spawn_json_server(
             "401 Unauthorized",
             r#"{"error":"invalid key sk-leak-test-99999"}"#.into(),
@@ -840,9 +1152,43 @@ mod tests {
         cfg_401.api_key = Some(crate::config::RedactedSecret::new("sk-leak-test-99999"));
         let res_401 = probe_provider(&cfg_401).await;
         assert!(!res_401.ok);
+        assert_eq!(res_401.status, ProbeStatus::AuthRequired);
+        assert_eq!(res_401.stage, ProbeStage::Http);
+        assert_eq!(res_401.http_status, Some(401));
+        assert!(res_401.hint.as_deref().is_some_and(|h| !h.is_empty()));
         let err = res_401.error.unwrap();
         assert!(!err.contains("sk-leak-test-99999"));
         assert!(err.contains("401"));
+
+        // 404 classifies as Failed/Http with path hint
+        let url_404 = spawn_json_server("404 Not Found", r#"{"error":"not found"}"#.into()).await;
+        let mut cfg_404 = ProviderConfig::new(ProviderKind::OpenaiCompat, "m");
+        cfg_404.base_url = Some(format!("{url_404}/v1"));
+        let res_404 = probe_provider(&cfg_404).await;
+        assert!(!res_404.ok);
+        assert_eq!(res_404.status, ProbeStatus::Failed);
+        assert_eq!(res_404.stage, ProbeStage::Http);
+        assert_eq!(res_404.http_status, Some(404));
+
+        // Closed loopback port classifies as Failed/Tcp with local server hint
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+        let mut cfg_tcp = ProviderConfig::new(ProviderKind::OpenaiCompat, "m");
+        cfg_tcp.base_url = Some(format!("http://127.0.0.1:{closed_port}/v1"));
+        let res_tcp = probe_provider(&cfg_tcp).await;
+        assert!(!res_tcp.ok);
+        assert_eq!(res_tcp.status, ProbeStatus::Failed);
+        assert_eq!(res_tcp.stage, ProbeStage::Tcp);
+        assert!(res_tcp.hint.as_deref().unwrap_or("").contains("Local server"));
+
+        // Invalid remote HTTP URL classifies as Failed/Endpoint
+        let mut cfg_bad = ProviderConfig::new(ProviderKind::OpenaiCompat, "m");
+        cfg_bad.base_url = Some("http://api.example.com/v1".into());
+        let res_bad = probe_provider(&cfg_bad).await;
+        assert!(!res_bad.ok);
+        assert_eq!(res_bad.status, ProbeStatus::Failed);
+        assert_eq!(res_bad.stage, ProbeStage::Endpoint);
 
         // Redirect blocked
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -868,5 +1214,45 @@ mod tests {
         let mut cfg_html = ProviderConfig::new(ProviderKind::OpenaiCompat, "m");
         cfg_html.base_url = Some(format!("{url_html}/v1"));
         assert!(!probe_provider(&cfg_html).await.ok);
+    }
+
+    #[test]
+    fn classify_and_filter_models_for_brain_roles() {
+        let models = vec![
+            "gpt-4o".to_string(),
+            "gpt-4o-realtime-preview".to_string(),
+            "gpt-4o-mini-transcribe".to_string(),
+            "text-embedding-3-small".to_string(),
+            "whisper-1".to_string(),
+            "claude-sonnet-4-5".to_string(),
+            "gemini-2.5-flash-native-audio-preview-09-2025".to_string(),
+            "deepseek-chat".to_string(),
+            "qwen2.5-vl-72b-instruct".to_string(),
+            "my-custom-model".to_string(),
+            "bge-reranker-v2".to_string(),
+        ];
+        let brain = filter_models_for_brain(&models);
+        let ids: Vec<&str> = brain.iter().map(|d| d.id.as_str()).collect();
+        assert!(!ids.contains(&"text-embedding-3-small"));
+        assert!(!ids.contains(&"whisper-1"));
+        assert!(!ids.contains(&"gpt-4o-mini-transcribe"));
+        assert!(!ids.contains(&"bge-reranker-v2"));
+        assert!(ids.contains(&"gpt-4o"));
+        assert!(ids.contains(&"qwen2.5-vl-72b-instruct"));
+
+        let gpt4o = classify_model("gpt-4o");
+        assert!(gpt4o.vision && !gpt4o.text_only_warning);
+        let rt = classify_model("gpt-4o-realtime-preview");
+        assert!(rt.live && rt.vision);
+        let gem_live = classify_model("gemini-2.5-flash-native-audio-preview-09-2025");
+        assert!(gem_live.live && gem_live.vision);
+        let whisper = classify_model("whisper-1");
+        assert!(whisper.stt && !whisper.vision);
+        let ds = classify_model("deepseek-chat");
+        assert!(!ds.vision && ds.text_only_warning);
+        let custom = classify_model("my-custom-model");
+        assert!(!custom.vision && !custom.text_only_warning);
+        let vlm = classify_model("my-custom-vlm");
+        assert!(vlm.vision);
     }
 }

@@ -232,5 +232,18 @@
   "models.routePassthrough": "Live 직통",
   "models.advancedDecider": "고급: 판단 모델",
   "models.managedInHub": "모델 허브에서 통합 관리 중입니다.",
-  "models.openHub": "허브 열기"
+  "models.openHub": "허브 열기",
+  "models.probeAuthRequired": "인증 필요 (HTTP {status})",
+  "models.liveProbeOk": "WS 연결됨 · {ms}ms (미디어 미전송)",
+  "models.testWs": "WS 테스트",
+  "models.capVision": "비전",
+  "models.capLive": "실시간",
+  "models.textOnlyWarning": "텍스트 전용 모델로 보이며 스크린샷을 인식하지 못할 수 있습니다. 비전 모델을 권장합니다.",
+  "models.autoWireSuite": "Live 및 음성 역할도 자동 연결",
+  "models.quickSetupTitle": "30초 빠른 설정",
+  "models.quickSetupDesc": "로컬 엔진을 연결하거나 API 키 하나를 붙여 넣어 바로 시작하세요.",
+  "models.moreProviders": "더 많은 제공자…",
+  "models.pasteKeyPlaceholder": "{name} API 키 붙여넣기",
+  "models.connectStart": "연결 및 시작",
+  "models.keyMismatchWarning": "이 키는 {preset} 키로 보입니다. 더 많은 제공자…에서 안전하게 연결하세요."
 }

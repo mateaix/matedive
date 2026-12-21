@@ -2349,6 +2349,7 @@ pub fn run() {
             model_hub::delete_provider_profile,
             model_hub::set_model_routes,
             model_hub::probe_provider_profile,
+            model_hub::probe_live_route,
             run_agent_prompt,
             resume_agent_task,
             dismiss_takeover,

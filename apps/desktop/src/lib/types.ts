@@ -159,11 +159,45 @@ export interface DiscoveryReport {
   env_presets: EnvPresetHint[];
 }
 
+export type ProbeStatus = 'ok' | 'auth_required' | 'failed';
+
+export type ProbeStage =
+  | 'endpoint'
+  | 'dns'
+  | 'tcp'
+  | 'tls'
+  | 'http'
+  | 'websocket'
+  | 'timeout';
+
+export interface ModelDescriptor {
+  id: string;
+  vision: boolean;
+  live: boolean;
+  stt: boolean;
+  text_only_warning: boolean;
+}
+
 export interface ProbeResult {
   ok: boolean;
+  status: ProbeStatus;
+  stage: ProbeStage;
+  http_status: number | null;
   latency_ms: number;
   models: string[];
+  model_descriptors?: ModelDescriptor[];
   error: string | null;
+  hint: string | null;
+}
+
+export interface LiveProbeResult {
+  ok: boolean;
+  status: ProbeStatus;
+  stage: ProbeStage;
+  http_status: number | null;
+  latency_ms: number;
+  error: string | null;
+  hint: string | null;
 }
 
 export interface ModelHubState {
@@ -187,6 +221,7 @@ export interface UpsertProviderInput {
   api_key_env: string | null;
   is_local: boolean;
   coordinate_space: string | null;
+  auto_wire_roles?: boolean;
 }
 
 export interface ProbeProfileInput {

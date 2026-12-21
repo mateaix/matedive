@@ -2068,4 +2068,36 @@ Independent reviewer subagent (`R55 Adversarial Reviewer`) initially returned **
 - `model_hub.rs`: case-insensitive `ws://`/`wss://` prefix check and `wss://` vs `https://` origin check note.
 - `FloatingAssistant.tsx`: clear typed legacy `sttApiKey`/`liveApiKey` if `managedByModelHub` flips `false -> true` while open.
 
+## R56 Execution Log — Stratified Probe Diagnostics, Live WS Handshake, Capability Filtering & 30-Second Quick Setup
+
+### Completed Capabilities
+- `crates/dive-model/src/catalog.rs` & `lib.rs`:
+  - Added `ProbeStatus` (`ok`, `auth_required`, `failed`), `ProbeStage` (`endpoint`, `dns`, `tcp`, `tls`, `http`, `websocket`, `timeout`), `http_status`, `hint`, and `model_descriptors: Vec<ModelDescriptor>` on `ProbeResult` with actionable, secret-scrubbed diagnostics across URL/SSRF, timeout, DNS, TLS, TCP, HTTP 401/403/404/429/5xx, redirects, and malformed JSON.
+  - Added `classify_model` & `filter_models_for_brain` (filtering non-chat `embedding`/`rerank`/`moderation`/`tts`/`whisper`/`transcribe`/`dall-e`/`sora`/`veo` from Brain candidates, tagging `vision`/`live`/`stt`, and flagging known text-only models like `deepseek-chat`).
+- `crates/dive-live/src/lib.rs` & `config.rs`:
+  - Added zero-media, unbilled `probe_live_ws(cfg: LiveConfig) -> LiveProbeResult` (bounded 8s handshake, header-only auth, immediate WS Close, SSRF-validated, HTTP 401/403/404/429/5xx & DNS/TLS/TCP stage hints) and percent-encoded secret scrubbing in `scrub_live_secret`.
+  - Added real loopback mock TCP/WS tests (HTTP 101 upgrade, HTTP 401 secret-scrubbed `auth_required`, remote `ws://` rejection, closed-port `tcp` stage).
+- `apps/desktop/src-tauri/src/model_hub.rs` & `lib.rs`:
+  - Fixed case-insensitive `ws://`/`wss://` handling, `wss://` trusted-origin matching in `check_policy_allowed` for `allowed_providers`, and `LiveConfig::validate_ws_url()` validation on `ws://`/`wss://` candidates in `upsert_provider_profile`.
+  - Added main-window-guarded `probe_live_route` IPC (enforcing `keep_local` & `allowed_providers` before secret resolution or network dial).
+  - Added atomic `auto_wire_roles: bool` on `UpsertProviderInput` with `compute_auto_wired_routes` (OpenAI -> Brain + Live + STT; Gemini -> Brain + Live + `Passthrough` STT; Anthropic/Ollama -> Brain only; returns untouched routes when `live_is_active`).
+- `apps/desktop/src/lib/{types.ts,modelHub.ts,modelHub.test.ts}`, `ProviderPanel.tsx`, `IntentOverview.tsx`, `FloatingAssistant.tsx`, and 5 locale JSONs (**247 keys × 5 locales**, 100% key & `{placeholder}` parity):
+  - Stratified probe banners, capability chips (`Vision`/`Live`), non-blocking text-only Brain warnings, **Test WS** button in Live routing row (with `liveProbeSeqRef` race guard + reset on route change/close), and inline **30-Second Quick Setup Card** in `IntentOverview` with unambiguous key-prefix detection (`sk-ant-`, `AIza`, `sk-or-`, `sk-proj-`, `sk-svcacct-`) and mismatch guard disabling submit.
+
+### Verification Evidence (R56)
+- `cd apps/desktop && npm test && npm run build`: **26/26 Vitest passed** (5 locales, 247 keys parity), `tsc --noEmit && vite build` **PASS** (`156 ms`).
+- `cargo fmt --all -- --check`: **PASS**.
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings).
+- `cargo test --workspace`: **PASS** (incl. `dive-model` 12/12, `dive-live` 6/6, `matedive-desktop` 18/18, `tests/e2e` 5/5).
+- `cargo run -p dive-runtime --bin matedive-cli -- smoke`: **PASS** (`matedive-cli smoke OK | instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- `cargo run -p xtask -- verify-schemas`: **PASS** (`4/4` + `3/3`).
+- Cross-target compile checks: `x86_64-pc-windows-msvc` and `x86_64-unknown-linux-gnu` **0 warnings** (compile-only on macOS; native Windows/Linux runtime tests run in GitHub Actions CI, not claimed locally).
+
+### Adversarial Review Summary (R56)
+Independent reviewer subagent (`R56 Adversarial Reviewer`) initially returned **NO-GO (0 P0 / 2 P1 / 6 P2)**. Fixed both P1s (`liveProbeSeqRef` + reset on Live route change; unambiguous `inferPresetIdFromApiKey` + mismatch warning disabling Connect & Start) and all key P2s (removed bare `"handshake"` TLS false positive, percent-encoded `scrub_live_secret`, `ws://`/`wss://` URL validation in `upsert_provider_profile`, early return in `compute_auto_wired_routes` when `live_is_active`, `busyRef` + `setApiKey('')` in `IntentOverview`, `429`/`5xx` hints + closed-port test). Re-verification returned **Verdict: GO (0 P0 / 0 P1)**.
+
+### Next Round (R57)
+Implement real Speed/Cost `TuningProfile` (`vision_max_edge` downscaling preserving logical coordinates, Anthropic `cache_control` + extended `thinking`, OpenAI `prompt_cache_key` + `reasoning_effort`, Gemini 2.5 `thinkingConfig`, `timeout_secs`), persisted visual Per-Task Budget Guardrail (`BudgetGuard`), secret-free Export/Import JSON, deferred R55 P2 polish (`ModelPresetPicker` keyboard a11y, narrow `CoordinateSpace` union, clearing legacy keys on `managedByModelHub` flip), README sync, review, commit & push.
+
+
 

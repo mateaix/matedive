@@ -1,6 +1,8 @@
 import type {
+  ModelDescriptor,
   ModelRoutes,
   PresetRegion,
+  ProbeStage,
   ProviderPreset,
   ProviderProfileView,
   SecretSource,
@@ -212,4 +214,147 @@ export function buildQuickSwitchBrainOptions(
       reasonKey: status.reasonKey,
     };
   });
+}
+
+const EXCLUDED_NON_CHAT_TOKENS = [
+  'embedding',
+  'text-embedding',
+  'embed-',
+  'bge-',
+  'rerank',
+  'moderation',
+  'tts-',
+  '-tts',
+  'dall-e',
+  'imagen',
+  'whisper',
+  'transcribe',
+  'sora',
+  'veo',
+  'paraformer',
+  'sensevoice',
+  'omni-moderation',
+];
+
+export interface ClientModelDescriptor extends ModelDescriptor {
+  excluded: boolean;
+}
+
+export function classifyModelForRole(modelId: string): ClientModelDescriptor {
+  const id = modelId.trim();
+  const lower = id.toLowerCase();
+  const excluded = EXCLUDED_NON_CHAT_TOKENS.some((tok) => lower.includes(tok));
+  const stt =
+    lower.includes('whisper') ||
+    lower.includes('transcribe') ||
+    lower.includes('asr') ||
+    lower.includes('paraformer') ||
+    lower.includes('sensevoice');
+  const live =
+    lower.includes('realtime') ||
+    lower.includes('native-audio') ||
+    lower.includes('-live') ||
+    lower.startsWith('live-') ||
+    lower.includes('gemini-2.0-flash-live') ||
+    lower.includes('gemini-2.5-flash-native-audio');
+  const hasVisionToken =
+    lower.includes('gpt-4o') ||
+    lower.includes('gpt-4.1') ||
+    lower.includes('gpt-5') ||
+    lower.startsWith('o3') ||
+    lower.startsWith('o4') ||
+    lower.includes('/o3') ||
+    lower.includes('/o4') ||
+    lower.includes('claude-3') ||
+    lower.includes('claude-4') ||
+    lower.includes('claude-sonnet') ||
+    lower.includes('claude-opus') ||
+    lower.includes('claude-haiku') ||
+    lower.includes('gemini-') ||
+    lower.includes('-vl') ||
+    lower.includes('vl-') ||
+    lower.includes('qwen2.5-vl') ||
+    lower.includes('qwen3-vl') ||
+    lower.includes('qvq') ||
+    lower.includes('glm-4v') ||
+    lower.includes('glm-4.5v') ||
+    lower.includes('glm-4.6v') ||
+    lower.includes('vision') ||
+    lower.includes('doubao-seed') ||
+    lower.includes('kimi-k2.5') ||
+    lower.includes('pixtral') ||
+    lower.includes('llava') ||
+    lower.includes('minicpm-v') ||
+    lower.includes('internvl') ||
+    lower.includes('gemma3') ||
+    lower.includes('gemma-3') ||
+    lower.includes('llama-4') ||
+    lower.includes('-omni');
+  const excludedNonVision = excluded || lower.includes('o1-mini') || lower.includes('o3-mini');
+  const vision = hasVisionToken && !excludedNonVision && !stt;
+  const text_only_warning =
+    !vision &&
+    !stt &&
+    (lower.includes('deepseek-chat') ||
+      lower.includes('deepseek-reasoner') ||
+      lower.includes('deepseek-r1') ||
+      lower.includes('deepseek-v3') ||
+      lower.includes('qwen-turbo') ||
+      lower.includes('qwen-plus') ||
+      lower.includes('qwen-max') ||
+      lower.includes('glm-4-flash') ||
+      lower.includes('glm-4-plus') ||
+      lower.includes('glm-4-air') ||
+      lower.includes('o1-mini') ||
+      lower.includes('o3-mini') ||
+      (lower.includes('llama3') && !lower.includes('vision')) ||
+      (lower.includes('llama-3') && !lower.includes('vision')) ||
+      (lower.includes('mistral') && !lower.includes('vision') && !lower.includes('pixtral')));
+  return { id, vision, live, stt, text_only_warning, excluded };
+}
+
+export function filterModelsForBrain(
+  models: readonly string[],
+  descriptors?: readonly ModelDescriptor[],
+): ClientModelDescriptor[] {
+  const byId = new Map<string, ModelDescriptor>();
+  if (descriptors) {
+    for (const d of descriptors) byId.set(d.id, d);
+  }
+  return models
+    .map((m) => {
+      const classified = classifyModelForRole(m);
+      const server = byId.get(m);
+      return server ? { ...server, excluded: classified.excluded } : classified;
+    })
+    .filter((d) => !d.excluded);
+}
+
+export function inferPresetIdFromApiKey(rawKey: string): string | null {
+  const key = rawKey.trim();
+  if (!key) return null;
+  if (key.startsWith('sk-ant-')) return 'anthropic';
+  if (key.startsWith('AIza')) return 'gemini';
+  if (key.startsWith('sk-or-')) return 'openrouter';
+  if (key.startsWith('sk-proj-') || key.startsWith('sk-svcacct-')) return 'openai';
+  return null;
+}
+
+export function probeStageLabel(stage: ProbeStage): string {
+  switch (stage) {
+    case 'endpoint':
+      return 'URL';
+    case 'dns':
+      return 'DNS';
+    case 'tcp':
+      return 'TCP';
+    case 'tls':
+      return 'TLS';
+    case 'http':
+      return 'HTTP';
+    case 'websocket':
+      return 'WS';
+    case 'timeout':
+      return 'TIMEOUT';
+  }
 }

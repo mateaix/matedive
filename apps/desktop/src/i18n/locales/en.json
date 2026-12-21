@@ -232,5 +232,18 @@
   "models.routePassthrough": "Live passthrough",
   "models.advancedDecider": "Advanced: Decider",
   "models.managedInHub": "Managed in Model Hub (shared credentials).",
-  "models.openHub": "Open Model Hub"
+  "models.openHub": "Open Model Hub",
+  "models.probeAuthRequired": "Auth required (HTTP {status})",
+  "models.liveProbeOk": "WS connected · {ms}ms (no media sent)",
+  "models.testWs": "Test WS",
+  "models.capVision": "Vision",
+  "models.capLive": "Live",
+  "models.textOnlyWarning": "This model appears text-only and may not see screenshots. Consider a Vision model.",
+  "models.autoWireSuite": "Also auto-wire Live & Voice roles",
+  "models.quickSetupTitle": "30-Second Quick Setup",
+  "models.quickSetupDesc": "Connect a local engine or paste one API key to start immediately.",
+  "models.moreProviders": "More providers…",
+  "models.pasteKeyPlaceholder": "Paste {name} API key",
+  "models.connectStart": "Connect & Start",
+  "models.keyMismatchWarning": "This key looks like {preset}. Use More providers… to connect it safely."
 }

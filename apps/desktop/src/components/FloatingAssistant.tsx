@@ -27,6 +27,7 @@ import type {
   GovStartInfo,
   HotkeyStatus,
   LiveKind,
+  LiveProbeResult,
   LiveTranscriptEvent,
   LiveUiStatus,
   MacPermissions,
@@ -585,7 +586,7 @@ export function FloatingAssistant() {
     if (!isTauriHost()) return null;
     const saved = await invoke<ApplyRoutesResult>('upsert_provider_profile', { input });
     applyRoutesResult(saved);
-    if (activateAsBrain) {
+    if (activateAsBrain && !input.auto_wire_roles) {
       try {
         const nextRoutes: ModelRoutes = {
           ...saved.hub.routes,
@@ -598,6 +599,13 @@ export function FloatingAssistant() {
       }
     }
     return null;
+  };
+
+  const handleProbeLiveRoute = async (
+    providerId: string,
+    model: string | null,
+  ): Promise<LiveProbeResult> => {
+    return invoke<LiveProbeResult>('probe_live_route', { providerId, model });
   };
 
   const handleDeleteProfile = async (providerId: string) => {
@@ -960,6 +968,17 @@ export function FloatingAssistant() {
               <IntentOverview
                 target={targetLabel}
                 output={output}
+                hub={hubState}
+                discovery={discovery}
+                onQuickConnect={async (input) => {
+                  const warn = await handleUpsertProfile(input, false);
+                  if (warn) setOutput(warn);
+                }}
+                onOpenModelHub={() => {
+                  providerOpenRef.current = true;
+                  setProviderOpen(true);
+                  if (!discovery) void handleScanModels();
+                }}
                 onDraft={(text) => {
                   setPrompt(text);
                   document.getElementById('matedive-intent')?.focus();
@@ -1030,6 +1049,7 @@ export function FloatingAssistant() {
           onDelete={handleDeleteProfile}
           onSetRoutes={handleSetRoutes}
           onProbe={handleProbeProfile}
+          onProbeLive={handleProbeLiveRoute}
           onQuickSwitchBrain={handleQuickSwitchBrain}
           t={t}
         />

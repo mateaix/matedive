@@ -232,5 +232,18 @@
   "models.routePassthrough": "Live 直通",
   "models.advancedDecider": "詳細：判定モデル",
   "models.managedInHub": "モデルハブで一括管理中（キー共有）。",
-  "models.openHub": "モデルハブを開く"
+  "models.openHub": "モデルハブを開く",
+  "models.probeAuthRequired": "認証が必要（HTTP {status}）",
+  "models.liveProbeOk": "WS 接続 OK · {ms}ms（メディア未送信）",
+  "models.testWs": "WS テスト",
+  "models.capVision": "視覚",
+  "models.capLive": "Live",
+  "models.textOnlyWarning": "テキスト専用モデルの可能性があります。スクリーンショット認識には視覚対応モデルを推奨します。",
+  "models.autoWireSuite": "Live と音声ロールも自動割り当て",
+  "models.quickSetupTitle": "30 秒クイック設定",
+  "models.quickSetupDesc": "ローカルエンジンを接続するか API キーを 1 つ貼り付けて開始します。",
+  "models.moreProviders": "その他…",
+  "models.pasteKeyPlaceholder": "{name} API キーを貼り付け",
+  "models.connectStart": "接続して開始",
+  "models.keyMismatchWarning": "このキーは {preset} 用と見られます。「その他…」から安全に設定してください。"
 }

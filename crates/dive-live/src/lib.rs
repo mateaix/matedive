@@ -100,6 +100,231 @@ pub trait LiveBackend: Send + Sync {
     async fn close(&self) -> Result<(), LiveError>;
 }
 
+/// Result of a zero-media, unbilled WebSocket handshake probe for a Live backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveProbeResult {
+    pub ok: bool,
+    pub status: String,
+    pub stage: String,
+    pub http_status: Option<u16>,
+    pub latency_ms: u64,
+    pub error: Option<String>,
+    pub hint: Option<String>,
+}
+
+fn live_error_chain_lower(err: &dyn std::error::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        parts.push(src.to_string());
+        cur = src.source();
+    }
+    parts.join(" | ").to_ascii_lowercase()
+}
+
+/// Performs a bounded (8s), zero-media WebSocket handshake check against the configured
+/// Live endpoint (`OpenAI Realtime` or `Gemini Live`). Immediately closes upon upgrade so
+/// no audio or video is ever streamed or billed.
+pub async fn probe_live_ws(cfg: LiveConfig) -> LiveProbeResult {
+    use std::time::{Duration, Instant};
+    use tokio_tungstenite::connect_async_with_config;
+    use tokio_tungstenite::tungstenite::Error as WsError;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::HeaderValue;
+    use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+
+    let api_key = cfg.api_key.as_ref().filter(|k| !k.is_empty()).map(|k| k.expose().to_string());
+    let key_ref = api_key.as_deref();
+
+    let model = match cfg.validate_model_name() {
+        Ok(m) => m,
+        Err(e) => {
+            return LiveProbeResult {
+                ok: false,
+                status: "failed".into(),
+                stage: "endpoint".into(),
+                http_status: None,
+                latency_ms: 0,
+                error: Some(scrub_live_secret(&e.to_string(), key_ref)),
+                hint: Some("Check the Live model identifier.".into()),
+            };
+        }
+    };
+    let mut url = match cfg.validate_ws_url() {
+        Ok(u) => u,
+        Err(e) => {
+            return LiveProbeResult {
+                ok: false,
+                status: "failed".into(),
+                stage: "endpoint".into(),
+                http_status: None,
+                latency_ms: 0,
+                error: Some(scrub_live_secret(&e.to_string(), key_ref)),
+                hint: Some(
+                    "Use wss:// for remote Live endpoints or ws://127.0.0.1 locally.".into(),
+                ),
+            };
+        }
+    };
+    if cfg.kind == LiveKind::OpenaiRealtime && !url.query_pairs().any(|(k, _)| k == "model") {
+        url.query_pairs_mut().append_pair("model", &model);
+    }
+
+    let mut req = match url.as_str().into_client_request() {
+        Ok(r) => r,
+        Err(_) => {
+            return LiveProbeResult {
+                ok: false,
+                status: "failed".into(),
+                stage: "endpoint".into(),
+                http_status: None,
+                latency_ms: 0,
+                error: Some("failed to build WebSocket handshake request".into()),
+                hint: Some("Verify the WebSocket URL format.".into()),
+            };
+        }
+    };
+    match cfg.kind {
+        LiveKind::OpenaiRealtime => {
+            req.headers_mut().insert("OpenAI-Beta", HeaderValue::from_static("realtime=v1"));
+            if let Some(key) = &api_key {
+                match HeaderValue::from_str(&format!("Bearer {key}")) {
+                    Ok(val) => {
+                        req.headers_mut().insert("Authorization", val);
+                    }
+                    Err(_) => {
+                        return LiveProbeResult {
+                            ok: false,
+                            status: "failed".into(),
+                            stage: "endpoint".into(),
+                            http_status: None,
+                            latency_ms: 0,
+                            error: Some("invalid API key header characters".into()),
+                            hint: Some(
+                                "Remove whitespace or control characters from the key.".into(),
+                            ),
+                        };
+                    }
+                }
+            }
+        }
+        LiveKind::GeminiLive => {
+            if let Some(key) = &api_key {
+                match HeaderValue::from_str(key) {
+                    Ok(val) => {
+                        req.headers_mut().insert("x-goog-api-key", val);
+                    }
+                    Err(_) => {
+                        return LiveProbeResult {
+                            ok: false,
+                            status: "failed".into(),
+                            stage: "endpoint".into(),
+                            http_status: None,
+                            latency_ms: 0,
+                            error: Some("invalid API key header characters".into()),
+                            hint: Some(
+                                "Remove whitespace or control characters from the key.".into(),
+                            ),
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    let mut ws_cfg = WebSocketConfig::default();
+    ws_cfg.max_message_size = Some(MAX_LIVE_MSG_BYTES);
+    ws_cfg.max_frame_size = Some(MAX_LIVE_MSG_BYTES);
+
+    let start = Instant::now();
+    let res = tokio::time::timeout(
+        Duration::from_secs(8),
+        connect_async_with_config(req, Some(ws_cfg), false),
+    )
+    .await;
+    let latency_ms = start.elapsed().as_millis() as u64;
+
+    match res {
+        Err(_) => LiveProbeResult {
+            ok: false,
+            status: "failed".into(),
+            stage: "timeout".into(),
+            http_status: None,
+            latency_ms,
+            error: Some("WebSocket handshake timed out".into()),
+            hint: Some("Check network/proxy WebSocket support and retry.".into()),
+        },
+        Ok(Ok((mut ws_stream, resp))) => {
+            let http_status = Some(resp.status().as_u16());
+            let _ = ws_stream.close(None).await;
+            LiveProbeResult {
+                ok: true,
+                status: "ok".into(),
+                stage: "websocket".into(),
+                http_status,
+                latency_ms,
+                error: None,
+                hint: None,
+            }
+        }
+        Ok(Err(WsError::Http(resp))) => {
+            let code = resp.status().as_u16();
+            let (status, hint) = match code {
+                401 | 403 => (
+                    "auth_required",
+                    "WebSocket endpoint is reachable, but API key is missing, invalid, or lacks Live API access.",
+                ),
+                404 => ("failed", "Live WebSocket endpoint not found (404); verify the URL path."),
+                429 => ("failed", "Rate limited or quota exhausted (429); check billing or quota."),
+                500..=599 => ("failed", "Upstream Live server error; retry shortly."),
+                _ => ("failed", "Server rejected the WebSocket upgrade request."),
+            };
+            LiveProbeResult {
+                ok: false,
+                status: status.into(),
+                stage: "websocket".into(),
+                http_status: Some(code),
+                latency_ms,
+                error: Some(format!("HTTP {code}")),
+                hint: Some(hint.into()),
+            }
+        }
+        Ok(Err(e)) => {
+            let chain = scrub_live_secret(&live_error_chain_lower(&e), key_ref);
+            let (stage, hint) = if chain.contains("dns error")
+                || chain.contains("failed to lookup")
+                || chain.contains("no such host")
+                || chain.contains("name or service not known")
+            {
+                ("dns", "Hostname could not be resolved; check DNS/proxy settings.")
+            } else if chain.contains("tls")
+                || chain.contains("certificate")
+                || chain.contains("rustls")
+                || chain.contains("ssl")
+                || chain.contains("invalid peer")
+            {
+                ("tls", "TLS handshake failed; check system certificates or proxy.")
+            } else if chain.contains("connection refused")
+                || chain.contains("connection reset")
+                || chain.contains("connect")
+            {
+                ("tcp", "TCP connection refused by Live endpoint host.")
+            } else {
+                ("websocket", "WebSocket handshake failed; check URL and proxy support.")
+            };
+            LiveProbeResult {
+                ok: false,
+                status: "failed".into(),
+                stage: stage.into(),
+                http_status: None,
+                latency_ms,
+                error: Some(scrub_live_secret(&e.to_string(), key_ref)),
+                hint: Some(hint.into()),
+            }
+        }
+    }
+}
+
 /// Connects to the configured live multimodal WebSocket backend (`OpenAI Realtime` or `Gemini Live`).
 pub async fn connect_live(cfg: LiveConfig) -> Result<std::sync::Arc<dyn LiveBackend>, LiveError> {
     match cfg.kind {
@@ -665,5 +890,68 @@ mod tests {
         assert_eq!(ws_only_img["realtimeInput"]["mediaChunks"][0]["mimeType"], "image/jpeg");
         assert!(received[4].contains("clientContent"));
         assert!(received[5].contains("toolResponse"));
+    }
+
+    #[tokio::test]
+    async fn probe_live_ws_checks_upgrade_401_and_endpoint_validation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Valid loopback WS upgrade -> ok
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.close(None).await;
+        });
+        let mut ok_cfg = LiveConfig::new(LiveKind::OpenaiRealtime, "gpt-4o-realtime-preview");
+        ok_cfg.url = Some(format!("ws://{addr}/realtime"));
+        ok_cfg.api_key = Some(LiveSecret::new("sk-live-probe-ok"));
+        let res_ok = probe_live_ws(ok_cfg).await;
+        assert!(res_ok.ok);
+        assert_eq!(res_ok.status, "ok");
+        assert_eq!(res_ok.stage, "websocket");
+        assert_eq!(res_ok.http_status, Some(101));
+
+        // 2. HTTP 401 -> auth_required, secret never leaked
+        let listener_401 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_401 = listener_401.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener_401.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 18\r\nConnection: close\r\n\r\ninvalid sk-leak-ws",
+                )
+                .await;
+        });
+        let mut cfg_401 = LiveConfig::new(LiveKind::GeminiLive, "gemini-2.5-flash");
+        cfg_401.url = Some(format!("ws://{addr_401}/ws"));
+        cfg_401.api_key = Some(LiveSecret::new("sk-leak-ws"));
+        let res_401 = probe_live_ws(cfg_401).await;
+        assert!(!res_401.ok);
+        assert_eq!(res_401.status, "auth_required");
+        assert_eq!(res_401.stage, "websocket");
+        assert_eq!(res_401.http_status, Some(401));
+        assert!(!res_401.error.unwrap_or_default().contains("sk-leak-ws"));
+
+        // 3. Remote plaintext ws:// rejected at endpoint stage
+        let mut cfg_bad = LiveConfig::new(LiveKind::OpenaiRealtime, "gpt-4o-realtime-preview");
+        cfg_bad.url = Some("ws://api.example.com/realtime".into());
+        let res_bad = probe_live_ws(cfg_bad).await;
+        assert!(!res_bad.ok);
+        assert_eq!(res_bad.stage, "endpoint");
+
+        // 4. Closed loopback port classifies as tcp
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let mut cfg_tcp = LiveConfig::new(LiveKind::OpenaiRealtime, "gpt-4o-realtime-preview");
+        cfg_tcp.url = Some(format!("ws://127.0.0.1:{closed_port}/realtime"));
+        let res_tcp = probe_live_ws(cfg_tcp).await;
+        assert!(!res_tcp.ok);
+        assert_eq!(res_tcp.stage, "tcp");
     }
 }

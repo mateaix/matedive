@@ -232,5 +232,18 @@
   "models.routePassthrough": "实时直通",
   "models.advancedDecider": "高级：安全判定模型",
   "models.managedInHub": "已在模型中心统一管理（复用密钥）。",
-  "models.openHub": "打开模型中心"
+  "models.openHub": "打开模型中心",
+  "models.probeAuthRequired": "需要鉴权（HTTP {status}）",
+  "models.liveProbeOk": "WS 已握手 · {ms}ms（未发送媒体）",
+  "models.testWs": "测 WS",
+  "models.capVision": "视觉",
+  "models.capLive": "实时",
+  "models.textOnlyWarning": "该模型似乎为纯文本模型，可能无法识别屏幕截图，建议选择视觉模型。",
+  "models.autoWireSuite": "同时自动关联实时与语音角色",
+  "models.quickSetupTitle": "30 秒快速配置",
+  "models.quickSetupDesc": "一键连接本地引擎，或粘贴一个 API Key 立即开始。",
+  "models.moreProviders": "更多供应商…",
+  "models.pasteKeyPlaceholder": "粘贴 {name} API Key",
+  "models.connectStart": "连接并开始",
+  "models.keyMismatchWarning": "该密钥看起来属于 {preset}，请点击「更多供应商…」安全配置。"
 }

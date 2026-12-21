@@ -232,5 +232,18 @@
   "models.routePassthrough": "Directo Live",
   "models.advancedDecider": "Avanzado: Decisor",
   "models.managedInHub": "Gestionado en el Centro de modelos.",
-  "models.openHub": "Abrir centro"
+  "models.openHub": "Abrir centro",
+  "models.probeAuthRequired": "Autenticación requerida (HTTP {status})",
+  "models.liveProbeOk": "WS conectado · {ms}ms (sin multimedia)",
+  "models.testWs": "Probar WS",
+  "models.capVision": "Visión",
+  "models.capLive": "Live",
+  "models.textOnlyWarning": "Este modelo parece solo de texto y puede no ver capturas. Considera un modelo con Visión.",
+  "models.autoWireSuite": "Asignar también Live y Voz automáticamente",
+  "models.quickSetupTitle": "Configuración rápida (30 s)",
+  "models.quickSetupDesc": "Conecta un motor local o pega una clave API para empezar.",
+  "models.moreProviders": "Más proveedores…",
+  "models.pasteKeyPlaceholder": "Pega la clave API de {name}",
+  "models.connectStart": "Conectar e iniciar",
+  "models.keyMismatchWarning": "Esta clave parece ser de {preset}. Usa Más proveedores… para configurarla de forma segura."
 }

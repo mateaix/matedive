@@ -176,12 +176,30 @@ fn is_blocked_host(host: &Host<&str>) -> bool {
     }
 }
 
+fn percent_encode_ascii(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 pub fn scrub_live_secret(msg: &str, secret: Option<&str>) -> String {
     let mut out = msg.to_string();
     if let Some(sec) = secret
         && sec.len() >= 4
     {
         out = out.replace(sec, "[REDACTED]");
+        let encoded = percent_encode_ascii(sec);
+        if encoded != sec && encoded.len() >= 4 {
+            out = out.replace(&encoded, "[REDACTED]");
+            out = out.replace(&encoded.to_ascii_lowercase(), "[REDACTED]");
+        }
     }
     for prefix in [
         "bearer ",

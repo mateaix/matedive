@@ -1,8 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildQuickSwitchBrainOptions,
+  classifyModelForRole,
+  filterModelsForBrain,
   filterPresetsByRegion,
+  inferPresetIdFromApiKey,
   isProfileBlockedByPolicy,
+  probeStageLabel,
   profileSupportsLive,
   profileSupportsStt,
   rolesForProfile,
@@ -181,5 +185,38 @@ describe('modelHub helpers', () => {
     const opts = buildQuickSwitchBrainOptions([OPENAI_PROFILE, LOCAL_PROFILE], true, null, PRESETS);
     expect(opts[0]?.blocked).toBe(true);
     expect(opts[1]?.blocked).toBe(false);
+  });
+
+  it('classifies model capabilities, filters brain candidates, and infers key prefixes', () => {
+    const filtered = filterModelsForBrain([
+      'gpt-4o',
+      'text-embedding-3-small',
+      'whisper-1',
+      'deepseek-chat',
+      'gpt-4o-realtime-preview',
+      'bge-reranker-v2',
+    ]);
+    expect(filtered.map((m) => m.id)).toEqual([
+      'gpt-4o',
+      'deepseek-chat',
+      'gpt-4o-realtime-preview',
+    ]);
+    expect(classifyModelForRole('gpt-4o').vision).toBe(true);
+    expect(classifyModelForRole('deepseek-chat').text_only_warning).toBe(true);
+    expect(classifyModelForRole('gpt-4o-realtime-preview').live).toBe(true);
+    expect(classifyModelForRole('whisper-1').stt).toBe(true);
+    expect(classifyModelForRole('custom-local-model').text_only_warning).toBe(false);
+
+    expect(inferPresetIdFromApiKey('sk-ant-abc')).toBe('anthropic');
+    expect(inferPresetIdFromApiKey('AIzaSyTest')).toBe('gemini');
+    expect(inferPresetIdFromApiKey('sk-or-v1-abc')).toBe('openrouter');
+    expect(inferPresetIdFromApiKey('sk-proj-abc')).toBe('openai');
+    expect(inferPresetIdFromApiKey('sk-svcacct-abc')).toBe('openai');
+    // Generic `sk-` prefixes (DeepSeek, Moonshot, SiliconFlow, etc.) must NOT auto-route to OpenAI.
+    expect(inferPresetIdFromApiKey('sk-deepseek-123')).toBeNull();
+    expect(inferPresetIdFromApiKey('random')).toBeNull();
+
+    expect(probeStageLabel('websocket')).toBe('WS');
+    expect(probeStageLabel('timeout')).toBe('TIMEOUT');
   });
 });
