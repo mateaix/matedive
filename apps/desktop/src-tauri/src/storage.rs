@@ -189,7 +189,6 @@ pub fn get_named_secret(name: &str) -> Option<String> {
     }
 }
 
-#[expect(dead_code)]
 pub fn set_named_secret(name: &str, value: &str) -> Result<(), String> {
     validate_credential_name(name)?;
     let trimmed = value.trim();
@@ -218,7 +217,6 @@ pub fn set_named_secret(name: &str, value: &str) -> Result<(), String> {
     }
 }
 
-#[expect(dead_code)]
 pub fn delete_named_secret(name: &str) {
     if validate_credential_name(name).is_err() {
         return;
@@ -247,7 +245,6 @@ pub fn delete_named_secret(name: &str) {
 /// 3. Origin-guarded implicit preset default env var (`EnvVar`)
 /// 4. Loopback endpoint (`Keyless`)
 /// 5. Otherwise (`Missing`)
-#[expect(dead_code)]
 pub fn resolve_profile_secret(profile: &ProviderProfile) -> (Option<String>, SecretSource) {
     if let Some(explicit_env) = explicit_env_var_for_profile(profile)
         && let Ok(val) = std::env::var(&explicit_env)

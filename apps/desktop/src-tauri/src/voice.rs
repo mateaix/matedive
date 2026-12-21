@@ -123,19 +123,25 @@ impl VoiceController {
 
     /// Hydrates saved STT configuration into memory without rewriting macOS Keychain.
     pub fn hydrate_stt_config(&self, input: SttConfigInput) -> Result<VoiceStatus, String> {
-        self.apply_stt_config(input, false)
+        self.apply_stt_config(input, false, true)
+    }
+
+    /// Replaces STT configuration without inheriting any prior secret when `api_key` is `None`.
+    pub fn replace_stt_config(&self, input: SttConfigInput) -> Result<VoiceStatus, String> {
+        self.apply_stt_config(input, false, false)
     }
 
     /// Saves STT configuration while preserving any prior API key strictly when
     /// `effective_base_url` matches (prevents cross-host credential reuse).
     pub fn set_stt_config(&self, input: SttConfigInput) -> Result<VoiceStatus, String> {
-        self.apply_stt_config(input, true)
+        self.apply_stt_config(input, true, true)
     }
 
     fn apply_stt_config(
         &self,
         input: SttConfigInput,
         persist_secret: bool,
+        inherit_existing_key: bool,
     ) -> Result<VoiceStatus, String> {
         let model = input.model.trim().to_string();
         if model.is_empty() || model.len() > 128 {
@@ -150,13 +156,17 @@ impl VoiceController {
             .to_string();
 
         let mut stt_guard = self.stt.lock();
-        let existing_key = stt_guard.as_ref().and_then(|prev| {
-            if prev.cfg.effective_base_url() == new_effective_base.as_str() {
-                prev.cfg.api_key.clone()
-            } else {
-                None
-            }
-        });
+        let existing_key = if inherit_existing_key {
+            stt_guard.as_ref().and_then(|prev| {
+                if prev.cfg.effective_base_url() == new_effective_base.as_str() {
+                    prev.cfg.api_key.clone()
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         let api_key = match input.api_key {
             Some(k) if !k.trim().is_empty() => Some(SttSecret::new(k.trim().to_string())),
             _ => existing_key,
@@ -182,6 +192,15 @@ impl VoiceController {
         *stt_guard = Some(SttHolder { cfg, provider: Arc::new(provider) });
         drop(stt_guard);
         Ok(self.status())
+    }
+
+    pub fn clear_stt_config(&self) -> VoiceStatus {
+        if let Some(task) = self.spec_task.lock().take() {
+            task.abort();
+        }
+        self.early.lock().reset();
+        *self.stt.lock() = None;
+        self.status()
     }
 
     /// Immediately stops TTS (barge-in) and starts real channel-0 microphone capture

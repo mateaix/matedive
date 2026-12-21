@@ -436,17 +436,27 @@ impl LiveController {
 
     /// Hydrates saved Live configuration into memory without rewriting macOS Keychain.
     pub fn hydrate_config(&self, input: LiveConfigInput) -> Result<LiveUiStatus, String> {
-        self.apply_config(input, false)
+        self.apply_config(input, false, true)
+    }
+
+    /// Replaces live configuration without inheriting any prior secret when `api_key` is `None`.
+    pub fn replace_config(&self, input: LiveConfigInput) -> Result<LiveUiStatus, String> {
+        self.apply_config(input, false, false)
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.lock().is_some()
     }
 
     pub fn set_config(&self, input: LiveConfigInput) -> Result<LiveUiStatus, String> {
-        self.apply_config(input, true)
+        self.apply_config(input, true, true)
     }
 
     fn apply_config(
         &self,
         input: LiveConfigInput,
         persist_secret: bool,
+        inherit_existing_key: bool,
     ) -> Result<LiveUiStatus, String> {
         if self.active.lock().is_some() {
             return Err("stop the active live session before changing configuration".to_string());
@@ -460,20 +470,25 @@ impl LiveController {
             .to_string();
 
         let mut cfg_guard = self.cfg.lock();
-        // Preserve prior API key strictly when BOTH kind AND effective WS URL match.
-        let existing_key = cfg_guard.as_ref().and_then(|prev| {
-            let prev_url = prev
-                .url
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| prev.kind.default_ws_url());
-            if prev.kind == input.kind && prev_url == effective_url.as_str() {
-                prev.api_key.clone()
-            } else {
-                None
-            }
-        });
+        // Preserve prior API key strictly when BOTH kind AND effective WS URL match
+        // and caller explicitly allows inheritance.
+        let existing_key = if inherit_existing_key {
+            cfg_guard.as_ref().and_then(|prev| {
+                let prev_url = prev
+                    .url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| prev.kind.default_ws_url());
+                if prev.kind == input.kind && prev_url == effective_url.as_str() {
+                    prev.api_key.clone()
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         let api_key = match input.api_key {
             Some(k) if !k.trim().is_empty() => Some(LiveSecret::new(k.trim().to_string())),
             _ => existing_key,
@@ -513,6 +528,19 @@ impl LiveController {
         st.model = valid_model;
         st.url = valid_url.as_str().to_string();
         st.has_api_key = has_key;
+        st.last_error = None;
+        Ok(st.clone())
+    }
+
+    pub fn clear_config(&self) -> Result<LiveUiStatus, String> {
+        if self.active.lock().is_some() {
+            return Err("stop the active live session before clearing configuration".to_string());
+        }
+        *self.cfg.lock() = None;
+        let mut st = self.status.lock();
+        st.model.clear();
+        st.url.clear();
+        st.has_api_key = false;
         st.last_error = None;
         Ok(st.clone())
     }

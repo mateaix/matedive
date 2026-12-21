@@ -2006,3 +2006,28 @@ Independent reviewer subagent (`R53 Adversarial Reviewer`) initially returned **
 ### Next Round (R54)
 Wire `apps/desktop/src-tauri/src/model_hub.rs` & `lib.rs` IPC commands (`get_model_hub_state`, `upsert_provider_profile`, `delete_provider_profile`, `set_model_routes`, `probe_provider_profile`, `discover_local_models`), shared-key multi-role hydration (`brain`/`live`/`stt`/`decider`), and `keep_local` / `allowed_providers` governance guards.
 
+## R54 Execution Log — `src-tauri` Model Hub IPC, Shared-Key Role Routing & Governance Enforcement
+
+### Completed Capabilities
+- `apps/desktop/src-tauri/src/model_hub.rs` & `lib.rs`:
+  - Added 6 main-window-guarded Tauri IPC commands: `get_model_hub_state`, `discover_local_models`, `upsert_provider_profile`, `delete_provider_profile`, `set_model_routes`, and `probe_provider_profile`.
+  - Shared-key multi-role routing (`brain`, `live`, `stt`, `decider`) with atomic `prepare_routes` (pre-validates `LiveConfig`, `OpenAISttProvider::new`, `keep_local`, `allowed_providers`, and `live.is_active()` before any Keychain write or runtime mutation) and `HUB_MUTATION_LOCK` serialization.
+  - Strict cross-host isolation: `live_ws_url_for_profile` refuses falling back from custom HTTP(S) base URLs to official cloud Live WS; `fresh_credential_name` (`p-{short_id}-{12hex}`) prevents wiping newly written or shared credentials on origin change; `probe_provider_profile` restricts `api_key_env` to matching same-origin saved profiles and never trusts caller-supplied `provider_id`.
+  - Canonical `allowed_providers` matching (never trusts user-chosen `profile_id`; `preset_id` trusted only on exact origin match).
+  - Startup calls `persisted.migrate_legacy_if_needed()`, hydrates `StartupRoutes`, and explicitly clears STT when `!persisted.providers.is_empty()` and `routes.stt` is disabled/passthrough.
+  - Propagates `storage::save_settings(&s)?` errors and guards legacy `set_provider_config`/`set_stt_config`/`set_live_config` when Model Hub profiles are active.
+- `apps/desktop/src-tauri/src/{voice,live}.rs`: added `replace_stt_config` / `replace_config` (`inherit_existing_key = false` preventing cross-profile secret carryover), active-session check in `LiveController::clear_config()`, and `spec_task.abort()` + `early.reset()` in `VoiceController::clear_stt_config()`.
+- `apps/desktop/src-tauri/src/storage.rs`: removed 3 fulfilled `#[expect(dead_code)]` attributes.
+
+### Verification Evidence (R54)
+- `cargo fmt --all`: **PASS**.
+- `cargo run -p xtask -- check`: **PASS** (0 warnings across clippy, `Info.plist`, and Windows/Linux cross-targets).
+- `cargo test --workspace`: **177 passed, 0 failed, 0 ignored** (incl. `matedive-desktop` 17/17, `tests/e2e` 5/5).
+- `matedive-cli smoke`: **OK**.
+
+### Adversarial Review Summary (R54)
+Independent reviewer subagent (`R54 Adversarial Reviewer`) initially returned **NO-GO (2 P0 / 5 P1 / 6 P2)**. Fixed both P0s (`live_ws_url_for_profile` cloud WS fallback guard; `fresh_credential_name` + `old != cred` delete guard), all 5 P1s (canonical `allowed_providers`, atomic pre-Keychain `prepare_routes`, `replace_*` non-inheritance, active live-session guard, legacy setter guard), and all 6 P2s. Re-review returned **Verdict: GO (0 P0 / 0 P1 / 2 minor non-blocking P2 notes)**.
+
+### Next Round (R55)
+Build the React 19 Model Hub UI in `ProviderPanel.tsx` (+ preset gallery, live Probe & model selector, auto-discovered local/env quick-enable banner, role routing, and collapsed quick switcher), wire `FloatingAssistant.tsx` to Model Hub IPC, add full 5-language i18n parity (`en`/`zh-CN`/`ja`/`es`/`ko`), and run final verification + review.
+

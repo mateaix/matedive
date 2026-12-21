@@ -1,6 +1,7 @@
 mod branding;
 mod hotkeys;
 mod live;
+mod model_hub;
 mod overlay;
 mod servers;
 mod storage;
@@ -679,6 +680,9 @@ fn set_provider_config(
     input: ProviderConfigInput,
 ) -> Result<ProviderStatus, String> {
     require_window(&window, "main")?;
+    if !state.settings.lock().providers.is_empty() {
+        return Err("Model Hub profiles are active; edit providers in Model Hub".to_string());
+    }
     let trimmed_model = input.model.trim().to_string();
     if trimmed_model.is_empty() {
         return Err("model name must not be empty".to_string());
@@ -1566,6 +1570,9 @@ fn set_stt_config(
     input: SttConfigInput,
 ) -> Result<VoiceStatus, String> {
     require_window(&window, "main")?;
+    if !state.settings.lock().providers.is_empty() {
+        return Err("Model Hub profiles are active; edit STT route in Model Hub".to_string());
+    }
     let persisted = PersistedStt {
         model: input.model.trim().to_string(),
         base_url: input.base_url.clone().filter(|s| !s.trim().is_empty()),
@@ -1702,6 +1709,9 @@ fn set_live_config(
     input: LiveConfigInput,
 ) -> Result<LiveUiStatus, String> {
     require_window(&window, "main")?;
+    if !state.settings.lock().providers.is_empty() {
+        return Err("Model Hub profiles are active; edit Live route in Model Hub".to_string());
+    }
     let persisted = PersistedLive {
         kind: input.kind,
         model: input.model.trim().to_string(),
@@ -1984,7 +1994,10 @@ pub fn run() {
     let audit_path = storage::audit_log_path();
     let audit_path_str = audit_path.as_ref().map(|p| p.display().to_string());
     let governance = Arc::new(LocalGovernance::new(audit_path));
-    let persisted = storage::load_settings();
+    let mut persisted = storage::load_settings();
+    if persisted.migrate_legacy_if_needed() {
+        let _ = storage::save_settings(&persisted);
+    }
     #[cfg(target_os = "macos")]
     let (backends, secure_rects) = dive_macos::mac_backends();
     #[cfg(target_os = "windows")]
@@ -2034,38 +2047,47 @@ pub fn run() {
 
     let overlay = Arc::new(OverlayController::new());
     let voice = Arc::new(VoiceController::new());
-    if let Some(ps) = &persisted.stt {
-        let key = storage::get_secret(SecretSlot::Stt);
-        let _ = voice.hydrate_stt_config(SttConfigInput {
+    let live = Arc::new(LiveController::new());
+    let (init_cfg, init_prov_arc, init_live_in, init_stt_in) = if !persisted.providers.is_empty() {
+        let sr = model_hub::hydrate_routes_on_startup(&persisted, persisted.keep_local);
+        (sr.brain_cfg, sr.brain_provider, sr.live, sr.stt)
+    } else {
+        let stt_in = persisted.stt.as_ref().map(|ps| SttConfigInput {
             model: ps.model.clone(),
             base_url: ps.base_url.clone(),
-            api_key: key,
+            api_key: storage::get_secret(SecretSlot::Stt),
         });
-    }
-    let live = Arc::new(LiveController::new());
-    if let Some(pl) = &persisted.live {
-        let key = storage::get_secret(SecretSlot::Live);
-        let _ = live.hydrate_config(LiveConfigInput {
+        let live_in = persisted.live.as_ref().map(|pl| LiveConfigInput {
             kind: pl.kind,
             model: pl.model.clone(),
             url: pl.url.clone(),
-            api_key: key,
+            api_key: storage::get_secret(SecretSlot::Live),
             voice: pl.voice.clone(),
         });
+        let cfg = persisted
+            .provider
+            .as_ref()
+            .map(|pp| ProviderConfig {
+                kind: pp.kind,
+                model: pp.model.clone(),
+                base_url: pp.base_url.clone(),
+                api_key: storage::get_secret(SecretSlot::Provider).map(RedactedSecret::new),
+                timeout_secs: 90,
+                coordinate_space: None,
+            })
+            .or_else(ProviderConfig::from_env);
+        let prov = cfg.clone().and_then(|c| build_provider(c).ok());
+        (cfg, prov, live_in, stt_in)
+    };
+    if let Some(stt_in) = init_stt_in {
+        let _ = voice.replace_stt_config(stt_in);
+    } else if !persisted.providers.is_empty() {
+        voice.clear_stt_config();
     }
-    let init_cfg = persisted
-        .provider
-        .as_ref()
-        .map(|pp| ProviderConfig {
-            kind: pp.kind,
-            model: pp.model.clone(),
-            base_url: pp.base_url.clone(),
-            api_key: storage::get_secret(SecretSlot::Provider).map(RedactedSecret::new),
-            timeout_secs: 90,
-            coordinate_space: None,
-        })
-        .or_else(ProviderConfig::from_env);
-    let init_provider = Arc::new(Mutex::new(init_cfg.clone().and_then(|c| build_provider(c).ok())));
+    if let Some(live_in) = init_live_in {
+        let _ = live.replace_config(live_in);
+    }
+    let init_provider = Arc::new(Mutex::new(init_prov_arc));
     let servers = Arc::new(ControlPlaneManager::new(audit_path_str));
 
     let talk = Arc::new(TalkGuard::new());
@@ -2321,6 +2343,12 @@ pub fn run() {
             get_recent_audits,
             get_provider_config,
             set_provider_config,
+            model_hub::get_model_hub_state,
+            model_hub::discover_local_models,
+            model_hub::upsert_provider_profile,
+            model_hub::delete_provider_profile,
+            model_hub::set_model_routes,
+            model_hub::probe_provider_profile,
             run_agent_prompt,
             resume_agent_task,
             dismiss_takeover,

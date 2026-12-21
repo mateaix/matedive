@@ -1,0 +1,1104 @@
+//! Multi-provider Model Hub IPC commands, shared-key role routing (`brain`, `live`, `stt`,
+//! `decider`), cross-host secret non-reuse guards, and `keep_local` / `allowed_providers`
+//! governance enforcement.
+
+use crate::live::{LiveConfigInput, LiveUiStatus};
+use crate::storage::{self, PersistedLive, PersistedProvider, PersistedSettings, PersistedStt};
+use crate::voice::{SttConfigInput, VoiceStatus};
+use crate::{AppState, ProviderStatus, require_window};
+use dive_live::{LiveConfig, LiveKind, LiveSecret};
+use dive_model::{
+    EnvPresetHint, LocalEngineDiscovery, ModelRoutes, PROVIDER_PRESETS, ProbeResult,
+    ProviderConfig, ProviderKind, ProviderPreset, ProviderProfile, RedactedSecret, RoleRoute,
+    SecretSource, build_provider, detect_env_presets, discover_local_engines, find_preset,
+    is_loopback_base_url, matches_trusted_origin, probe_provider, validate_env_var_name,
+    validate_profile_id,
+};
+use dive_protocol::CoordinateSpace;
+use dive_voice::{OpenAISttConfig, OpenAISttProvider, SttSecret};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use tauri::{State, WebviewWindow};
+
+/// Serializes mutating Model Hub commands so interleaved `upsert`/`delete`/`set_model_routes`
+/// calls cannot lose updates or desync `settings.json` from active runtime slots.
+static HUB_MUTATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProviderProfileView {
+    pub id: String,
+    pub name: String,
+    pub preset_id: Option<String>,
+    pub kind: ProviderKind,
+    pub base_url: Option<String>,
+    pub effective_base_url: String,
+    pub default_model: String,
+    pub models: Vec<String>,
+    pub credential_name: Option<String>,
+    pub api_key_env: Option<String>,
+    pub is_local: bool,
+    pub coordinate_space: CoordinateSpace,
+    pub secret_source: SecretSource,
+    pub has_secret: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelHubState {
+    pub presets: &'static [ProviderPreset],
+    pub providers: Vec<ProviderProfileView>,
+    pub routes: ModelRoutes,
+    pub detected_env_presets: Vec<EnvPresetHint>,
+    pub keep_local: bool,
+    pub allowed_providers: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpsertProviderInput {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub preset_id: Option<String>,
+    pub kind: ProviderKind,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    pub default_model: String,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub is_local: bool,
+    #[serde(default)]
+    pub coordinate_space: Option<CoordinateSpace>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeProfileInput {
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub preset_id: Option<String>,
+    pub kind: ProviderKind,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ApplyRoutesResult {
+    pub hub: ModelHubState,
+    pub provider: Option<ProviderStatus>,
+    pub voice: VoiceStatus,
+    pub live: LiveUiStatus,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiscoveryReport {
+    pub local_engines: Vec<LocalEngineDiscovery>,
+    pub env_presets: Vec<EnvPresetHint>,
+}
+
+pub struct StartupRoutes {
+    pub brain_cfg: Option<ProviderConfig>,
+    pub brain_provider: Option<Arc<dyn dive_model::Provider>>,
+    pub live: Option<LiveConfigInput>,
+    pub stt: Option<SttConfigInput>,
+}
+
+fn clean_opt(s: Option<String>) -> Option<String> {
+    s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+fn fresh_credential_name(profile_id: &str) -> String {
+    let suffix = &uuid::Uuid::new_v4().simple().to_string()[..12];
+    let prefix_max = 64 - 2 - 1 - suffix.len(); // "p-" + "-" + 12 hex
+    let trimmed: String = profile_id.chars().take(prefix_max).collect();
+    format!("p-{trimmed}-{suffix}")
+}
+
+pub fn derive_live_kind(profile: &ProviderProfile) -> Option<LiveKind> {
+    match profile.preset_id.as_deref() {
+        Some("gemini") => return Some(LiveKind::GeminiLive),
+        Some("openai") => return Some(LiveKind::OpenaiRealtime),
+        _ => {}
+    }
+    match profile.kind {
+        ProviderKind::Gemini => Some(LiveKind::GeminiLive),
+        ProviderKind::Openai => Some(LiveKind::OpenaiRealtime),
+        ProviderKind::OpenaiCompat => {
+            let url_lower = profile.effective_base_url().to_ascii_lowercase();
+            let model_lower = profile.default_model.to_ascii_lowercase();
+            let name_lower = profile.name.to_ascii_lowercase();
+            if (url_lower.starts_with("wss://") || url_lower.starts_with("ws://"))
+                && (name_lower.contains("gemini") || model_lower.contains("gemini"))
+            {
+                Some(LiveKind::GeminiLive)
+            } else if (url_lower.starts_with("wss://") || url_lower.starts_with("ws://"))
+                && (name_lower.contains("realtime") || model_lower.contains("realtime"))
+            {
+                Some(LiveKind::OpenaiRealtime)
+            } else {
+                None
+            }
+        }
+        ProviderKind::Anthropic => None,
+    }
+}
+
+/// Strictly resolves the WebSocket URL for a Live route.
+/// Security invariant: NEVER silently fall back to the public OpenAI/Google cloud WS endpoint
+/// when the profile points at a custom non-default HTTP(S) proxy or loopback host.
+fn live_ws_url_for_profile(
+    profile: &ProviderProfile,
+    live_kind: LiveKind,
+) -> Result<Option<String>, String> {
+    let base = profile.effective_base_url();
+    if base.starts_with("wss://") || base.starts_with("ws://") {
+        return Ok(Some(base.to_string()));
+    }
+    let trusted_http = match live_kind {
+        LiveKind::OpenaiRealtime => "https://api.openai.com/v1",
+        LiveKind::GeminiLive => "https://generativelanguage.googleapis.com",
+    };
+    if matches_trusted_origin(base, trusted_http) {
+        Ok(None)
+    } else {
+        Err(format!(
+            "custom base URL for '{}' cannot fall back to official cloud Live WebSocket; configure a wss:// endpoint",
+            profile.id
+        ))
+    }
+}
+
+/// Checks `keep_local` and `allowed_providers` using ONLY canonical runtime identities
+/// (never trusting user-chosen `profile.id`, and trusting `preset_id` only on matching origin).
+fn check_policy_allowed(
+    preset_id: Option<&str>,
+    kind: ProviderKind,
+    live_kind: Option<LiveKind>,
+    model: &str,
+    effective_base_url: &str,
+    keep_local: bool,
+    allowed_providers: Option<&[String]>,
+) -> Result<(), String> {
+    if keep_local && !is_loopback_base_url(effective_base_url) {
+        return Err(
+            "blocked by keep_local: only loopback (local) endpoints are permitted".to_string()
+        );
+    }
+    if let Some(allowed) = allowed_providers {
+        let qualified = format!("{}:{model}", kind.as_str());
+        let live_id = live_kind.map(|lk| match lk {
+            LiveKind::GeminiLive => "gemini-live",
+            LiveKind::OpenaiRealtime => "openai-realtime",
+        });
+        let trusted_preset = preset_id
+            .and_then(find_preset)
+            .filter(|p| matches_trusted_origin(effective_base_url, p.default_base_url))
+            .map(|p| p.id);
+        let ok = allowed.iter().any(|entry| {
+            let e = entry.trim();
+            e.eq_ignore_ascii_case(kind.as_str())
+                || e.eq_ignore_ascii_case(&qualified)
+                || live_id.is_some_and(|l| e.eq_ignore_ascii_case(l))
+                || trusted_preset.is_some_and(|p| e.eq_ignore_ascii_case(p))
+        });
+        if !ok {
+            return Err("provider is disallowed by governance allowed_providers policy".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn profile_to_view(profile: &ProviderProfile) -> ProviderProfileView {
+    let (secret, source) = storage::resolve_profile_secret(profile);
+    ProviderProfileView {
+        id: profile.id.clone(),
+        name: profile.name.clone(),
+        preset_id: profile.preset_id.clone(),
+        kind: profile.kind,
+        base_url: profile.base_url.clone(),
+        effective_base_url: profile.effective_base_url().to_string(),
+        default_model: profile.default_model.clone(),
+        models: profile.models.clone(),
+        credential_name: profile.credential_name.clone(),
+        api_key_env: profile.api_key_env.clone(),
+        is_local: profile.is_loopback(),
+        coordinate_space: profile.effective_coordinate_space(),
+        secret_source: source,
+        has_secret: secret.is_some(),
+    }
+}
+
+async fn current_hub_state(state: &AppState) -> ModelHubState {
+    let keep_local = state.session.keep_local();
+    let policy = dive_governance::PolicyEngine::effective_policy(&*state.session.governance).await;
+    let (providers, routes) = {
+        let s = state.settings.lock();
+        (s.providers.clone(), s.routes.clone())
+    };
+    ModelHubState {
+        presets: PROVIDER_PRESETS,
+        providers: providers.iter().map(profile_to_view).collect(),
+        routes,
+        detected_env_presets: detect_env_presets(),
+        keep_local,
+        allowed_providers: policy.allowed_providers,
+    }
+}
+
+fn current_provider_status(state: &AppState) -> Option<ProviderStatus> {
+    state.provider_cfg.lock().as_ref().map(|cfg| ProviderStatus {
+        kind: cfg.kind,
+        model: cfg.model.clone(),
+        base_url: cfg.effective_base_url().to_string(),
+        has_api_key: cfg.api_key.as_ref().is_some_and(|k| !k.is_empty()),
+        coordinate_space: cfg.effective_coordinate_space(),
+    })
+}
+
+fn find_profile<'a>(
+    profiles: &'a [ProviderProfile],
+    id: &str,
+) -> Result<&'a ProviderProfile, String> {
+    profiles.iter().find(|p| p.id == id).ok_or_else(|| format!("unknown provider profile '{id}'"))
+}
+
+fn effective_model_for_route(profile: &ProviderProfile, model_override: &Option<String>) -> String {
+    model_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&profile.default_model)
+        .to_string()
+}
+
+fn is_credential_shared(profiles: &[ProviderProfile], cred: &str, exclude_id: &str) -> bool {
+    profiles.iter().any(|p| p.id != exclude_id && p.credential_name.as_deref() == Some(cred))
+}
+
+fn secret_for_profile(
+    prof: &ProviderProfile,
+    secret_override: Option<(&str, &Option<String>)>,
+) -> Option<String> {
+    if let Some((override_id, override_val)) = secret_override
+        && override_id == prof.id
+    {
+        return override_val.clone();
+    }
+    storage::resolve_profile_secret(prof).0
+}
+
+struct PreparedRoutes {
+    brain: Option<(ProviderConfig, Arc<dyn dive_model::Provider>)>,
+    live: Option<LiveConfigInput>,
+    stt: Option<SttConfigInput>,
+}
+
+/// Validates and builds runtime objects for ALL active roles BEFORE mutating Keychain or any
+/// `AppState` slot, guaranteeing atomic all-or-nothing route activation and shared-key reuse.
+fn prepare_routes(
+    routes: &ModelRoutes,
+    profiles: &[ProviderProfile],
+    keep_local: bool,
+    allowed_providers: Option<&[String]>,
+    live_is_active: bool,
+    secret_override: Option<(&str, &Option<String>)>,
+) -> Result<PreparedRoutes, String> {
+    if live_is_active {
+        return Err("stop the active live session before changing model routes".to_string());
+    }
+
+    // 1. Brain
+    let brain = match &routes.brain {
+        RoleRoute::Disabled | RoleRoute::Local | RoleRoute::Passthrough => None,
+        RoleRoute::Profile { provider_id, model } => {
+            let prof = find_profile(profiles, provider_id)?;
+            let eff_model = effective_model_for_route(prof, model);
+            check_policy_allowed(
+                prof.preset_id.as_deref(),
+                prof.kind,
+                None,
+                &eff_model,
+                prof.effective_base_url(),
+                keep_local,
+                allowed_providers,
+            )?;
+            let secret = secret_for_profile(prof, secret_override);
+            let cfg = ProviderConfig {
+                kind: prof.kind,
+                model: eff_model,
+                base_url: Some(prof.effective_base_url().to_string()),
+                api_key: secret.map(RedactedSecret::new),
+                timeout_secs: 90,
+                coordinate_space: Some(prof.effective_coordinate_space()),
+            };
+            let provider = build_provider(cfg.clone()).map_err(|e| e.to_string())?;
+            Some((cfg, provider))
+        }
+    };
+
+    // 2. Live
+    let live = match &routes.live {
+        RoleRoute::Disabled | RoleRoute::Local | RoleRoute::Passthrough => None,
+        RoleRoute::Profile { provider_id, model } => {
+            let prof = find_profile(profiles, provider_id)?;
+            let live_kind = derive_live_kind(prof).ok_or_else(|| {
+                format!("provider '{}' does not support a live realtime protocol", prof.id)
+            })?;
+            let eff_model = effective_model_for_route(prof, model);
+            let ws_url = live_ws_url_for_profile(prof, live_kind)?;
+            let eff_url = ws_url.as_deref().unwrap_or_else(|| live_kind.default_ws_url());
+            check_policy_allowed(
+                prof.preset_id.as_deref(),
+                prof.kind,
+                Some(live_kind),
+                &eff_model,
+                eff_url,
+                keep_local,
+                allowed_providers,
+            )?;
+            let secret = secret_for_profile(prof, secret_override);
+            let live_check = LiveConfig {
+                kind: live_kind,
+                model: eff_model.clone(),
+                url: ws_url.clone(),
+                api_key: secret.clone().map(LiveSecret::new),
+                voice: None,
+                system_instruction: None,
+            };
+            live_check.validate_model_name().map_err(|e| e.to_string())?;
+            live_check.validate_ws_url().map_err(|e| e.to_string())?;
+            Some(LiveConfigInput {
+                kind: live_kind,
+                model: eff_model,
+                url: ws_url,
+                api_key: secret,
+                voice: None,
+            })
+        }
+    };
+
+    // 3. STT
+    let stt = match &routes.stt {
+        RoleRoute::Disabled | RoleRoute::Local | RoleRoute::Passthrough => None,
+        RoleRoute::Profile { provider_id, model } => {
+            let prof = find_profile(profiles, provider_id)?;
+            let eff_model = effective_model_for_route(prof, model);
+            if eff_model.is_empty() || eff_model.len() > 128 {
+                return Err("STT model name must be 1..=128 characters".to_string());
+            }
+            if prof.kind == ProviderKind::Anthropic || prof.kind == ProviderKind::Gemini {
+                return Err(format!(
+                    "provider '{}' ({}) does not support OpenAI-compatible STT",
+                    prof.id,
+                    prof.kind.as_str()
+                ));
+            }
+            check_policy_allowed(
+                prof.preset_id.as_deref(),
+                prof.kind,
+                None,
+                &eff_model,
+                prof.effective_base_url(),
+                keep_local,
+                allowed_providers,
+            )?;
+            let secret = secret_for_profile(prof, secret_override);
+            // Pre-validate STT URL & provider construction before committing any slot.
+            let stt_check = OpenAISttConfig {
+                base_url: Some(prof.effective_base_url().to_string()),
+                model: eff_model.clone(),
+                api_key: secret.clone().map(SttSecret::new),
+                language: None,
+                timeout_secs: 60,
+            };
+            let _ = OpenAISttProvider::new(stt_check).map_err(|e| e.to_string())?;
+            Some(SttConfigInput {
+                model: eff_model,
+                base_url: Some(prof.effective_base_url().to_string()),
+                api_key: secret,
+            })
+        }
+    };
+
+    // 4. Decider (validated eagerly; LocalDecider remains active unless explicitly wired)
+    if let RoleRoute::Profile { provider_id, model } = &routes.decider {
+        let prof = find_profile(profiles, provider_id)?;
+        let eff_model = effective_model_for_route(prof, model);
+        check_policy_allowed(
+            prof.preset_id.as_deref(),
+            prof.kind,
+            None,
+            &eff_model,
+            prof.effective_base_url(),
+            keep_local,
+            allowed_providers,
+        )?;
+        let cfg = ProviderConfig {
+            kind: prof.kind,
+            model: eff_model,
+            base_url: Some(prof.effective_base_url().to_string()),
+            api_key: None,
+            timeout_secs: 30,
+            coordinate_space: None,
+        };
+        cfg.validate_url().map_err(|e| e.to_string())?;
+    }
+
+    Ok(PreparedRoutes { brain, live, stt })
+}
+
+fn commit_prepared_routes(state: &AppState, prepared: PreparedRoutes) -> Result<(), String> {
+    if let Some(live_in) = prepared.live {
+        state.live.replace_config(live_in)?;
+    } else {
+        state.live.clear_config()?;
+    }
+    if let Some(stt_in) = prepared.stt {
+        state.voice.replace_stt_config(stt_in)?;
+    } else {
+        state.voice.clear_stt_config();
+    }
+    match prepared.brain {
+        Some((cfg, provider)) => {
+            *state.provider_cfg.lock() = Some(cfg);
+            *state.provider.lock() = Some(provider);
+        }
+        None => {
+            *state.provider_cfg.lock() = None;
+            *state.provider.lock() = None;
+        }
+    }
+    Ok(())
+}
+
+fn sync_legacy_mirrors(s: &mut PersistedSettings) {
+    s.provider = match &s.routes.brain {
+        RoleRoute::Profile { provider_id, model } => {
+            s.providers.iter().find(|p| &p.id == provider_id).map(|p| PersistedProvider {
+                kind: p.kind,
+                model: effective_model_for_route(p, model),
+                base_url: Some(p.effective_base_url().to_string()),
+            })
+        }
+        _ => None,
+    };
+    s.stt = match &s.routes.stt {
+        RoleRoute::Profile { provider_id, model } => {
+            s.providers.iter().find(|p| &p.id == provider_id).map(|p| PersistedStt {
+                model: effective_model_for_route(p, model),
+                base_url: Some(p.effective_base_url().to_string()),
+            })
+        }
+        _ => None,
+    };
+    s.live = match &s.routes.live {
+        RoleRoute::Profile { provider_id, model } => {
+            s.providers.iter().find(|p| &p.id == provider_id).and_then(|p| {
+                let kind = derive_live_kind(p)?;
+                let url = live_ws_url_for_profile(p, kind).ok()?;
+                Some(PersistedLive {
+                    kind,
+                    model: effective_model_for_route(p, model),
+                    url,
+                    voice: None,
+                })
+            })
+        }
+        _ => None,
+    };
+}
+
+/// Applies persisted `routes` on desktop startup (best-effort per route so one broken profile
+/// never blocks the app from booting).
+pub fn hydrate_routes_on_startup(settings: &PersistedSettings, keep_local: bool) -> StartupRoutes {
+    let brain = match &settings.routes.brain {
+        RoleRoute::Profile { provider_id, model } => {
+            settings.providers.iter().find(|p| &p.id == provider_id).and_then(|prof| {
+                let eff_model = effective_model_for_route(prof, model);
+                if keep_local && !is_loopback_base_url(prof.effective_base_url()) {
+                    return None;
+                }
+                let (secret, _) = storage::resolve_profile_secret(prof);
+                let cfg = ProviderConfig {
+                    kind: prof.kind,
+                    model: eff_model,
+                    base_url: Some(prof.effective_base_url().to_string()),
+                    api_key: secret.map(RedactedSecret::new),
+                    timeout_secs: 90,
+                    coordinate_space: Some(prof.effective_coordinate_space()),
+                };
+                let prov = build_provider(cfg.clone()).ok()?;
+                Some((cfg, prov))
+            })
+        }
+        _ => None,
+    };
+    let live = match &settings.routes.live {
+        RoleRoute::Profile { provider_id, model } => {
+            settings.providers.iter().find(|p| &p.id == provider_id).and_then(|prof| {
+                let live_kind = derive_live_kind(prof)?;
+                let ws_url = live_ws_url_for_profile(prof, live_kind).ok()?;
+                let eff_url = ws_url.as_deref().unwrap_or_else(|| live_kind.default_ws_url());
+                if keep_local && !is_loopback_base_url(eff_url) {
+                    return None;
+                }
+                let (secret, _) = storage::resolve_profile_secret(prof);
+                Some(LiveConfigInput {
+                    kind: live_kind,
+                    model: effective_model_for_route(prof, model),
+                    url: ws_url,
+                    api_key: secret,
+                    voice: None,
+                })
+            })
+        }
+        _ => None,
+    };
+    let stt = match &settings.routes.stt {
+        RoleRoute::Profile { provider_id, model } => {
+            settings.providers.iter().find(|p| &p.id == provider_id).and_then(|prof| {
+                if prof.kind == ProviderKind::Anthropic || prof.kind == ProviderKind::Gemini {
+                    return None;
+                }
+                if keep_local && !is_loopback_base_url(prof.effective_base_url()) {
+                    return None;
+                }
+                let (secret, _) = storage::resolve_profile_secret(prof);
+                Some(SttConfigInput {
+                    model: effective_model_for_route(prof, model),
+                    base_url: Some(prof.effective_base_url().to_string()),
+                    api_key: secret,
+                })
+            })
+        }
+        _ => None,
+    };
+    match brain {
+        Some((cfg, prov)) => {
+            StartupRoutes { brain_cfg: Some(cfg), brain_provider: Some(prov), live, stt }
+        }
+        None => StartupRoutes { brain_cfg: None, brain_provider: None, live, stt },
+    }
+}
+
+#[tauri::command]
+pub async fn get_model_hub_state(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<ModelHubState, String> {
+    require_window(&window, "main")?;
+    Ok(current_hub_state(&state).await)
+}
+
+#[tauri::command]
+pub async fn discover_local_models(window: WebviewWindow) -> Result<DiscoveryReport, String> {
+    require_window(&window, "main")?;
+    let local_engines = discover_local_engines().await;
+    let env_presets = detect_env_presets();
+    Ok(DiscoveryReport { local_engines, env_presets })
+}
+
+#[tauri::command]
+pub async fn upsert_provider_profile(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    input: UpsertProviderInput,
+) -> Result<ApplyRoutesResult, String> {
+    require_window(&window, "main")?;
+    let _hub_guard = HUB_MUTATION_LOCK.lock().await;
+
+    let id = input.id.trim().to_string();
+    validate_profile_id(&id)?;
+    let name = input.name.trim().to_string();
+    if name.is_empty() || name.len() > 64 {
+        return Err("provider name must be 1-64 characters".to_string());
+    }
+    let default_model = input.default_model.trim().to_string();
+    if default_model.is_empty() || default_model.len() > 128 {
+        return Err("default model must be 1-128 characters".to_string());
+    }
+    let preset_id = clean_opt(input.preset_id);
+    if let Some(pid) = preset_id.as_deref()
+        && find_preset(pid).is_none()
+    {
+        return Err(format!("unknown preset '{pid}'"));
+    }
+    let api_key_env = clean_opt(input.api_key_env);
+    if let Some(env_name) = api_key_env.as_deref() {
+        validate_env_var_name(env_name)?;
+    }
+    let base_url = clean_opt(input.base_url);
+    let mut models: Vec<String> = input
+        .models
+        .into_iter()
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty() && m.len() <= 128)
+        .take(100)
+        .collect();
+    if !models.contains(&default_model) {
+        models.insert(0, default_model.clone());
+    }
+    let new_secret = clean_opt(input.api_key);
+
+    let (prev_opt, existing_profiles, routes) = {
+        let s = state.settings.lock();
+        (s.providers.iter().find(|p| p.id == id).cloned(), s.providers.clone(), s.routes.clone())
+    };
+
+    let candidate_base = base_url
+        .as_deref()
+        .or_else(|| preset_id.as_deref().and_then(find_preset).map(|p| p.default_base_url))
+        .unwrap_or_else(|| input.kind.default_base_url());
+    let is_local = input.is_local || is_loopback_base_url(candidate_base);
+
+    if candidate_base.starts_with("http://") || candidate_base.starts_with("https://") {
+        let check_cfg = ProviderConfig {
+            kind: input.kind,
+            model: default_model.clone(),
+            base_url: Some(candidate_base.to_string()),
+            api_key: None,
+            timeout_secs: 30,
+            coordinate_space: input.coordinate_space,
+        };
+        check_cfg.validate_url().map_err(|e| e.to_string())?;
+    } else if !candidate_base.starts_with("wss://") && !candidate_base.starts_with("ws://") {
+        return Err("base URL must use https://, wss://, or loopback http://".to_string());
+    }
+
+    // Strict cross-host credential non-reuse invariant:
+    // keep the old credential_name ONLY if kind and exact origin are unchanged.
+    // On origin change, always mint a fresh unique credential name so the newly written
+    // secret can never be deleted as `old_cred` or clobber another sharing profile.
+    let same_origin = prev_opt.as_ref().is_some_and(|prev| {
+        prev.kind == input.kind && matches_trusted_origin(prev.effective_base_url(), candidate_base)
+    });
+
+    let mut secret_to_write: Option<(String, String)> = None;
+    let mut old_cred_to_delete: Option<String> = None;
+    let credential_name = if let Some(secret_val) = new_secret.clone() {
+        let cred = if same_origin {
+            prev_opt
+                .as_ref()
+                .and_then(|p| p.credential_name.clone())
+                .unwrap_or_else(|| fresh_credential_name(&id))
+        } else {
+            if let Some(prev_cred) = prev_opt.as_ref().and_then(|p| p.credential_name.clone())
+                && !is_credential_shared(&existing_profiles, &prev_cred, &id)
+            {
+                old_cred_to_delete = Some(prev_cred);
+            }
+            fresh_credential_name(&id)
+        };
+        secret_to_write = Some((cred.clone(), secret_val));
+        Some(cred)
+    } else if same_origin {
+        prev_opt.as_ref().and_then(|p| p.credential_name.clone())
+    } else {
+        if let Some(prev_cred) = prev_opt.as_ref().and_then(|p| p.credential_name.clone())
+            && !is_credential_shared(&existing_profiles, &prev_cred, &id)
+        {
+            old_cred_to_delete = Some(prev_cred);
+        }
+        None
+    };
+
+    let is_local_profile = is_local && is_loopback_base_url(candidate_base);
+    let profile = ProviderProfile {
+        id: id.clone(),
+        name,
+        preset_id,
+        kind: input.kind,
+        base_url,
+        default_model,
+        models,
+        credential_name: credential_name.clone(),
+        api_key_env,
+        is_local: is_local_profile,
+        coordinate_space: input.coordinate_space,
+    };
+
+    let mut next_profiles = existing_profiles;
+    if let Some(slot) = next_profiles.iter_mut().find(|p| p.id == id) {
+        *slot = profile;
+    } else {
+        next_profiles.push(profile);
+    }
+
+    // Validate active routes with the in-memory secret override BEFORE touching Keychain!
+    let referenced = matches!(&routes.brain, RoleRoute::Profile { provider_id, .. } if provider_id == &id)
+        || matches!(&routes.live, RoleRoute::Profile { provider_id, .. } if provider_id == &id)
+        || matches!(&routes.stt, RoleRoute::Profile { provider_id, .. } if provider_id == &id)
+        || matches!(&routes.decider, RoleRoute::Profile { provider_id, .. } if provider_id == &id);
+    let prepared_opt = if referenced {
+        let keep_local = state.session.keep_local();
+        let policy =
+            dive_governance::PolicyEngine::effective_policy(&*state.session.governance).await;
+        let override_arg = new_secret.as_ref().map(|_| (id.as_str(), &new_secret));
+        let override_or_cleared = if new_secret.is_some() {
+            override_arg
+        } else if !same_origin {
+            Some((id.as_str(), &new_secret))
+        } else {
+            None
+        };
+        Some(prepare_routes(
+            &routes,
+            &next_profiles,
+            keep_local,
+            policy.allowed_providers.as_deref(),
+            state.live.is_active(),
+            override_or_cleared,
+        )?)
+    } else {
+        None
+    };
+
+    // Persist secret AFTER all validation passes, and before committing settings/runtime.
+    if let Some((ref cred, ref secret_val)) = secret_to_write {
+        storage::set_named_secret(cred, secret_val)?;
+    }
+
+    // Persist settings.json cleanly before deleting old credentials.
+    let save_res = {
+        let mut s = state.settings.lock();
+        s.providers = next_profiles;
+        sync_legacy_mirrors(&mut s);
+        storage::save_settings(&s)
+    };
+    if let Err(err) = save_res {
+        if let Some((ref cred, _)) = secret_to_write
+            && prev_opt.as_ref().and_then(|p| p.credential_name.as_deref()) != Some(cred.as_str())
+        {
+            storage::delete_named_secret(cred);
+        }
+        return Err(err);
+    }
+
+    if let Some(prepared) = prepared_opt {
+        commit_prepared_routes(&state, prepared)?;
+    }
+
+    if let Some(old) = old_cred_to_delete
+        && credential_name.as_deref() != Some(old.as_str())
+    {
+        storage::delete_named_secret(&old);
+    }
+
+    Ok(ApplyRoutesResult {
+        hub: current_hub_state(&state).await,
+        provider: current_provider_status(&state),
+        voice: state.voice.status(),
+        live: state.live.status(),
+    })
+}
+
+#[tauri::command]
+pub async fn delete_provider_profile(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    provider_id: String,
+) -> Result<ApplyRoutesResult, String> {
+    require_window(&window, "main")?;
+    let _hub_guard = HUB_MUTATION_LOCK.lock().await;
+
+    let id = provider_id.trim();
+    let (removed_cred, next_profiles, next_routes) = {
+        let s = state.settings.lock();
+        let Some(pos) = s.providers.iter().position(|p| p.id == id) else {
+            return Err(format!("unknown provider profile '{id}'"));
+        };
+        let mut profiles = s.providers.clone();
+        let removed = profiles.remove(pos);
+        let mut routes = s.routes.clone();
+        if matches!(&routes.brain, RoleRoute::Profile { provider_id: p, .. } if p == id) {
+            routes.brain = RoleRoute::Disabled;
+        }
+        if matches!(&routes.live, RoleRoute::Profile { provider_id: p, .. } if p == id) {
+            routes.live = RoleRoute::Disabled;
+        }
+        if matches!(&routes.stt, RoleRoute::Profile { provider_id: p, .. } if p == id) {
+            routes.stt = RoleRoute::Disabled;
+        }
+        if matches!(&routes.decider, RoleRoute::Profile { provider_id: p, .. } if p == id) {
+            routes.decider = RoleRoute::Local;
+        }
+        let cred_to_del =
+            removed.credential_name.filter(|c| !is_credential_shared(&profiles, c, id));
+        (cred_to_del, profiles, routes)
+    };
+
+    let keep_local = state.session.keep_local();
+    let policy = dive_governance::PolicyEngine::effective_policy(&*state.session.governance).await;
+    let prepared = prepare_routes(
+        &next_routes,
+        &next_profiles,
+        keep_local,
+        policy.allowed_providers.as_deref(),
+        state.live.is_active(),
+        None,
+    )?;
+
+    {
+        let mut s = state.settings.lock();
+        s.providers = next_profiles;
+        s.routes = next_routes;
+        sync_legacy_mirrors(&mut s);
+        storage::save_settings(&s)?;
+    }
+
+    commit_prepared_routes(&state, prepared)?;
+
+    if let Some(cred) = removed_cred {
+        storage::delete_named_secret(&cred);
+    }
+
+    Ok(ApplyRoutesResult {
+        hub: current_hub_state(&state).await,
+        provider: current_provider_status(&state),
+        voice: state.voice.status(),
+        live: state.live.status(),
+    })
+}
+
+#[tauri::command]
+pub async fn set_model_routes(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    routes: ModelRoutes,
+) -> Result<ApplyRoutesResult, String> {
+    require_window(&window, "main")?;
+    let _hub_guard = HUB_MUTATION_LOCK.lock().await;
+
+    let profiles = state.settings.lock().providers.clone();
+    let keep_local = state.session.keep_local();
+    let policy = dive_governance::PolicyEngine::effective_policy(&*state.session.governance).await;
+    let prepared = prepare_routes(
+        &routes,
+        &profiles,
+        keep_local,
+        policy.allowed_providers.as_deref(),
+        state.live.is_active(),
+        None,
+    )?;
+    {
+        let mut s = state.settings.lock();
+        s.routes = routes;
+        sync_legacy_mirrors(&mut s);
+        storage::save_settings(&s)?;
+    }
+    commit_prepared_routes(&state, prepared)?;
+    Ok(ApplyRoutesResult {
+        hub: current_hub_state(&state).await,
+        provider: current_provider_status(&state),
+        voice: state.voice.status(),
+        live: state.live.status(),
+    })
+}
+
+#[tauri::command]
+pub async fn probe_provider_profile(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    input: ProbeProfileInput,
+) -> Result<ProbeResult, String> {
+    require_window(&window, "main")?;
+    let existing = input.provider_id.as_deref().and_then(|pid| {
+        state.settings.lock().providers.iter().find(|p| p.id == pid.trim()).cloned()
+    });
+    let preset_id = clean_opt(input.preset_id);
+    let base_url = clean_opt(input.base_url);
+    let effective_base = base_url
+        .as_deref()
+        .or_else(|| preset_id.as_deref().and_then(find_preset).map(|p| p.default_base_url))
+        .unwrap_or_else(|| input.kind.default_base_url())
+        .to_string();
+
+    let keep_local = state.session.keep_local();
+    let policy = dive_governance::PolicyEngine::effective_policy(&*state.session.governance).await;
+    let model = clean_opt(input.model).unwrap_or_else(|| "probe".to_string());
+    // Never trust caller-supplied `provider_id` for governance checks.
+    check_policy_allowed(
+        preset_id.as_deref(),
+        input.kind,
+        None,
+        &model,
+        &effective_base,
+        keep_local,
+        policy.allowed_providers.as_deref(),
+    )?;
+
+    // Resolve secret strictly:
+    // 1. Inline API key supplied by user
+    // 2. Existing SAME-ORIGIN saved profile credential (respecting its saved api_key_env)
+    // 3. Origin-guarded preset default env var (NEVER arbitrary caller-supplied api_key_env)
+    let matched_existing = existing.as_ref().filter(|p| {
+        p.kind == input.kind && matches_trusted_origin(p.effective_base_url(), &effective_base)
+    });
+    let api_key = if let Some(k) = clean_opt(input.api_key) {
+        Some(RedactedSecret::new(k))
+    } else if let Some(prev) = matched_existing {
+        let mut temp = prev.clone();
+        if let Some(req_env) = clean_opt(input.api_key_env)
+            && validate_env_var_name(&req_env).is_ok()
+            && prev.api_key_env.as_deref() == Some(req_env.as_str())
+        {
+            temp.api_key_env = Some(req_env);
+        }
+        storage::resolve_profile_secret(&temp).0.map(RedactedSecret::new)
+    } else {
+        let temp_profile = ProviderProfile {
+            id: "probe".to_string(),
+            name: "probe".to_string(),
+            preset_id,
+            kind: input.kind,
+            base_url: Some(effective_base.clone()),
+            default_model: model.clone(),
+            models: vec![],
+            credential_name: None,
+            api_key_env: None,
+            is_local: is_loopback_base_url(&effective_base),
+            coordinate_space: None,
+        };
+        dive_model::default_env_var_for_profile(&temp_profile)
+            .and_then(|k| std::env::var(k).ok())
+            .filter(|v| !v.trim().is_empty())
+            .map(|s| RedactedSecret::new(s.trim().to_string()))
+    };
+
+    let cfg = ProviderConfig {
+        kind: input.kind,
+        model,
+        base_url: Some(effective_base),
+        api_key,
+        timeout_secs: 10,
+        coordinate_space: None,
+    };
+    Ok(probe_provider(&cfg).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_openai() -> ProviderProfile {
+        ProviderProfile {
+            id: "oa".into(),
+            name: "OpenAI".into(),
+            preset_id: Some("openai".into()),
+            kind: ProviderKind::Openai,
+            base_url: Some("https://api.openai.com/v1".into()),
+            default_model: "gpt-4o".into(),
+            models: vec!["gpt-4o".into(), "gpt-4o-mini-transcribe".into()],
+            credential_name: None,
+            api_key_env: None,
+            is_local: false,
+            coordinate_space: None,
+        }
+    }
+
+    #[test]
+    fn shared_provider_routes_brain_live_and_stt_and_enforces_policy() {
+        let oa = sample_openai();
+        let mut ollama = ProviderProfile {
+            id: "local".into(),
+            name: "Ollama".into(),
+            preset_id: Some("ollama".into()),
+            kind: ProviderKind::OpenaiCompat,
+            base_url: Some("http://127.0.0.1:11434/v1".into()),
+            default_model: "qwen2.5vl:7b".into(),
+            models: vec!["qwen2.5vl:7b".into()],
+            credential_name: None,
+            api_key_env: None,
+            is_local: true,
+            coordinate_space: None,
+        };
+        let routes = ModelRoutes {
+            brain: RoleRoute::Profile { provider_id: "oa".into(), model: None },
+            live: RoleRoute::Profile {
+                provider_id: "oa".into(),
+                model: Some("gpt-4o-realtime-preview".into()),
+            },
+            stt: RoleRoute::Profile {
+                provider_id: "oa".into(),
+                model: Some("gpt-4o-mini-transcribe".into()),
+            },
+            decider: RoleRoute::Local,
+        };
+
+        // Shared single OpenAI profile cleanly prepares all 3 roles.
+        let prepared =
+            prepare_routes(&routes, &[oa.clone(), ollama.clone()], false, None, false, None)
+                .unwrap();
+        assert!(prepared.brain.is_some());
+        assert_eq!(prepared.live.unwrap().kind, LiveKind::OpenaiRealtime);
+        assert_eq!(prepared.stt.unwrap().model, "gpt-4o-mini-transcribe");
+
+        // Active live session blocks route changes.
+        assert!(
+            prepare_routes(&routes, &[oa.clone(), ollama.clone()], false, None, true, None)
+                .is_err()
+        );
+
+        // Custom HTTP base URL MUST NEVER fall back to public cloud Live WS (P0 #1).
+        let mut proxy_oa = oa.clone();
+        proxy_oa.base_url = Some("https://proxy.example.com/v1".into());
+        assert!(live_ws_url_for_profile(&proxy_oa, LiveKind::OpenaiRealtime).is_err());
+
+        // keep_local blocks cloud routes while allowing loopback Ollama.
+        assert!(
+            prepare_routes(&routes, &[oa.clone(), ollama.clone()], true, None, false, None)
+                .is_err()
+        );
+        let local_routes = ModelRoutes {
+            brain: RoleRoute::Profile { provider_id: "local".into(), model: None },
+            live: RoleRoute::Disabled,
+            stt: RoleRoute::Disabled,
+            decider: RoleRoute::Local,
+        };
+        assert!(
+            prepare_routes(&local_routes, &[oa.clone(), ollama.clone()], true, None, false, None)
+                .is_ok()
+        );
+
+        // allowed_providers uses canonical runtime identity (spoofed profile_id="ollama" blocked!).
+        let mut spoofed = oa.clone();
+        spoofed.id = "ollama".into();
+        let spoof_routes = ModelRoutes {
+            brain: RoleRoute::Profile { provider_id: "ollama".into(), model: None },
+            live: RoleRoute::Disabled,
+            stt: RoleRoute::Disabled,
+            decider: RoleRoute::Local,
+        };
+        let allow = vec!["ollama".to_string()];
+        assert!(
+            prepare_routes(&spoof_routes, &[spoofed], false, Some(&allow), false, None).is_err()
+        );
+        assert!(
+            prepare_routes(&local_routes, &[oa, ollama.clone()], false, Some(&allow), false, None)
+                .is_ok()
+        );
+
+        // Fresh credential names are unique and <= 64 chars.
+        let c1 = fresh_credential_name("my-provider");
+        let c2 = fresh_credential_name("my-provider");
+        assert_ne!(c1, c2);
+        assert!(c1.len() <= 64);
+
+        // Shared credential detection protects remaining profiles on delete.
+        ollama.credential_name = Some("shared-key".into());
+        let mut copy = ollama.clone();
+        copy.id = "local-2".into();
+        assert!(is_credential_shared(&[ollama, copy], "shared-key", "local"));
+    }
+}
