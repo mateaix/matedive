@@ -10,7 +10,7 @@
 
 ## 現在のステータス
 
-**v0.1.0 リリース準備完了**（macOS 優先、Windows/Linux アダプタ予約、**R39** まで検証済み）。投機的ストリーミング実行・実行中 `SteeringQueue`・`TaskManager`/`TaskDelegator`・`AppNotesStore`・マスク済み `RunHistoryStore`・クロスアプリエイリアス解決・3 層 fail-closed グラウンディング（サニタイズ済み `ancestor`/`dialog`、`AXValue` 読み戻し検証、機密欄 `AXValue` スキップ、`Drive` 有界リカバリ）付き Agent Harness、常駐 `SCStream` キャプチャ＋静黙監視、承認制・有界 macOS `NSPasteboard` 読み取り（`<UNTRUSTED_CLIPBOARD>`）、難読化対策安全ゲート（`merge_held_modifiers`・`ElementFocus`/`Copy` 保護・PEM/KV マスク）、キーコードトースト・`Step`/`Answer` TTL 自動フェード注釈・`prefers-reduced-motion` 対応・固定停止ピル・操作引き継ぎ再開バナー付きオーバーレイ、OpenAI Realtime / Gemini Live 双方向ライブ（**9 ツール**・両バックエンドでの bbox 付き差分動画と動的リベース）、`EarlyTranscriber` 投機的 STT（ループバック取消検証済み）、キーチェーン＋`0o600` 設定/ローテーション監査 JSONL（タスク TTL・ロールバック拒否）、ループバック MCP（9 ツール）＆ HMAC ガバナンス REST API、初回 `ReadinessPanel`・カスタムグローバルホットキー・履歴/メモパネル・**150 キー × 5 言語**（キー・プレースホルダ一致）付きピル HUD、`matedive-cli`（`smoke`・`doctor`・`plan`・オフライン `replay`・`mcp`）、5 件の E2E、11 件の Criterion `0.8.2` ベンチマーク（`protocol_parse_line`: `647.62 ns`、`safety_gate_evaluate_and_deny`: `12.428 µs`、`voice_vad_trim_3s_pcm`: `36.352 µs`、`vision_diff_box_crop_1280x800`: `2.3083 ms`）を備えています。詳細は [docs/development/LEDGER.md](docs/development/LEDGER.md) を参照してください。
+**v0.1.0 リリース準備完了**（**R52** まで検証済み）。macOS ネイティブバックエンドはローカルおよび CI で実動作検証済みです。Pure Rust の Windows（`windows-sys` GDI キャプチャ・`SendInput`・厳格な UIPI ゲート・`WH_MOUSE_LL`/`WH_KEYBOARD_LL` フック・`windows 0.62` STA COM UIA・`bundle.windows`）および Linux（`x11rb` X11/RandR/XTest・`XInput2TakeoverMonitor`・`/proc`+`btime` プローブ・`grim` Wayland キャプチャ専用・`zbus 6.8` AT-SPI2 ワーカー・`tests/x11_xvfb.rs`）バックエンドは macOS 上でクロスターゲットコンパイル検証済みで、3 OS の GitHub Actions CI/Release マトリクス（`macos-latest`・`windows-latest`・`ubuntu-24.04`）に接続されています。Wayland のポインタ/キーボード注入は RemoteDesktop/EIS ポータル許可まで fail-closed です。`recheck_frame_drift`・`RepeatGuard`・`ProgressGuard`・`BudgetGuard`・`matedive-cli connect`（`claude-code`/`codex`/`opencode`/`cursor`/`antigravity`）・プリエンプティブ `mcp --stdio`・**191 キー × 5 言語** i18n（`ReadinessPanel` 機能バッジ含む）・9 ツール Live Multimodal・ループバック MCP/HMAC ガバナンス API・5 件の E2E・11 件の Criterion ベンチマークを備えています。詳細は [docs/development/LEDGER.md](docs/development/LEDGER.md) を参照してください。
 
 ## クイックスタート
 
@@ -19,6 +19,7 @@ cd apps/desktop && npm install && npm test && npm run build && cd ../..
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo run -p dive-runtime --bin matedive-cli -- connect cursor --dry-run --json
 cargo run -p dive-runtime --bin matedive-cli -- smoke
 cargo run -p dive-runtime --bin matedive-cli -- doctor
 printf 'scroll 640 400 0 -120\ndone "ok"\n' | cargo run -p dive-runtime --bin matedive-cli -- replay --mode dry-run --json

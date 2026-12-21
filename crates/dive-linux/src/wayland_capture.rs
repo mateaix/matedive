@@ -75,7 +75,7 @@ struct WaylandCaptureInner {
     gate: ChangeGate,
 }
 
-/// Capture-only Wayland backend powered by `grim` (for wlroots compositors like Sway/Hyprland).
+/// Wayland capture-only backend powered by `grim` (for wlroots compositors like Sway/Hyprland).
 pub struct WaylandGrimCapture {
     inner: Mutex<WaylandCaptureInner>,
     secure_rects: Arc<Mutex<Vec<Rect>>>,

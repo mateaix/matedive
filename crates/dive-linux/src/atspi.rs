@@ -175,10 +175,44 @@ pub fn linux_backends_shared(
         let env = LinuxSessionEnv::from_env();
         let backends = match env.display_server() {
             crate::session::DisplayServer::X11 => {
-                crate::x11_backend::x11_backends_shared(hook_active, secure_rects.clone(), None)
+                let atspi = std::sync::Arc::new(crate::linux_atspi::LiveLinuxAccessibility::new(
+                    secure_rects.clone(),
+                ));
+                crate::x11_backend::x11_backends_shared(
+                    hook_active,
+                    secure_rects.clone(),
+                    Some(atspi),
+                )
             }
             crate::session::DisplayServer::Wayland => {
-                crate::wayland_capture::wayland_backends_shared(env, secure_rects.clone())
+                let atspi = std::sync::Arc::new(crate::linux_atspi::LiveLinuxAccessibility::new(
+                    secure_rects.clone(),
+                ));
+                let mut b =
+                    crate::wayland_capture::wayland_backends_shared(env, secure_rects.clone());
+                struct SharedAx(std::sync::Arc<crate::linux_atspi::LiveLinuxAccessibility>);
+                impl AccessibilityBackend for SharedAx {
+                    fn elements(&self, scope: CaptureScope) -> Vec<AxElement> {
+                        self.0.elements(scope)
+                    }
+                    fn secure_rects(&self, scope: CaptureScope) -> Vec<dive_protocol::Rect> {
+                        self.0.secure_rects(scope)
+                    }
+                    fn is_focused_secure(&self) -> Result<bool, String> {
+                        self.0.is_focused_secure()
+                    }
+                    fn perform_press(&self, n: u32) -> Result<(), String> {
+                        self.0.perform_press(n)
+                    }
+                    fn perform_focus(&self, n: u32) -> Result<(), String> {
+                        self.0.perform_focus(n)
+                    }
+                    fn perform_type(&self, n: u32, text: &str) -> Result<(), String> {
+                        self.0.perform_type(n, text)
+                    }
+                }
+                b.ax = Box::new(SharedAx(atspi));
+                b
             }
             crate::session::DisplayServer::Unknown => Backends {
                 capture: Box::new(LinuxCapture),

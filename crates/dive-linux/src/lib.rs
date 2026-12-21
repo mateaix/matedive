@@ -4,6 +4,8 @@
 
 pub mod atspi;
 pub mod keys;
+#[cfg(target_os = "linux")]
+pub mod linux_atspi;
 pub mod session;
 #[cfg(target_os = "linux")]
 pub mod wayland_capture;
@@ -18,6 +20,8 @@ pub use atspi::{
     is_atspi_writable, linux_backends, linux_backends_shared, suppress_atspi_readback_echo,
 };
 pub use keys::{evdev_keycode, keysym};
+#[cfg(target_os = "linux")]
+pub use linux_atspi::LiveLinuxAccessibility;
 pub use session::{
     DisplayServer, LinuxSessionEnv, detect_display_server, validate_x11_fullscreen_grab,
 };

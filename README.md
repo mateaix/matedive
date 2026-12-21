@@ -10,7 +10,7 @@ It delivers a local-first execution plane inspired by OpenAI Skydive and Freefal
 
 ## Status
 
-**v0.1.0 Release Ready** (macOS-first, Windows/Linux adapter traits reserved, hardened through **R39**). Includes the real HTTP/SSE Agent Harness with speculative streaming execution, mid-flight `SteeringQueue`, `TaskManager`/`TaskDelegator`, bounded `AppNotesStore` (`<UNTRUSTED_APP_NOTES>`), redacted `RunHistoryStore`, cross-app alias resolver, 3-tier fail-closed AX/semantic/visual grounding (sanitized `ancestor`/`dialog` context, `AXValue` readback verification, sensitive-field `AXValue` skip, `-25206` fallback, bounded `Drive` recovery), persistent `SCStream` capture with own-window exclusion & target-app `sourceRect` cropping, approval-gated bounded macOS `NSPasteboard` readback (`<UNTRUSTED_CLIPBOARD>`), adversarial de-obfuscation (`merge_held_modifiers`, `ElementFocus` & `Copy` guards, standalone PEM/KV redaction), multi-display overlays with live key-chord toast pill, tutoring `Step`/`Answer` TTL auto-fade, `prefers-reduced-motion` parity, stationary Stop pill & takeover pause/resume UX, full-duplex Live Multimodal (OpenAI Realtime & Gemini Live, **9 safety-gated tools**, atomic bbox-tagged delta-box video & dynamic rebase eviction on both backends), `EarlyTranscriber` speculative STT with multi-clause VAD trim, live RMS mic-level metering & loopback-tested cancellation, macOS Keychain secret storage & atomic `0o600` settings/rotating audit JSONL persistence (with task TTL expiry & policy rollback rejection), desktop-hosted loopback MCP (9 tools) & HMAC-signed governance REST API (`RemoteTaskIngress`), minimalist top-center floating pill HUD with first-run `ReadinessPanel`, customizable global hotkeys (`e.code` rollback), History/Notes drawer & **150-key × 5-language i18n** (key + `{placeholder}` parity), `matedive-cli` (`smoke`, `doctor`, `plan`, offline `replay`, `mcp`), 5-test E2E suite incl. real macOS Cocoa `FixtureApp` (`tests/e2e`), and 11 Criterion `0.8.2` benchmarks (`benchmarks/`). See [docs/development/LEDGER.md](docs/development/LEDGER.md) for exact test evidence and benchmark timings (`protocol_parse_line`: `647.62 ns`, `safety_gate_evaluate_and_deny`: `12.428 µs`, `voice_vad_trim_3s_pcm`: `36.352 µs`, `vision_diff_box_crop_1280x800`: `2.3083 ms`).
+**v0.1.0 Release Ready** (hardened through **R52**). Live native macOS backend is runtime-verified locally & in CI; pure-Rust Windows (`windows-sys` GDI capture, `SendInput`, strict UIPI gate, `WH_MOUSE_LL`/`WH_KEYBOARD_LL` hooks, `windows 0.62` STA COM UIA, `bundle.windows`) and Linux (`x11rb` X11/RandR/XTest, `XInput2TakeoverMonitor`, `/proc`+`btime` probe, `grim` Wayland capture-only, `zbus 6.8` AT-SPI2 worker, `tests/x11_xvfb.rs`) backends are cross-target compiled on macOS and wired into the 3-OS GitHub Actions CI/Release matrix (`macos-latest`, `windows-latest`, `ubuntu-24.04`). Wayland pointer/keyboard injection remains fail-closed pending RemoteDesktop/EIS portal consent. Includes the real HTTP/SSE Agent Harness with speculative streaming execution, mid-flight `SteeringQueue`, `TaskManager`/`TaskDelegator`, TOCTOU approval `recheck_frame_drift`, `RepeatGuard`, `ProgressGuard`, saturating `BudgetGuard` (`MATEDIVE_MAX_BUDGET_MICRO_USD`), bounded `AppNotesStore` (`<UNTRUSTED_APP_NOTES>`), redacted `RunHistoryStore`, cross-app alias resolver, 3-tier fail-closed grounding, persistent `SCStream` capture, approval-gated bounded macOS `NSPasteboard` readback, adversarial de-obfuscation, multi-display overlays, full-duplex Live Multimodal (OpenAI Realtime & Gemini Live, **9 safety-gated tools**), `EarlyTranscriber` speculative STT, OS Keychain & atomic `0o600` settings/rotating audit JSONL, loopback MCP (9 tools) & HMAC-signed governance REST API, `matedive-cli connect` for 5 MCP hosts (`claude-code`, `codex`, `opencode`, `cursor`, `antigravity`) with cancel-safe preemptible `mcp --stdio`, floating pill HUD with localized `ReadinessPanel` capability badges & **191-key × 5-language i18n** (key + `{placeholder}` parity), 5-test E2E suite incl. real macOS Cocoa `FixtureApp` (`tests/e2e`), and 11 Criterion `0.8.2` benchmarks (`benchmarks/`). See [docs/development/LEDGER.md](docs/development/LEDGER.md) for exact test evidence and benchmark timings.
 
 ## Architecture
 
@@ -40,7 +40,10 @@ cargo run -p xtask -- check
 cargo run -p xtask -- verify-schemas
 cargo test --workspace
 
-# 3. Run offline smoke, diagnostics, replay safety audit, E2E suite, MCP stdio, and benchmarks
+# 3. Connect an MCP host (claude-code | codex | opencode | cursor | antigravity)
+cargo run -p dive-runtime --bin matedive-cli -- connect cursor --dry-run --json
+
+# 4. Run offline smoke, diagnostics, replay safety audit, E2E suite, MCP stdio, and benchmarks
 cargo run -p dive-runtime --bin matedive-cli -- smoke
 cargo run -p dive-runtime --bin matedive-cli -- doctor
 printf 'scroll 640 400 0 -120\ndone "ok"\n' | cargo run -p dive-runtime --bin matedive-cli -- replay --mode dry-run --json
@@ -48,7 +51,7 @@ cargo run -p xtask -- e2e
 cargo run -p xtask -- bench
 printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | cargo run -p dive-runtime --bin matedive-cli -- mcp --stdio
 
-# 4. Build macOS desktop .app and .dmg bundles
+# 5. Build macOS desktop .app and .dmg bundles (Windows/Linux bundles via GitHub Actions release.yml)
 cd apps/desktop && cargo tauri build --bundles app,dmg
 ```
 

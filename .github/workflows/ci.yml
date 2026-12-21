@@ -35,6 +35,7 @@ jobs:
             libasound2-dev \
             libssl-dev \
             pkg-config \
+            xauth \
             xvfb
 
       - name: Setup Rust toolchain
@@ -70,6 +71,10 @@ jobs:
 
       - name: Workspace tests
         run: cargo test --workspace
+
+      - name: Linux Xvfb live X11 E2E test
+        if: runner.os == 'Linux'
+        run: xvfb-run -a cargo test -p dive-linux --test x11_xvfb -- --nocapture
 
       - name: CLI smoke & doctor
         run: |

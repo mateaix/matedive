@@ -1,4 +1,4 @@
-# Multi-Platform Architecture Roadmap (R40–R45)
+# Multi-Platform Architecture Roadmap (R40–R52)
 
 Clean-room MIT multi-platform hardening roadmap informed by an architectural comparison against Vercel Labs' `agent-desktop` (Apache-2.0, read-only reference) and Freefall (MIT, read-only reference).
 
@@ -25,9 +25,15 @@ MateDive preserves its strict acyclic DAG across all platforms:
 | **R43** | Windows Readiness | `dive-windows`: full `VK_*` table, UIPI integrity gate (`elevation.rs`), Effective DPI enumeration (`display.rs`), WGC/GDI 200ms fallback planner (`capture.rs`), UIA security/role classifier & `WindowsBackends` | 100% cross-host testable pure state machines ready for Win32/UIA/WGC bindings without touching `dive-runtime`. |
 | **R44** | Linux Readiness | `dive-linux`: full X11 keysym + evdev table, `LinuxSessionEnv` (X11/Wayland/Portal consent/compositor grab guard), AT-SPI2 multi-toolkit verifier (GTK4 role-61, Qt `READ_ONLY`, `NoReply` in-flight semantics) & `LinuxBackends` | 100% cross-host testable pure state machines ready for `zbus`/`x11rb`/`reis` bindings without touching `dive-runtime`. |
 | **R45** | Desktop Wiring & A11y | `dive-windows`/`dive-linux` target deps in `src-tauri/Cargo.toml`, `storage::held_journal_dir()`, `diagnostics::private_fs_and_delivery`, `PlatformCapabilities` UI helpers + `ReadinessPanel` capability badges, R39 a11y fixes in `HotkeysPanel` & `HistoryAndNotesPanel` | Complete zero-conflict foundation (`bb0d521`). |
-| **R46** | Desktop Wrap-Up & 5-Locale i18n | `lib.rs` OS-gated `windows_backends()`/`linux_backends()`, `HeldJournal` startup attach & stale sweep, `get_platform_capabilities` IPC, `FloatingAssistant.tsx` wiring, **7 `readiness.cap.*` keys × 5 locales** (`191` keys total) | Complete across desktop host, UI, and 5-language i18n. *(Only v0.2 live Win32/UIA/WGC & Linux `zbus`/`x11rb`/`reis` OS bindings remain.)* |
+| **R46** | Desktop Wrap-Up & 5-Locale i18n | `lib.rs` OS-gated `windows_backends()`/`linux_backends()`, `HeldJournal` startup attach & stale sweep, `get_platform_capabilities` IPC, `FloatingAssistant.tsx` wiring, **7 `readiness.cap.*` keys × 5 locales** (`191` keys total) | Complete across desktop host, UI, and 5-language i18n. |
+| **R47** | Runtime Guards & MCP Connect | `recheck_frame_drift` (TOCTOU approval guard), `RepeatGuard`, `ProgressGuard`, `BudgetGuard` (`MATEDIVE_MAX_BUDGET_MICRO_USD`), cancel-safe preemptible `mcp --stdio`, `matedive-cli connect <claude-code\|codex\|opencode\|cursor\|antigravity>` (`toml_edit`, deepest-ancestor symlink & `O_NOFOLLOW` checks) | Fail-closed loop/budget guards across all OS backends plus one-command MCP host onboarding. |
+| **R48** | 3-OS CI/Release & Win Capture | `.github/workflows/{ci,release}.yml` (`macos-latest`, `windows-latest`, `ubuntu-24.04`), pure-Rust `windows-sys` GDI capture (`win_capture.rs`, Effective DPI, RAII DCs, `exclude_hwnd_from_capture` wired into `src-tauri`) | Automated 3-OS build/test/bundle pipelines and live Windows screen capture backend. |
+| **R49** | Windows Input, UIPI & Hooks | Pure-Rust `win_input.rs` (`SendInput`, `WINDOWS_EVENT_TAG`, strict UIPI `WindowFromPoint` / `UnknownBestEffort` gate, NFKC `ShellExecuteW`, `GlobalSize`-bounded clipboard, `WaitForSingleObject` liveness) and `win_hooks.rs` (`WH_MOUSE_LL`/`WH_KEYBOARD_LL`, 1000ms double-Esc, `catch_unwind`) | Complete Windows physical injection safety and hardware takeover hooks wired into `src-tauri`. |
+| **R50** | Windows UIA & Installer Config | Pure-Rust `windows 0.62` STA COM UIA worker (`win_uia.rs`, HiDPI `window_dpi_scale`, `MAX_ELEMENTS = 150`, live drift/read-only/security verification, shared `secure_rects`) and `tauri.conf.json` `bundle.windows` (`downloadBootstrapper`, WiX/NSIS) | Live Windows semantic grounding and capture masking with installer packaging config. |
+| **R51** | Linux X11/XI2 & Wayland `grim` | Pure-Rust `x11rb` X11 capture/input/RandR + `XInput2TakeoverMonitor` (`XIQueryVersion(2, 2)`, per-device XTEST `sourceid` filter), `/proc/<pid>/stat` + `btime` probe, and `grim` Wayland capture (`wayland_capture.rs`, fail-closed input) | Live X11 capture/input/takeover wired into `src-tauri` and bounded Wayland capture-only path. |
+| **R52** | Linux AT-SPI2, Xvfb CI & Docs | Pure-Rust `zbus 6.8` AT-SPI2 worker (`linux_atspi.rs`, sync worker thread, official `AtspiStateType`/`AtspiRole` constants, `GetConnectionUnixProcessID`, `GetAttributes` password check, live re-verify, `NoReply` `InFlight` semantics), `tests/x11_xvfb.rs` in Ubuntu CI, docs & 5-README sync | Complete 3-OS pure-Rust backend suite; Wayland input remains fail-closed pending Portal/EIS. |
 
-## 3. Completion Status (R40–R46)
+## 3. Completion Status (R40–R52)
 
 - **R40 (`0a7b457`)**: Done & pushed.
 - **R41 (`ab2b762`)**: Done & pushed.
@@ -35,10 +41,17 @@ MateDive preserves its strict acyclic DAG across all platforms:
 - **R43 (`ddf3ece`)**: Done & pushed.
 - **R44 (`836d09d`)**: Done & pushed.
 - **R45 (`bb0d521`)**: Done & pushed.
-- **R46**: Complete & verified (all R40–R46 foundation & desktop wiring closed).
+- **R46 (`9c11e4b`)**: Done & pushed.
+- **R47 (`8e6f754`)**: Done & pushed.
+- **R48 (`deefc65`)**: Done & pushed.
+- **R49 (`d28ed44`)**: Done & pushed.
+- **R50 (`93b18e7`)**: Done & pushed.
+- **R51 (`18f2db5`)**: Done & pushed.
+- **R52**: Completing verification, independent Grand Final review, commit, and push.
 
 ## 4. Verification Discipline
 
-- Pure decision logic is isolated from OS syscalls so **macOS CI** executes Windows and Linux state-machine unit tests directly via `cargo test --workspace`.
-- Unimplemented live OS hooks on non-matching platforms always fail closed with explicit `Err(...)` messages — never stubbed `Ok(...)` success paths.
+- **macOS (`aarch64-apple-darwin`)**: live native runtime-verified locally and in CI (`cargo test --workspace`, E2E incl. Cocoa `FixtureApp`, `matedive-cli smoke`/`doctor`).
+- **Windows (`x86_64-pc-windows-msvc`) & Linux (`x86_64-unknown-linux-gnu`)**: pure-Rust OS backends are implemented and cross-target compiled cleanly on macOS (`cargo check --target ... --all-targets`), with pure state-machine unit tests executed on macOS and native runtime execution wired into GitHub Actions 3-OS CI (`windows-latest`, `ubuntu-24.04` + `xvfb-run -a cargo test -p dive-linux --test x11_xvfb`). *(Windows/Linux native runtime tests are NOT claimed as passed locally on macOS.)*
+- Wayland pointer/keyboard injection remains fail-closed until RemoteDesktop/EIS Portal consent is implemented.
 - Every round runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `matedive-cli smoke`, independent adversarial review, `LEDGER.md` update, and immediate `git commit` + `git push origin main`.

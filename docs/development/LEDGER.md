@@ -1930,3 +1930,46 @@ Independent reviewer subagent (`R51 Adversarial Reviewer`) initially returned **
 
 ### Next Round (R52)
 Implement `dive-linux` L2 (`linux_atspi.rs` live `zbus` AT-SPI2 backend + KWin `ScreenShot2` D-Bus capture + `tests/x11_xvfb.rs` wired into CI), sync docs & all 5 root READMEs truthfully with R47–R52 status, and run the Grand Final R47–R52 Adversarial Audit.
+
+## R52 Execution Log — `dive-linux` L2 (Pure-Rust `zbus` AT-SPI2 Backend, Xvfb CI E2E & R47–R52 Docs Sync)
+
+### Completed Capabilities
+- `crates/dive-linux/Cargo.toml`: added target-gated pure-Rust `tokio.workspace = true` and `zbus = { version = "6.8", default-features = false, features = ["tokio", "proxy"] }`.
+- `crates/dive-linux/src/linux_atspi.rs` (`#[cfg(target_os = "linux")]`):
+  - Dedicated synchronous OS worker thread driving a single-threaded Tokio runtime (`sync_channel(32)`, 3s `ATSPI_TIMEOUT`), connecting via `org.a11y.Bus.GetAddress` to the private accessibility bus.
+  - Uses `uncached_proxy` (`CacheProperties::No`) everywhere and reuses one `Accessible` proxy per node across `snapshot_atspi`, `check_focused_secure`, and `inspect_live_node` (eliminating `zbus 6.8` `CacheProperties::Lazily` `GetAll` + match-rule storms).
+  - Exact GNOME `at-spi2-core` constants: `AtspiStateType` (`ACTIVE=1`, `EDITABLE=7`, `ENABLED=8`, `FOCUSED=12`, `SENSITIVE=24`, `SHOWING=25`, word-1 `READ_ONLY=43 -> 1 << 11`) and `AtspiRole` (`40`, `61`, `79`, `43`, `62`, `7`, `11`, `88`, `8`, `34`, `45`, `44`, `36`, `16`).
+  - Uses `org.freedesktop.DBus.GetConnectionUnixProcessID` for own-PID exclusion and `CaptureScope::Private(binding)` PID matching, verifying `LiveLinuxProcessProbe.start_time_us(binding.pid)` *before* iterating apps.
+  - Fail-closed `get_proxy_is_password_attr` (`GetAttributes()` checking `text-input-type`/`html-input-type`/`type == "password"`): only unambiguous `UnknownMethod`/`NotSupported`/`InvalidArgs` yield `Ok(false)`; transient D-Bus/timeout errors mask & skip subtrees in `snapshot_atspi` and fail closed (`Err`) in `inspect_live_node` / `check_focused_secure`.
+  - Preserves cached `secure_rects` on transient `elements()` errors (never unmasking visible password fields; scope switches clear via caller).
+  - Enforces live re-verification across `Press`, `Focus`, and `Type` (`is_atspi_secure` on both live and cached roles, `ENABLED && SENSITIVE`, live `EDITABLE && !READ_ONLY`, `LINUX_TYPE_CHAR_LIMIT = 1_000`, `suppress_atspi_readback_echo`).
+  - Inverted `SetTextContents` error classification: `is_unambiguous_before_send_error` allowlists only unambiguous pre-delivery errors; all others (`NoReply`, timeout, disconnect, unknown) classify as `DeliveryPhase::InFlight` and return `{phase:?}, {outcome:?}` with `"in-flight, do not retry blindly"` when `DeliveredUnverified`.
+  - `check_focused_secure` prunes inactive top-level windows only at `depth == 1` and tracks `saw_state_err` so unreachable sibling nodes never mask a hung password window into `Ok(false)`.
+- `crates/dive-linux/src/atspi.rs` & `lib.rs`: wired `LiveLinuxAccessibility` into `linux_backends_shared` for both X11 and Wayland sessions.
+- `crates/dive-linux/src/wayland_capture.rs`: removed unused `is_kde_plasma_session()` helper (Wayland capture stays `grim`-only; KWin `ScreenShot2` deferred to avoid dead/misleading code).
+- `crates/dive-linux/tests/x11_xvfb.rs` & `.github/workflows/ci.yml`: added live Xvfb X11 integration test (gracefully skips when `DISPLAY` unset or on Wayland), installed `xauth` alongside `xvfb` under `--no-install-recommends`, and wired `xvfb-run -a cargo test -p dive-linux --test x11_xvfb -- --nocapture` into `ubuntu-24.04` CI.
+- Synced `docs/architecture/multi-platform-roadmap.md`, `docs/architecture/freefall-parity-matrix.md`, and all 5 root READMEs (`README.md`, `README.zh-CN.md`, `README.ja.md`, `README.es.md`, `README.ko.md`) to **R52**, **191-key × 5-language i18n**, `matedive-cli connect`, and truthful macOS-local vs Windows/Linux-CI status.
+
+### Verification Evidence (R52)
+- Full suite run (`task-5299`, prior to final P1 fixes in `dive-linux/src/linux_atspi.rs` and `ci.yml`):
+  - YAML check (`ci.yml`, `release.yml`): **OK**.
+  - `cd apps/desktop && npm test && npm run build`: **22/22 Vitest passed**, `tsc --noEmit && vite build` **PASS** (`144 ms`).
+  - `cargo run -p xtask -- check`: **PASS**; `cargo run -p xtask -- verify-schemas`: **4/4 + 3/3 passed**.
+  - `cargo test --workspace`: **174 passed, 0 failed, 0 ignored** (incl. `matedive-desktop` 16/16, `tests/e2e` 5/5).
+  - `matedive-cli smoke`: **OK**; `matedive-cli doctor`: **6/6 PASS**; `matedive-cli connect cursor --dry-run --json`: **OK**.
+- Post-P1-fix targeted verification (`task-5319`):
+  - `cargo fmt --all`: **PASS**.
+  - `cargo check --target x86_64-unknown-linux-gnu --all-targets -p dive-linux`: **PASS** (`2.89s`, zero warnings).
+  - `cargo check --target x86_64-pc-windows-msvc --all-targets -p dive-windows`: **PASS** (`0.13s`, zero warnings).
+  - `ci.yml` YAML check: **OK**.
+  - `cargo clippy -p dive-linux --all-targets -- -D warnings`: **PASS** (`3.86s`, zero warnings).
+  - `cargo test -p dive-linux`: **4/4 passed**.
+- **Honest OS runtime note**: Live macOS backend (`aarch64-apple-darwin`) is runtime-verified locally. Windows (`x86_64-pc-windows-msvc`) and Linux (`x86_64-unknown-linux-gnu`) live OS backends are cross-target compiled cleanly on macOS with pure state-machine unit tests executed on macOS; native Windows/Linux runtime tests (including `x11_xvfb`) are executed by GitHub Actions 3-OS CI (`windows-latest`, `ubuntu-24.04`) and are **not** claimed as executed locally on macOS.
+
+### Adversarial Review Summary (R52 — Grand Final R47–R52 Audit)
+Independent reviewer subagent (`Grand Final R47-R52 Adversarial Reviewer`) audited R52 plus R47–R51 spot checks (`dive-runtime` DAG isolation, release workflow permissions/checksums, 5-README & 191-key i18n parity, clean-room MIT compliance). Initial verdict was **NO-GO (0 P0 / 5 P1 / 8 P2)**. Fixed all 5 P1 findings (fail-closed `GetAttributes`, safe `InFlight`-default `SetTextContents` error classification, `CacheProperties::No` + single `Accessible` proxy reuse, preserved `secure_rects` on transient errors & pre-loop `Private(binding)` liveness check, `xauth` in `ci.yml`) plus key P2s (`SHOWING`, `ENABLED && SENSITIVE`, `FOCUSED_NOT_FOUND_ERR` reconnect guard, `saw_state_err` fail-closed). Re-review returned **Verdict: GO (0 P0 / 0 P1)**.
+
+### Deferred Non-Blocking Notes (Post-R52)
+- Wayland pointer/keyboard injection remains fail-closed pending RemoteDesktop/EIS Portal consent.
+- Minor P2 cleanup candidates: `SharedAx` deduplication & stale fallback docstrings in `dive-linux/src/atspi.rs`, `thread::spawn` result handling, and adaptive worker queue wait timeout.
+
