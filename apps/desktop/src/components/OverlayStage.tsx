@@ -209,6 +209,8 @@ function drawAnnotation(
 export function OverlayStage() {
   const { t } = useI18n();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const lastRectsSigRef = useRef<string>('');
   const snapRef = useRef<OverlaySnapshot>(INITIAL_SNAPSHOT);
   const hoveredRef = useRef<Set<string>>(new Set());
   const rafRef = useRef<number>(0);
@@ -368,13 +370,78 @@ export function OverlayStage() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  if (!snap.visible) return null;
-
   const confirm = snap.confirm;
   const showStopPill =
     snap.visible &&
     (snap.buddy.state === 'working' || snap.buddy.state === 'thinking') &&
     !confirm;
+  const confirmKey = confirm
+    ? `${confirm.confirm_id}@${Math.round(snap.buddy.pos.x)},${Math.round(snap.buddy.pos.y)}`
+    : '';
+  const interactiveKey = `${snap.visible ? 1 : 0}|${showStopPill ? 1 : 0}|${confirmKey}|${snap.annotations.map((a) => `${a.id}:${a.shape}:${Math.round(a.rect?.x ?? 0)},${Math.round(a.rect?.y ?? 0)}:${a.text ? 1 : 0}:${a.shape === 'step' ? (stepPopTransform(a.progress, reducedMotion).opacity > 0.05 ? 1 : 0) : 1}:${a.progress >= 1 ? 1 : 0}`).join(';')}`;
+
+  useEffect(() => {
+    if (!isTauriHost()) return;
+    const sendRects = (rects: Array<{ x: number; y: number; w: number; h: number }>) => {
+      const sig = JSON.stringify(rects);
+      if (sig === lastRectsSigRef.current) return;
+      lastRectsSigRef.current = sig;
+      void invoke('overlay_set_interactive_rects', { rects }).catch(() => undefined);
+    };
+    if (!snap.visible) {
+      sendRects([]);
+      return;
+    }
+    let raf = 0;
+    const measure = () => {
+      raf = 0;
+      const root = rootRef.current;
+      if (!root) {
+        sendRects([]);
+        return;
+      }
+      const rects: Array<{ x: number; y: number; w: number; h: number }> = [];
+      for (const el of root.querySelectorAll<HTMLElement>('[data-overlay-interactive="true"]')) {
+        const r = el.getBoundingClientRect();
+        if (
+          Number.isFinite(r.left) &&
+          Number.isFinite(r.top) &&
+          Number.isFinite(r.width) &&
+          Number.isFinite(r.height) &&
+          r.width > 0 &&
+          r.height > 0
+        ) {
+          rects.push({
+            x: Math.round(r.left),
+            y: Math.round(r.top),
+            w: Math.round(r.width),
+            h: Math.round(r.height),
+          });
+        }
+      }
+      sendRects(rects);
+    };
+    const schedule = () => {
+      if (!raf) raf = window.requestAnimationFrame(measure);
+    };
+    schedule();
+    window.addEventListener('resize', schedule);
+    return () => {
+      window.removeEventListener('resize', schedule);
+      if (raf) window.cancelAnimationFrame(raf);
+    };
+  }, [interactiveKey, snap.visible]);
+
+  useEffect(() => {
+    return () => {
+      if (isTauriHost()) {
+        lastRectsSigRef.current = '[]';
+        void invoke('overlay_set_interactive_rects', { rects: [] }).catch(() => undefined);
+      }
+    };
+  }, []);
+
+  if (!snap.visible) return null;
   const ringPct =
     confirm && confirm.countdown_s > 0
       ? Math.max(0, Math.min(1, confirm.remaining_s / confirm.countdown_s))
@@ -416,7 +483,7 @@ export function OverlayStage() {
   const chordPos = computeChordToastPosition(window.innerWidth, window.innerHeight);
 
   return (
-    <div className="pointer-events-none fixed inset-0 overflow-hidden select-none">
+    <div ref={rootRef} className="pointer-events-none fixed inset-0 overflow-hidden select-none">
       <canvas ref={canvasRef} className="fixed inset-0 h-full w-full" />
 
       {snap.buddy.bubble && (
@@ -450,6 +517,7 @@ export function OverlayStage() {
       {showStopPill && (
         <button
           type="button"
+          data-overlay-interactive="true"
           onMouseEnter={() => enterInteractive('__overlay_stop__')}
           onMouseLeave={() => leaveInteractive('__overlay_stop__')}
           onClick={() => {
@@ -485,6 +553,7 @@ export function OverlayStage() {
           return (
             <div
               key={ann.id}
+              data-overlay-interactive={pop.opacity > 0.05 ? 'true' : undefined}
               onMouseEnter={() => enterInteractive(ann.id)}
               onMouseLeave={() => leaveInteractive(ann.id)}
               style={{
@@ -537,6 +606,7 @@ export function OverlayStage() {
           return (
             <div
               key={ann.id}
+              data-overlay-interactive="true"
               onMouseEnter={() => enterInteractive(ann.id)}
               onMouseLeave={() => leaveInteractive(ann.id)}
               style={{ left: cardPos.x, top: cardPos.y, opacity }}
@@ -579,6 +649,7 @@ export function OverlayStage() {
         return (
           <div
             key={ann.id}
+            data-overlay-interactive="true"
             onMouseEnter={() => enterInteractive(ann.id)}
             onMouseLeave={() => leaveInteractive(ann.id)}
             className="pointer-events-auto fixed flex items-center gap-1.5 rounded-md border border-slate-700/80 bg-slate-950/90 px-2 py-0.5 text-[11px] font-medium text-slate-100 shadow"
@@ -607,6 +678,7 @@ export function OverlayStage() {
 
       {confirm && (
         <div
+          data-overlay-interactive="true"
           onMouseEnter={() => {
             enterInteractive(confirm.confirm_id);
             if (isTauriHost()) {

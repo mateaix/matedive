@@ -13,6 +13,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 pub const OVERLAY_EVENT: &str = "overlay://snapshot";
+const MAX_INTERACTIVE_RECTS: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OverlaySnapshot {
@@ -32,6 +33,7 @@ struct OverlayInner {
     confirm: Option<ConfirmGuard>,
     confirm_result: Option<(String, bool)>,
     chord_toast: ChordToast,
+    interactive_rects: Vec<Rect>,
 }
 
 fn default_display() -> DisplayGeometry {
@@ -49,6 +51,7 @@ fn default_display() -> DisplayGeometry {
 pub struct OverlayController {
     inner: Mutex<OverlayInner>,
     wake: Notify,
+    ignore_cursor: std::sync::atomic::AtomicBool,
 }
 
 impl Default for OverlayController {
@@ -68,8 +71,10 @@ impl OverlayController {
                 confirm: None,
                 confirm_result: None,
                 chord_toast: ChordToast::default(),
+                interactive_rects: Vec::new(),
             }),
             wake: Notify::new(),
+            ignore_cursor: std::sync::atomic::AtomicBool::new(true),
         }
     }
 
@@ -98,6 +103,7 @@ impl OverlayController {
                 s.board.clear();
                 s.board.new_turn();
                 s.chord_toast.clear();
+                s.interactive_rects.clear();
             }
             diff
         };
@@ -159,8 +165,12 @@ impl OverlayController {
             confirm,
             chord_toast: s.chord_toast.snapshot(),
         };
-        let keep_ticking =
-            snap.visible && (snap.buddy.active_anim || board_keep || confirm_active || toast_keep);
+        let keep_ticking = snap.visible
+            && (snap.buddy.active_anim
+                || board_keep
+                || confirm_active
+                || toast_keep
+                || (cfg!(target_os = "macos") && !s.interactive_rects.is_empty()));
         let should_emit = snap.buddy.active_anim
             || board_dirty
             || toast_dirty
@@ -188,10 +198,71 @@ impl OverlayController {
         let next = {
             let mut s = self.inner.lock();
             s.visible = !s.visible;
+            if !s.visible {
+                s.interactive_rects.clear();
+            }
             s.visible
         };
         self.wake_loop();
         next
+    }
+
+    /// Updates exact display-local hit-test rectangles reported by `OverlayStage`
+    /// so native mouse polling can unlock click-through on Stop/Confirm/Dismiss pills.
+    pub fn set_interactive_rects(&self, rects: Vec<Rect>) {
+        let filtered: Vec<Rect> = rects
+            .into_iter()
+            .filter(|r| {
+                r.x.is_finite()
+                    && r.y.is_finite()
+                    && r.w.is_finite()
+                    && r.h.is_finite()
+                    && r.w > 0.0
+                    && r.h > 0.0
+            })
+            .take(MAX_INTERACTIVE_RECTS)
+            .collect();
+        let changed = {
+            let mut s = self.inner.lock();
+            let next = if s.visible { filtered } else { Vec::new() };
+            let diff = s.interactive_rects != next;
+            s.interactive_rects = next;
+            diff
+        };
+        if changed {
+            self.wake_loop();
+        }
+    }
+
+    pub fn clear_interactive_rects(&self) {
+        self.inner.lock().interactive_rects.clear();
+        self.ignore_cursor.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.wake_loop();
+    }
+
+    pub fn set_ignore_cursor_state(&self, ignore: bool) -> bool {
+        self.ignore_cursor.swap(ignore, std::sync::atomic::Ordering::SeqCst) != ignore
+    }
+
+    pub fn reset_ignore_cursor_state(&self) {
+        self.ignore_cursor.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn has_interactive_rects(&self) -> bool {
+        let s = self.inner.lock();
+        s.visible && !s.interactive_rects.is_empty()
+    }
+
+    pub fn interactive_hit_test(&self, global_pt: Point) -> bool {
+        if !global_pt.x.is_finite() || !global_pt.y.is_finite() {
+            return false;
+        }
+        let s = self.inner.lock();
+        if !s.visible || s.interactive_rects.is_empty() {
+            return false;
+        }
+        let local = global_to_local_pt(&s.active_display, global_pt);
+        s.interactive_rects.iter().any(|r| r.contains(local))
     }
 
     pub fn fly_to(&self, target: Point, preview: bool) -> OverlaySnapshot {
@@ -363,6 +434,9 @@ impl OverlayController {
 }
 
 pub fn reset_click_through(app: &AppHandle) {
+    if let Some(state) = app.try_state::<crate::AppState>() {
+        state.overlay.reset_ignore_cursor_state();
+    }
     if let Some(win) = app.get_webview_window("overlay") {
         let _ = win.set_ignore_cursor_events(true);
     }
@@ -389,8 +463,9 @@ pub fn configure_overlay_window(app: &AppHandle, controller: &OverlayController)
         }
         if let Some(geom) = dive_macos::window::primary_screen_frame() {
             controller.set_active_display(geom.clone());
-            let _ = win.set_position(LogicalPosition::new(geom.origin.x, geom.origin.y));
+            // Set size BEFORE position on macOS AppKit so growing height never shifts top-left Y negative.
             let _ = win.set_size(LogicalSize::new(geom.width_pt, geom.height_pt));
+            let _ = win.set_position(LogicalPosition::new(geom.origin.x, geom.origin.y));
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -422,8 +497,9 @@ pub fn sync_overlay_display(
         let app_clone = app.clone();
         let _ = app.run_on_main_thread(move || {
             if let Some(win) = app_clone.get_webview_window("overlay") {
-                let _ = win.set_position(LogicalPosition::new(display.origin.x, display.origin.y));
+                // Set size BEFORE position on macOS AppKit so growing height never shifts top-left Y negative.
                 let _ = win.set_size(LogicalSize::new(display.width_pt, display.height_pt));
+                let _ = win.set_position(LogicalPosition::new(display.origin.x, display.origin.y));
             }
         });
     }
@@ -536,6 +612,8 @@ pub fn project_shot_draw_for_overlay(
 }
 
 /// Spawns an on-demand 60 Hz event emitter that sleeps completely when idle or hidden.
+/// On macOS also performs lightweight native hit-testing against reported interactive DOM rects
+/// so Stop/Confirm/Dismiss pills remain clickable despite full-screen click-through.
 pub fn spawn_overlay_loop(app: AppHandle, controller: Arc<OverlayController>) {
     tauri::async_runtime::spawn(async move {
         loop {
@@ -551,7 +629,33 @@ pub fn spawn_overlay_loop(app: AppHandle, controller: Arc<OverlayController>) {
                     let _ = app.emit(OVERLAY_EVENT, &snap);
                     first_after_wake = false;
                 }
+                #[cfg(target_os = "macos")]
+                {
+                    let ignore = if controller.has_interactive_rects() {
+                        !dive_macos::current_mouse_location_quartz()
+                            .is_some_and(|pt| controller.interactive_hit_test(pt))
+                    } else {
+                        true
+                    };
+                    if controller.set_ignore_cursor_state(ignore) {
+                        let app_handle = app.clone();
+                        let ctrl = controller.clone();
+                        let _ = app.run_on_main_thread(move || {
+                            if let Some(win) = app_handle.get_webview_window("overlay") {
+                                let latest =
+                                    ctrl.ignore_cursor.load(std::sync::atomic::Ordering::SeqCst);
+                                let _ = win.set_ignore_cursor_events(latest);
+                            }
+                        });
+                    }
+                }
                 if !keep_ticking {
+                    if controller.set_ignore_cursor_state(true) {
+                        let app_handle = app.clone();
+                        let _ = app.run_on_main_thread(move || {
+                            reset_click_through(&app_handle);
+                        });
+                    }
                     break;
                 }
                 let sleep_ms = if should_emit { 16 } else { 50 };
@@ -627,5 +731,50 @@ mod tests {
         moved.origin.x = 1440.0;
         assert!(tc.set_active_display(moved));
         assert!(tc.snapshot().chord_toast.is_none());
+    }
+
+    #[test]
+    fn interactive_rects_filter_cap_hit_test_and_clear() {
+        let ctrl = OverlayController::new();
+        let mut disp = ctrl.active_display();
+        disp.origin = Point::new(100.0, 50.0);
+        assert!(ctrl.set_active_display(disp));
+
+        let mut rects = vec![
+            Rect::new(f64::NAN, 10.0, 50.0, 20.0),
+            Rect::new(10.0, 10.0, 0.0, 20.0),
+            Rect::new(20.0, 30.0, 100.0, 40.0),
+        ];
+        for i in 0..80 {
+            rects.push(Rect::new(200.0 + i as f64, 10.0, 10.0, 10.0));
+        }
+        ctrl.set_interactive_rects(rects);
+        assert!(ctrl.has_interactive_rects());
+        assert_eq!(ctrl.inner.lock().interactive_rects.len(), MAX_INTERACTIVE_RECTS);
+        // Display origin (100, 50) + local rect (20..120, 30..70) => global (120..220, 80..120).
+        assert!(ctrl.interactive_hit_test(Point::new(150.0, 100.0)));
+        assert!(!ctrl.interactive_hit_test(Point::new(50.0, 50.0)));
+        assert!(!ctrl.interactive_hit_test(Point::new(f64::INFINITY, 100.0)));
+
+        // Hiding clears rects and stops hit-testing.
+        assert!(!ctrl.toggle_visible());
+        assert!(!ctrl.has_interactive_rects());
+        assert!(!ctrl.interactive_hit_test(Point::new(150.0, 100.0)));
+        assert!(ctrl.toggle_visible());
+
+        // Display geometry change also clears rects.
+        ctrl.set_interactive_rects(vec![Rect::new(0.0, 0.0, 100.0, 40.0)]);
+        assert!(ctrl.has_interactive_rects());
+        let mut moved = ctrl.active_display();
+        moved.origin.x = 500.0;
+        assert!(ctrl.set_active_display(moved));
+        assert!(!ctrl.has_interactive_rects());
+
+        // `clear_interactive_rects` resets both rects and shared click-through state.
+        ctrl.set_interactive_rects(vec![Rect::new(0.0, 0.0, 100.0, 40.0)]);
+        assert!(ctrl.set_ignore_cursor_state(false));
+        ctrl.clear_interactive_rects();
+        assert!(!ctrl.has_interactive_rects());
+        assert!(!ctrl.set_ignore_cursor_state(true));
     }
 }

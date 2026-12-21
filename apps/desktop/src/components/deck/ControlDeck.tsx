@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { Activity, Settings2, Sparkles, ShieldCheck, Mic, MicOff, Minus } from 'lucide-react';
 import { BrandIcon } from '../BrandIcon';
 import type { InteractionState } from '../../lib/interactionState';
@@ -22,6 +22,7 @@ interface ControlDeckProps {
   keepLocal: boolean;
   activeTab?: DeckTab;
   onTabChange?: (tab: DeckTab) => void;
+  sessionScrollSignal?: number;
   onHide?: () => void;
   t: TranslateFn;
 }
@@ -36,6 +37,15 @@ export function ControlDeck(props: ControlDeckProps) {
   };
   const id = useId();
   const buttons = useRef<Array<HTMLButtonElement | null>>([]);
+  const sessionPanelRef = useRef<HTMLDivElement | null>(null);
+  const { sessionScrollSignal } = props;
+
+  useEffect(() => {
+    if (sessionScrollSignal && sessionScrollSignal > 0) {
+      const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+      sessionPanelRef.current?.scrollTo({ top: 0, behavior: reduced ? 'auto' : 'smooth' });
+    }
+  }, [sessionScrollSignal]);
 
   return (
     <section className="control-deck" aria-label={t('deck.controls')}>
@@ -83,6 +93,7 @@ export function ControlDeck(props: ControlDeckProps) {
       {TABS.map(({ id: key }) => (
         <div
           key={key}
+          ref={key === 'session' ? sessionPanelRef : undefined}
           className="deck-page"
           id={`${id}-panel-${key}`}
           role="tabpanel"

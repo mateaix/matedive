@@ -116,6 +116,7 @@ export function FloatingAssistant() {
   const [takeoverBusy, setTakeoverBusy] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [deckTab, setDeckTab] = useState<DeckTab>('session');
+  const [sessionScrollSignal, setSessionScrollSignal] = useState(0);
   const [running, setRunning] = useState(false);
   const firstConnectionRef = useRef(true);
   const autoScannedRef = useRef(false);
@@ -567,6 +568,7 @@ export function FloatingAssistant() {
     if (!trimmed) return;
     setExpanded(true);
     setDeckTab('session');
+    setSessionScrollSignal((n) => n + 1);
     if (!isTauriHost()) {
       clearOutputMeta();
       setOutput(t('status.browserPreview'));
@@ -639,6 +641,7 @@ export function FloatingAssistant() {
       } else {
         setVisualState('done');
       }
+      setSessionScrollSignal((n) => n + 1);
       await refresh();
     } catch (err) {
       const msg = String(err);
@@ -651,6 +654,7 @@ export function FloatingAssistant() {
       if (!msg.includes('already active')) {
         setVisualState('error');
       }
+      setSessionScrollSignal((n) => n + 1);
       await refresh();
     } finally {
       runBusyRef.current = false;
@@ -1101,6 +1105,7 @@ export function FloatingAssistant() {
           keepLocal={Boolean(status?.keep_local)}
           activeTab={deckTab}
           onTabChange={setDeckTab}
+          sessionScrollSignal={sessionScrollSignal}
           onHide={isTauriHost() ? () => void invoke('toggle_assistant_window').catch(() => undefined) : undefined}
           t={t}
           session={

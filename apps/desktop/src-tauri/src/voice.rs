@@ -689,6 +689,14 @@ impl VoiceController {
         self.tts.speak(text).map_err(|e| e.to_string())
     }
 
+    pub fn speak_with_locale(
+        &self,
+        text: &str,
+        locale: Option<dive_protocol::Locale>,
+    ) -> Result<(), String> {
+        self.tts.speak_with_locale(text, locale).map_err(|e| e.to_string())
+    }
+
     pub fn stop_speaking(&self) {
         self.tts.stop();
     }

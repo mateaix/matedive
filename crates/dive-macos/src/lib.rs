@@ -30,7 +30,9 @@ pub use permissions::{
 };
 pub use process::{FrontmostApp, MacProcessProbe, frontmost_app};
 pub use tap::{MacInputTap, TapCallback};
-pub use window::{OverlayLayer, notch_safe_panel_origin, quartz_to_appkit_y};
+pub use window::{
+    OverlayLayer, current_mouse_location_quartz, notch_safe_panel_origin, quartz_to_appkit_y,
+};
 pub use windows::{
     WindowInfo, list_onscreen_windows, occluding_owner_at_point, target_app_bounds,
     window_id_at_point,

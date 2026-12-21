@@ -143,6 +143,37 @@ pub fn display_for_rect(displays: &[DisplayGeometry], rect: Rect) -> Option<&Dis
     best.map(|(_, d)| d).or_else(|| displays.first())
 }
 
+/// Reads the current global cursor position in top-left Quartz points without requiring
+/// Accessibility or Input Monitoring permissions. Returns `None` on non-macOS or errors.
+pub fn current_mouse_location_quartz() -> Option<Point> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::c_void;
+
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGEventCreate(source: *const c_void) -> *const c_void;
+            fn CGEventGetLocation(event: *const c_void) -> objc2_core_foundation::CGPoint;
+        }
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            fn CFRelease(cf: *const c_void);
+        }
+
+        let ev = unsafe { CGEventCreate(std::ptr::null()) };
+        if ev.is_null() {
+            return None;
+        }
+        let pt = unsafe { CGEventGetLocation(ev) };
+        unsafe { CFRelease(ev) };
+        if pt.x.is_finite() && pt.y.is_finite() { Some(Point::new(pt.x, pt.y)) } else { None }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 /// Projects a Quartz global point into logical coordinates local to `display`.
 pub fn global_to_display_local_point(display: &DisplayGeometry, pt: Point) -> Point {
     Point::new(pt.x - display.origin.x, pt.y - display.origin.y)

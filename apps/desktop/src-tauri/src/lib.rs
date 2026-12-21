@@ -570,6 +570,7 @@ pub fn emergency_stop(app: &AppHandle, reason: &str) {
     state.voice.stop_all();
     state.overlay.cancel_confirm("Emergency stop");
     state.overlay.clear_annotations();
+    state.overlay.clear_interactive_rects();
     state.overlay.clear_chord_toast();
     state.overlay.set_state(BuddyVisualState::Error, Some("Emergency stop".into()));
     reset_click_through(app);
@@ -967,7 +968,7 @@ async fn run_agent_prompt(
                 let s = obs_session.clone();
                 tauri::async_runtime::spawn_blocking(move || {
                     if !s.kill_switch.is_killed() && !s.is_interrupted() {
-                        let _ = v.speak(&text);
+                        let _ = v.speak_with_locale(&text, Some(s.locale()));
                     }
                 });
             }
@@ -1511,6 +1512,7 @@ fn overlay_clear_annotations(
 ) -> Result<(), String> {
     require_window(&window, "main")?;
     state.overlay.clear_annotations();
+    state.overlay.clear_interactive_rects();
     reset_click_through(&app);
     Ok(())
 }
@@ -1519,12 +1521,36 @@ fn overlay_clear_annotations(
 fn overlay_set_click_through(
     window: WebviewWindow,
     app: AppHandle,
+    state: State<'_, AppState>,
     ignore: bool,
 ) -> Result<(), String> {
     require_window(&window, "overlay")?;
-    if let Some(win) = app.get_webview_window("overlay") {
-        let _ = win.set_ignore_cursor_events(ignore);
+    // On macOS, `spawn_overlay_loop` is the single writer using native Quartz hit-testing
+    // against `interactive_rects` so delayed WebView enter/leave events cannot trap clicks.
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (app, state, ignore);
+        Ok(())
     }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if state.overlay.set_ignore_cursor_state(ignore)
+            && let Some(win) = app.get_webview_window("overlay")
+        {
+            let _ = win.set_ignore_cursor_events(ignore);
+        }
+        Ok(())
+    }
+}
+
+#[tauri::command]
+fn overlay_set_interactive_rects(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    rects: Vec<Rect>,
+) -> Result<(), String> {
+    require_window(&window, "overlay")?;
+    state.overlay.set_interactive_rects(rects);
     Ok(())
 }
 
@@ -1730,7 +1756,7 @@ fn voice_speak(
     if state.session.kill_switch.is_killed() {
         return Err("kill switch active".to_string());
     }
-    state.voice.speak(&text)
+    state.voice.speak_with_locale(&text, Some(state.session.locale()))
 }
 
 #[tauri::command]
@@ -2443,6 +2469,7 @@ pub fn run() {
             overlay_dismiss_annotation,
             overlay_clear_annotations,
             overlay_set_click_through,
+            overlay_set_interactive_rects,
             overlay_request_confirm,
             overlay_set_confirm_hovered,
             overlay_reply_confirm,
