@@ -34,6 +34,7 @@ export interface HudPillProps {
   onTalkCancel?: (discardLatched?: boolean) => void;
   onCancelTask: () => void;
   onResetKill: () => void;
+  onRecenter?: () => void;
   onToggleExpand: () => void;
   t: TranslateFn;
 }
@@ -43,7 +44,7 @@ const WAVE_FACTORS = [0.45, 0.8, 1.0, 0.72, 0.4];
 export function HudPill({
   modeLabel, stateLabel, uiState, micLevel = 0, disabled, liveConnected, agentBusy, working = false,
   listening, expanded, prompt, setPrompt, onSubmit, onTalk, onTalkCancel,
-  onCancelTask, onResetKill, onToggleExpand, t,
+  onCancelTask, onResetKill, onRecenter, onToggleExpand, t,
 }: HudPillProps) {
   const composing = useRef(false);
   const isWorking = Boolean(working || agentBusy);
@@ -62,7 +63,24 @@ export function HudPill({
   };
   return (
     <div data-tauri-drag-region className={`intent-bar intent-bar--${effectiveState}`}>
-      <div data-tauri-drag-region className="intent-bar-identity" title={`${t('brand.name')} · ${stateLabel} · ${modeLabel}${liveConnected ? ' · Live' : ''}`}>
+      <div
+        data-tauri-drag-region
+        className="intent-bar-identity"
+        title={`${t('brand.name')} · ${stateLabel} · ${modeLabel}${liveConnected ? ' · Live' : ''} · ${t('hud.recenterHint')}`}
+        onMouseDown={(e) => {
+          if (e.button === 0 && e.detail === 2) {
+            e.nativeEvent.stopPropagation();
+            e.stopPropagation();
+          }
+        }}
+        onMouseUp={(e) => {
+          if (e.button === 0 && e.detail === 2) {
+            e.nativeEvent.stopPropagation();
+            e.stopPropagation();
+          }
+        }}
+        onDoubleClick={() => onRecenter?.()}
+      >
         <BrandIcon active className="h-9 w-9" label={t('brand.name')} />
         <span className="sr-only" role="status">{stateLabel} · {modeLabel}</span>
       </div>
@@ -121,7 +139,7 @@ export function HudPill({
               aria-hidden={expanded ? true : undefined}
               title={t('command.running')}
             >
-              <Loader2 aria-hidden="true" size={15} className="animate-spin" />
+              <Loader2 aria-hidden="true" size={15} className="motion-safe:animate-spin" />
               {!expanded && <span className="sr-only">{t('command.running')}</span>}
             </span>
           ) : null}

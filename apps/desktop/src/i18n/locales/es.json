@@ -122,6 +122,7 @@
   "hud.cancelVoice": "Cancelar grabación",
   "hud.cancelTask": "Cancelar tarea",
   "hud.stoppedGracefully": "Tarea cancelada.",
+  "hud.recenterHint": "Doble clic para centrar",
   "hud.steered": "Tarea activa redirigida ({count} en cola)",
   "hud.stopPill": "Detener",
   "hud.tasksTitle": "Tareas de sesión",

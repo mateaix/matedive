@@ -2015,6 +2015,77 @@ fn position_hud_top_center(app: &AppHandle, width: f64, height: f64) {
     }
 }
 
+fn hud_recenter_origin(
+    mon_x: f64,
+    mon_y: f64,
+    mon_w: f64,
+    mon_h: f64,
+    win_w: f64,
+    win_h: f64,
+    top_inset: f64,
+) -> Option<(f64, f64)> {
+    if ![mon_x, mon_y, mon_w, mon_h, win_w, win_h, top_inset].into_iter().all(f64::is_finite)
+        || mon_w <= 0.0
+        || mon_h <= 0.0
+        || win_w <= 0.0
+        || win_h <= 0.0
+        || top_inset < 0.0
+    {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let screen = Rect::new(mon_x, mon_y, mon_w, mon_h);
+        let visible = Rect::new(mon_x, mon_y + top_inset, mon_w, (mon_h - top_inset).max(win_h));
+        let origin =
+            dive_macos::window::notch_safe_panel_origin(screen, visible, None, win_w, win_h);
+        if origin.x.is_finite() && origin.y.is_finite() {
+            return Some((origin.x, origin.y));
+        }
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let centered_x = mon_x + (mon_w - win_w) / 2.0;
+        let min_x = mon_x + 8.0;
+        let max_x = mon_x + mon_w - win_w - 8.0;
+        let x = if max_x < min_x { centered_x } else { centered_x.clamp(min_x, max_x) };
+        let min_y = mon_y + top_inset;
+        let max_y = (mon_y + mon_h - win_h - 8.0).max(min_y);
+        let y = (mon_y + top_inset + 12.0).clamp(min_y, max_y);
+        Some((x, y))
+    }
+}
+
+#[tauri::command]
+fn recenter_hud(window: WebviewWindow) -> Result<(), String> {
+    require_window(&window, "main")?;
+    let mon = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten())
+        .ok_or_else(|| "no monitor available".to_string())?;
+    let raw_mon_scale = mon.scale_factor();
+    let mon_scale =
+        if raw_mon_scale.is_finite() && raw_mon_scale >= 1.0 { raw_mon_scale } else { 1.0 };
+    let win_scale =
+        window.scale_factor().ok().filter(|s| s.is_finite() && *s >= 1.0).unwrap_or(mon_scale);
+    let mp = mon.position().to_logical::<f64>(mon_scale);
+    let ms = mon.size().to_logical::<f64>(mon_scale);
+    let (win_w, win_h) = window
+        .outer_size()
+        .ok()
+        .map(|s| s.to_logical::<f64>(win_scale))
+        .filter(|s| s.width.is_finite() && s.height.is_finite() && s.width > 0.0 && s.height > 0.0)
+        .map(|s| (s.width, s.height))
+        .unwrap_or((480.0, 76.0));
+    let top_inset = if cfg!(target_os = "macos") { 38.0 } else { 28.0 };
+    let (x, y) = hud_recenter_origin(mp.x, mp.y, ms.width, ms.height, win_w, win_h, top_inset)
+        .ok_or_else(|| "invalid monitor geometry".to_string())?;
+    window.set_position(tauri::LogicalPosition::new(x, y)).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn set_hud_layout(window: WebviewWindow, mode: String) -> Result<(), String> {
     require_window(&window, "main")?;
@@ -2526,6 +2597,7 @@ pub fn run() {
             overlay_reply_confirm,
             overlay_emergency_stop,
             set_hud_layout,
+            recenter_hud,
             toggle_assistant_window
         ])
         .build(tauri::generate_context!())
@@ -2618,6 +2690,29 @@ mod tests {
         assert_eq!(hud_size_for_mode("drawer").unwrap(), (480.0, 640.0));
         assert!(hud_size_for_mode("fullscreen").is_err());
         assert!(hud_size_for_mode("").is_err());
+    }
+
+    #[test]
+    fn hud_recenter_origin_handles_secondary_narrow_and_non_finite() {
+        // Primary display 1440x900
+        let (x, y) =
+            super::hud_recenter_origin(0.0, 0.0, 1440.0, 900.0, 480.0, 76.0, 38.0).unwrap();
+        assert_eq!((x, y), (480.0, 50.0));
+        // Secondary display left of primary (-1920..0)
+        let (sx, sy) =
+            super::hud_recenter_origin(-1920.0, 0.0, 1920.0, 1080.0, 480.0, 76.0, 38.0).unwrap();
+        assert_eq!((sx, sy), (-1200.0, 50.0));
+        // Narrow display still centers cleanly
+        let (nx, ny) =
+            super::hud_recenter_origin(0.0, 0.0, 400.0, 600.0, 480.0, 76.0, 38.0).unwrap();
+        assert_eq!((nx, ny), (-40.0, 50.0));
+        // Invalid geometry fails closed with None
+        assert!(
+            super::hud_recenter_origin(f64::NAN, 0.0, 1440.0, 900.0, 480.0, 76.0, 38.0).is_none()
+        );
+        assert!(super::hud_recenter_origin(0.0, 0.0, 0.0, 900.0, 480.0, 76.0, 38.0).is_none());
+        assert!(super::hud_recenter_origin(0.0, 0.0, 1440.0, 900.0, -1.0, 76.0, 38.0).is_none());
+        assert!(super::hud_recenter_origin(0.0, 0.0, 1440.0, 900.0, 480.0, 76.0, -1.0).is_none());
     }
 
     #[test]

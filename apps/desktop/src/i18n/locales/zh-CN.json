@@ -122,6 +122,7 @@
   "hud.cancelVoice": "取消录音",
   "hud.cancelTask": "取消任务",
   "hud.stoppedGracefully": "已取消当前任务。",
+  "hud.recenterHint": "双击居中",
   "hud.steered": "已向运行中任务注入新指令（待处理 {count} 条）",
   "hud.stopPill": "停止",
   "hud.tasksTitle": "会话任务",

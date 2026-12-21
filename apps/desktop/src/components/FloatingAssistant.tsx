@@ -1184,6 +1184,15 @@ export function FloatingAssistant() {
     await refresh();
   };
 
+  const handleRecenter = async () => {
+    if (!isTauriHost()) return;
+    try {
+      await invoke('recenter_hud');
+    } catch (err) {
+      showError(err);
+    }
+  };
+
   const microphoneOn = attached && Boolean(voiceStatus?.listening || liveStatus?.mic_streaming);
   const uiState = interactionState(attached, status, microphoneOn);
   const targetLabel = windows.find((w) => String(w.pid) === targetPid)?.owner_name ?? t('deck.targetNone');
@@ -1217,6 +1226,7 @@ export function FloatingAssistant() {
         onTalkCancel={(discardLatched = false) => handleTalkCancel(discardLatched)}
         onCancelTask={() => void handleCancelTask()}
         onResetKill={() => void handleResetKill()}
+        onRecenter={() => void handleRecenter()}
         onToggleExpand={() => setExpanded((prev) => !prev)}
         t={t}
       />

@@ -122,6 +122,7 @@
   "hud.cancelVoice": "녹음 취소",
   "hud.cancelTask": "작업 취소",
   "hud.stoppedGracefully": "작업이 취소되었습니다.",
+  "hud.recenterHint": "두 번 클릭하여 가운데 정렬",
   "hud.steered": "실행 중인 작업에 지시 전달됨 (대기 {count}건)",
   "hud.stopPill": "중지",
   "hud.tasksTitle": "세션 작업",

@@ -55,38 +55,71 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
   outline-offset: 3px;
 }
 
+/* Unified Skydive floating pill surface: frosted dark glass with crisp specular rim. */
+.assistant-shell { width: 100%; max-width: 576px; margin-inline: auto; }
 .intent-bar {
+  position: relative;
   display: flex;
   flex-shrink: 0;
   align-items: center;
-  gap: 5px;
-  height: 56px;
-  padding: 0 9px 0 5px;
-  border: 1px solid #385265;
-  border-radius: 20px;
-  background: #0b1725;
-  box-shadow: 0 5px 15px #0005, inset 0 1px #ffffff08;
+  gap: 6px;
+  height: 52px;
+  padding: 0 8px 0 4px;
+  border: 1px solid rgba(148, 187, 210, 0.16);
+  border-radius: 18px;
+  background: rgba(10, 18, 30, 0.90);
+  backdrop-filter: blur(20px) saturate(140%);
+  -webkit-backdrop-filter: blur(20px) saturate(140%);
+  box-shadow: 0 5px 12px rgba(0, 0, 0, 0.40), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  transition: border-color 180ms ease, box-shadow 180ms ease, background-color 180ms ease;
 }
-.intent-bar-identity { display: flex; align-items: center; gap: 1px; min-width: 0; }
+.intent-bar:focus-within { border-color: rgba(101, 199, 207, 0.58); }
+.intent-bar--listening { border-color: rgba(52, 211, 153, 0.62); box-shadow: 0 5px 12px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(16, 185, 129, 0.22), inset 0 1px 0 rgba(167, 243, 208, 0.14); }
+.intent-bar--working { border-color: rgba(56, 189, 248, 0.56); box-shadow: 0 5px 12px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(56, 189, 248, 0.16), inset 0 1px 0 rgba(186, 230, 253, 0.12); }
+.intent-bar--working::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 16px;
+  right: 16px;
+  height: 1.5px;
+  border-radius: 999px;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent 0%, rgba(128, 244, 232, 0.85) 50%, transparent 100%);
+  background-size: 200% 100%;
+  animation: hud-shimmer 1.6s linear infinite;
+}
+.intent-bar--approval, .intent-bar--paused { border-color: rgba(251, 191, 36, 0.56); box-shadow: 0 5px 12px rgba(0, 0, 0, 0.40), 0 0 0 1px rgba(251, 191, 36, 0.14), inset 0 1px 0 rgba(254, 243, 199, 0.1); }
+.intent-bar--stopped { border-color: rgba(244, 63, 94, 0.62); box-shadow: 0 5px 12px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(244, 63, 94, 0.18), inset 0 1px 0 rgba(254, 205, 211, 0.1); }
+.intent-bar-identity { display: flex; flex-shrink: 0; align-items: center; gap: 1px; min-width: 0; }
 .intent-bar-logo { position: relative; display: flex; flex-shrink: 0; }
 .intent-bar-dot { position: absolute; right: 3px; bottom: 3px; width: 5px; height: 5px; border-radius: 50%; border: 1px solid #0b1725; }
 .intent-bar-state { display: flex; flex-direction: column; gap: 2px; max-width: 70px; padding-right: 4px; }
 .intent-bar-state span { font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #c9e2ef; }
 .intent-bar-state small { font-size: 9px; color: #86a7bd; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.intent-input { display: flex; flex: 1; align-items: center; min-width: 0; gap: 3px; padding: 3px; border: 1px solid #2b4357; border-radius: 12px; background: #122334; }
-.intent-input:focus-within { border-color: #65c7cf; }
-.intent-input input { min-width: 0; width: 100%; border: 0; outline: 0; background: transparent; color: #effaff; padding: 4px 5px; font-size: 12px; }
+.intent-input { display: flex; flex: 1; align-items: center; min-width: 0; gap: 5px; padding: 0; border: 0; border-radius: 0; background: transparent; }
+.intent-input input { min-width: 0; width: 100%; border: 0; outline: 0; background: transparent; color: #effaff; padding: 4px 2px; font-size: 13px; }
 .intent-input input::placeholder { color: #809fb5; }
-.intent-send { display: grid; place-items: center; flex-shrink: 0; width: 27px; height: 27px; border: 0; border-radius: 8px; background: #9ff1e7; color: #073c46; transition: background-color 160ms; }
+.intent-send { display: grid; place-items: center; flex-shrink: 0; width: 26px; height: 26px; border: 0; border-radius: 8px; background: #9ff1e7; color: #073c46; transition: background-color 150ms ease, transform 120ms ease; }
+.intent-send:hover:not(:disabled) { background: #bcfaf1; }
 .intent-send:disabled { background: #2a4354; color: #8099a9; }
-.intent-working { display: grid; place-items: center; flex-shrink: 0; width: 27px; height: 27px; border-radius: 8px; background: #173744; color: #80f4e8; }
-.intent-tool { display: grid; place-items: center; flex-shrink: 0; width: 30px; height: 32px; padding: 0; border: 1px solid transparent; border-radius: 10px; background: transparent; color: #a1b9ca; transition: background-color 160ms, color 160ms; }
+.intent-working { display: grid; place-items: center; flex-shrink: 0; width: 26px; height: 26px; border-radius: 8px; background: #173744; color: #80f4e8; }
+.intent-tool { display: grid; place-items: center; flex-shrink: 0; width: 30px; height: 32px; padding: 0; border: 1px solid transparent; border-radius: 10px; background: transparent; color: #a1b9ca; transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease, transform 120ms ease; }
 .intent-tool:hover:not(:disabled), .intent-tool--selected { background: #1e3447; color: #e4f8ff; }
+.intent-tool:active:not(:disabled), .intent-send:active:not(:disabled) { transform: scale(0.95); }
 .intent-tool:disabled { opacity: .45; }
+.intent-bar button:focus-visible { outline-offset: 2px; }
 .intent-tool--stop { color: #ff9b9b; border-color: #733a4980; background: #38222c; }
 .intent-tool--stop:hover:not(:disabled) { background: #66323f; color: #fff1f1; }
+.intent-tool--cancel { color: #fda4af; border-color: #9f123966; background: #361923; }
+.intent-tool--cancel:hover:not(:disabled) { color: #fff1f2; background: #5a2031; }
 .intent-tool--listening, .intent-tool--reset { color: #9cf5d9; border-color: #3c8878; background: #153a39; }
-.control-deck { display: flex; flex: 1; min-height: 0; flex-direction: column; overflow: hidden; border: 1px solid #31495c; border-radius: 24px; background: #0b1422; color: var(--deck-ink); box-shadow: 0 12px 32px #0005; animation: deck-reveal 320ms cubic-bezier(.2,.8,.2,1); }
+.hud-voice-inline { display: flex; flex: 1; min-width: 0; align-items: center; gap: 8px; padding: 0 4px; }
+.hud-voice-wave { display: inline-flex; flex-shrink: 0; align-items: center; gap: 2.5px; height: 20px; }
+.hud-voice-bar { display: block; width: 3px; min-height: 4px; border-radius: 999px; background: #5eead4; transition: height 90ms ease-out; }
+.hud-kbd { margin-left: auto; flex-shrink: 0; padding: 1px 5px; border: 1px solid #3c887880; border-radius: 5px; background: #0f2c2a; color: #99f6e4; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 10px; line-height: 1.4; }
+.control-deck { display: flex; flex: 1; min-height: 0; flex-direction: column; overflow: hidden; border: 1px solid rgba(148, 187, 210, 0.16); border-radius: 24px; background: rgba(11, 20, 34, 0.92); backdrop-filter: blur(20px) saturate(140%); -webkit-backdrop-filter: blur(20px) saturate(140%); color: var(--deck-ink); box-shadow: 0 6px 14px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.06); animation: deck-reveal 320ms cubic-bezier(.2,.8,.2,1); }
+.deck-header-actions { display: flex; gap: 6px; align-items: center; }
 .deck-header { display: flex; flex-shrink: 0; align-items: center; justify-content: space-between; gap: 10px; padding: 15px 18px 12px 12px; }
 .deck-identity { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .deck-identity h1 { margin: 0 0 4px; font-size: 23px; font-weight: 600; letter-spacing: -.9px; line-height: 1.1; }
@@ -154,6 +187,10 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 .deck-footer span { display: inline-flex; align-items: center; gap: 6px; }
 .deck-mic-on { color: #8af4cc; }
 @keyframes deck-reveal { from { opacity: 0; translate: 0 -5px; } to { opacity: 1; translate: 0 0; } }
+@keyframes hud-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
 @media (max-width: 420px) {
   .intent-bar-state { display: none; }
   .deck-page { padding: 14px; }
@@ -164,30 +201,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 }
 @media (prefers-reduced-motion: reduce) {
   .control-deck { animation: none; }
-  .intent-tool, .intent-send { transition: none; }
-}
-
-/* The resting surface is one quiet line. Details live in the control deck. */
-.assistant-shell { width: 100%; max-width: 576px; margin-inline: auto; }
-.intent-bar { height: 52px; border-radius: 18px; gap: 6px; padding: 0 8px 0 4px; border-color: #2f4558; box-shadow: 0 4px 12px #0004; }
-.intent-bar:focus-within { border-color: #61939f; }
-.intent-bar-identity { flex-shrink: 0; }
-.intent-input { border: 0; background: transparent; border-radius: 0; padding: 0; gap: 5px; }
-.intent-input input { font-size: 13px; padding-inline: 2px; }
-.intent-send { width: 26px; height: 26px; border-radius: 8px; }
-.intent-tool--quiet-stop { color: #b18c98; }
-.intent-tool--quiet-stop:hover:not(:disabled) { color: #ffc1cb; background: #3c2631; }
-.intent-tool--cancel { color: #fda4af; border-color: #9f123966; background: #361923; }
-.intent-tool--cancel:hover:not(:disabled) { color: #fff1f2; background: #5a2031; }
-.intent-bar--listening { border-color: #34d39999; box-shadow: 0 4px 16px #0006, 0 0 0 1px #10b98133; }
-.intent-bar--working { border-color: #38bdf888; box-shadow: 0 4px 16px #0006, 0 0 0 1px #38bdf822; }
-.intent-bar--approval, .intent-bar--paused { border-color: #fbbf2488; }
-.intent-bar--stopped { border-color: #f43f5e99; }
-.hud-voice-inline { display: flex; flex: 1; min-width: 0; align-items: center; gap: 8px; padding: 0 4px; }
-.hud-voice-wave { display: inline-flex; flex-shrink: 0; align-items: center; gap: 2.5px; height: 20px; }
-.hud-voice-bar { display: block; width: 3px; min-height: 4px; border-radius: 999px; background: #5eead4; transition: height 90ms ease-out; }
-.hud-kbd { margin-left: auto; flex-shrink: 0; padding: 1px 5px; border: 1px solid #3c887880; border-radius: 5px; background: #0f2c2a; color: #99f6e4; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 10px; line-height: 1.4; }
-.deck-header-actions { display: flex; gap: 6px; align-items: center; }
-@media (prefers-reduced-motion: reduce) {
-  .hud-voice-bar { transition: none; }
+  .intent-bar { transition: none; }
+  .intent-bar--working::after { animation: none; opacity: 0.7; }
+  .intent-tool, .intent-send, .hud-voice-bar, .deck-output-action { transition: none; }
+  .intent-tool:active:not(:disabled), .intent-send:active:not(:disabled) { transform: none; }
 }

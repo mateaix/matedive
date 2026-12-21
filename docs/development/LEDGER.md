@@ -2189,6 +2189,13 @@ Independent reviewer subagent (`R57 Grand Final Adversarial Reviewer`) initially
 - Verification: `./scripts/verify.sh` **ALL PASS** (`117s`; Vitest 34/34, `tsc` + Vite build, `cargo fmt`, `clippy -D warnings`, workspace tests, schemas, CLI `smoke`/`doctor`, cross checks); Independent review (`Skydive R2 State & Cancel Reviewer`): initial **NO-GO** (0 P0 / 4 P1 / 5 P2) -> fixed -> re-review **GO (0 P0 / 0 P1)**.
 - Follow-up notes (non-blocking): future run-generation ID to eliminate sub-microsecond `_steer_clear`/`_busy` drop gap in direct `Brain::run()`, and `HudPill` component test coverage.
 
+### Skydive R3 — Surface Craft, Window Positioning, Edge Ergonomics & Micro-Motion
+- Added `hud_recenter_origin` + `recenter_hud` IPC command (`apps/desktop/src-tauri/src/lib.rs`), validating `"main"` window, finite/positive geometry, `top_inset >= 0.0`, per-display `mon_scale` / `window.scale_factor()` separation, notch-safe placement on macOS, and consistent narrow-screen centering across platforms (`hud_recenter_origin_handles_secondary_narrow_and_non_finite` unit test).
+- Consolidated duplicate `.intent-bar` / `.intent-input` CSS into a unified frosted dark glass surface (`apps/desktop/src/index.css`), tightened outer shadows (`0 5px 12px` / `0 6px 14px`) to prevent frameless window clipping, added top-edge hairline `@keyframes hud-shimmer` while `.intent-bar--working` (without `overflow: hidden`, keeping `:focus-visible` outlines unclipped), tactile `scale(0.95)` press feedback, and comprehensive `prefers-reduced-motion` overrides (including `.deck-output-action` and `motion-safe:animate-spin`).
+- Wired double-click recenter on `.intent-bar-identity` in `HudPill.tsx` and `FloatingAssistant.tsx` with native propagation guards (`e.nativeEvent.stopPropagation()`) on both `onMouseDown` and `onMouseUp` for `detail === 2` so Tauri `drag.js` never triggers `internal_toggle_maximize` while preserving single-click dragging.
+- Added `hud.recenterHint` across all 5 locales (`en`, `zh-CN`, `ja`, `es`, `ko`), bringing parity to **280 keys × 5**.
+- Verification: `./scripts/verify.sh` **ALL PASS** (`40s`; Vitest 34/34, `tsc` + Vite build, `cargo fmt`, `clippy -D warnings`, workspace tests, schemas, CLI `smoke`/`doctor`, cross checks); Independent review (`Skydive R3 Polish & Final Reviewer`): initial **NO-GO** (0 P0 / 2 P1 / 4 P2) -> all fixed -> re-review **GO (0 P0 / 0 P1)**.
+
 
 
 

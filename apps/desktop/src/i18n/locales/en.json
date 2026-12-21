@@ -122,6 +122,7 @@
   "hud.cancelVoice": "Cancel recording",
   "hud.cancelTask": "Cancel task",
   "hud.stoppedGracefully": "Task cancelled.",
+  "hud.recenterHint": "Double-click to center",
   "hud.steered": "Redirected active run ({count} queued)",
   "hud.stopPill": "Stop",
   "hud.tasksTitle": "Session Tasks",

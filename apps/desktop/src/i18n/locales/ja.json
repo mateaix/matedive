@@ -122,6 +122,7 @@
   "hud.cancelVoice": "録音をキャンセル",
   "hud.cancelTask": "タスクをキャンセル",
   "hud.stoppedGracefully": "タスクをキャンセルしました。",
+  "hud.recenterHint": "ダブルクリックで中央に配置",
   "hud.steered": "実行中タスクに指示を追加しました（待機 {count} 件）",
   "hud.stopPill": "停止",
   "hud.tasksTitle": "セッションタスク",
