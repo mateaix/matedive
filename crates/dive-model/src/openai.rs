@@ -24,6 +24,15 @@ fn is_openai_reasoning_model(model: &str) -> bool {
         || lower.starts_with("gpt-5")
 }
 
+fn is_local_ollama_endpoint(url: &Url) -> bool {
+    crate::catalog::is_loopback_base_url(url.as_str()) && url.port() == Some(11434)
+}
+
+fn is_ollama_suppressible_thinking_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.starts_with("gemma4") || lower.starts_with("qwen3") || lower.starts_with("gpt-oss")
+}
+
 /// Streaming adapter for OpenAI Cloud and OpenAI-compatible servers
 /// (Ollama, LM Studio, vLLM, OpenRouter, DeepSeek, Groq).
 pub struct OpenAIProvider {
@@ -31,6 +40,7 @@ pub struct OpenAIProvider {
     model: String,
     endpoint: Url,
     is_official_openai: bool,
+    is_local_ollama: bool,
     api_key: Option<String>,
     coord_space: CoordinateSpace,
     tuning: TuningProfile,
@@ -47,6 +57,8 @@ impl OpenAIProvider {
             && matches_trusted_origin(base_str, "https://api.openai.com/v1");
         let endpoint = Url::parse(&format!("{base_str}/chat/completions"))
             .map_err(|_| ProviderError::Fatal("invalid OpenAI endpoint URL".to_string()))?;
+        let is_local_ollama =
+            cfg.kind == ProviderKind::OpenaiCompat && is_local_ollama_endpoint(&endpoint);
         let client = build_http_client(&endpoint, cfg.effective_timeout_secs())?;
         let prefix = match cfg.kind {
             ProviderKind::OpenaiCompat => "openai-compat",
@@ -60,6 +72,7 @@ impl OpenAIProvider {
             model,
             endpoint,
             is_official_openai,
+            is_local_ollama,
             api_key,
             coord_space: cfg.effective_coordinate_space(),
             tuning: cfg.tuning,
@@ -110,6 +123,11 @@ impl OpenAIProvider {
             if is_reasoning {
                 payload["reasoning_effort"] = json!(self.tuning.reasoning_effort());
             }
+        } else if self.is_local_ollama
+            && !self.tuning.thinking_enabled()
+            && is_ollama_suppressible_thinking_model(&self.model)
+        {
+            payload["reasoning_effort"] = json!("none");
         }
         payload
     }
@@ -328,5 +346,63 @@ mod tests {
         let body_compat = p_compat.build_payload(&sample_req());
         assert!(body_compat.get("prompt_cache_key").is_none());
         assert!(body_compat.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn ollama_suppresses_thinking_only_for_local_suppressible_models_when_not_detailed() {
+        for tuning in [TuningProfile::Fast, TuningProfile::Balanced] {
+            let mut cfg = ProviderConfig::new(ProviderKind::OpenaiCompat, "gemma4:latest");
+            cfg.base_url = Some("http://127.0.0.1:11434/v1".into());
+            cfg.tuning = tuning;
+            let body = OpenAIProvider::new(cfg).unwrap().build_payload(&sample_req());
+            assert_eq!(body["reasoning_effort"], "none");
+        }
+
+        // Detailed keeps full chain-of-thought.
+        let mut detailed = ProviderConfig::new(ProviderKind::OpenaiCompat, "gemma4:latest");
+        detailed.base_url = Some("http://127.0.0.1:11434/v1".into());
+        detailed.tuning = TuningProfile::Detailed;
+        assert!(
+            OpenAIProvider::new(detailed)
+                .unwrap()
+                .build_payload(&sample_req())
+                .get("reasoning_effort")
+                .is_none()
+        );
+
+        // Non-thinking model on Ollama omits reasoning_effort.
+        let mut non_thinking = ProviderConfig::new(ProviderKind::OpenaiCompat, "llama3.2");
+        non_thinking.base_url = Some("http://127.0.0.1:11434/v1".into());
+        non_thinking.tuning = TuningProfile::Balanced;
+        assert!(
+            OpenAIProvider::new(non_thinking)
+                .unwrap()
+                .build_payload(&sample_req())
+                .get("reasoning_effort")
+                .is_none()
+        );
+
+        // Non-Ollama endpoints (LM Studio port 1234 or remote OpenRouter) omit reasoning_effort.
+        let mut lmstudio = ProviderConfig::new(ProviderKind::OpenaiCompat, "gemma4:latest");
+        lmstudio.base_url = Some("http://127.0.0.1:1234/v1".into());
+        lmstudio.tuning = TuningProfile::Balanced;
+        assert!(
+            OpenAIProvider::new(lmstudio)
+                .unwrap()
+                .build_payload(&sample_req())
+                .get("reasoning_effort")
+                .is_none()
+        );
+
+        let mut remote = ProviderConfig::new(ProviderKind::OpenaiCompat, "gemma4:latest");
+        remote.base_url = Some("https://openrouter.ai/api/v1".into());
+        remote.tuning = TuningProfile::Balanced;
+        assert!(
+            OpenAIProvider::new(remote)
+                .unwrap()
+                .build_payload(&sample_req())
+                .get("reasoning_effort")
+                .is_none()
+        );
     }
 }

@@ -140,7 +140,11 @@ impl OverlayController {
     pub fn step(&self, dt: f64) -> (OverlaySnapshot, bool, bool) {
         let mut s = self.inner.lock();
         let now = Instant::now();
+        let prev_state = s.buddy.state();
+        let prev_has_bubble = s.buddy.has_bubble();
         let buddy = s.buddy.step(dt, None);
+        let buddy_settled =
+            prev_state != buddy.state || (prev_has_bubble && buddy.bubble.is_none());
         let (board_keep, board_dirty) = s.board.step_with_dirty(dt);
         let (toast_keep, toast_dirty) = s.chord_toast.step(dt);
         let mut confirm_active = false;
@@ -172,6 +176,7 @@ impl OverlayController {
                 || toast_keep
                 || (cfg!(target_os = "macos") && !s.interactive_rects.is_empty()));
         let should_emit = snap.buddy.active_anim
+            || buddy_settled
             || board_dirty
             || toast_dirty
             || confirm_active
@@ -303,6 +308,31 @@ impl OverlayController {
             }
         }
         self.wake_loop();
+    }
+
+    /// Clears lingering `Done`/`Error` cursor visuals and bubbles back to `Idle` when hiding
+    /// the assistant. Never disturbs active `Working`, `Thinking`, `Listening`, `WaitingForUser`, or `Holding`.
+    pub fn dismiss_idle_cursor(&self) {
+        let changed = {
+            let mut s = self.inner.lock();
+            if s.confirm.is_none()
+                && matches!(
+                    s.buddy.state(),
+                    BuddyVisualState::Idle | BuddyVisualState::Done | BuddyVisualState::Error
+                )
+            {
+                let had_bubble = s.buddy.has_bubble();
+                let was_non_idle = s.buddy.state() != BuddyVisualState::Idle;
+                s.buddy.clear_bubble();
+                s.buddy.set_state(BuddyVisualState::Idle);
+                had_bubble || was_non_idle
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.wake_loop();
+        }
     }
 
     /// Feeds live microphone RMS level (`0.0..=1.0`) to the floating cursor visualizer.
@@ -776,5 +806,40 @@ mod tests {
         ctrl.clear_interactive_rects();
         assert!(!ctrl.has_interactive_rects());
         assert!(!ctrl.set_ignore_cursor_state(true));
+    }
+
+    #[test]
+    fn step_emits_final_idle_transition_and_dismiss_idle_cursor_preserves_active_states() {
+        let ctrl = OverlayController::new();
+        ctrl.set_reduced_motion(true);
+        ctrl.set_state(BuddyVisualState::Done, Some("done".into()));
+        let mut saw_idle_emit = false;
+        for _ in 0..80 {
+            let (snap, _, should_emit) = ctrl.step(0.05);
+            if snap.buddy.state == BuddyVisualState::Idle && snap.buddy.bubble.is_none() {
+                assert!(should_emit, "final Done->Idle transition must be emitted");
+                saw_idle_emit = true;
+                break;
+            }
+        }
+        assert!(saw_idle_emit);
+
+        // dismiss_idle_cursor clears Done/Error + bubble back to Idle.
+        for st in [BuddyVisualState::Done, BuddyVisualState::Error] {
+            ctrl.set_state(st, Some("msg".into()));
+            ctrl.dismiss_idle_cursor();
+            let snap = ctrl.snapshot();
+            assert_eq!(snap.buddy.state, BuddyVisualState::Idle);
+            assert!(snap.buddy.bubble.is_none());
+        }
+
+        // dismiss_idle_cursor must NOT disturb active or waiting states.
+        for st in [BuddyVisualState::Working, BuddyVisualState::WaitingForUser] {
+            ctrl.set_state(st, Some("busy".into()));
+            ctrl.dismiss_idle_cursor();
+            let snap = ctrl.snapshot();
+            assert_eq!(snap.buddy.state, st);
+            assert!(snap.buddy.bubble.is_some());
+        }
     }
 }

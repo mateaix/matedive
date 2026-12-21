@@ -2132,6 +2132,25 @@ Implement real Speed/Cost `TuningProfile` (`vision_max_edge` downscaling preserv
 ### Adversarial Review Summary (R57)
 Independent reviewer subagent (`R57 Grand Final Adversarial Reviewer`) initially returned **NO-GO (0 P0 / 5 P1 / 6 P2)**. Fixed all 5 P1s (OpenAI reasoning `max_completion_tokens >= 2048` + `o1-mini`/`o1-preview` exclusion; Gemini `maxOutputTokens >= budget + 1024` + `thought: true` filter; fixed dimensions on `DrawShape::Step`/`Label`/`Text`/`Answer`/`Card` during downscale; `resolve_line_with_grounding_scaled` for semantic fallback coords; `isUrlLoopback(baseUrl)` disclosure pill) and all 6 P2s (safe `extractHost`, clone-before-save in `set_budget_limit` & `import_model_hub_config`, `downscale_skipped` event, official-origin-gated Anthropic `cache_control`, clipboard-gated `exportCopied`). Re-verification returned **Verdict: GO (0 P0 / 0 P1)**.
 
+---
+
+## Live-Test Fix: Ollama `gemma4` `Stuck (turns=1)` & Stray Idle AI Cursor
+
+### Root Causes
+1. **`Stuck (turns=1)` on local Ollama `gemma4:latest`**: Without `"reasoning_effort": "none"` on `Fast`/`Balanced`, `gemma4:latest` spends tokens inside `delta.reasoning`, risking truncation/empty `content` with `executed_count == 0`, zero retry, and raw `"Stuck (turns=1)"` UI text.
+2. **Stray floating MateDive cursor symbol on screen**: `OverlayStage.tsx` unconditionally rendered `drawDiveCursor` even while `state === 'idle'`, `BuddyAnimator` never returned `Done`/`Error` to `Idle` after its bubble expired, and `tray::hide_assistant` left lingering `Done`/`Error` cursor visuals on screen.
+
+### Changes
+- `crates/dive-model/src/openai.rs`: Added `is_local_ollama_endpoint` (`is_loopback_base_url` && port `11434`) and `is_ollama_suppressible_thinking_model` (`gemma4`/`qwen3`/`gpt-oss`). When `cfg.kind == ProviderKind::OpenaiCompat`, local Ollama, `!thinking_enabled()`, and model matches, sends `"reasoning_effort": "none"`.
+- `crates/dive-runtime/src/harness.rs`: Raised `StreamRequest.max_tokens` from `2048` to `4096`; capped `screen_unavailable` turns at `self.max_turns.min(2)` and allowed one retry on empty/truncated reply (guarded by `!steered_mid_turn && !self.session.steering.has_pending()`) while keeping zero stale frames/AX/notes and fail-closed non-`Say`/`Done` denial.
+- `apps/desktop/src/components/FloatingAssistant.tsx` & 5 locale JSONs (**273 keys × 5 locales**): Added `command.errModelEmptyReply` and displayed it for `Stuck` with empty `reply` and `summary_lines`.
+- `crates/dive-overlay/src/cursor.rs`, `apps/desktop/src-tauri/src/overlay.rs`, `apps/desktop/src-tauri/src/tray.rs`: Added `terminal_pending_idle` auto-reset (`Done`/`Error` → `Idle` once bubble expires and flight/ripple/shake settle), cleared `error_shake_t` on leaving `Error`, guaranteed final transition emission via `buddy_settled`, added `dismiss_idle_cursor()` (guarded by `s.confirm.is_none()` and active states) wired into `tray::hide_assistant`.
+- `apps/desktop/src/lib/overlayMath.ts` & `OverlayStage.tsx`: Added `shouldDrawBuddyCursor(snap)` so the overlay hides the cursor when `idle` with no active anim, bubble, trail, ripple, or confirmation pill.
+
+### Verification Evidence
+- `./scripts/verify.sh`: **ALL PASS** (`101s`) — Vitest **28/28** (5-locale parity **273 keys × 5**), `tsc --noEmit && vite build`, `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (**207 passed, 0 failed, 0 ignored** across 48 suites), `verify-schemas`, `matedive-cli smoke` & `doctor`, `dive-windows`/`dive-linux` compile-only checks.
+- Independent review (`Stuck & Idle Cursor Fix Reviewer`): **Verdict: GO (0 P0 / 0 P1 / 5 P2)**; applied 4 P2 fixes (steering guard, `self.max_turns.min(2)`, `terminal_pending_idle` + `error_shake_t` reset, `s.confirm.is_none()` guard) and re-verified with `./scripts/verify.sh` (**ALL PASS**).
+
 
 
 

@@ -627,6 +627,10 @@ export function FloatingAssistant() {
               ? { pane: 'accessibility', labelKey: 'command.openAccessibilitySettings' }
               : null,
           );
+        } else if (res.status === 'Stuck' && reply.length === 0 && res.summary_lines.length === 0) {
+          setOutputTone('error');
+          setOutputAction(null);
+          setOutput(t('command.errModelEmptyReply'));
         } else {
           const text = reply.length > 0 ? `${reply}\n${head}${tail}` : `${head}${tail}`;
           setOutputTone(isFailure ? 'error' : 'info');

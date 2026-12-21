@@ -1402,7 +1402,8 @@ impl Brain {
             self.session.elements.latest().map(|t| t.elements.len()).unwrap_or(0)
         };
 
-        let effective_max_turns = if screen_unavailable { 1 } else { self.max_turns };
+        let effective_max_turns =
+            if screen_unavailable { self.max_turns.min(2) } else { self.max_turns };
         while turns < effective_max_turns {
             if self.session.kill_switch.is_killed() || self.session.is_interrupted() {
                 self.session.release_all_inputs();
@@ -1560,7 +1561,7 @@ impl Brain {
             } else {
                 0
             };
-            let req = StreamRequest { messages, images, max_tokens: 2048 };
+            let req = StreamRequest { messages, images, max_tokens: 4096 };
             let mut stream = match self.stream_with_retry(req).await {
                 Ok(s) => s,
                 Err(e) if e.starts_with("session budget limit reached") => {
@@ -2044,11 +2045,29 @@ impl Brain {
             }
 
             if screen_unavailable {
-                let status =
-                    if executed_count > 0 { RunStatus::Completed } else { RunStatus::Stuck };
-                self.emit(HarnessEvent::Finished { status: status.clone(), turns });
+                if executed_count > 0 {
+                    self.emit(HarnessEvent::Finished { status: RunStatus::Completed, turns });
+                    return Ok(RunReport {
+                        status: RunStatus::Completed,
+                        used_instant_channel: false,
+                        turns,
+                        records,
+                        pending_confirm: None,
+                    });
+                }
+                if !steered_mid_turn
+                    && !self.session.steering.has_pending()
+                    && turns < effective_max_turns
+                {
+                    history.push_back(Message {
+                        role: Role::User,
+                        content: "Your previous response contained no valid command (it was empty or truncated). Reply now with a single line: done \"<your answer in the user's language>\"".to_string(),
+                    });
+                    continue;
+                }
+                self.emit(HarnessEvent::Finished { status: RunStatus::Stuck, turns });
                 return Ok(RunReport {
-                    status,
+                    status: RunStatus::Stuck,
                     used_instant_channel: false,
                     turns,
                     records,
@@ -4337,5 +4356,95 @@ mod tests {
         assert_eq!(*saw_images.lock(), Some(0));
         assert!(!saw_stale.load(std::sync::atomic::Ordering::SeqCst));
         assert!(!spoke.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn screen_unavailable_retries_once_on_empty_or_truncated_reply() {
+        struct DeniedCapture;
+        impl dive_capture::CaptureBackend for DeniedCapture {
+            fn displays(&self) -> Vec<dive_protocol::DisplayGeometry> {
+                Vec::new()
+            }
+            fn grab(
+                &self,
+                _scope: dive_capture::CaptureScope,
+            ) -> Result<dive_capture::Frame, String> {
+                Err("screen recording permission required".to_string())
+            }
+        }
+        struct RetryProvider {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+            image_counts: Arc<parking_lot::Mutex<Vec<usize>>>,
+            reply_second: bool,
+        }
+        #[async_trait::async_trait]
+        impl dive_model::Provider for RetryProvider {
+            fn name(&self) -> &str {
+                "test-retry"
+            }
+            async fn stream(
+                &self,
+                req: dive_model::StreamRequest,
+            ) -> Result<dive_model::ProviderStream, dive_model::ProviderError> {
+                let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.image_counts.lock().push(req.images.len());
+                if call == 0 || !self.reply_second {
+                    Ok(Box::pin(futures_util::stream::iter(vec![Ok(
+                        dive_model::StreamChunk::Done { truncated: true },
+                    )])))
+                } else {
+                    Ok(Box::pin(futures_util::stream::iter(vec![
+                        Ok(dive_model::StreamChunk::Plain("done \"我是 MateDive\"\n".to_string())),
+                        Ok(dive_model::StreamChunk::Done { truncated: false }),
+                    ])))
+                }
+            }
+        }
+
+        // Turn 1 truncated -> Turn 2 succeeds with zero images on both turns.
+        let calls_ok = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let imgs_ok = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let mut b1 = fake_backends();
+        b1.capture = Box::new(DeniedCapture);
+        let s1 = Arc::new(Session::new(b1, Arc::new(LocalGovernance::new(None))));
+        let brain1 = Brain::new(
+            s1,
+            Arc::new(RetryProvider {
+                calls: calls_ok.clone(),
+                image_counts: imgs_ok.clone(),
+                reply_second: true,
+            }),
+            4,
+        )
+        .with_settle_delay(Duration::ZERO);
+        let rep1 = brain1.run("你是谁").await.unwrap();
+        assert_eq!(rep1.status, RunStatus::Completed);
+        assert_eq!(rep1.turns, 2);
+        assert_eq!(rep1.records.len(), 1);
+        assert_eq!(calls_ok.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(*imgs_ok.lock(), vec![0, 0]);
+
+        // Both turns empty/truncated -> fails closed with Stuck (turns=2, empty records).
+        let calls_fail = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let imgs_fail = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let mut b2 = fake_backends();
+        b2.capture = Box::new(DeniedCapture);
+        let s2 = Arc::new(Session::new(b2, Arc::new(LocalGovernance::new(None))));
+        let brain2 = Brain::new(
+            s2,
+            Arc::new(RetryProvider {
+                calls: calls_fail.clone(),
+                image_counts: imgs_fail.clone(),
+                reply_second: false,
+            }),
+            4,
+        )
+        .with_settle_delay(Duration::ZERO);
+        let rep2 = brain2.run("你是谁").await.unwrap();
+        assert_eq!(rep2.status, RunStatus::Stuck);
+        assert_eq!(rep2.turns, 2);
+        assert!(rep2.records.is_empty());
+        assert_eq!(calls_fail.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(*imgs_fail.lock(), vec![0, 0]);
     }
 }

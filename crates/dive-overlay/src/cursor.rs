@@ -207,6 +207,7 @@ pub struct BuddyAnimator {
     ripple_state: Option<(Point, f64)>,
     error_shake_t: Option<f64>,
     bubble: Option<SpeechBubble>,
+    terminal_pending_idle: bool,
     breath_t: f64,
     tilt_deg: f64,
     scale: f64,
@@ -226,6 +227,7 @@ impl BuddyAnimator {
             ripple_state: None,
             error_shake_t: None,
             bubble: None,
+            terminal_pending_idle: false,
             breath_t: 0.0,
             tilt_deg: 0.0,
             scale: 1.0,
@@ -275,9 +277,10 @@ impl BuddyAnimator {
 
     pub fn set_state(&mut self, next: BuddyVisualState) {
         self.state = next;
+        self.terminal_pending_idle = false;
         if next == BuddyVisualState::Error && !self.reduced_motion {
             self.error_shake_t = Some(0.0);
-        } else if self.reduced_motion {
+        } else {
             self.error_shake_t = None;
         }
     }
@@ -298,6 +301,15 @@ impl BuddyAnimator {
 
     pub fn reset_mic_level(&mut self) {
         self.mic_level = 0.0;
+    }
+
+    pub fn has_bubble(&self) -> bool {
+        self.bubble.is_some()
+    }
+
+    pub fn clear_bubble(&mut self) {
+        self.bubble = None;
+        self.terminal_pending_idle = false;
     }
 
     pub fn show_bubble(&mut self, raw_text: &str) {
@@ -411,9 +423,22 @@ impl BuddyAnimator {
             b.remaining_s -= dt;
             if b.remaining_s <= 0.0 {
                 self.bubble = None;
+                if matches!(self.state, BuddyVisualState::Done | BuddyVisualState::Error) {
+                    self.terminal_pending_idle = true;
+                }
             } else {
                 active_anim = true;
             }
+        }
+        if self.terminal_pending_idle
+            && matches!(self.state, BuddyVisualState::Done | BuddyVisualState::Error)
+            && self.bubble.is_none()
+            && self.flight.is_none()
+            && self.ripple_state.is_none()
+            && self.error_shake_t.is_none()
+        {
+            self.state = BuddyVisualState::Idle;
+            self.terminal_pending_idle = false;
         }
 
         let breath_phase = if self.reduced_motion {

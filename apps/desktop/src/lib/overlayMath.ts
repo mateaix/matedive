@@ -222,6 +222,19 @@ export function computeChordToastPosition(viewportW: number, viewportH: number):
   };
 }
 
+export function shouldDrawBuddyCursor(snap: OverlaySnapshot): boolean {
+  if (!snap.visible) return false;
+  const b = snap.buddy;
+  return (
+    b.state !== 'idle' ||
+    b.active_anim ||
+    b.bubble !== null ||
+    b.trail.length > 0 ||
+    b.ripple !== null ||
+    snap.confirm !== null
+  );
+}
+
 export function isTauriHost(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }

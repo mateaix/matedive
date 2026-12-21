@@ -4,6 +4,7 @@ import {
   computeChordToastPosition,
   computeHudLayoutMode,
   cubicEaseOut,
+  shouldDrawBuddyCursor,
   stateColor,
   stepPopTransform,
   upwardArcControl,
@@ -94,5 +95,60 @@ describe('overlay math helpers', () => {
     // Standard compact display preserves gap above Stop pill (height - 62).
     const compact = computeChordToastPosition(640, 220);
     expect(compact.y + 34).toBeLessThan(220 - 62);
+  });
+
+  it('hides the AI cursor when idle with no active animation, bubble, or confirmation', () => {
+    const base = {
+      visible: true,
+      buddy: {
+        pos: { x: 280, y: 220 },
+        tilt_deg: 0,
+        scale: 1,
+        state: 'idle' as const,
+        trail: [],
+        ripple: null,
+        mic_level: 0,
+        shake_x: 0,
+        breath_phase: 0,
+        bubble: null,
+        active_anim: false,
+      },
+      annotations: [],
+      confirm: null,
+      chord_toast: null,
+    };
+    expect(shouldDrawBuddyCursor(base)).toBe(false);
+    expect(shouldDrawBuddyCursor({ ...base, visible: false, buddy: { ...base.buddy, state: 'working' } })).toBe(false);
+    for (const state of ['working', 'thinking', 'listening', 'done', 'error'] as const) {
+      expect(shouldDrawBuddyCursor({ ...base, buddy: { ...base.buddy, state } })).toBe(true);
+    }
+    expect(
+      shouldDrawBuddyCursor({
+        ...base,
+        buddy: { ...base.buddy, bubble: { text: 'hi', remaining_s: 1, total_s: 2 } },
+      }),
+    ).toBe(true);
+    expect(
+      shouldDrawBuddyCursor({
+        ...base,
+        buddy: {
+          ...base.buddy,
+          ripple: { pos: { x: 10, y: 10 }, progress: 0.2, radius: 14, opacity: 0.5 },
+        },
+      }),
+    ).toBe(true);
+    expect(
+      shouldDrawBuddyCursor({
+        ...base,
+        confirm: {
+          confirm_id: 'c1',
+          summary: 'ok?',
+          countdown_s: 10,
+          remaining_s: 9,
+          hovered: false,
+          settled: true,
+        },
+      }),
+    ).toBe(true);
   });
 });

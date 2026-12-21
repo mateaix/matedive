@@ -37,6 +37,7 @@
   "command.openScreenSettings": "Abrir ajustes de Grabación de pantalla",
   "command.errAccessibilityPermission": "Se requiere el permiso de Accesibilidad para leer controles y enviar entradas. Activa MateDive en Ajustes del Sistema y reinicia la app.",
   "command.openAccessibilitySettings": "Abrir ajustes de Accesibilidad",
+  "command.errModelEmptyReply": "El modelo no devolvió una respuesta válida (puede haber quedado vacía o truncada). Inténtalo de nuevo o cambia de modelo en Ajustes.",
   "command.error": "Error al ejecutar: {error}",
   "overlay.title": "Cursor IA y anotaciones",
   "overlay.fly": "Mover cursor",

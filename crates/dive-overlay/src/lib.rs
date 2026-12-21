@@ -310,4 +310,50 @@ mod tests {
         assert!(!dirty);
         assert!(!board.is_visually_animating());
     }
+
+    #[test]
+    fn buddy_returns_to_idle_when_terminal_bubble_expires() {
+        for terminal in [BuddyVisualState::Done, BuddyVisualState::Error] {
+            let mut b = BuddyAnimator::new(Point::new(100.0, 100.0));
+            b.reduced_motion = true;
+            b.set_state(terminal);
+            b.show_bubble("ok");
+            assert!(b.has_bubble());
+            let mut snap = b.step(0.05, None);
+            for _ in 0..80 {
+                snap = b.step(0.05, None);
+            }
+            assert!(!b.has_bubble());
+            assert_eq!(snap.state, BuddyVisualState::Idle);
+        }
+
+        // Active / waiting states must NOT auto-reset to Idle when their bubble expires.
+        for active in [BuddyVisualState::WaitingForUser, BuddyVisualState::Working] {
+            let mut b = BuddyAnimator::new(Point::new(100.0, 100.0));
+            b.reduced_motion = true;
+            b.set_state(active);
+            b.show_bubble("working");
+            let mut snap = b.step(0.05, None);
+            for _ in 0..80 {
+                snap = b.step(0.05, None);
+            }
+            assert!(!b.has_bubble());
+            assert_eq!(snap.state, active);
+        }
+
+        // Overlapping shake while Error bubble expires must still settle to Idle afterward.
+        let mut b = BuddyAnimator::new(Point::new(100.0, 100.0));
+        b.set_state(BuddyVisualState::Error);
+        b.show_bubble("err");
+        for i in 0..90 {
+            if i == 49 {
+                // Re-trigger shake right before bubble expiry.
+                b.set_state(BuddyVisualState::Error);
+            }
+            let _ = b.step(0.05, None);
+        }
+        let final_snap = b.step(0.05, None);
+        assert!(!b.has_bubble());
+        assert_eq!(final_snap.state, BuddyVisualState::Idle);
+    }
 }

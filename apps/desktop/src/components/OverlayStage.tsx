@@ -9,6 +9,7 @@ import {
   computeChordToastPosition,
   cubicEaseOut,
   isTauriHost,
+  shouldDrawBuddyCursor,
   stateColor,
   stepPopTransform,
   upwardArcControl,
@@ -262,7 +263,9 @@ export function OverlayStage() {
             for (const item of cur.annotations) {
               drawAnnotation(ctx, item, reducedMotion);
             }
-            drawDiveCursor(ctx, cur.buddy, tsMs / 1000, reducedMotion);
+            if (shouldDrawBuddyCursor(cur)) {
+              drawDiveCursor(ctx, cur.buddy, tsMs / 1000, reducedMotion);
+            }
           }
         }
       }

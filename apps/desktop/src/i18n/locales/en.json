@@ -37,6 +37,7 @@
   "command.openScreenSettings": "Open Screen Recording Settings",
   "command.errAccessibilityPermission": "Accessibility permission is required to read UI controls and send input. Grant it in System Settings and restart MateDive.",
   "command.openAccessibilitySettings": "Open Accessibility Settings",
+  "command.errModelEmptyReply": "The model returned no usable reply (its response may have been empty or truncated). Please retry or switch models in Settings.",
   "command.error": "Command failed: {error}",
   "overlay.title": "Interactive AI Cursor & Overlay",
   "overlay.fly": "Fly Cursor",

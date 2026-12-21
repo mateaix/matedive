@@ -37,6 +37,7 @@
   "command.openScreenSettings": "画面収録の設定を開く",
   "command.errAccessibilityPermission": "UI 要素の読み取りや入力操作には「アクセシビリティ」権限が必要です。システム設定で MateDive を許可して再起動してください。",
   "command.openAccessibilitySettings": "アクセシビリティの設定を開く",
+  "command.errModelEmptyReply": "モデルから有効な応答が返されませんでした（空または途中で途切れた可能性があります）。再試行するか、設定でモデルを切り替えてください。",
   "command.error": "実行失敗: {error}",
   "overlay.title": "独立 AI カーソルと画面注釈",
   "overlay.fly": "カーソル移動",
