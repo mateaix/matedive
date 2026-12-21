@@ -1961,14 +1961,15 @@ fn set_hud_layout(window: WebviewWindow, mode: String) -> Result<(), String> {
                 None
             }
         });
+    let _ = window.set_resizable(true);
     if is_drawer {
+        window.set_size(tauri::LogicalSize::new(target_w, target_h)).map_err(|e| e.to_string())?;
         let _ = window.set_min_size(Some(tauri::LogicalSize::new(420.0, 460.0)));
-        let _ = window.set_resizable(true);
     } else {
-        let _ = window.set_resizable(false);
         let _ = window.set_min_size(Some(tauri::LogicalSize::new(380.0, 72.0)));
+        window.set_size(tauri::LogicalSize::new(target_w, target_h)).map_err(|e| e.to_string())?;
+        let _ = window.set_resizable(false);
     }
-    window.set_size(tauri::LogicalSize::new(target_w, target_h)).map_err(|e| e.to_string())?;
     if let Some((center_x, cur_y)) = prev_center_x {
         let mut next_x = center_x - target_w / 2.0;
         let mut next_y = cur_y;

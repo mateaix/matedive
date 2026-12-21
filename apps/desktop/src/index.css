@@ -79,6 +79,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 .intent-input input::placeholder { color: #809fb5; }
 .intent-send { display: grid; place-items: center; flex-shrink: 0; width: 27px; height: 27px; border: 0; border-radius: 8px; background: #9ff1e7; color: #073c46; transition: background-color 160ms; }
 .intent-send:disabled { background: #2a4354; color: #8099a9; }
+.intent-working { display: grid; place-items: center; flex-shrink: 0; width: 27px; height: 27px; border-radius: 8px; background: #173744; color: #80f4e8; }
 .intent-tool { display: grid; place-items: center; flex-shrink: 0; width: 30px; height: 32px; padding: 0; border: 1px solid transparent; border-radius: 10px; background: transparent; color: #a1b9ca; transition: background-color 160ms, color 160ms; }
 .intent-tool:hover:not(:disabled), .intent-tool--selected { background: #1e3447; color: #e4f8ff; }
 .intent-tool:disabled { opacity: .45; }
@@ -131,6 +132,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 .deck-setting-row svg { flex-shrink: 0; }
 .deck-setting-row input { accent-color: #79e8d6; width: 14px; height: 14px; flex-shrink: 0; }
 .deck-output { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px; overflow-y: auto; padding: 12px; border: 1px solid #304b60; border-radius: 12px; font-size: 12px; line-height: 1.75; background: #0c1b29; color: #c3dce9; }
+.deck-output--working { display: flex; align-items: flex-start; gap: 8px; border-color: #38bdf880; color: #dff3ff; }
 .deck-empty { display: flex; flex-direction: column; align-items: center; text-align: center; color: #8baabd; padding: 20px 10px; gap: 12px; font-size: 12px; }
 .task-timeline { list-style: none; padding: 0; margin: 0; }
 .task-timeline li { display: flex; align-items: flex-start; gap: 9px; font-size: 12px; padding: 12px 0; border-bottom: 1px solid #22394a; overflow-wrap: anywhere; }

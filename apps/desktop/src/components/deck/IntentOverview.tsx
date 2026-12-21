@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { ArrowUpRight, CornerDownLeft, AppWindow, Sparkles, Zap } from 'lucide-react';
+import { ArrowUpRight, CornerDownLeft, AppWindow, Loader2, Sparkles, Zap } from 'lucide-react';
 import {
   inferPresetIdFromApiKey,
   pickPreferredBrainModel,
@@ -17,6 +17,7 @@ import type {
 interface IntentOverviewProps {
   target: string;
   output: string;
+  working?: boolean;
   hub: ModelHubState | null;
   discovery: DiscoveryReport | null;
   onQuickConnect: (input: UpsertProviderInput) => Promise<void>;
@@ -31,6 +32,7 @@ const TOP_LOCAL_IDS = ['ollama', 'lmstudio', 'vllm'];
 export function IntentOverview({
   target,
   output,
+  working = false,
   hub,
   discovery,
   onQuickConnect,
@@ -158,8 +160,11 @@ export function IntentOverview({
       </div>
 
       {output && (
-        <div className="deck-output" role="status">
-          {output}
+        <div className={`deck-output${working ? ' deck-output--working' : ''}`} role="status">
+          {working && (
+            <Loader2 aria-hidden="true" size={14} className="mt-0.5 shrink-0 animate-spin text-sky-300" />
+          )}
+          <span>{output}</span>
         </div>
       )}
 

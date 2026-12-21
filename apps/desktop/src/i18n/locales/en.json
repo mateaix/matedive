@@ -32,6 +32,7 @@
   "command.listening": "Listening...",
   "command.resultIdle": "Ready for local instant commands or planner tasks.",
   "command.running": "Thinking…",
+  "command.noProvider": "No model connected yet. Connect a local engine (such as Ollama) or enter a cloud API key below, then send again.",
   "command.error": "Command failed: {error}",
   "overlay.title": "Interactive AI Cursor & Overlay",
   "overlay.fly": "Fly Cursor",

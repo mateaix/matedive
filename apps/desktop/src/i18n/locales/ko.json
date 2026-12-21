@@ -32,6 +32,7 @@
   "command.listening": "듣는 중...",
   "command.resultIdle": "로컬 즉시 명령 또는 플래너 작업 준비 완료.",
   "command.running": "처리 중…",
+  "command.noProvider": "아직 연결된 모델이 없습니다. 아래에서 로컬 엔진(Ollama 등)을 연결하거나 클라우드 API 키를 입력한 뒤 다시 보내세요.",
   "command.error": "실행 실패: {error}",
   "overlay.title": "독립 AI 커서 및 화면 주석",
   "overlay.fly": "커서 이동",

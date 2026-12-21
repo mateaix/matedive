@@ -11,4 +11,8 @@ describe('IME command submission', () => {
     expect(defersIntentSubmit({ key: 'Enter', isComposing: false, keyCode: 13 }, false)).toBe(false);
     expect(defersIntentSubmit({ key: 'a', isComposing: false, keyCode: 229 }, true)).toBe(false);
   });
+  it('does not block non-Enter keys even when composition is active', () => {
+    expect(defersIntentSubmit({ key: 'Escape', isComposing: true, keyCode: 27 }, true)).toBe(false);
+    expect(defersIntentSubmit({ key: 'Tab', isComposing: true, keyCode: 9 }, false)).toBe(false);
+  });
 });

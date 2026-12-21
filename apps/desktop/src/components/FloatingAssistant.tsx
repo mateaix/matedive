@@ -111,6 +111,7 @@ export function FloatingAssistant() {
   const [takeoverBusy, setTakeoverBusy] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [deckTab, setDeckTab] = useState<DeckTab>('session');
+  const [running, setRunning] = useState(false);
   const firstConnectionRef = useRef(true);
   const autoScannedRef = useRef(false);
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
@@ -126,6 +127,7 @@ export function FloatingAssistant() {
   const prevVisualStateRef = useRef<BuddyVisualState>('idle');
   const statusRef = useRef<RuntimeStatus | null>(null);
   const lastLayoutModeRef = useRef<HudLayoutMode>('pill');
+  const layoutSeqRef = useRef(0);
   const replyingApprovalRef = useRef(false);
   const runBusyRef = useRef(false);
   const takeoverBusyRef = useRef(false);
@@ -166,8 +168,14 @@ export function FloatingAssistant() {
   useEffect(() => {
     if (!isTauriHost()) return;
     if (lastLayoutModeRef.current === hudLayoutMode) return;
+    const prev = lastLayoutModeRef.current;
+    const seq = ++layoutSeqRef.current;
     lastLayoutModeRef.current = hudLayoutMode;
-    void invoke('set_hud_layout', { mode: hudLayoutMode }).catch(() => undefined);
+    void invoke('set_hud_layout', { mode: hudLayoutMode }).catch(() => {
+      if (layoutSeqRef.current === seq) {
+        lastLayoutModeRef.current = prev;
+      }
+    });
   }, [hudLayoutMode]);
 
   const refresh = useCallback(async () => {
@@ -533,6 +541,7 @@ export function FloatingAssistant() {
     }
     if (runBusyRef.current) return;
     runBusyRef.current = true;
+    setRunning(true);
     setPrompt('');
     setVisualState('working');
     setOutput(t('command.running'));
@@ -559,13 +568,21 @@ export function FloatingAssistant() {
       await refresh();
     } catch (err) {
       const msg = String(err);
-      setOutput(t('command.error', { error: msg }));
+      if (msg.includes('no model provider configured')) {
+        setOutput(t('command.noProvider'));
+        setExpanded(true);
+        setDeckTab('session');
+        if (!discovery) void handleScanModels();
+      } else {
+        setOutput(t('command.error', { error: msg }));
+      }
       if (!msg.includes('already active')) {
         setVisualState('error');
       }
       await refresh();
     } finally {
       runBusyRef.current = false;
+      setRunning(false);
     }
   };
 
@@ -949,6 +966,7 @@ export function FloatingAssistant() {
         modeLabel={t(currentModeDef.labelKey)}
         liveConnected={Boolean(liveStatus?.connected)}
         agentBusy={Boolean(status?.agent_busy)}
+        working={running || Boolean(status?.agent_busy)}
         killed={Boolean(status?.killed)}
         listening={microphoneOn}
         stateLabel={t(`deck.state.${uiState}`)}
@@ -1020,6 +1038,7 @@ export function FloatingAssistant() {
               <IntentOverview
                 target={targetLabel}
                 output={output}
+                working={running || Boolean(status?.agent_busy)}
                 hub={hubState}
                 discovery={discovery}
                 onQuickConnect={async (input) => {
