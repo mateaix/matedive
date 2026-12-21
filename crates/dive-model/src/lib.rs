@@ -19,7 +19,9 @@ pub use catalog::{
     is_loopback_base_url, matches_trusted_origin, probe_provider, validate_credential_name,
     validate_env_var_name, validate_profile_id,
 };
-pub use config::{ProviderConfig, ProviderKind, RedactedSecret, build_provider, scrub_secret};
+pub use config::{
+    ProviderConfig, ProviderKind, RedactedSecret, TuningProfile, build_provider, scrub_secret,
+};
 pub use decider::{FallbackDecider, StructuredDecider};
 pub use gemini::GeminiProvider;
 pub use openai::OpenAIProvider;
@@ -89,6 +91,10 @@ pub trait Provider: Send + Sync {
     /// True only for zero-network in-process providers (`FakeProvider`).
     fn is_offline(&self) -> bool {
         false
+    }
+    /// Optional maximum long-edge pixels for screenshot frames sent to this provider.
+    fn vision_max_edge(&self) -> Option<u32> {
+        None
     }
     async fn stream(&self, req: StreamRequest) -> Result<ProviderStream, ProviderError>;
 }
@@ -540,6 +546,7 @@ mod tests {
         let raw_req = srv.await.unwrap();
         assert!(raw_req.starts_with("POST /v1/messages HTTP/1.1"));
         assert!(raw_req.to_ascii_lowercase().contains("x-api-key: ant-secret-key-xyz"));
+        // Loopback proxy omits Anthropic-specific `cache_control` blocks.
         assert!(raw_req.contains("\"system\":\"rules\""));
 
         // 401 scrubs secret from ProviderError::Fatal

@@ -714,6 +714,9 @@ fn set_provider_config(
         api_key,
         timeout_secs: 90,
         coordinate_space: None,
+        tuning: dive_model::TuningProfile::default(),
+        vision_max_edge: None,
+        prompt_caching: true,
     };
     let provider = build_provider(cfg.clone()).map_err(|e| e.to_string())?;
     let host_changed = state.provider_cfg.lock().as_ref().is_some_and(|prev| {
@@ -2044,6 +2047,7 @@ pub fn run() {
         session.set_locale(loc);
     }
     session.set_keep_local(persisted.keep_local);
+    session.set_budget_limit_micro_usd(persisted.max_budget_micro_usd);
 
     let overlay = Arc::new(OverlayController::new());
     let voice = Arc::new(VoiceController::new());
@@ -2074,6 +2078,9 @@ pub fn run() {
                 api_key: storage::get_secret(SecretSlot::Provider).map(RedactedSecret::new),
                 timeout_secs: 90,
                 coordinate_space: None,
+                tuning: dive_model::TuningProfile::default(),
+                vision_max_edge: None,
+                prompt_caching: true,
             })
             .or_else(ProviderConfig::from_env);
         let prov = cfg.clone().and_then(|c| build_provider(c).ok());
@@ -2350,6 +2357,10 @@ pub fn run() {
             model_hub::set_model_routes,
             model_hub::probe_provider_profile,
             model_hub::probe_live_route,
+            model_hub::set_budget_limit,
+            model_hub::reset_session_spend,
+            model_hub::export_model_hub_config,
+            model_hub::import_model_hub_config,
             run_agent_prompt,
             resume_agent_task,
             dismiss_takeover,

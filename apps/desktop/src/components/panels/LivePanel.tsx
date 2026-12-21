@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import { Radio } from 'lucide-react';
 import type { LiveKind, LiveTranscriptEvent, LiveUiStatus, TranslateFn } from '../../lib/types';
 
@@ -50,6 +51,14 @@ export function LivePanel({
   onOpenModelHub,
   t,
 }: LivePanelProps) {
+  const prevManagedRef = useRef(managedByModelHub);
+  useEffect(() => {
+    if (!prevManagedRef.current && managedByModelHub) {
+      setApiKey('');
+    }
+    prevManagedRef.current = managedByModelHub;
+  }, [managedByModelHub, setApiKey]);
+
   return (
     <section className="rounded-xl border border-slate-800/80 bg-slate-900/70 p-3 text-[11px]">
       <div className="flex items-center justify-between gap-2">

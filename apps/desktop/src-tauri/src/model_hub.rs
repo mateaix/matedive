@@ -10,9 +10,9 @@ use dive_live::{LiveConfig, LiveKind, LiveSecret};
 use dive_model::{
     EnvPresetHint, LocalEngineDiscovery, ModelRoutes, PROVIDER_PRESETS, ProbeResult,
     ProviderConfig, ProviderKind, ProviderPreset, ProviderProfile, RedactedSecret, RoleRoute,
-    SecretSource, build_provider, detect_env_presets, discover_local_engines, find_preset,
-    is_loopback_base_url, matches_trusted_origin, probe_provider, validate_env_var_name,
-    validate_profile_id,
+    SecretSource, TuningProfile, build_provider, detect_env_presets, discover_local_engines,
+    find_preset, is_loopback_base_url, matches_trusted_origin, probe_provider,
+    validate_env_var_name, validate_profile_id,
 };
 use dive_protocol::CoordinateSpace;
 use dive_voice::{OpenAISttConfig, OpenAISttProvider, SttSecret};
@@ -38,8 +38,18 @@ pub struct ProviderProfileView {
     pub api_key_env: Option<String>,
     pub is_local: bool,
     pub coordinate_space: CoordinateSpace,
+    pub tuning: TuningProfile,
+    pub vision_max_edge: Option<u32>,
+    pub prompt_caching: bool,
+    pub timeout_secs: Option<u64>,
     pub secret_source: SecretSource,
     pub has_secret: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetStatus {
+    pub limit_micro_usd: Option<u64>,
+    pub spent_micro_usd: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -50,6 +60,65 @@ pub struct ModelHubState {
     pub detected_env_presets: Vec<EnvPresetHint>,
     pub keep_local: bool,
     pub allowed_providers: Option<Vec<String>>,
+    pub budget: BudgetStatus,
+}
+
+const MIN_BUDGET_MICRO_USD: u64 = 10_000; // $0.01
+const MAX_BUDGET_MICRO_USD: u64 = 1_000_000_000; // $1,000
+const MAX_IMPORT_JSON_BYTES: usize = 256 * 1024;
+const MAX_IMPORT_PROFILES: usize = 64;
+
+fn validate_budget_limit(limit: Option<u64>) -> Result<Option<u64>, String> {
+    if let Some(v) = limit
+        && !(MIN_BUDGET_MICRO_USD..=MAX_BUDGET_MICRO_USD).contains(&v)
+    {
+        return Err(
+            "budget limit must be empty (unlimited) or between $0.01 and $1,000".to_string()
+        );
+    }
+    Ok(limit)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportedProviderProfile {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<String>,
+    pub kind: ProviderKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    pub default_model: String,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub is_local: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinate_space: Option<CoordinateSpace>,
+    #[serde(default)]
+    pub tuning: TuningProfile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_max_edge: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_caching: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+/// Secret-free portable configuration bundle. Intentionally omits `api_key` and `credential_name`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelHubExportBundle {
+    pub version: u32,
+    #[serde(default)]
+    pub providers: Vec<ExportedProviderProfile>,
+    #[serde(default)]
+    pub routes: ModelRoutes,
+    #[serde(default)]
+    pub max_budget_micro_usd: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -73,6 +142,14 @@ pub struct UpsertProviderInput {
     pub is_local: bool,
     #[serde(default)]
     pub coordinate_space: Option<CoordinateSpace>,
+    #[serde(default)]
+    pub tuning: TuningProfile,
+    #[serde(default)]
+    pub vision_max_edge: Option<u32>,
+    #[serde(default)]
+    pub prompt_caching: Option<bool>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
     #[serde(default)]
     pub auto_wire_roles: bool,
 }
@@ -336,8 +413,19 @@ fn profile_to_view(profile: &ProviderProfile) -> ProviderProfileView {
         api_key_env: profile.api_key_env.clone(),
         is_local: profile.is_loopback(),
         coordinate_space: profile.effective_coordinate_space(),
+        tuning: profile.tuning,
+        vision_max_edge: profile.vision_max_edge,
+        prompt_caching: profile.effective_prompt_caching(),
+        timeout_secs: profile.timeout_secs,
         secret_source: source,
         has_secret: secret.is_some(),
+    }
+}
+
+fn current_budget_status(state: &AppState) -> BudgetStatus {
+    BudgetStatus {
+        limit_micro_usd: state.session.budget.limit_micro_usd(),
+        spent_micro_usd: state.session.budget.spent_micro_usd(),
     }
 }
 
@@ -355,6 +443,7 @@ async fn current_hub_state(state: &AppState) -> ModelHubState {
         detected_env_presets: detect_env_presets(),
         keep_local,
         allowed_providers: policy.allowed_providers,
+        budget: current_budget_status(state),
     }
 }
 
@@ -441,8 +530,11 @@ fn prepare_routes(
                 model: eff_model,
                 base_url: Some(prof.effective_base_url().to_string()),
                 api_key: secret.map(RedactedSecret::new),
-                timeout_secs: 90,
+                timeout_secs: prof.effective_timeout_secs(),
                 coordinate_space: Some(prof.effective_coordinate_space()),
+                tuning: prof.tuning,
+                vision_max_edge: prof.vision_max_edge,
+                prompt_caching: prof.effective_prompt_caching(),
             };
             let provider = build_provider(cfg.clone()).map_err(|e| e.to_string())?;
             Some((cfg, provider))
@@ -553,6 +645,9 @@ fn prepare_routes(
             api_key: None,
             timeout_secs: 30,
             coordinate_space: None,
+            tuning: TuningProfile::default(),
+            vision_max_edge: None,
+            prompt_caching: true,
         };
         cfg.validate_url().map_err(|e| e.to_string())?;
     }
@@ -637,8 +732,11 @@ pub fn hydrate_routes_on_startup(settings: &PersistedSettings, keep_local: bool)
                     model: eff_model,
                     base_url: Some(prof.effective_base_url().to_string()),
                     api_key: secret.map(RedactedSecret::new),
-                    timeout_secs: 90,
+                    timeout_secs: prof.effective_timeout_secs(),
                     coordinate_space: Some(prof.effective_coordinate_space()),
+                    tuning: prof.tuning,
+                    vision_max_edge: prof.vision_max_edge,
+                    prompt_caching: prof.effective_prompt_caching(),
                 };
                 let prov = build_provider(cfg.clone()).ok()?;
                 Some((cfg, prov))
@@ -773,6 +871,9 @@ pub async fn upsert_provider_profile(
             api_key: None,
             timeout_secs: 30,
             coordinate_space: input.coordinate_space,
+            tuning: input.tuning,
+            vision_max_edge: input.vision_max_edge,
+            prompt_caching: input.prompt_caching.unwrap_or(true),
         };
         check_cfg.validate_url().map_err(|e| e.to_string())?;
     } else if candidate_base_lower.starts_with("wss://")
@@ -844,6 +945,10 @@ pub async fn upsert_provider_profile(
         api_key_env,
         is_local: is_local_profile,
         coordinate_space: input.coordinate_space,
+        tuning: input.tuning,
+        vision_max_edge: input.vision_max_edge.map(|v| v.clamp(512, 2048)),
+        prompt_caching: input.prompt_caching,
+        timeout_secs: input.timeout_secs.map(|v| v.clamp(15, 300)),
     };
 
     let is_first_provider = existing_profiles.is_empty();
@@ -1105,6 +1210,10 @@ pub async fn probe_provider_profile(
             api_key_env: None,
             is_local: is_loopback_base_url(&effective_base),
             coordinate_space: None,
+            tuning: TuningProfile::default(),
+            vision_max_edge: None,
+            prompt_caching: None,
+            timeout_secs: None,
         };
         dive_model::default_env_var_for_profile(&temp_profile)
             .and_then(|k| std::env::var(k).ok())
@@ -1119,6 +1228,9 @@ pub async fn probe_provider_profile(
         api_key,
         timeout_secs: 10,
         coordinate_space: None,
+        tuning: TuningProfile::default(),
+        vision_max_edge: None,
+        prompt_caching: true,
     };
     Ok(probe_provider(&cfg).await)
 }
@@ -1166,6 +1278,253 @@ pub async fn probe_live_route(
     Ok(dive_live::probe_live_ws(cfg).await)
 }
 
+fn build_export_bundle(settings: &PersistedSettings) -> ModelHubExportBundle {
+    ModelHubExportBundle {
+        version: 1,
+        providers: settings
+            .providers
+            .iter()
+            .map(|p| ExportedProviderProfile {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                preset_id: p.preset_id.clone(),
+                kind: p.kind,
+                base_url: p.base_url.clone(),
+                default_model: p.default_model.clone(),
+                models: p.models.clone(),
+                api_key_env: p.api_key_env.clone(),
+                is_local: p.is_local,
+                coordinate_space: p.coordinate_space,
+                tuning: p.tuning,
+                vision_max_edge: p.vision_max_edge,
+                prompt_caching: p.prompt_caching,
+                timeout_secs: p.timeout_secs,
+            })
+            .collect(),
+        routes: settings.routes.clone(),
+        max_budget_micro_usd: settings.max_budget_micro_usd,
+    }
+}
+
+fn parse_and_validate_import(
+    raw_json: &str,
+    existing: &[ProviderProfile],
+) -> Result<(Vec<ProviderProfile>, ModelRoutes, Option<u64>), String> {
+    if raw_json.len() > MAX_IMPORT_JSON_BYTES {
+        return Err("import JSON exceeds 256 KiB limit".to_string());
+    }
+    let bundle: ModelHubExportBundle =
+        serde_json::from_str(raw_json).map_err(|e| format!("invalid import JSON: {e}"))?;
+    if bundle.version != 1 {
+        return Err(format!("unsupported config bundle version: {}", bundle.version));
+    }
+    if bundle.providers.len() > MAX_IMPORT_PROFILES {
+        return Err("too many provider profiles in import bundle (max 64)".to_string());
+    }
+    let validated_budget = validate_budget_limit(bundle.max_budget_micro_usd)?;
+    let mut seen_ids = std::collections::BTreeSet::new();
+    let mut next_profiles = Vec::with_capacity(bundle.providers.len());
+
+    for ep in bundle.providers {
+        let id = ep.id.trim().to_string();
+        validate_profile_id(&id)?;
+        if !seen_ids.insert(id.clone()) {
+            return Err(format!("duplicate provider id '{id}' in import bundle"));
+        }
+        let name = ep.name.trim().to_string();
+        if name.is_empty() || name.len() > 64 {
+            return Err(format!("provider name for '{id}' must be 1-64 characters"));
+        }
+        let default_model = ep.default_model.trim().to_string();
+        if default_model.is_empty() || default_model.len() > 128 {
+            return Err(format!("default model for '{id}' must be 1-128 characters"));
+        }
+        let preset_id = clean_opt(ep.preset_id);
+        if let Some(pid) = preset_id.as_deref()
+            && find_preset(pid).is_none()
+        {
+            return Err(format!("unknown preset '{pid}' in import bundle"));
+        }
+        let api_key_env = clean_opt(ep.api_key_env);
+        if let Some(env_name) = api_key_env.as_deref() {
+            validate_env_var_name(env_name)?;
+        }
+        let base_url = clean_opt(ep.base_url);
+        let candidate_base = base_url
+            .as_deref()
+            .or_else(|| preset_id.as_deref().and_then(find_preset).map(|p| p.default_base_url))
+            .unwrap_or_else(|| ep.kind.default_base_url());
+        let base_lower = candidate_base.to_ascii_lowercase();
+        if base_lower.starts_with("http://") || base_lower.starts_with("https://") {
+            let check_cfg = ProviderConfig {
+                kind: ep.kind,
+                model: default_model.clone(),
+                base_url: Some(candidate_base.to_string()),
+                api_key: None,
+                timeout_secs: 30,
+                coordinate_space: ep.coordinate_space,
+                tuning: ep.tuning,
+                vision_max_edge: ep.vision_max_edge,
+                prompt_caching: ep.prompt_caching.unwrap_or(true),
+            };
+            check_cfg.validate_url().map_err(|e| e.to_string())?;
+        } else if base_lower.starts_with("wss://") || base_lower.starts_with("ws://") {
+            let check_live = LiveConfig {
+                kind: match ep.kind {
+                    ProviderKind::Gemini => LiveKind::GeminiLive,
+                    _ => LiveKind::OpenaiRealtime,
+                },
+                model: "validate".to_string(),
+                url: Some(candidate_base.to_string()),
+                api_key: None,
+                voice: None,
+                system_instruction: None,
+            };
+            check_live.validate_ws_url().map_err(|e| e.to_string())?;
+        } else {
+            return Err(format!("unsupported URL scheme for '{id}'"));
+        }
+
+        // Cross-origin secret non-reuse: retain local credential_name ONLY if kind & exact origin match.
+        let credential_name = existing
+            .iter()
+            .find(|old| {
+                old.id == id
+                    && old.kind == ep.kind
+                    && matches_trusted_origin(old.effective_base_url(), candidate_base)
+            })
+            .and_then(|old| old.credential_name.clone());
+
+        let mut models: Vec<String> = ep
+            .models
+            .into_iter()
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty() && m.len() <= 128)
+            .take(100)
+            .collect();
+        if !models.contains(&default_model) {
+            models.insert(0, default_model.clone());
+        }
+
+        let is_local_profile = ep.is_local && is_loopback_base_url(candidate_base);
+        next_profiles.push(ProviderProfile {
+            id,
+            name,
+            preset_id,
+            kind: ep.kind,
+            base_url,
+            default_model,
+            models,
+            credential_name,
+            api_key_env,
+            is_local: is_local_profile,
+            coordinate_space: ep.coordinate_space,
+            tuning: ep.tuning,
+            vision_max_edge: ep.vision_max_edge.map(|v| v.clamp(512, 2048)),
+            prompt_caching: ep.prompt_caching,
+            timeout_secs: ep.timeout_secs.map(|v| v.clamp(15, 300)),
+        });
+    }
+
+    Ok((next_profiles, bundle.routes, validated_budget))
+}
+
+#[tauri::command]
+pub async fn set_budget_limit(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    limit_micro_usd: Option<u64>,
+) -> Result<BudgetStatus, String> {
+    require_window(&window, "main")?;
+    let _hub_guard = HUB_MUTATION_LOCK.lock().await;
+    let validated = validate_budget_limit(limit_micro_usd)?;
+    {
+        let mut s = state.settings.lock();
+        let mut next = s.clone();
+        next.max_budget_micro_usd = validated;
+        storage::save_settings(&next)?;
+        *s = next;
+    }
+    state.session.set_budget_limit_micro_usd(validated);
+    Ok(current_budget_status(&state))
+}
+
+#[tauri::command]
+pub async fn reset_session_spend(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<BudgetStatus, String> {
+    require_window(&window, "main")?;
+    state.session.budget.reset_spent();
+    Ok(current_budget_status(&state))
+}
+
+#[tauri::command]
+pub async fn export_model_hub_config(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    require_window(&window, "main")?;
+    let bundle = {
+        let s = state.settings.lock();
+        build_export_bundle(&s)
+    };
+    serde_json::to_string_pretty(&bundle).map_err(|e| format!("failed to export config: {e}"))
+}
+
+#[tauri::command]
+pub async fn import_model_hub_config(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    json: String,
+) -> Result<ApplyRoutesResult, String> {
+    require_window(&window, "main")?;
+    let _hub_guard = HUB_MUTATION_LOCK.lock().await;
+
+    let existing = state.settings.lock().providers.clone();
+    let (next_profiles, next_routes, next_budget) = parse_and_validate_import(&json, &existing)?;
+
+    let keep_local = state.session.keep_local();
+    let policy = dive_governance::PolicyEngine::effective_policy(&*state.session.governance).await;
+    let prepared = prepare_routes(
+        &next_routes,
+        &next_profiles,
+        keep_local,
+        policy.allowed_providers.as_deref(),
+        state.live.is_active(),
+        None,
+    )?;
+
+    let obsolete_creds: Vec<String> = existing
+        .iter()
+        .filter_map(|p| p.credential_name.clone())
+        .filter(|cred| !next_profiles.iter().any(|np| np.credential_name.as_deref() == Some(cred)))
+        .collect();
+
+    {
+        let mut s = state.settings.lock();
+        let mut next = s.clone();
+        next.providers = next_profiles;
+        next.routes = next_routes;
+        next.max_budget_micro_usd = next_budget;
+        sync_legacy_mirrors(&mut next);
+        storage::save_settings(&next)?;
+        *s = next;
+    }
+    state.session.set_budget_limit_micro_usd(next_budget);
+    commit_prepared_routes(&state, prepared)?;
+    for cred in obsolete_creds {
+        storage::delete_named_secret(&cred);
+    }
+
+    Ok(ApplyRoutesResult {
+        hub: current_hub_state(&state).await,
+        provider: current_provider_status(&state),
+        voice: state.voice.status(),
+        live: state.live.status(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1183,6 +1542,10 @@ mod tests {
             api_key_env: None,
             is_local: false,
             coordinate_space: None,
+            tuning: TuningProfile::default(),
+            vision_max_edge: None,
+            prompt_caching: None,
+            timeout_secs: None,
         }
     }
 
@@ -1201,6 +1564,10 @@ mod tests {
             api_key_env: None,
             is_local: true,
             coordinate_space: None,
+            tuning: TuningProfile::default(),
+            vision_max_edge: None,
+            prompt_caching: None,
+            timeout_secs: None,
         };
         let routes = ModelRoutes {
             brain: RoleRoute::Profile { provider_id: "oa".into(), model: None },
@@ -1349,6 +1716,10 @@ mod tests {
             api_key_env: None,
             is_local: false,
             coordinate_space: Some(CoordinateSpace::Norm1000),
+            tuning: TuningProfile::default(),
+            vision_max_edge: None,
+            prompt_caching: None,
+            timeout_secs: None,
         };
         let wired_gem =
             compute_auto_wired_routes(&ModelRoutes::default(), &gem, true, false, None, false);
@@ -1378,6 +1749,10 @@ mod tests {
             api_key_env: None,
             is_local: false,
             coordinate_space: None,
+            tuning: TuningProfile::default(),
+            vision_max_edge: None,
+            prompt_caching: None,
+            timeout_secs: None,
         };
         let wired_anth =
             compute_auto_wired_routes(&ModelRoutes::default(), &anth, true, false, None, false);
@@ -1386,5 +1761,54 @@ mod tests {
         );
         assert_eq!(wired_anth.live, RoleRoute::Disabled);
         assert_eq!(wired_anth.stt, RoleRoute::Disabled);
+    }
+
+    #[test]
+    fn export_is_secret_free_and_import_validates_and_isolates_origins() {
+        let mut oa = sample_openai();
+        oa.credential_name = Some("p-oa-secret-ref".into());
+        oa.tuning = TuningProfile::Fast;
+        oa.timeout_secs = Some(45);
+        let settings = PersistedSettings {
+            providers: vec![oa.clone()],
+            routes: ModelRoutes {
+                brain: RoleRoute::Profile { provider_id: "oa".into(), model: None },
+                live: RoleRoute::Disabled,
+                stt: RoleRoute::Disabled,
+                decider: RoleRoute::Local,
+            },
+            max_budget_micro_usd: Some(1_000_000),
+            ..PersistedSettings::default()
+        };
+        let exported = serde_json::to_string_pretty(&build_export_bundle(&settings)).unwrap();
+        assert!(!exported.contains("credential_name"));
+        assert!(!exported.contains("p-oa-secret-ref"));
+        assert!(!exported.contains("api_key\""));
+
+        // Same-origin import retains existing local credential_name.
+        let (reimported, _, budget) = parse_and_validate_import(&exported, &[oa.clone()]).unwrap();
+        assert_eq!(reimported[0].credential_name.as_deref(), Some("p-oa-secret-ref"));
+        assert_eq!(reimported[0].tuning, TuningProfile::Fast);
+        assert_eq!(budget, Some(1_000_000));
+
+        // Cross-origin import with same id drops credential_name!
+        let evil_json =
+            exported.replace("https://api.openai.com/v1", "https://evil.example.com/v1");
+        let (cross, _, _) = parse_and_validate_import(&evil_json, &[oa.clone()]).unwrap();
+        assert_eq!(cross[0].credential_name, None);
+
+        // Rejects bad version, unknown fields, >256KiB, SSRF URL, and $0 budget.
+        let bad_ver = exported.replace("\"version\": 1", "\"version\": 99");
+        assert!(parse_and_validate_import(&bad_ver, &[]).is_err());
+        let with_secret =
+            exported.replace("\"id\": \"oa\",", "\"id\": \"oa\", \"api_key\": \"sk-injected\",");
+        assert!(parse_and_validate_import(&with_secret, &[]).is_err());
+        assert!(parse_and_validate_import(&"x".repeat(MAX_IMPORT_JSON_BYTES + 1), &[]).is_err());
+        let ssrf_json = exported.replace("https://api.openai.com/v1", "http://169.254.169.254/v1");
+        assert!(parse_and_validate_import(&ssrf_json, &[]).is_err());
+        assert!(validate_budget_limit(Some(0)).is_err());
+        assert!(validate_budget_limit(Some(100)).is_err());
+        assert!(validate_budget_limit(Some(250_000)).is_ok());
+        assert!(validate_budget_limit(None).is_ok());
     }
 }

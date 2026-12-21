@@ -1,5 +1,7 @@
+use crate::catalog::matches_trusted_origin;
 use crate::config::{
-    ProviderConfig, build_http_client, classify_http_error, read_error_snippet, scrub_secret,
+    ProviderConfig, TuningProfile, build_http_client, classify_http_error, read_error_snippet,
+    scrub_secret,
 };
 use crate::{Provider, ProviderError, ProviderStream, Role, StreamChunk, StreamRequest};
 use async_trait::async_trait;
@@ -9,14 +11,28 @@ use serde_json::{Value, json};
 use url::Url;
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
+const ANTHROPIC_THINKING_BUDGET: u32 = 1024;
+
+fn model_supports_thinking(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.contains("claude-3-7")
+        || lower.contains("claude-sonnet-4")
+        || lower.contains("claude-opus-4")
+        || lower.contains("claude-haiku-4")
+        || lower.contains("claude-4")
+}
 
 /// Streaming adapter for Anthropic Messages API (`/v1/messages`).
 pub struct AnthropicProvider {
     name: String,
     model: String,
     endpoint: Url,
+    is_official_anthropic: bool,
     api_key: Option<String>,
     coord_space: CoordinateSpace,
+    tuning: TuningProfile,
+    vision_max_edge: u32,
+    prompt_caching: bool,
     client: reqwest::Client,
 }
 
@@ -24,6 +40,7 @@ impl AnthropicProvider {
     pub fn new(cfg: ProviderConfig) -> Result<Self, ProviderError> {
         let base = cfg.validate_url()?;
         let base_str = base.as_str().trim_end_matches('/');
+        let is_official_anthropic = matches_trusted_origin(base_str, "https://api.anthropic.com");
         let endpoint_str = if base_str.ends_with("/v1") {
             format!("{base_str}/messages")
         } else {
@@ -39,8 +56,12 @@ impl AnthropicProvider {
             name: format!("anthropic:{model}"),
             model,
             endpoint,
+            is_official_anthropic,
             api_key,
             coord_space: cfg.effective_coordinate_space(),
+            tuning: cfg.tuning,
+            vision_max_edge: cfg.effective_vision_max_edge(),
+            prompt_caching: cfg.prompt_caching,
             client,
         })
     }
@@ -86,14 +107,36 @@ impl AnthropicProvider {
                 messages.push(json!({ "role": role, "content": msg.content }));
             }
         }
+        let enable_thinking =
+            self.tuning.thinking_enabled() && model_supports_thinking(&self.model);
+        let max_tokens = if enable_thinking {
+            req.max_tokens.max(ANTHROPIC_THINKING_BUDGET + 1024)
+        } else {
+            req.max_tokens.max(1)
+        };
         let mut payload = json!({
             "model": self.model,
-            "max_tokens": req.max_tokens.max(1),
+            "max_tokens": max_tokens,
             "stream": true,
             "messages": messages,
         });
+        if enable_thinking {
+            payload["thinking"] = json!({
+                "type": "enabled",
+                "budget_tokens": ANTHROPIC_THINKING_BUDGET
+            });
+        }
         if !system_parts.is_empty() {
-            payload["system"] = json!(system_parts.join("\n\n"));
+            let sys_text = system_parts.join("\n\n");
+            if self.prompt_caching && self.is_official_anthropic {
+                payload["system"] = json!([{
+                    "type": "text",
+                    "text": sys_text,
+                    "cache_control": { "type": "ephemeral" }
+                }]);
+            } else {
+                payload["system"] = json!(sys_text);
+            }
         }
         payload
     }
@@ -111,6 +154,10 @@ impl Provider for AnthropicProvider {
 
     fn endpoint_url(&self) -> Option<&str> {
         Some(self.endpoint.as_str())
+    }
+
+    fn vision_max_edge(&self) -> Option<u32> {
+        Some(self.vision_max_edge)
     }
 
     async fn stream(&self, req: StreamRequest) -> Result<ProviderStream, ProviderError> {
@@ -189,5 +236,44 @@ impl Provider for AnthropicProvider {
             }
             Ok(out)
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Message, ProviderKind};
+
+    fn sample_req() -> StreamRequest {
+        StreamRequest {
+            messages: vec![
+                Message { role: Role::System, content: "sys".into() },
+                Message { role: Role::User, content: "go".into() },
+            ],
+            images: vec![],
+            max_tokens: 256,
+        }
+    }
+
+    #[test]
+    fn anthropic_payload_gates_prompt_caching_and_thinking() {
+        let mut cfg = ProviderConfig::new(ProviderKind::Anthropic, "claude-sonnet-4-5");
+        cfg.tuning = TuningProfile::Detailed;
+        let p = AnthropicProvider::new(cfg).unwrap();
+        assert_eq!(p.vision_max_edge(), Some(1568));
+        let payload = p.build_payload(&sample_req());
+        assert_eq!(payload["system"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(payload["thinking"]["type"], "enabled");
+        assert_eq!(payload["thinking"]["budget_tokens"], 1024);
+        assert!(payload["max_tokens"].as_u64().unwrap() >= 2048);
+
+        // Older non-thinking model omits `thinking`, and prompt_caching=false emits bare string.
+        let mut old = ProviderConfig::new(ProviderKind::Anthropic, "claude-3-haiku-20240307");
+        old.tuning = TuningProfile::Detailed;
+        old.prompt_caching = false;
+        let p_old = AnthropicProvider::new(old).unwrap();
+        let payload_old = p_old.build_payload(&sample_req());
+        assert_eq!(payload_old["system"], "sys");
+        assert!(payload_old.get("thinking").is_none());
     }
 }

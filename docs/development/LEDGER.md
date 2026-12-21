@@ -2099,5 +2099,39 @@ Independent reviewer subagent (`R56 Adversarial Reviewer`) initially returned **
 ### Next Round (R57)
 Implement real Speed/Cost `TuningProfile` (`vision_max_edge` downscaling preserving logical coordinates, Anthropic `cache_control` + extended `thinking`, OpenAI `prompt_cache_key` + `reasoning_effort`, Gemini 2.5 `thinkingConfig`, `timeout_secs`), persisted visual Per-Task Budget Guardrail (`BudgetGuard`), secret-free Export/Import JSON, deferred R55 P2 polish (`ModelPresetPicker` keyboard a11y, narrow `CoordinateSpace` union, clearing legacy keys on `managedByModelHub` flip), README sync, review, commit & push.
 
+## R57 Execution Log — Speed/Cost Tuning, Vision Downscaling, Budget Guardrail, Secret-Free Export/Import & A11y Polish
+
+### Completed Capabilities
+- **Real Speed/Cost Tuning (`crates/dive-model`, `dive-vision`, `dive-runtime`)**:
+  - Added `TuningProfile` (`fast` / `balanced` / `detailed`), optional `vision_max_edge` (`512..=2048`), `prompt_caching` (default `true`), and `timeout_secs` (`15..=300`) across `ProviderConfig` & `ProviderProfile` (`#[serde(default)]` backwards-compatible), plus `Provider::vision_max_edge()`.
+  - `AnthropicProvider`: official-origin-gated `cache_control: {"type":"ephemeral"}` on system block; extended `thinking` (`budget_tokens: 1024`, `max_tokens >= 2048`) strictly gated to `detailed` + thinking-capable Claude models.
+  - `OpenAIProvider`: official-origin-gated `prompt_cache_key`; `reasoning_effort` + `max_completion_tokens >= 2048` (replacing `max_tokens`) strictly gated to official OpenAI reasoning models (excluding legacy `o1-mini`/`o1-preview`).
+  - `GeminiProvider`: `thinkingConfig.thinkingBudget` (`0`/`1024`/`2048`) strictly gated to non-lite `gemini-2.5-flash` with `maxOutputTokens >= budget + 1024` when `budget > 0`, and skips `thought: true` SSE parts.
+  - `dive_vision::downscale_jpeg_max_edge`: anti-decompression-bomb JPEG downscaler (`FilterType::Triangle`, Q82, `Ok(None)` fast path when already `<= max_edge`).
+  - `dive-runtime/src/harness.rs`: downscales `send_frame` in Channel 3, emits `downscale_skipped` status on failure, maps `frame_map` to `send_frame`, rescales raw `Pixel` coordinates (preserving fixed badge/label/default-card dimensions for `DrawShape::Step`/`Label`/`Text`/`Answer`/`Card`), scales semantic fallback coordinates via `resolve_line_with_grounding_scaled` before `Resolver::resolve_semantic` with `already_scaled` preventing double-scaling, and keeps `Command::Inspect` / `Copy` full-resolution.
+- **Persisted Budget Guardrail & Secret-Free Export/Import (`storage.rs`, `model_hub.rs`, `lib.rs`)**:
+  - Persisted `max_budget_micro_usd` in `PersistedSettings`, hydrated into `session.budget` on startup, and added main-window-guarded `set_budget_limit` (bounds `$0.01..=$1,000` or `None`, clone-before-save), `reset_session_spend`, `export_model_hub_config` (omits `api_key` and `credential_name`), and `import_model_hub_config` (`256 KiB` cap, `deny_unknown_fields`, `version == 1`, max 64 profiles, URL/WS/budget validation, cross-origin credential non-reuse, atomic `prepare_routes`, clone-before-save, obsolete credential cleanup after save & commit).
+- **Frontend UX, Deferred R55 P2 Polish, 5-Locale i18n & 5 READMEs**:
+  - `ModelPresetPicker.tsx`: roving `tabIndex`, `ArrowLeft`/`ArrowRight`/`Home`/`End` keyboard navigation, `role="tabpanel"`, active preset highlight.
+  - `types.ts`: narrowed `CoordinateSpace = 'pixel' | 'norm1000'`.
+  - `VoicePanel.tsx` & `LivePanel.tsx`: clear stale in-memory legacy API keys when `managedByModelHub` flips `false -> true`.
+  - `ProviderPanel.tsx`: collapsible Speed & Cost section, loopback-derived data disclosure pill (`isUrlLoopback`, safe `extractHost`), Per-Session Budget bar (`$0.25`/`$1.00`/`$5.00`/`Unlimited` + live spend + reset), secret-free Export/Import JSON drawer (`exportCopied` gated on clipboard success), and active-role delete confirmation.
+  - Updated all 5 locale JSONs (**266 keys × 5 locales**, 100% key & `{placeholder}` parity) and synced all 5 root READMEs to **R57** and **266 keys**.
+
+### Verification Evidence (R57 — Post-Fix)
+- `cd apps/desktop && npm test && npm run build`: **26/26 Vitest passed**, `tsc --noEmit && vite build` **PASS** (`153 ms`).
+- All 5 locale JSONs (`en`, `zh-CN`, `ja`, `es`, `ko`): **266 keys each** (0 missing/extra keys, 0 `{placeholder}` mismatches).
+- `cargo fmt --all -- --check`: **PASS**.
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings).
+- `cargo test --workspace`: **193 passed, 0 failed, 0 ignored** (incl. `vision_max_edge` coordinate accuracy, OpenAI/Anthropic/Gemini payload gating, `downscale_jpeg_max_edge`, secret-free export/import cross-origin isolation).
+- `cargo run -p xtask -- verify-schemas`: **PASS** (`4/4` + `3/3`).
+- `cargo run -p dive-runtime --bin matedive-cli -- smoke`: **PASS**.
+- `cargo run -p dive-runtime --bin matedive-cli -- doctor`: **PASS** (`6/6 PASS`).
+- Cross-target compile checks: `x86_64-pc-windows-msvc` and `x86_64-unknown-linux-gnu` **0 warnings** (compile-only on macOS; native Windows/Linux runtime tests run in GitHub Actions CI, not claimed locally).
+
+### Adversarial Review Summary (R57)
+Independent reviewer subagent (`R57 Grand Final Adversarial Reviewer`) initially returned **NO-GO (0 P0 / 5 P1 / 6 P2)**. Fixed all 5 P1s (OpenAI reasoning `max_completion_tokens >= 2048` + `o1-mini`/`o1-preview` exclusion; Gemini `maxOutputTokens >= budget + 1024` + `thought: true` filter; fixed dimensions on `DrawShape::Step`/`Label`/`Text`/`Answer`/`Card` during downscale; `resolve_line_with_grounding_scaled` for semantic fallback coords; `isUrlLoopback(baseUrl)` disclosure pill) and all 6 P2s (safe `extractHost`, clone-before-save in `set_budget_limit` & `import_model_hub_config`, `downscale_skipped` event, official-origin-gated Anthropic `cache_control`, clipboard-gated `exportCopied`). Re-verification returned **Verdict: GO (0 P0 / 0 P1)**.
+
+
 
 

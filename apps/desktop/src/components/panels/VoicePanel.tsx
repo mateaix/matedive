@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import type { TranslateFn, VoiceStatus } from '../../lib/types';
 
 interface VoicePanelProps {
@@ -33,6 +34,14 @@ export function VoicePanel({
   onOpenModelHub,
   t,
 }: VoicePanelProps) {
+  const prevManagedRef = useRef(managedByModelHub);
+  useEffect(() => {
+    if (!prevManagedRef.current && managedByModelHub) {
+      setSttApiKey('');
+    }
+    prevManagedRef.current = managedByModelHub;
+  }, [managedByModelHub, setSttApiKey]);
+
   return (
     <section className="rounded-xl border border-slate-800/80 bg-slate-900/70 p-3 text-[11px]">
       <div className="flex items-center justify-between gap-2">

@@ -89,6 +89,45 @@ impl ProviderKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TuningProfile {
+    Fast,
+    #[default]
+    Balanced,
+    Detailed,
+}
+
+impl TuningProfile {
+    pub fn default_vision_max_edge(&self) -> u32 {
+        match self {
+            Self::Fast => 1024,
+            Self::Balanced => 1280,
+            Self::Detailed => 1568,
+        }
+    }
+
+    pub fn default_timeout_secs(&self) -> u64 {
+        match self {
+            Self::Fast => 45,
+            Self::Balanced => 90,
+            Self::Detailed => 150,
+        }
+    }
+
+    pub fn reasoning_effort(&self) -> &'static str {
+        match self {
+            Self::Fast => "low",
+            Self::Balanced => "medium",
+            Self::Detailed => "high",
+        }
+    }
+
+    pub fn thinking_enabled(&self) -> bool {
+        matches!(self, Self::Detailed)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ProviderConfig {
     pub kind: ProviderKind,
@@ -97,6 +136,9 @@ pub struct ProviderConfig {
     pub api_key: Option<RedactedSecret>,
     pub timeout_secs: u64,
     pub coordinate_space: Option<CoordinateSpace>,
+    pub tuning: TuningProfile,
+    pub vision_max_edge: Option<u32>,
+    pub prompt_caching: bool,
 }
 
 impl ProviderConfig {
@@ -108,7 +150,16 @@ impl ProviderConfig {
             api_key: None,
             timeout_secs: 90,
             coordinate_space: None,
+            tuning: TuningProfile::default(),
+            vision_max_edge: None,
+            prompt_caching: true,
         }
+    }
+
+    pub fn effective_vision_max_edge(&self) -> u32 {
+        self.vision_max_edge
+            .unwrap_or_else(|| self.tuning.default_vision_max_edge())
+            .clamp(512, 2048)
     }
 
     pub fn effective_base_url(&self) -> &str {
@@ -184,6 +235,9 @@ impl ProviderConfig {
             api_key,
             timeout_secs: 90,
             coordinate_space: None,
+            tuning: TuningProfile::default(),
+            vision_max_edge: None,
+            prompt_caching: true,
         })
     }
 }

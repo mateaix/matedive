@@ -3,8 +3,8 @@
 //! and loopback local-engine auto-discovery.
 
 use crate::config::{
-    ProviderConfig, ProviderKind, build_http_client, is_loopback_url, read_bounded_bytes,
-    read_error_snippet, scrub_secret,
+    ProviderConfig, ProviderKind, TuningProfile, build_http_client, is_loopback_url,
+    read_bounded_bytes, read_error_snippet, scrub_secret,
 };
 use dive_protocol::CoordinateSpace;
 use serde::{Deserialize, Serialize};
@@ -296,9 +296,30 @@ pub struct ProviderProfile {
     pub is_local: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordinate_space: Option<CoordinateSpace>,
+    #[serde(default)]
+    pub tuning: TuningProfile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_max_edge: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_caching: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
 }
 
 impl ProviderProfile {
+    pub fn effective_prompt_caching(&self) -> bool {
+        self.prompt_caching.unwrap_or(true)
+    }
+
+    pub fn effective_timeout_secs(&self) -> u64 {
+        self.timeout_secs.unwrap_or_else(|| self.tuning.default_timeout_secs()).clamp(15, 300)
+    }
+
+    pub fn effective_vision_max_edge(&self) -> u32 {
+        self.vision_max_edge
+            .unwrap_or_else(|| self.tuning.default_vision_max_edge())
+            .clamp(512, 2048)
+    }
     pub fn effective_base_url(&self) -> &str {
         self.base_url
             .as_deref()
@@ -1046,6 +1067,9 @@ mod tests {
                 api_key: None,
                 timeout_secs: 30,
                 coordinate_space: Some(p.coordinate_space),
+                tuning: TuningProfile::default(),
+                vision_max_edge: None,
+                prompt_caching: true,
             };
             assert!(cfg.validate_url().is_ok(), "invalid preset url: {}", p.id);
             if p.is_local {
@@ -1067,6 +1091,10 @@ mod tests {
             api_key_env: None,
             is_local: false,
             coordinate_space: None,
+            tuning: TuningProfile::default(),
+            vision_max_edge: None,
+            prompt_caching: None,
+            timeout_secs: None,
         };
         assert_eq!(default_env_var_for_profile(&oa).as_deref(), Some("OPENAI_API_KEY"));
 

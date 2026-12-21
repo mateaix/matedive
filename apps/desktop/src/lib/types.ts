@@ -82,12 +82,21 @@ export interface ObserveSummary {
 
 export type ProviderKind = 'openai' | 'openai-compat' | 'anthropic' | 'gemini';
 
+export type CoordinateSpace = 'pixel' | 'norm1000';
+
+export type TuningProfile = 'fast' | 'balanced' | 'detailed';
+
+export interface BudgetStatus {
+  limit_micro_usd: number | null;
+  spent_micro_usd: number;
+}
+
 export interface ProviderStatus {
   kind: ProviderKind;
   model: string;
   base_url: string;
   has_api_key: boolean;
-  coordinate_space: string;
+  coordinate_space: CoordinateSpace;
 }
 
 export type PresetRegion = 'global' | 'china' | 'local';
@@ -103,7 +112,7 @@ export interface ProviderPreset {
   default_model: string;
   default_env_var: string | null;
   is_local: boolean;
-  coordinate_space: string;
+  coordinate_space: CoordinateSpace;
   live_kind: LiveKind | null;
   live_model: string | null;
   stt_model: string | null;
@@ -122,7 +131,11 @@ export interface ProviderProfileView {
   credential_name: string | null;
   api_key_env: string | null;
   is_local: boolean;
-  coordinate_space: string;
+  coordinate_space: CoordinateSpace;
+  tuning: TuningProfile;
+  vision_max_edge: number | null;
+  prompt_caching: boolean;
+  timeout_secs: number | null;
   secret_source: SecretSource;
   has_secret: boolean;
 }
@@ -207,6 +220,7 @@ export interface ModelHubState {
   detected_env_presets: EnvPresetHint[];
   keep_local: boolean;
   allowed_providers: string[] | null;
+  budget: BudgetStatus;
 }
 
 export interface UpsertProviderInput {
@@ -220,7 +234,11 @@ export interface UpsertProviderInput {
   api_key: string | null;
   api_key_env: string | null;
   is_local: boolean;
-  coordinate_space: string | null;
+  coordinate_space: CoordinateSpace | null;
+  tuning?: TuningProfile;
+  vision_max_edge?: number | null;
+  prompt_caching?: boolean | null;
+  timeout_secs?: number | null;
   auto_wire_roles?: boolean;
 }
 

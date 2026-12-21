@@ -180,6 +180,64 @@ pub fn crop_and_zoom_jpeg(
     Ok((out, zw, zh))
 }
 
+/// Downscales a JPEG frame so `max(width, height) <= max_edge` while preserving aspect ratio
+/// and enforcing anti-decompression-bomb decode limits. Returns `Ok(None)` when the frame is
+/// already within `max_edge` (zero re-encode overhead).
+pub fn downscale_jpeg_max_edge(
+    jpeg: &[u8],
+    max_edge: u32,
+) -> Result<Option<(Vec<u8>, u32, u32)>, String> {
+    if !(256..=MAX_INSPECT_IMAGE_DIM).contains(&max_edge) {
+        return Err("max_edge must be within 256..=8192".to_string());
+    }
+    if jpeg.is_empty() || jpeg.len() > MAX_INSPECT_JPEG_BYTES {
+        return Err("JPEG payload empty or exceeds size limit".to_string());
+    }
+
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_INSPECT_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_INSPECT_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_INSPECT_DECODE_ALLOC);
+
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(jpeg), image::ImageFormat::Jpeg);
+    reader.limits(limits.clone());
+    let (src_w, src_h) =
+        reader.into_dimensions().map_err(|e| format!("JPEG header read failed: {e}"))?;
+    let rgb_bytes = (src_w as u64).checked_mul(src_h as u64).and_then(|n| n.checked_mul(3));
+    if src_w == 0
+        || src_h == 0
+        || src_w > MAX_INSPECT_IMAGE_DIM
+        || src_h > MAX_INSPECT_IMAGE_DIM
+        || rgb_bytes.is_none_or(|b| b > MAX_INSPECT_DECODE_ALLOC)
+    {
+        return Err("JPEG dimensions exceed RGB8 memory limit".to_string());
+    }
+    if src_w.max(src_h) <= max_edge {
+        return Ok(None);
+    }
+
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(jpeg), image::ImageFormat::Jpeg);
+    reader.limits(limits);
+    let img = reader.decode().map_err(|e| format!("JPEG decode failed: {e}"))?.into_rgb8();
+
+    let scale = max_edge as f64 / src_w.max(src_h) as f64;
+    let new_w = ((src_w as f64 * scale).round() as u32).clamp(1, max_edge);
+    let new_h = ((src_h as f64 * scale).round() as u32).clamp(1, max_edge);
+    let resized =
+        image::imageops::resize(&img, new_w, new_h, image::imageops::FilterType::Triangle);
+
+    let nw_u16 = u16::try_from(new_w).map_err(|_| "width exceeds u16".to_string())?;
+    let nh_u16 = u16::try_from(new_h).map_err(|_| "height exceeds u16".to_string())?;
+    let mut out = Vec::new();
+    let encoder = jpeg_encoder::Encoder::new(&mut out, 82);
+    encoder
+        .encode(resized.as_raw(), nw_u16, nh_u16, jpeg_encoder::ColorType::Rgb)
+        .map_err(|e| format!("JPEG encode failed: {e}"))?;
+    Ok(Some((out, new_w, new_h)))
+}
+
 /// Decides whether a dirty bounding box warrants sending a localized delta crop
 /// instead of a full frame (smaller than 45% of total frame area and at least 16×16 px).
 pub fn should_send_delta_crop(changed_rect: Rect, frame_w: u32, frame_h: u32) -> bool {
@@ -432,5 +490,36 @@ mod tests {
         assert!(
             diff_box_crop_jpeg(&[], Rect::new(100.0, 80.0, 80.0, 60.0), 640, 400, 768).is_err()
         );
+    }
+
+    #[test]
+    fn downscale_jpeg_max_edge_preserves_aspect_and_skips_small_frames() {
+        let mut src = vec![0u8; 2560 * 1440 * 3];
+        for i in (0..src.len()).step_by(3) {
+            src[i] = 40;
+            src[i + 1] = 120;
+            src[i + 2] = 200;
+        }
+        let mut big_jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut big_jpeg, 70)
+            .encode(&src, 2560, 1440, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+
+        let (scaled, nw, nh) = downscale_jpeg_max_edge(&big_jpeg, 1280).unwrap().unwrap();
+        assert_eq!((nw, nh), (1280, 720));
+        let dec = image::load_from_memory_with_format(&scaled, image::ImageFormat::Jpeg).unwrap();
+        assert_eq!((dec.width(), dec.height()), (1280, 720));
+
+        // Frame already within limit => Ok(None) (zero re-encode).
+        let small_src = vec![100u8; 800 * 600 * 3];
+        let mut small_jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut small_jpeg, 70)
+            .encode(&small_src, 800, 600, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+        assert!(downscale_jpeg_max_edge(&small_jpeg, 1280).unwrap().is_none());
+
+        // Invalid bounds / empty input fail closed.
+        assert!(downscale_jpeg_max_edge(&[], 1280).is_err());
+        assert!(downscale_jpeg_max_edge(&small_jpeg, 100).is_err());
     }
 }

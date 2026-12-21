@@ -1,5 +1,6 @@
 use crate::config::{
-    ProviderConfig, build_http_client, classify_http_error, read_error_snippet, scrub_secret,
+    ProviderConfig, TuningProfile, build_http_client, classify_http_error, read_error_snippet,
+    scrub_secret,
 };
 use crate::{Provider, ProviderError, ProviderStream, Role, StreamChunk, StreamRequest};
 use async_trait::async_trait;
@@ -17,6 +18,8 @@ pub struct GeminiProvider {
     endpoint: Url,
     api_key: Option<String>,
     coord_space: CoordinateSpace,
+    tuning: TuningProfile,
+    vision_max_edge: u32,
     client: reqwest::Client,
 }
 
@@ -52,6 +55,8 @@ impl GeminiProvider {
             endpoint,
             api_key,
             coord_space: cfg.effective_coordinate_space(),
+            tuning: cfg.tuning,
+            vision_max_edge: cfg.effective_vision_max_edge(),
             client,
         })
     }
@@ -96,9 +101,28 @@ impl GeminiProvider {
             }
             contents.push(json!({ "role": role, "parts": parts }));
         }
+        let model_lower = self.model.to_ascii_lowercase();
+        let thinking_budget =
+            if model_lower.contains("gemini-2.5-flash") && !model_lower.contains("lite") {
+                Some(match self.tuning {
+                    TuningProfile::Fast => 0u32,
+                    TuningProfile::Balanced => 1024u32,
+                    TuningProfile::Detailed => 2048u32,
+                })
+            } else {
+                None
+            };
+        let max_output = match thinking_budget {
+            Some(b) if b > 0 => req.max_tokens.max(b + 1024),
+            _ => req.max_tokens.max(1),
+        };
+        let mut gen_cfg = json!({ "maxOutputTokens": max_output });
+        if let Some(budget) = thinking_budget {
+            gen_cfg["thinkingConfig"] = json!({ "thinkingBudget": budget });
+        }
         let mut payload = json!({
             "contents": contents,
-            "generationConfig": { "maxOutputTokens": req.max_tokens.max(1) }
+            "generationConfig": gen_cfg
         });
         if !system_parts.is_empty() {
             payload["systemInstruction"] = json!({
@@ -121,6 +145,10 @@ impl Provider for GeminiProvider {
 
     fn endpoint_url(&self) -> Option<&str> {
         Some(self.endpoint.as_str())
+    }
+
+    fn vision_max_edge(&self) -> Option<u32> {
+        Some(self.vision_max_edge)
     }
 
     async fn stream(&self, req: StreamRequest) -> Result<ProviderStream, ProviderError> {
@@ -149,6 +177,9 @@ impl Provider for GeminiProvider {
                     cand.get("content").and_then(|c| c.get("parts")).and_then(Value::as_array)
                 {
                     for p in parts {
+                        if p.get("thought").and_then(Value::as_bool) == Some(true) {
+                            continue;
+                        }
                         if let Some(t) = p.get("text").and_then(Value::as_str)
                             && !t.is_empty()
                         {
@@ -171,5 +202,45 @@ impl Provider for GeminiProvider {
             }
             Ok(out)
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Message, ProviderKind};
+
+    #[test]
+    fn gemini_payload_sets_thinking_budget_only_on_25_flash() {
+        let req = StreamRequest {
+            messages: vec![Message { role: Role::User, content: "go".into() }],
+            images: vec![],
+            max_tokens: 128,
+        };
+        let mut fast = ProviderConfig::new(ProviderKind::Gemini, "gemini-2.5-flash");
+        fast.tuning = TuningProfile::Fast;
+        let p_fast = GeminiProvider::new(fast).unwrap();
+        assert_eq!(p_fast.vision_max_edge(), Some(1024));
+        assert_eq!(
+            p_fast.build_payload(&req)["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            0
+        );
+
+        let mut det = ProviderConfig::new(ProviderKind::Gemini, "gemini-2.5-flash");
+        det.tuning = TuningProfile::Detailed;
+        let p_det = GeminiProvider::new(det).unwrap();
+        let det_payload = p_det.build_payload(&req);
+        assert_eq!(det_payload["generationConfig"]["thinkingConfig"]["thinkingBudget"], 2048);
+        assert!(det_payload["generationConfig"]["maxOutputTokens"].as_u64().unwrap() >= 3072);
+
+        let mut pro = ProviderConfig::new(ProviderKind::Gemini, "gemini-2.5-pro");
+        pro.tuning = TuningProfile::Fast;
+        let p_pro = GeminiProvider::new(pro).unwrap();
+        assert!(p_pro.build_payload(&req)["generationConfig"].get("thinkingConfig").is_none());
+
+        let mut lite = ProviderConfig::new(ProviderKind::Gemini, "gemini-2.5-flash-lite");
+        lite.tuning = TuningProfile::Fast;
+        let p_lite = GeminiProvider::new(lite).unwrap();
+        assert!(p_lite.build_payload(&req)["generationConfig"].get("thinkingConfig").is_none());
     }
 }

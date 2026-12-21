@@ -76,6 +76,10 @@ const OPENAI_PROFILE: ProviderProfileView = {
   api_key_env: null,
   is_local: false,
   coordinate_space: 'pixel',
+  tuning: 'balanced',
+  vision_max_edge: null,
+  prompt_caching: true,
+  timeout_secs: null,
   secret_source: 'keychain',
   has_secret: true,
 };
@@ -93,6 +97,10 @@ const LOCAL_PROFILE: ProviderProfileView = {
   api_key_env: null,
   is_local: true,
   coordinate_space: 'pixel',
+  tuning: 'balanced',
+  vision_max_edge: null,
+  prompt_caching: true,
+  timeout_secs: null,
   secret_source: 'keyless',
   has_secret: false,
 };

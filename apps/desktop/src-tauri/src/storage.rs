@@ -323,6 +323,8 @@ pub struct PersistedSettings {
     pub providers: Vec<ProviderProfile>,
     #[serde(default)]
     pub routes: ModelRoutes,
+    #[serde(default)]
+    pub max_budget_micro_usd: Option<u64>,
 }
 
 impl PersistedSettings {
@@ -366,6 +368,10 @@ impl PersistedSettings {
                 api_key_env: None,
                 is_local,
                 coordinate_space: None,
+                tuning: dive_model::TuningProfile::default(),
+                vision_max_edge: None,
+                prompt_caching: None,
+                timeout_secs: None,
             });
             self.routes.brain = RoleRoute::Profile {
                 provider_id: "legacy-brain".to_string(),
@@ -392,6 +398,10 @@ impl PersistedSettings {
                 api_key_env: None,
                 is_local,
                 coordinate_space: None,
+                tuning: dive_model::TuningProfile::default(),
+                vision_max_edge: None,
+                prompt_caching: None,
+                timeout_secs: None,
             });
             self.routes.stt = RoleRoute::Profile {
                 provider_id: "legacy-stt".to_string(),
@@ -463,6 +473,10 @@ impl PersistedSettings {
                 api_key_env: None,
                 is_local,
                 coordinate_space: None,
+                tuning: dive_model::TuningProfile::default(),
+                vision_max_edge: None,
+                prompt_caching: None,
+                timeout_secs: None,
             });
             self.routes.live = RoleRoute::Profile {
                 provider_id: "legacy-live".to_string(),
@@ -554,6 +568,7 @@ mod tests {
             }),
             providers: vec![],
             routes: ModelRoutes::default(),
+            max_budget_micro_usd: Some(500_000),
         };
         save_settings_to(&path, &settings).unwrap();
         let raw = std::fs::read_to_string(&path).unwrap();

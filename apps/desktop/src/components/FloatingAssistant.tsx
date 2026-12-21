@@ -22,6 +22,7 @@ import type {
   AppNote,
   ApplyRoutesResult,
   AuditEvent,
+  BudgetStatus,
   ControlPlaneStatus,
   DiscoveryReport,
   GovStartInfo,
@@ -608,6 +609,27 @@ export function FloatingAssistant() {
     return invoke<LiveProbeResult>('probe_live_route', { providerId, model });
   };
 
+  const handleSetBudgetLimit = async (limitMicroUsd: number | null): Promise<BudgetStatus> => {
+    const budget = await invoke<BudgetStatus>('set_budget_limit', { limitMicroUsd });
+    setHubState((prev) => (prev ? { ...prev, budget } : prev));
+    return budget;
+  };
+
+  const handleResetSpend = async (): Promise<BudgetStatus> => {
+    const budget = await invoke<BudgetStatus>('reset_session_spend');
+    setHubState((prev) => (prev ? { ...prev, budget } : prev));
+    return budget;
+  };
+
+  const handleExportConfig = async (): Promise<string> => {
+    return invoke<string>('export_model_hub_config');
+  };
+
+  const handleImportConfig = async (json: string): Promise<void> => {
+    const res = await invoke<ApplyRoutesResult>('import_model_hub_config', { json });
+    applyRoutesResult(res);
+  };
+
   const handleDeleteProfile = async (providerId: string) => {
     if (!isTauriHost()) return;
     const res = await invoke<ApplyRoutesResult>('delete_provider_profile', { providerId });
@@ -1051,6 +1073,10 @@ export function FloatingAssistant() {
           onProbe={handleProbeProfile}
           onProbeLive={handleProbeLiveRoute}
           onQuickSwitchBrain={handleQuickSwitchBrain}
+          onSetBudgetLimit={handleSetBudgetLimit}
+          onResetSpend={handleResetSpend}
+          onExportConfig={handleExportConfig}
+          onImportConfig={handleImportConfig}
           t={t}
         />
 <VoicePanel

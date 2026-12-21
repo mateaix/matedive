@@ -91,6 +91,9 @@ async fn e2e_closed_loop_http_sse_fixture_app_and_safety() {
             api_key: None,
             timeout_secs: 10,
             coordinate_space: None,
+            tuning: dive_model::TuningProfile::default(),
+            vision_max_edge: None,
+            prompt_caching: true,
         })
         .unwrap(),
     );
@@ -136,6 +139,9 @@ async fn e2e_closed_loop_http_sse_fixture_app_and_safety() {
             api_key: None,
             timeout_secs: 5,
             coordinate_space: None,
+            tuning: dive_model::TuningProfile::default(),
+            vision_max_edge: None,
+            prompt_caching: true,
         })
         .unwrap(),
     );
@@ -592,6 +598,9 @@ async fn e2e_r15_to_r19_steering_takeover_tutoring_and_live_tools() {
             api_key: None,
             timeout_secs: 10,
             coordinate_space: None,
+            tuning: dive_model::TuningProfile::default(),
+            vision_max_edge: None,
+            prompt_caching: true,
         })
         .unwrap(),
     );

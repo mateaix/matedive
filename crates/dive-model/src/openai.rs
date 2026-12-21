@@ -1,6 +1,7 @@
+use crate::catalog::matches_trusted_origin;
 use crate::config::{
-    ProviderConfig, ProviderKind, build_http_client, classify_http_error, read_error_snippet,
-    scrub_secret,
+    ProviderConfig, ProviderKind, TuningProfile, build_http_client, classify_http_error,
+    read_error_snippet, scrub_secret,
 };
 use crate::sse::SseParser;
 use crate::{Provider, ProviderError, ProviderStream, Role, StreamChunk, StreamRequest};
@@ -12,14 +13,29 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use url::Url;
 
+fn is_openai_reasoning_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.starts_with("o1-mini") || lower.starts_with("o1-preview") {
+        return false;
+    }
+    lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+        || lower.starts_with("gpt-5")
+}
+
 /// Streaming adapter for OpenAI Cloud and OpenAI-compatible servers
 /// (Ollama, LM Studio, vLLM, OpenRouter, DeepSeek, Groq).
 pub struct OpenAIProvider {
     name: String,
     model: String,
     endpoint: Url,
+    is_official_openai: bool,
     api_key: Option<String>,
     coord_space: CoordinateSpace,
+    tuning: TuningProfile,
+    vision_max_edge: u32,
+    prompt_caching: bool,
     client: reqwest::Client,
 }
 
@@ -27,6 +43,8 @@ impl OpenAIProvider {
     pub fn new(cfg: ProviderConfig) -> Result<Self, ProviderError> {
         let base = cfg.validate_url()?;
         let base_str = base.as_str().trim_end_matches('/');
+        let is_official_openai = cfg.kind == ProviderKind::Openai
+            && matches_trusted_origin(base_str, "https://api.openai.com/v1");
         let endpoint = Url::parse(&format!("{base_str}/chat/completions"))
             .map_err(|_| ProviderError::Fatal("invalid OpenAI endpoint URL".to_string()))?;
         let client = build_http_client(&endpoint, cfg.effective_timeout_secs())?;
@@ -41,8 +59,12 @@ impl OpenAIProvider {
             name: format!("{prefix}:{model}"),
             model,
             endpoint,
+            is_official_openai,
             api_key,
             coord_space: cfg.effective_coordinate_space(),
+            tuning: cfg.tuning,
+            vision_max_edge: cfg.effective_vision_max_edge(),
+            prompt_caching: cfg.prompt_caching,
             client,
         })
     }
@@ -70,12 +92,26 @@ impl OpenAIProvider {
                 messages.push(json!({ "role": role, "content": msg.content }));
             }
         }
-        json!({
+        let is_reasoning = self.is_official_openai && is_openai_reasoning_model(&self.model);
+        let mut payload = json!({
             "model": self.model,
             "messages": messages,
-            "max_tokens": req.max_tokens.max(1),
             "stream": true
-        })
+        });
+        if is_reasoning {
+            payload["max_completion_tokens"] = json!(req.max_tokens.max(2048));
+        } else {
+            payload["max_tokens"] = json!(req.max_tokens.max(1));
+        }
+        if self.is_official_openai {
+            if self.prompt_caching {
+                payload["prompt_cache_key"] = json!(format!("matedive-{}", self.model));
+            }
+            if is_reasoning {
+                payload["reasoning_effort"] = json!(self.tuning.reasoning_effort());
+            }
+        }
+        payload
     }
 }
 
@@ -91,6 +127,10 @@ impl Provider for OpenAIProvider {
 
     fn endpoint_url(&self) -> Option<&str> {
         Some(self.endpoint.as_str())
+    }
+
+    fn vision_max_edge(&self) -> Option<u32> {
+        Some(self.vision_max_edge)
     }
 
     async fn stream(&self, req: StreamRequest) -> Result<ProviderStream, ProviderError> {
@@ -238,4 +278,55 @@ where
         },
     );
     Box::pin(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Message;
+
+    fn sample_req() -> StreamRequest {
+        StreamRequest {
+            messages: vec![Message { role: Role::User, content: "go".into() }],
+            images: vec![],
+            max_tokens: 128,
+        }
+    }
+
+    #[test]
+    fn openai_payload_gates_prompt_cache_key_and_reasoning_effort() {
+        let mut o3 = ProviderConfig::new(ProviderKind::Openai, "o3");
+        o3.tuning = TuningProfile::Fast;
+        let p_o3 = OpenAIProvider::new(o3).unwrap();
+        assert_eq!(p_o3.vision_max_edge(), Some(1024));
+        let body = p_o3.build_payload(&sample_req());
+        assert_eq!(body["prompt_cache_key"], "matedive-o3");
+        assert_eq!(body["reasoning_effort"], "low");
+        assert!(body.get("max_tokens").is_none());
+        assert!(body["max_completion_tokens"].as_u64().unwrap() >= 2048);
+
+        // Legacy o1-mini omits reasoning_effort and uses max_tokens.
+        let o1_mini =
+            OpenAIProvider::new(ProviderConfig::new(ProviderKind::Openai, "o1-mini")).unwrap();
+        let body_o1m = o1_mini.build_payload(&sample_req());
+        assert!(body_o1m.get("reasoning_effort").is_none());
+        assert!(body_o1m.get("max_tokens").is_some());
+
+        // Official OpenAI non-reasoning model keeps prompt_cache_key but omits reasoning_effort.
+        let mut gpt4o = ProviderConfig::new(ProviderKind::Openai, "gpt-4o");
+        gpt4o.tuning = TuningProfile::Detailed;
+        let p_4o = OpenAIProvider::new(gpt4o).unwrap();
+        let body_4o = p_4o.build_payload(&sample_req());
+        assert_eq!(body_4o["prompt_cache_key"], "matedive-gpt-4o");
+        assert!(body_4o.get("reasoning_effort").is_none());
+
+        // Third-party compatible proxy MUST omit both OpenAI-specific fields.
+        let mut compat = ProviderConfig::new(ProviderKind::OpenaiCompat, "o3");
+        compat.base_url = Some("http://127.0.0.1:11434/v1".into());
+        compat.tuning = TuningProfile::Detailed;
+        let p_compat = OpenAIProvider::new(compat).unwrap();
+        let body_compat = p_compat.build_payload(&sample_req());
+        assert!(body_compat.get("prompt_cache_key").is_none());
+        assert!(body_compat.get("reasoning_effort").is_none());
+    }
 }

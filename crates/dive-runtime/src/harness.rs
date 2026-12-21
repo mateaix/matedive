@@ -117,6 +117,103 @@ struct TurnExecState<'a> {
     repeat_guard: &'a mut crate::guards::RepeatGuard,
 }
 
+/// Maps raw `Pixel`-space command coordinates from a downscaled `send_frame` back into
+/// full-resolution capture frame pixels so `Mapping::new` and `Command::Inspect` remain exact.
+fn scale_command_from_send_frame(
+    cmd: Command,
+    scale_x: f64,
+    scale_y: f64,
+    orig_w: u32,
+    orig_h: u32,
+) -> Command {
+    if (scale_x - 1.0).abs() < f64::EPSILON && (scale_y - 1.0).abs() < f64::EPSILON {
+        return cmd;
+    }
+    let max_x = orig_w.saturating_sub(1) as f64;
+    let max_y = orig_h.saturating_sub(1) as f64;
+    let sx = |x: f64| (x * scale_x).clamp(0.0, max_x);
+    let sy = |y: f64| (y * scale_y).clamp(0.0, max_y);
+    let sw = |w: f64| (w * scale_x).clamp(0.0, orig_w as f64);
+    let sh = |h: f64| (h * scale_y).clamp(0.0, orig_h as f64);
+    match cmd {
+        Command::Move { x, y } => Command::Move { x: sx(x), y: sy(y) },
+        Command::Click { x, y, button, count } => {
+            Command::Click { x: sx(x), y: sy(y), button, count }
+        }
+        Command::DoubleClick { x, y } => Command::DoubleClick { x: sx(x), y: sy(y) },
+        Command::Drag { x1, y1, x2, y2 } => {
+            Command::Drag { x1: sx(x1), y1: sy(y1), x2: sx(x2), y2: sy(y2) }
+        }
+        Command::Scroll { x, y, dx, dy } => Command::Scroll { x: sx(x), y: sy(y), dx, dy },
+        Command::Point { x, y, element } => {
+            if element.is_none() {
+                Command::Point { x: sx(x), y: sy(y), element }
+            } else {
+                Command::Point { x, y, element }
+            }
+        }
+        Command::Draw(mut d) => {
+            if d.element.is_none() {
+                use dive_protocol::DrawShape;
+                match d.shape {
+                    DrawShape::Box
+                    | DrawShape::Highlight
+                    | DrawShape::Circle
+                    | DrawShape::Ellipse => {
+                        d.target_rect = d
+                            .target_rect
+                            .map(|r| dive_protocol::Rect::new(sx(r.x), sy(r.y), sw(r.w), sh(r.h)));
+                    }
+                    DrawShape::Arrow | DrawShape::Line => {
+                        d.from = d.from.map(|p| Point::new(sx(p.x), sy(p.y)));
+                        d.to = d.to.map(|p| Point::new(sx(p.x), sy(p.y)));
+                        d.target_rect = d
+                            .target_rect
+                            .map(|r| dive_protocol::Rect::new(sx(r.x), sy(r.y), sw(r.w), sh(r.h)));
+                    }
+                    DrawShape::Step => {
+                        // Keep fixed 32x32 badge dimensions; scale only the badge center.
+                        d.target_rect = d.target_rect.map(|r| {
+                            let cx = sx(r.x + r.w / 2.0);
+                            let cy = sy(r.y + r.h / 2.0);
+                            dive_protocol::Rect::new(cx - r.w / 2.0, cy - r.h / 2.0, r.w, r.h)
+                        });
+                    }
+                    DrawShape::Label | DrawShape::Text => {
+                        // Keep fixed label box dimensions; scale only the origin.
+                        d.target_rect = d
+                            .target_rect
+                            .map(|r| dive_protocol::Rect::new(sx(r.x), sy(r.y), r.w, r.h));
+                    }
+                    DrawShape::Answer | DrawShape::Card => {
+                        // Preserve default no-coord placement (40,96,340,120) and fixed card size.
+                        d.target_rect = d.target_rect.map(|r| {
+                            let is_default = (r.x - 40.0).abs() < f64::EPSILON
+                                && (r.y - 96.0).abs() < f64::EPSILON
+                                && (r.w - 340.0).abs() < f64::EPSILON
+                                && (r.h - 120.0).abs() < f64::EPSILON;
+                            if is_default {
+                                r
+                            } else {
+                                dive_protocol::Rect::new(sx(r.x), sy(r.y), r.w, r.h)
+                            }
+                        });
+                    }
+                    DrawShape::Clear | DrawShape::Erase => {}
+                }
+            }
+            Command::Draw(d)
+        }
+        Command::Copy { rect } => Command::Copy {
+            rect: dive_protocol::Rect::new(sx(rect.x), sy(rect.y), sw(rect.w), sh(rect.h)),
+        },
+        Command::Inspect { rect } => Command::Inspect {
+            rect: dive_protocol::Rect::new(sx(rect.x), sy(rect.y), sw(rect.w), sh(rect.h)),
+        },
+        other => other,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RunReport {
     pub status: RunStatus,
@@ -253,6 +350,7 @@ fn grounding_err_msg(err: GroundingError, verb: &str) -> String {
 pub(crate) struct ResolvedLine {
     pub line: String,
     pub grounded_element: Option<u32>,
+    pub already_scaled: bool,
 }
 
 fn strip_line_decorations(raw: &str) -> String {
@@ -278,17 +376,28 @@ fn strip_line_decorations(raw: &str) -> String {
 /// Resolves semantic `@"label"` and pointer `#N` references through `dive_grounding::Resolver`
 /// BEFORE `LineParser::parse_line`. Fails closed on secure fields or unresolved targets and
 /// never includes typed payload text in returned errors.
+#[cfg(test)]
 pub(crate) fn resolve_line_with_grounding(
     raw_line: &str,
     table: Option<&ElementTable>,
     ctx: &ParseContext<'_>,
 ) -> Result<ResolvedLine, String> {
+    resolve_line_with_grounding_scaled(raw_line, table, ctx, 1.0, 1.0)
+}
+
+pub(crate) fn resolve_line_with_grounding_scaled(
+    raw_line: &str,
+    table: Option<&ElementTable>,
+    ctx: &ParseContext<'_>,
+    scale_x: f64,
+    scale_y: f64,
+) -> Result<ResolvedLine, String> {
     let trimmed = strip_line_decorations(raw_line);
     if trimmed.is_empty() || trimmed.starts_with("```") {
-        return Ok(ResolvedLine { line: trimmed, grounded_element: None });
+        return Ok(ResolvedLine { line: trimmed, grounded_element: None, already_scaled: false });
     }
     let Some((raw_verb, rest)) = trimmed.split_once(char::is_whitespace) else {
-        return Ok(ResolvedLine { line: trimmed, grounded_element: None });
+        return Ok(ResolvedLine { line: trimmed, grounded_element: None, already_scaled: false });
     };
     let verb = raw_verb.to_ascii_lowercase();
     let rest = rest.trim();
@@ -314,6 +423,7 @@ pub(crate) fn resolve_line_with_grounding(
                 return Ok(ResolvedLine {
                     line: format!("{verb} #{n}"),
                     grounded_element: Some(n),
+                    already_scaled: true,
                 });
             }
             "type" => {
@@ -328,6 +438,7 @@ pub(crate) fn resolve_line_with_grounding(
                 return Ok(ResolvedLine {
                     line: format!("type #{n} {tail}"),
                     grounded_element: Some(n),
+                    already_scaled: true,
                 });
             }
             "click" | "left_click" | "tap" | "double" | "dblclick" | "double_click" | "move"
@@ -336,7 +447,14 @@ pub(crate) fn resolve_line_with_grounding(
                 let (fallback, extra_start) = if toks.len() >= 2
                     && let (Ok(fx), Ok(fy)) = (toks[0].parse::<f64>(), toks[1].parse::<f64>())
                 {
-                    (Some(space_to_shot(Point::new(fx, fy), ctx)), 2usize)
+                    let pt = match ctx.space {
+                        CoordinateSpace::Pixel => Point::new(
+                            (fx * scale_x).clamp(0.0, ctx.frame_width.saturating_sub(1) as f64),
+                            (fy * scale_y).clamp(0.0, ctx.frame_height.saturating_sub(1) as f64),
+                        ),
+                        CoordinateSpace::Norm1000 => space_to_shot(Point::new(fx, fy), ctx),
+                    };
+                    (Some(pt), 2usize)
                 } else {
                     (None, 0usize)
                 };
@@ -351,9 +469,16 @@ pub(crate) fn resolve_line_with_grounding(
                 return Ok(ResolvedLine {
                     line: format!("{verb} {x} {y}{extra}"),
                     grounded_element: gt.element_n,
+                    already_scaled: true,
                 });
             }
-            _ => return Ok(ResolvedLine { line: trimmed, grounded_element: None }),
+            _ => {
+                return Ok(ResolvedLine {
+                    line: trimmed,
+                    grounded_element: None,
+                    already_scaled: false,
+                });
+            }
         }
     }
 
@@ -385,10 +510,11 @@ pub(crate) fn resolve_line_with_grounding(
         return Ok(ResolvedLine {
             line: format!("{verb} {x} {y}{extra}"),
             grounded_element: Some(n),
+            already_scaled: true,
         });
     }
 
-    Ok(ResolvedLine { line: trimmed, grounded_element: None })
+    Ok(ResolvedLine { line: trimmed, grounded_element: None, already_scaled: false })
 }
 
 fn is_pressable_ax_role(role: &str) -> bool {
@@ -1232,6 +1358,57 @@ impl Brain {
             turns += 1;
 
             let frame = self.session.frames.latest().ok_or("no frame")?;
+            let send_frame = if let Some(max_edge) = self.provider.vision_max_edge()
+                && frame.width.max(frame.height) > max_edge
+            {
+                let raw_jpeg = frame.jpeg.clone();
+                let scaled = tokio::task::spawn_blocking(move || {
+                    dive_vision::downscale_jpeg_max_edge(&raw_jpeg, max_edge)
+                })
+                .await;
+                let scaled_opt = match scaled {
+                    Ok(Ok(opt)) => opt,
+                    Ok(Err(err)) => {
+                        self.emit(HarnessEvent::Status {
+                            status: "downscale_skipped",
+                            detail: Some(format!(
+                                "vision downscale failed ({err}); using original"
+                            )),
+                        });
+                        None
+                    }
+                    Err(_) => None,
+                };
+                if let Some((scaled_jpeg, sw, sh)) = scaled_opt {
+                    dive_capture::Frame {
+                        seq: frame.seq,
+                        width: sw,
+                        height: sh,
+                        captured_at: frame.captured_at,
+                        display: frame.display.clone(),
+                        changed: frame.changed,
+                        changed_rect: frame.changed_rect,
+                        jpeg: bytes::Bytes::from(scaled_jpeg),
+                    }
+                } else {
+                    frame.clone()
+                }
+            } else {
+                frame.clone()
+            };
+            let (coord_scale_x, coord_scale_y) = if self.provider.coordinate_space()
+                == CoordinateSpace::Pixel
+                && send_frame.width > 0
+                && send_frame.height > 0
+                && (send_frame.width != frame.width || send_frame.height != frame.height)
+            {
+                (
+                    frame.width as f64 / send_frame.width as f64,
+                    frame.height as f64 / send_frame.height as f64,
+                )
+            } else {
+                (1.0, 1.0)
+            };
             // Re-check keep_local egress policy & governance provider allowlist on EVERY turn
             // in case user toggled privacy or remote governance tightened policy mid-run.
             if let Err(reason) = self.session.check_egress_with_offline(
@@ -1271,7 +1448,7 @@ impl Brain {
             let els = latest_table.as_ref().map(|t| t.elements.clone()).unwrap_or_default();
             let frame_map = latest_table
                 .as_ref()
-                .and_then(|t| t.display.as_ref().map(|d| (d, t.width, t.height)));
+                .and_then(|t| t.display.as_ref().map(|d| (d, send_frame.width, send_frame.height)));
             let mut sys_prompt = build_system_prompt_with_frame(
                 self.session.mode(),
                 self.session.platform,
@@ -1290,7 +1467,7 @@ impl Brain {
             messages.push(Message { role: Role::System, content: sys_prompt });
             messages.extend(history.iter().cloned());
 
-            let mut images = vec![frame.clone()];
+            let mut images = vec![send_frame.clone()];
             if let Some(zoom_frame) = pending_inspect.take() {
                 images.push(zoom_frame);
             }
@@ -1339,7 +1516,7 @@ impl Brain {
                 elements: &els,
             };
 
-            let mut parsed: Vec<(Result<Command, dive_protocol::LineError>, Option<u32>)> =
+            let mut parsed: Vec<(Result<Command, dive_protocol::LineError>, Option<u32>, bool)> =
                 Vec::new();
             let mut raw_buf = String::new();
             let mut streamed_bytes: u64 = 0;
@@ -1400,25 +1577,32 @@ impl Brain {
                     raw_buf.push_str(&text);
                     // Parse & ground ALL complete lines currently buffered in this chunk before
                     // executing any of them (prevents partial side effects on malformed tails).
-                    let mut chunk_batch: Vec<(Command, Option<u32>)> = Vec::new();
+                    let mut chunk_batch: Vec<(Command, Option<u32>, bool)> = Vec::new();
                     while let Some(nl) = raw_buf.find('\n') {
                         let line = raw_buf[..nl].to_string();
                         raw_buf.drain(..=nl);
-                        match resolve_line_with_grounding(&line, latest_table.as_ref(), &ctx) {
+                        match resolve_line_with_grounding_scaled(
+                            &line,
+                            latest_table.as_ref(),
+                            &ctx,
+                            coord_scale_x,
+                            coord_scale_y,
+                        ) {
                             Ok(resolved) => {
                                 let gn = resolved.grounded_element;
+                                let already_scaled = resolved.already_scaled;
                                 let entries = parser.feed(&format!("{}\n", resolved.line), &ctx);
                                 for entry in entries {
                                     if self.speculative_streaming {
                                         match entry {
-                                            Ok(c) => chunk_batch.push((c, gn)),
+                                            Ok(c) => chunk_batch.push((c, gn, already_scaled)),
                                             Err(err) => {
                                                 parse_err = Some(err.to_string());
                                                 break;
                                             }
                                         }
                                     } else {
-                                        parsed.push((entry, gn));
+                                        parsed.push((entry, gn, already_scaled));
                                     }
                                 }
                                 if parse_err.is_some() {
@@ -1435,7 +1619,18 @@ impl Brain {
                         break;
                     }
                     if self.speculative_streaming {
-                        for (cmd, gn) in chunk_batch {
+                        for (raw_cmd, gn, already_scaled) in chunk_batch {
+                            let cmd = if !already_scaled && gn.is_none() {
+                                scale_command_from_send_frame(
+                                    raw_cmd,
+                                    coord_scale_x,
+                                    coord_scale_y,
+                                    frame.width,
+                                    frame.height,
+                                )
+                            } else {
+                                raw_cmd
+                            };
                             let mut exec_state = TurnExecState {
                                 scope,
                                 turns,
@@ -1560,11 +1755,18 @@ impl Brain {
             if !steered_mid_turn && !done {
                 if !guard.diverged {
                     if !guard.truncated && !raw_buf.trim().is_empty() {
-                        match resolve_line_with_grounding(&raw_buf, latest_table.as_ref(), &ctx) {
+                        match resolve_line_with_grounding_scaled(
+                            &raw_buf,
+                            latest_table.as_ref(),
+                            &ctx,
+                            coord_scale_x,
+                            coord_scale_y,
+                        ) {
                             Ok(resolved) => {
                                 let gn = resolved.grounded_element;
+                                let already_scaled = resolved.already_scaled;
                                 for entry in parser.feed(&format!("{}\n", resolved.line), &ctx) {
-                                    parsed.push((entry, gn));
+                                    parsed.push((entry, gn, already_scaled));
                                 }
                             }
                             Err(err) => {
@@ -1577,7 +1779,7 @@ impl Brain {
                         }
                     }
                     for entry in parser.finish(guard.truncated, &ctx) {
-                        parsed.push((entry, None));
+                        parsed.push((entry, None, false));
                     }
                 } else {
                     self.emit(HarnessEvent::Finished { status: RunStatus::Stuck, turns });
@@ -1593,9 +1795,9 @@ impl Brain {
                 // Validate all remaining parsed commands BEFORE executing them (no partial side effects
                 // on malformed trailing/buffered output).
                 let mut validated_cmds = Vec::with_capacity(parsed.len());
-                for (entry, gn) in parsed {
+                for (entry, gn, already_scaled) in parsed {
                     match entry {
-                        Ok(c) => validated_cmds.push((c, gn)),
+                        Ok(c) => validated_cmds.push((c, gn, already_scaled)),
                         Err(err) => {
                             self.emit(HarnessEvent::Finished { status: RunStatus::Stuck, turns });
                             return Err(format!("invalid model command: {err}"));
@@ -1603,7 +1805,18 @@ impl Brain {
                     }
                 }
 
-                for (cmd, grounded_el) in validated_cmds {
+                for (raw_cmd, grounded_el, already_scaled) in validated_cmds {
+                    let cmd = if !already_scaled && grounded_el.is_none() {
+                        scale_command_from_send_frame(
+                            raw_cmd,
+                            coord_scale_x,
+                            coord_scale_y,
+                            frame.width,
+                            frame.height,
+                        )
+                    } else {
+                        raw_cmd
+                    };
                     let mut exec_state = TurnExecState {
                         scope,
                         turns,
@@ -3498,5 +3711,141 @@ mod tests {
         assert_eq!(rep.status, RunStatus::Denied);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(session.budget.spent_micro_usd() >= 100);
+    }
+
+    #[tokio::test]
+    async fn vision_max_edge_downscales_frame_and_preserves_logical_click_coords() {
+        struct CaptureCheckProvider {
+            seen_dims: Arc<parking_lot::Mutex<Option<(u32, u32)>>>,
+        }
+        #[async_trait::async_trait]
+        impl Provider for CaptureCheckProvider {
+            fn name(&self) -> &str {
+                "openai:test-downscale"
+            }
+            fn coordinate_space(&self) -> CoordinateSpace {
+                CoordinateSpace::Pixel
+            }
+            fn vision_max_edge(&self) -> Option<u32> {
+                Some(1280)
+            }
+            fn is_offline(&self) -> bool {
+                true
+            }
+            async fn stream(
+                &self,
+                req: StreamRequest,
+            ) -> Result<dive_model::ProviderStream, ProviderError> {
+                let first = req.images.first().unwrap();
+                *self.seen_dims.lock() = Some((first.width, first.height));
+                let s = futures_util::stream::iter(vec![
+                    Ok(dive_model::StreamChunk::Plain("click 640 360\ndone \"ok\"\n".into())),
+                    Ok(dive_model::StreamChunk::Done { truncated: false }),
+                ]);
+                Ok(Box::pin(s))
+            }
+        }
+        struct RetinaCapture;
+        impl dive_capture::CaptureBackend for RetinaCapture {
+            fn displays(&self) -> Vec<dive_protocol::DisplayGeometry> {
+                vec![dive_protocol::DisplayGeometry {
+                    id: 0,
+                    width_pt: 1280.0,
+                    height_pt: 720.0,
+                    scale: 2.0,
+                    origin: Point::new(0.0, 0.0),
+                }]
+            }
+            fn grab(
+                &self,
+                _scope: dive_capture::CaptureScope,
+            ) -> Result<dive_capture::Frame, String> {
+                let rgb = vec![64u8; 2560 * 1440 * 3];
+                let mut jpeg = Vec::new();
+                jpeg_encoder::Encoder::new(&mut jpeg, 60)
+                    .encode(&rgb, 2560, 1440, jpeg_encoder::ColorType::Rgb)
+                    .unwrap();
+                Ok(dive_capture::Frame {
+                    seq: 1,
+                    width: 2560,
+                    height: 1440,
+                    captured_at: std::time::Instant::now(),
+                    display: Some(dive_protocol::DisplayGeometry {
+                        id: 0,
+                        width_pt: 1280.0,
+                        height_pt: 720.0,
+                        scale: 2.0,
+                        origin: Point::new(0.0, 0.0),
+                    }),
+                    changed: true,
+                    changed_rect: None,
+                    jpeg: bytes::Bytes::from(jpeg),
+                })
+            }
+        }
+        struct RecordingInput {
+            clicks: Arc<parking_lot::Mutex<Vec<(f64, f64)>>>,
+        }
+        impl dive_action::InputBackend for RecordingInput {
+            fn capabilities(&self) -> dive_action::PlatformCapabilities {
+                dive_action::PlatformCapabilities {
+                    platform: dive_protocol::Platform::current(),
+                    supports_background_click: true,
+                    supports_window_activation: true,
+                    supports_physical_pointer: true,
+                    supports_clipboard_readback: false,
+                    supports_global_input_tap: false,
+                    supports_window_capture: true,
+                    display_server: None,
+                }
+            }
+            fn execute(
+                &self,
+                _mode: Mode,
+                events: &[dive_action::PlannedEvent],
+            ) -> Result<dive_protocol::ObservedVia, String> {
+                for ev in events {
+                    if let dive_action::PlannedEvent::MouseDown { x, y, .. } = ev {
+                        self.clicks.lock().push((*x, *y));
+                    }
+                }
+                Ok(dive_protocol::ObservedVia::HidEvents)
+            }
+            fn release_all(&self, _held: &mut dive_action::HeldState) {}
+        }
+
+        let clicks = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let mut backends = fake_backends();
+        backends.capture = Box::new(RetinaCapture);
+        backends.input = Box::new(RecordingInput { clicks: clicks.clone() });
+        let gov = Arc::new(LocalGovernance::new(None));
+        let session = Arc::new(Session::new(backends, gov));
+        session.set_drive_consent(true);
+        session.set_mode(Mode::Drive).await.unwrap();
+
+        let seen = Arc::new(parking_lot::Mutex::new(None));
+        let provider = Arc::new(CaptureCheckProvider { seen_dims: seen.clone() });
+        let brain = Brain::new(session, provider, 2).with_settle_delay(Duration::ZERO);
+        let rep = brain.run("click center").await.unwrap();
+        assert_eq!(rep.status, RunStatus::Completed);
+        assert_eq!(*seen.lock(), Some((1280, 720)));
+        let recorded = clicks.lock();
+        assert_eq!(recorded.len(), 1);
+        // Model emitted (640, 360) on the 1280x720 downscaled frame; harness maps it back to
+        // (1280, 720) in original 2560x1440 capture pixels, which maps to logical (640, 360).
+        assert!((recorded[0].0 - 1280.0).abs() < 1.5, "got raw x={}", recorded[0].0);
+        assert!((recorded[0].1 - 720.0).abs() < 1.5, "got raw y={}", recorded[0].1);
+        let disp = dive_protocol::DisplayGeometry {
+            id: 0,
+            width_pt: 1280.0,
+            height_pt: 720.0,
+            scale: 2.0,
+            origin: Point::new(0.0, 0.0),
+        };
+        let logical = dive_protocol::Mapping::new(disp, 2560, 1440)
+            .unwrap()
+            .to_global(recorded[0].0, recorded[0].1);
+        assert!((logical.x - 640.0).abs() < 1.0, "got logical x={}", logical.x);
+        assert!((logical.y - 360.0).abs() < 1.0, "got logical y={}", logical.y);
     }
 }
