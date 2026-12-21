@@ -90,6 +90,122 @@ export interface ProviderStatus {
   coordinate_space: string;
 }
 
+export type PresetRegion = 'global' | 'china' | 'local';
+
+export type SecretSource = 'env-var' | 'keychain' | 'private-file' | 'keyless' | 'missing';
+
+export interface ProviderPreset {
+  id: string;
+  name: string;
+  region: PresetRegion;
+  kind: ProviderKind;
+  default_base_url: string;
+  default_model: string;
+  default_env_var: string | null;
+  is_local: boolean;
+  coordinate_space: string;
+  live_kind: LiveKind | null;
+  live_model: string | null;
+  stt_model: string | null;
+  docs_url: string;
+}
+
+export interface ProviderProfileView {
+  id: string;
+  name: string;
+  preset_id: string | null;
+  kind: ProviderKind;
+  base_url: string | null;
+  effective_base_url: string;
+  default_model: string;
+  models: string[];
+  credential_name: string | null;
+  api_key_env: string | null;
+  is_local: boolean;
+  coordinate_space: string;
+  secret_source: SecretSource;
+  has_secret: boolean;
+}
+
+export type RoleRoute =
+  | { type: 'disabled' }
+  | { type: 'local' }
+  | { type: 'passthrough' }
+  | { type: 'profile'; provider_id: string; model?: string | null };
+
+export interface ModelRoutes {
+  brain: RoleRoute;
+  live: RoleRoute;
+  stt: RoleRoute;
+  decider: RoleRoute;
+}
+
+export interface EnvPresetHint {
+  preset_id: string;
+  env_var: string;
+}
+
+export interface LocalEngineDiscovery {
+  preset_id: string;
+  name: string;
+  base_url: string;
+  reachable: boolean;
+  latency_ms: number | null;
+  models: string[];
+}
+
+export interface DiscoveryReport {
+  local_engines: LocalEngineDiscovery[];
+  env_presets: EnvPresetHint[];
+}
+
+export interface ProbeResult {
+  ok: boolean;
+  latency_ms: number;
+  models: string[];
+  error: string | null;
+}
+
+export interface ModelHubState {
+  presets: ProviderPreset[];
+  providers: ProviderProfileView[];
+  routes: ModelRoutes;
+  detected_env_presets: EnvPresetHint[];
+  keep_local: boolean;
+  allowed_providers: string[] | null;
+}
+
+export interface UpsertProviderInput {
+  id: string;
+  name: string;
+  preset_id: string | null;
+  kind: ProviderKind;
+  base_url: string | null;
+  default_model: string;
+  models: string[];
+  api_key: string | null;
+  api_key_env: string | null;
+  is_local: boolean;
+  coordinate_space: string | null;
+}
+
+export interface ProbeProfileInput {
+  provider_id: string | null;
+  preset_id: string | null;
+  kind: ProviderKind;
+  base_url: string | null;
+  model: string | null;
+  api_key: string | null;
+  api_key_env: string | null;
+}
+
+export interface ApplyRoutesResult {
+  hub: ModelHubState;
+  provider: ProviderStatus | null;
+  voice: VoiceStatus;
+  live: LiveUiStatus;
+}
+
 export interface AgentRunResult {
   status: string;
   used_instant_channel: boolean;

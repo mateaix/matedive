@@ -20,8 +20,10 @@ import { isPlatformCapabilities } from '../lib/readiness';
 import type {
   AgentRunResult,
   AppNote,
+  ApplyRoutesResult,
   AuditEvent,
   ControlPlaneStatus,
+  DiscoveryReport,
   GovStartInfo,
   HotkeyStatus,
   LiveKind,
@@ -29,14 +31,18 @@ import type {
   LiveUiStatus,
   MacPermissions,
   McpStartInfo,
+  ModelHubState,
+  ModelRoutes,
   ObserveSummary,
   PlatformCapabilities,
-  ProviderKind,
+  ProbeProfileInput,
+  ProbeResult,
   ProviderStatus,
   RunHistoryEntry,
   RuntimeStatus,
   TaskSummary,
   TranscriptResult,
+  UpsertProviderInput,
   VoiceStatus,
   WindowInfo,
 } from '../lib/types';
@@ -79,10 +85,9 @@ export function FloatingAssistant() {
   const [observeInfo, setObserveInfo] = useState<ObserveSummary | null>(null);
   const [providerOpen, setProviderOpen] = useState(false);
   const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null);
-  const [providerKind, setProviderKind] = useState<ProviderKind>('openai-compat');
-  const [providerModel, setProviderModel] = useState('qwen2.5-vl');
-  const [providerBaseUrl, setProviderBaseUrl] = useState('');
-  const [providerApiKey, setProviderApiKey] = useState('');
+  const [hubState, setHubState] = useState<ModelHubState | null>(null);
+  const [discovery, setDiscovery] = useState<DiscoveryReport | null>(null);
+  const [scanningModels, setScanningModels] = useState(false);
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [voiceStatus, setVoiceStatus] = useState<VoiceStatus | null>(null);
   const [sttModel, setSttModel] = useState('whisper-1');
@@ -122,8 +127,8 @@ export function FloatingAssistant() {
   const takeoverBusyRef = useRef(false);
   const liveBusyRef = useRef(false);
   const saveLiveBusyRef = useRef(false);
-  const saveProviderBusyRef = useRef(false);
   const saveSttBusyRef = useRef(false);
+  const scanBusyRef = useRef(false);
   const mcpBusyRef = useRef(false);
   const govBusyRef = useRef(false);
   const providerOpenRef = useRef(false);
@@ -164,7 +169,7 @@ export function FloatingAssistant() {
   const refresh = useCallback(async () => {
     if (!isTauriHost()) return;
     try {
-      const [s, hk, a, p, w, pv, vs, lv, cp, tk, rh, an, caps] = await Promise.all([
+      const [s, hk, a, p, w, pv, vs, lv, cp, tk, rh, an, caps, hub] = await Promise.all([
         invoke<RuntimeStatus>('get_runtime_status'),
         invoke<HotkeyStatus>('get_hotkey_status'),
         invoke<AuditEvent[]>('get_recent_audits', { limit: 6 }),
@@ -178,6 +183,7 @@ export function FloatingAssistant() {
         invoke<RunHistoryEntry[]>('get_run_history'),
         invoke<Record<string, AppNote[]>>('get_app_notes'),
         invoke<unknown>('get_platform_capabilities'),
+        invoke<ModelHubState>('get_model_hub_state'),
       ]);
       statusRef.current = s;
       setStatus(s);
@@ -186,6 +192,7 @@ export function FloatingAssistant() {
       setPerms(p);
       setWindows(w);
       setProviderStatus(pv);
+      setHubState(hub);
       setVoiceStatus(vs);
       setLiveStatus(lv);
       setControlStatus(cp);
@@ -201,11 +208,6 @@ export function FloatingAssistant() {
       if (!voiceOpenRef.current) {
         if (vs.stt_model) setSttModel(vs.stt_model);
         if (vs.stt_base_url) setSttBaseUrl(vs.stt_base_url);
-      }
-      if (!providerOpenRef.current && pv) {
-        setProviderKind(pv.kind);
-        setProviderModel(pv.model);
-        setProviderBaseUrl(pv.base_url);
       }
       setAttached(true);
       if (firstConnectionRef.current) {
@@ -554,28 +556,76 @@ export function FloatingAssistant() {
     handleRunRef.current = handleRun;
   });
 
-  const handleSaveProvider = async () => {
-    if (!isTauriHost() || saveProviderBusyRef.current) return;
-    saveProviderBusyRef.current = true;
+  const applyRoutesResult = (res: ApplyRoutesResult) => {
+    setHubState(res.hub);
+    setProviderStatus(res.provider);
+    setVoiceStatus(res.voice);
+    setLiveStatus(res.live);
+  };
+
+  const handleScanModels = async () => {
+    if (!isTauriHost() || scanBusyRef.current) return;
+    scanBusyRef.current = true;
+    setScanningModels(true);
     try {
-      const saved = await invoke<ProviderStatus>('set_provider_config', {
-        input: {
-          kind: providerKind,
-          model: providerModel,
-          base_url: providerBaseUrl.trim() || null,
-          api_key: providerApiKey.trim() || null,
-        },
-      });
-      setProviderStatus(saved);
-      setProviderApiKey('');
-      providerOpenRef.current = false;
-      setProviderOpen(false);
-    } catch (err) {
-      setProviderApiKey('');
-      setOutput(t('command.error', { error: String(err) }));
+      const report = await invoke<DiscoveryReport>('discover_local_models');
+      setDiscovery(report);
+    } catch {
+      // Non-fatal: discovery is best-effort.
     } finally {
-      saveProviderBusyRef.current = false;
+      scanBusyRef.current = false;
+      setScanningModels(false);
     }
+  };
+
+  const handleUpsertProfile = async (
+    input: UpsertProviderInput,
+    activateAsBrain: boolean,
+  ): Promise<string | null> => {
+    if (!isTauriHost()) return null;
+    const saved = await invoke<ApplyRoutesResult>('upsert_provider_profile', { input });
+    applyRoutesResult(saved);
+    if (activateAsBrain) {
+      try {
+        const nextRoutes: ModelRoutes = {
+          ...saved.hub.routes,
+          brain: { type: 'profile', provider_id: input.id, model: input.default_model },
+        };
+        const routed = await invoke<ApplyRoutesResult>('set_model_routes', { routes: nextRoutes });
+        applyRoutesResult(routed);
+      } catch (err) {
+        return String(err);
+      }
+    }
+    return null;
+  };
+
+  const handleDeleteProfile = async (providerId: string) => {
+    if (!isTauriHost()) return;
+    const res = await invoke<ApplyRoutesResult>('delete_provider_profile', { providerId });
+    applyRoutesResult(res);
+  };
+
+  const handleSetRoutes = async (routes: ModelRoutes) => {
+    if (!isTauriHost()) return;
+    const res = await invoke<ApplyRoutesResult>('set_model_routes', { routes });
+    applyRoutesResult(res);
+  };
+
+  const handleProbeProfile = async (input: ProbeProfileInput): Promise<ProbeResult> => {
+    return invoke<ProbeResult>('probe_provider_profile', { input });
+  };
+
+  const handleQuickSwitchBrain = async (providerId: string) => {
+    if (!isTauriHost() || !hubState) return;
+    const prof = hubState.providers.find((p) => p.id === providerId);
+    if (!prof) return;
+    const nextRoutes: ModelRoutes = {
+      ...hubState.routes,
+      brain: { type: 'profile', provider_id: providerId, model: prof.default_model },
+    };
+    const res = await invoke<ApplyRoutesResult>('set_model_routes', { routes: nextRoutes });
+    applyRoutesResult(res);
   };
 
   const handleTalk = async (active: boolean) => {
@@ -968,19 +1018,19 @@ export function FloatingAssistant() {
           onToggleOpen={() => {
             const next = !providerOpenRef.current;
             providerOpenRef.current = next;
-            if (!next) setProviderApiKey('');
             setProviderOpen(next);
+            if (next && !discovery) void handleScanModels();
           }}
           status={providerStatus}
-          kind={providerKind}
-          setKind={setProviderKind}
-          model={providerModel}
-          setModel={setProviderModel}
-          baseUrl={providerBaseUrl}
-          setBaseUrl={setProviderBaseUrl}
-          apiKey={providerApiKey}
-          setApiKey={setProviderApiKey}
-          onSave={() => void handleSaveProvider()}
+          hub={hubState}
+          discovery={discovery}
+          scanning={scanningModels}
+          onScan={() => void handleScanModels()}
+          onUpsert={handleUpsertProfile}
+          onDelete={handleDeleteProfile}
+          onSetRoutes={handleSetRoutes}
+          onProbe={handleProbeProfile}
+          onQuickSwitchBrain={handleQuickSwitchBrain}
           t={t}
         />
 <VoicePanel
@@ -1000,6 +1050,15 @@ export function FloatingAssistant() {
           setSttApiKey={setSttApiKey}
           onSave={() => void handleSaveStt()}
           onStopSpeaking={() => void handleStopSpeaking()}
+          managedByModelHub={Boolean(hubState && hubState.providers.length > 0)}
+          onOpenModelHub={() => {
+            voiceOpenRef.current = false;
+            setSttApiKey('');
+            setVoiceOpen(false);
+            providerOpenRef.current = true;
+            setProviderOpen(true);
+            if (!discovery) void handleScanModels();
+          }}
           t={t}
         />
 <LivePanel
@@ -1027,6 +1086,15 @@ export function FloatingAssistant() {
           onToggleLive={() => void handleToggleLive()}
           onInterrupt={() => void handleLiveInterrupt()}
           onSave={() => void handleSaveLiveConfig()}
+          managedByModelHub={Boolean(hubState && hubState.providers.length > 0)}
+          onOpenModelHub={() => {
+            liveOpenRef.current = false;
+            setLiveApiKey('');
+            setLiveOpen(false);
+            providerOpenRef.current = true;
+            setProviderOpen(true);
+            if (!discovery) void handleScanModels();
+          }}
           t={t}
         />
 <PermissionsAndTargetPanel

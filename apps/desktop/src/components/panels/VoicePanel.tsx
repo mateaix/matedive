@@ -12,6 +12,8 @@ interface VoicePanelProps {
   setSttApiKey: (k: string) => void;
   onSave: () => void;
   onStopSpeaking: () => void;
+  managedByModelHub?: boolean;
+  onOpenModelHub?: () => void;
   t: TranslateFn;
 }
 
@@ -27,6 +29,8 @@ export function VoicePanel({
   setSttApiKey,
   onSave,
   onStopSpeaking,
+  managedByModelHub = false,
+  onOpenModelHub,
   t,
 }: VoicePanelProps) {
   return (
@@ -34,6 +38,7 @@ export function VoicePanel({
       <div className="flex items-center justify-between gap-2">
         <button
           type="button"
+          aria-expanded={open}
           onClick={onToggleOpen}
           className="flex min-w-0 flex-1 items-center justify-between text-left"
         >
@@ -54,8 +59,22 @@ export function VoicePanel({
           </button>
         )}
       </div>
-      {open && (
-        <div className="mt-2.5 flex flex-col gap-1.5">
+      {open &&
+        (managedByModelHub ? (
+          <div className="mt-2.5 flex items-center justify-between gap-2 rounded-md border border-slate-800 bg-slate-950/60 px-2.5 py-2 text-[10px] text-slate-300">
+            <span>{t('models.managedInHub')}</span>
+            {onOpenModelHub && (
+              <button
+                type="button"
+                onClick={onOpenModelHub}
+                className="shrink-0 rounded border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] text-sky-200 hover:bg-sky-500/25"
+              >
+                {t('models.openHub')}
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="mt-2.5 flex flex-col gap-1.5">
           <input
             type="text"
             value={sttModel}
@@ -88,7 +107,7 @@ export function VoicePanel({
             </button>
           </div>
         </div>
-      )}
+        ))}
     </section>
   );
 }

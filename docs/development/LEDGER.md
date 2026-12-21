@@ -2031,3 +2031,41 @@ Independent reviewer subagent (`R54 Adversarial Reviewer`) initially returned **
 ### Next Round (R55)
 Build the React 19 Model Hub UI in `ProviderPanel.tsx` (+ preset gallery, live Probe & model selector, auto-discovered local/env quick-enable banner, role routing, and collapsed quick switcher), wire `FloatingAssistant.tsx` to Model Hub IPC, add full 5-language i18n parity (`en`/`zh-CN`/`ja`/`es`/`ko`), and run final verification + review.
 
+## R55 Execution Log — React 19 Model Hub UI, Preset Gallery, Live Probe & 5-Locale i18n
+
+### Completed Capabilities
+- `apps/desktop/src/lib/types.ts`, `modelHub.ts`, `modelHub.test.ts`:
+  - Added full TypeScript contract matching `model_hub.rs` & `dive-model/src/catalog.rs` (`PresetRegion`, `SecretSource`, `ProviderPreset`, `ProviderProfileView`, `RoleRoute`, `ModelRoutes`, `ModelHubState`, `ProbeResult`, `LocalEngineDiscovery`, `EnvPresetHint`, `DiscoveryReport`, `ApplyRoutesResult`).
+  - Added pure helpers (`filterPresetsByRegion`, `deriveLiveKindForProfile`, `isProfileBlockedByPolicy` with role-scoped `live_kind` parity & strict `?`/`#`-rejecting `originMatches`, `secretSourceLabelKey`, `rolesForProfile`, `profileSupportsLive`, `profileSupportsStt`, `slugifyProfileId` with lowercase `aiza` guard, `buildQuickSwitchBrainOptions`) + Vitest unit tests.
+- `apps/desktop/src/components/panels/ModelPresetPicker.tsx`: compact 480px preset gallery with `Global` / `China` / `Local` / `Custom` tabs and local/cloud badges.
+- `apps/desktop/src/components/panels/ProviderPanel.tsx`:
+  - Collapsed header with active model summary and 1-click Brain quick-switcher dropdown (`providers.length >= 2`), plus error banner rendered outside the collapsed body.
+  - Expanded Model Hub: auto-detected local engines / env vars quick-enable banner (`quickBusy` guarded), saved provider cards (local/cloud dot, secret source badge, role pills, policy-blocked badge, concurrent `cardProbingIds` Probe, Edit, `deletingId`-guarded Delete), Add/Edit drawer (`onSelectCustom={resetEditor}` clearing secrets, `probeSeqRef` sequence guard, live Probe & model dropdown, `autoComplete="off"` password input cleared on close/cancel/save/error), and Role Routing (`Brain`, `Live`, `STT` incl. `Passthrough`, collapsible `Decider`) using `modelDrafts` committed on `onBlur`/`Enter` (zero keystroke IPC storms) and `bodyId`-prefixed `<datalist>` IDs.
+- `apps/desktop/src/components/panels/{VoicePanel,LivePanel}.tsx` & `FloatingAssistant.tsx`:
+  - Wired `get_model_hub_state`, `discover_local_models`, `upsert_provider_profile` (applying saved state before catching route activation errors so retries never duplicate profiles), `delete_provider_profile`, `set_model_routes`, and `probe_provider_profile`.
+  - Added `managedByModelHub` + `onOpenModelHub` (clearing legacy `sttApiKey`/`liveApiKey` when switching to Model Hub) and ARIA attributes (`aria-expanded`, `aria-label`, `aria-controls`, `role="status"`, `role="alert"`).
+- `apps/desktop/src/i18n/locales/{en,zh-CN,ja,es,ko}.json`: added 43 `models.*` keys identically across all 5 languages (**234 keys × 5 locales**, 100% key & `{placeholder}` parity).
+- Synced all 5 root READMEs (`README.md`, `README.zh-CN.md`, `README.ja.md`, `README.es.md`, `README.ko.md`) with **R55**, Model Hub capabilities, and **234-key × 5-language i18n**.
+
+### Verification Evidence (R55)
+- Full suite run (`task-5530`, pre-P1-fix):
+  - All 5 locale JSONs: **234 keys each**.
+  - `cd apps/desktop && npm test && npm run build`: **25/25 Vitest passed**, `tsc --noEmit && vite build` **PASS** (`155 ms`).
+  - `cargo fmt --all -- --check`, `xtask check`, `xtask verify-schemas` (`4/4` + `3/3`): **PASS**.
+  - `cargo test --workspace`: **177 passed, 0 failed, 0 ignored**.
+  - `dive-windows` / `dive-linux` cross-checks: **0 warnings**.
+  - `matedive-cli smoke`: **OK**; `matedive-cli doctor`: **6/6 PASS**.
+- Post-P1-fix frontend verification:
+  - `cd apps/desktop && npm test && npm run build`: **25/25 Vitest passed** (`137 ms`), `tsc --noEmit && vite build` **PASS** (`150 ms`).
+  - `cargo fmt --all -- --check`: **PASS**.
+
+### Adversarial Review Summary (R55)
+Independent reviewer subagent (`R55 Adversarial Reviewer`) initially returned **NO-GO (0 P0 / 5 P1 / 12 P2)**. Fixed all 5 P1 findings (`onSelectCustom` secret clearing, `modelDrafts` commit-on-blur/Enter, visible collapsed `quickSwitch` error banner, role-scoped `isProfileBlockedByPolicy` + `deriveLiveKindForProfile` + `?`/`#` parity, separate `routeWarning` preventing duplicate profiles on retry + `quickBusy` guard) and key P2s (`aiza` prefix, `probeSeqRef`, `cardProbingIds`, `deletingId`, `resetEditor` on close, clearing legacy keys on hub jump, preset metadata reuse, ARIA & `bodyId` datalists). Re-review returned **Verdict: GO (0 P0 / 0 P1)**.
+
+### Deferred Non-Blocking P2 Notes (Post-R55)
+- `ModelPresetPicker.tsx`: roving `tabIndex` / arrow-key tab nav / `role="tabpanel"` and active preset highlight.
+- `types.ts`: narrow `coordinate_space` from `string` to `'pixel' | 'norm1000'`.
+- `model_hub.rs`: case-insensitive `ws://`/`wss://` prefix check and `wss://` vs `https://` origin check note.
+- `FloatingAssistant.tsx`: clear typed legacy `sttApiKey`/`liveApiKey` if `managedByModelHub` flips `false -> true` while open.
+
+

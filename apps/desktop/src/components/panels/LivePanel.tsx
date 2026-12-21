@@ -21,6 +21,8 @@ interface LivePanelProps {
   onToggleLive: () => void;
   onInterrupt: () => void;
   onSave: () => void;
+  managedByModelHub?: boolean;
+  onOpenModelHub?: () => void;
   t: TranslateFn;
 }
 
@@ -44,6 +46,8 @@ export function LivePanel({
   onToggleLive,
   onInterrupt,
   onSave,
+  managedByModelHub = false,
+  onOpenModelHub,
   t,
 }: LivePanelProps) {
   return (
@@ -69,6 +73,7 @@ export function LivePanel({
         <div className="flex items-center gap-1">
           <button
             type="button"
+            aria-expanded={open}
             onClick={onToggleOpen}
             className="rounded border border-slate-700 px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800"
           >
@@ -118,8 +123,22 @@ export function LivePanel({
         )}
       </div>
 
-      {open && (
-        <div className="mt-2 grid gap-1.5 rounded-lg border border-slate-800 bg-slate-950/60 p-2">
+      {open &&
+        (managedByModelHub ? (
+          <div className="mt-2 flex items-center justify-between gap-2 rounded-md border border-slate-800 bg-slate-950/60 px-2.5 py-2 text-[10px] text-slate-300">
+            <span>{t('models.managedInHub')}</span>
+            {onOpenModelHub && (
+              <button
+                type="button"
+                onClick={onOpenModelHub}
+                className="shrink-0 rounded border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] text-sky-200 hover:bg-sky-500/25"
+              >
+                {t('models.openHub')}
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="mt-2 grid gap-1.5 rounded-lg border border-slate-800 bg-slate-950/60 p-2">
           <div className="flex gap-1.5">
             <select
               value={kind}
@@ -162,7 +181,7 @@ export function LivePanel({
             </button>
           </div>
         </div>
-      )}
+        ))}
 
       {(transcripts.length > 0 || status?.connected) && (
         <div className="mt-2 rounded-md border border-slate-800/80 bg-slate-950/60 p-2 font-mono text-[10px]">
@@ -197,7 +216,9 @@ export function LivePanel({
         </div>
       )}
       {status?.last_error && (
-        <p className="mt-1.5 font-mono text-[10px] text-rose-300">{status.last_error}</p>
+        <p role="alert" className="mt-1.5 font-mono text-[10px] text-rose-300">
+          {status.last_error}
+        </p>
       )}
     </section>
   );

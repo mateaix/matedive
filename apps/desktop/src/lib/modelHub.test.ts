@@ -1,0 +1,185 @@
+import { describe, expect, it } from 'vitest';
+import {
+  buildQuickSwitchBrainOptions,
+  filterPresetsByRegion,
+  isProfileBlockedByPolicy,
+  profileSupportsLive,
+  profileSupportsStt,
+  rolesForProfile,
+  secretSourceLabelKey,
+  slugifyProfileId,
+} from './modelHub';
+import type { ModelRoutes, ProviderPreset, ProviderProfileView } from './types';
+
+const PRESETS: ProviderPreset[] = [
+  {
+    id: 'openai',
+    name: 'OpenAI',
+    region: 'global',
+    kind: 'openai',
+    default_base_url: 'https://api.openai.com/v1',
+    default_model: 'gpt-4o',
+    default_env_var: 'OPENAI_API_KEY',
+    is_local: false,
+    coordinate_space: 'pixel',
+    live_kind: 'openai-realtime',
+    live_model: 'gpt-4o-realtime-preview',
+    stt_model: 'gpt-4o-mini-transcribe',
+    docs_url: 'https://platform.openai.com/api-keys',
+  },
+  {
+    id: 'deepseek',
+    name: 'DeepSeek',
+    region: 'china',
+    kind: 'openai-compat',
+    default_base_url: 'https://api.deepseek.com/v1',
+    default_model: 'deepseek-chat',
+    default_env_var: 'DEEPSEEK_API_KEY',
+    is_local: false,
+    coordinate_space: 'pixel',
+    live_kind: null,
+    live_model: null,
+    stt_model: null,
+    docs_url: 'https://platform.deepseek.com/api_keys',
+  },
+  {
+    id: 'ollama',
+    name: 'Ollama',
+    region: 'local',
+    kind: 'openai-compat',
+    default_base_url: 'http://127.0.0.1:11434/v1',
+    default_model: 'qwen2.5vl:7b',
+    default_env_var: null,
+    is_local: true,
+    coordinate_space: 'pixel',
+    live_kind: null,
+    live_model: null,
+    stt_model: null,
+    docs_url: 'https://ollama.com/',
+  },
+];
+
+const OPENAI_PROFILE: ProviderProfileView = {
+  id: 'ollama', // intentionally spoofed id to verify canonical policy checks
+  name: 'OpenAI',
+  preset_id: 'openai',
+  kind: 'openai',
+  base_url: 'https://api.openai.com/v1',
+  effective_base_url: 'https://api.openai.com/v1',
+  default_model: 'gpt-4o',
+  models: ['gpt-4o', 'gpt-4o-mini-transcribe'],
+  credential_name: 'p-oa-1',
+  api_key_env: null,
+  is_local: false,
+  coordinate_space: 'pixel',
+  secret_source: 'keychain',
+  has_secret: true,
+};
+
+const LOCAL_PROFILE: ProviderProfileView = {
+  id: 'local-ollama',
+  name: 'Ollama',
+  preset_id: 'ollama',
+  kind: 'openai-compat',
+  base_url: 'http://127.0.0.1:11434/v1',
+  effective_base_url: 'http://127.0.0.1:11434/v1',
+  default_model: 'qwen2.5vl:7b',
+  models: ['qwen2.5vl:7b'],
+  credential_name: null,
+  api_key_env: null,
+  is_local: true,
+  coordinate_space: 'pixel',
+  secret_source: 'keyless',
+  has_secret: false,
+};
+
+describe('modelHub helpers', () => {
+  it('filters presets by region', () => {
+    expect(filterPresetsByRegion(PRESETS, 'all')).toHaveLength(3);
+    expect(filterPresetsByRegion(PRESETS, 'china').map((p) => p.id)).toEqual(['deepseek']);
+    expect(filterPresetsByRegion(PRESETS, 'local').map((p) => p.id)).toEqual(['ollama']);
+  });
+
+  it('enforces keep_local and canonical allowed_providers policy', () => {
+    expect(isProfileBlockedByPolicy(OPENAI_PROFILE, true, null, PRESETS)).toEqual({
+      blocked: true,
+      reasonKey: 'models.blockedKeepLocal',
+    });
+    expect(isProfileBlockedByPolicy(LOCAL_PROFILE, true, null, PRESETS)).toEqual({
+      blocked: false,
+      reasonKey: null,
+    });
+    // Spoofed profile id "ollama" on OpenAI endpoint must still be blocked!
+    expect(isProfileBlockedByPolicy(OPENAI_PROFILE, false, ['ollama'], PRESETS)).toEqual({
+      blocked: true,
+      reasonKey: 'models.blockedPolicy',
+    });
+    expect(isProfileBlockedByPolicy(OPENAI_PROFILE, false, ['openai'], PRESETS)).toEqual({
+      blocked: false,
+      reasonKey: null,
+    });
+    expect(isProfileBlockedByPolicy(LOCAL_PROFILE, false, ['ollama'], PRESETS)).toEqual({
+      blocked: false,
+      reasonKey: null,
+    });
+    // `live_kind` policy applies ONLY for role === 'live', matching Rust `check_policy_allowed`.
+    expect(
+      isProfileBlockedByPolicy(OPENAI_PROFILE, false, ['openai-realtime'], PRESETS, null, 'brain'),
+    ).toEqual({ blocked: true, reasonKey: 'models.blockedPolicy' });
+    expect(
+      isProfileBlockedByPolicy(OPENAI_PROFILE, false, ['openai-realtime'], PRESETS, null, 'live'),
+    ).toEqual({ blocked: false, reasonKey: null });
+    // Custom wss:// Gemini Live profile must be allowed when policy permits `gemini-live`.
+    const wsGemini: ProviderProfileView = {
+      ...LOCAL_PROFILE,
+      id: 'ws-gem',
+      name: 'Gemini Proxy',
+      preset_id: null,
+      kind: 'openai-compat',
+      base_url: 'wss://proxy.example.com/ws',
+      effective_base_url: 'wss://proxy.example.com/ws',
+      default_model: 'gemini-2.5-flash',
+      is_local: false,
+    };
+    expect(
+      isProfileBlockedByPolicy(wsGemini, false, ['gemini-live'], PRESETS, null, 'live'),
+    ).toEqual({ blocked: false, reasonKey: null });
+  });
+
+  it('maps secret sources, roles, live/stt eligibility, and slugs safely', () => {
+    expect(secretSourceLabelKey('env-var')).toBe('models.sourceEnv');
+    expect(secretSourceLabelKey('keychain')).toBe('models.sourceKeychain');
+    expect(secretSourceLabelKey('private-file')).toBe('models.sourceSaved');
+    expect(secretSourceLabelKey('keyless')).toBe('models.sourceLocal');
+    expect(secretSourceLabelKey('missing')).toBe('models.sourceMissing');
+
+    const routes: ModelRoutes = {
+      brain: { type: 'profile', provider_id: 'local-ollama' },
+      live: { type: 'profile', provider_id: 'ollama' },
+      stt: { type: 'passthrough' },
+      decider: { type: 'local' },
+    };
+    expect(rolesForProfile('local-ollama', routes)).toEqual(['brain']);
+    expect(rolesForProfile('ollama', routes)).toEqual(['live']);
+
+    expect(profileSupportsLive(OPENAI_PROFILE)).toBe(true);
+    expect(profileSupportsLive(LOCAL_PROFILE)).toBe(false);
+    expect(
+      profileSupportsLive({
+        ...OPENAI_PROFILE,
+        base_url: 'https://proxy.example.com/v1',
+        effective_base_url: 'https://proxy.example.com/v1',
+      }),
+    ).toBe(false);
+    expect(profileSupportsStt(OPENAI_PROFILE)).toBe(true);
+    expect(profileSupportsStt({ ...OPENAI_PROFILE, kind: 'anthropic' })).toBe(false);
+
+    expect(slugifyProfileId('My OpenAI', ['my-openai'])).toBe('my-openai-2');
+    expect(slugifyProfileId('sk-bad-name', [])).toBe('p-sk-bad-name');
+    expect(slugifyProfileId('本地模型', [])).toBe('provider');
+
+    const opts = buildQuickSwitchBrainOptions([OPENAI_PROFILE, LOCAL_PROFILE], true, null, PRESETS);
+    expect(opts[0]?.blocked).toBe(true);
+    expect(opts[1]?.blocked).toBe(false);
+  });
+});
