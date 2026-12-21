@@ -17,15 +17,29 @@ sharpness/filtering was applied to these evidence files.
 
 ## Dock toggle regression
 
-The subsequent optimized installed build (PID 39894) passed six successive real
+The optimized installed builds (PID 39894, repeated on final PID 46240) passed six successive real
 Dock clicks alternating hidden/shown, preserved the active icon after Finder
 activation, and restored a minimized main window with one Dock click. Results
 are recorded in `dock-toggle-verification.json`; the four `dock-toggle-*`,
 `dock-after-focus-loss`, and `dock-minimized` captures are native crops.
 
-These Dock results do not certify microphone capture. The earlier installed
-build (PID 22616) passed three physical capture/release cycles, ten rapid presses
-and emergency stop, but failed hiding while held. The cancellation fix's final
-hardware verification remains pending: subsequent runs could not observe input
-activation, and the desktop was subsequently confirmed locked. No blocked run
-is counted as a pass.
+## Final microphone verification after unlock
+
+The same final installed release, PID 46240, passed actual CoreAudio default-input
+state checks for three hold/release cycles, ten rapid presses and emergency stop
+while held. `microphone-verification.json` and the matching execution log record
+these checks. An additional capture verified release outside the button.
+
+`microphone-hide-verification.json` and its execution log prove capture changes
+from running to stopped on shortcut hide, Dock hide, minimization and focus loss
+while the synthesized left button remains down. Each case then shows/focuses the
+window and verifies a fresh capture and release. Native `mic-recording.png` and
+`mic-released.png` crops show the recording indicator and released state.
+
+The original input helper exited after sending mouse-down; this did not reliably
+retain the pressed-button state and caused inconclusive microphone failures. The
+final runs used one persistent CGEventSource in a long-lived process, and verified
+`CGEventSource.buttonState` remained true during hide/minimize/blur cleanup. These
+results supersede the earlier locked-screen and short-lived-input-helper runs.
+No app source changes were needed after commit f321208. No audio files were saved
+or uploaded; STT was unconfigured.

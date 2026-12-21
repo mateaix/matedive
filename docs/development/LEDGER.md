@@ -1759,3 +1759,47 @@ release / rapid press / hidden-while-held / minimization regression remains
 pending an unlocked desktop. The supplied crash screenshot names old PID 16443
 at 18:45:38, not the current installed process. No final microphone pass is
 claimed.
+
+
+## Final unlocked microphone and Dock verification — 2026-12-20
+
+Supersedes the preceding hardware blocker. The user unlocked the desktop and
+explicitly requested continuation. No application code changed after f321208;
+all checks used the clean optimized `/Applications/MateDive.app`, PID 46240.
+
+### Input harness correction
+The old helper sent mouse-down then exited, which did not reliably preserve the
+CGEventSource's held state. An in-process held-button probe immediately observed
+CoreAudio input running. Replaced the test helper with a persistent CGEventSource
+and stdin event service; this is test tooling, not an application success stub.
+Real hardware property `kAudioDevicePropertyDeviceIsRunningSomewhere` is polled
+for on/off, and `CGEventSource.buttonState` independently confirms the pointer
+remains held during cleanup. Earlier helper failures are not passing evidence.
+
+### Actual installed-release results
+- Three hold/release cycles: actual default-input running true while held and
+  false after release; same PID each time.
+- Ten rapid clicks: input stopped afterward; same PID.
+- Held emergency stop: input stopped; reset through the real native Restore
+  button and verified the microphone button became enabled.
+- Shortcut hide, Dock hide, minimization, and Finder focus loss: each began with
+  real input running, then input stopped while the pointer was still down.
+  Each case subsequently rearmed real recording and released successfully.
+- Additional moved-pointer release outside the microphone button: recording
+  remained active before release, then actual hardware stopped.
+- Six real Dock clicks alternated hidden/shown; Finder focus change retained
+  shown state and a minimized main window restored with one Dock click.
+- Strict installed code-signature verification passed. Native stderr is empty;
+  the same installed process remains alive and the final input state is off.
+
+Actual JSON, execution logs and native crops are stored under
+`docs/development/evidence/dive-core-native/`. No microphone audio file was
+saved or uploaded; STT is unconfigured, so speech recognition is outside these
+capture lifecycle checks. Existing 162 Rust / 22 frontend passing tests and
+independent code review remain applicable because application source is unchanged.
+
+Independent evidence review by `/root/review_logo` inspected the persistent input
+service, Python assertions, logs and JSON. It found no false passing paths or
+remaining blockers, and confirmed the previously reported P1 is closed. The
+CoreAudio property is device-level lifecycle evidence, not per-process PCM
+content or speech-recognition quality evidence.

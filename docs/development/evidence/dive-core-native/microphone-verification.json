@@ -1,0 +1,34 @@
+{
+  "pid": "46240",
+  "cases": [
+    {
+      "case": "hold_release_1",
+      "on": true,
+      "after_release": false,
+      "pid": "46240"
+    },
+    {
+      "case": "hold_release_2",
+      "on": true,
+      "after_release": false,
+      "pid": "46240"
+    },
+    {
+      "case": "hold_release_3",
+      "on": true,
+      "after_release": false,
+      "pid": "46240"
+    },
+    {
+      "case": "10_rapid_clicks",
+      "after_release": false,
+      "same_pid": true
+    },
+    {
+      "case": "emergency_stop_while_held",
+      "input_running_after_stop": false,
+      "same_pid": true
+    }
+  ],
+  "audio_files_saved": false
+}

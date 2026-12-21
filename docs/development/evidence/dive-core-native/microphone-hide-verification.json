@@ -1,0 +1,54 @@
+{
+  "pid": "46240",
+  "cases": [
+    {
+      "case": "shortcut_hide",
+      "input_before": true,
+      "input_after": false,
+      "pointer_still_held": true,
+      "same_pid": true
+    },
+    {
+      "case": "shortcut_hide_rearm",
+      "recorded": true,
+      "after_release": false
+    },
+    {
+      "case": "dock_hide",
+      "input_before": true,
+      "input_after": false,
+      "pointer_still_held": true,
+      "same_pid": true
+    },
+    {
+      "case": "dock_hide_rearm",
+      "recorded": true,
+      "after_release": false
+    },
+    {
+      "case": "minimize",
+      "input_before": true,
+      "input_after": false,
+      "pointer_still_held": true,
+      "same_pid": true
+    },
+    {
+      "case": "minimize_rearm",
+      "recorded": true,
+      "after_release": false
+    },
+    {
+      "case": "focus_loss",
+      "input_before": true,
+      "input_after": false,
+      "pointer_still_held": true,
+      "same_pid": true
+    },
+    {
+      "case": "focus_loss_rearm",
+      "recorded": true,
+      "after_release": false
+    }
+  ],
+  "audio_files_saved": false
+}
