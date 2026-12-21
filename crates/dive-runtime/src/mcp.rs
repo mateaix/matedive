@@ -124,6 +124,11 @@ impl SessionMcpHandler {
             self.session.record_egress_blocked(self.decider.name(), &reason).await;
             return Err(McpToolError::Denied("decider blocked by keep_local".into()));
         }
+        if !self.decider.is_offline()
+            && let Err(reason) = self.session.budget.check()
+        {
+            return Err(McpToolError::Denied(reason));
+        }
         Ok(())
     }
 }
@@ -231,8 +236,30 @@ impl McpHandler for SessionMcpHandler {
                                             "Rate how risky/irreversible this desktop action is on [0.0, 1.0]."
                                                 .into(),
                                     }];
+                                    if !decider.is_offline()
+                                        && let Err(reason) = session.budget.check()
+                                    {
+                                        return Some(Verdict::Confirm {
+                                            reason: format!("decider skipped: {reason}"),
+                                        });
+                                    }
                                     let input = decider_prompt_text(&c);
-                                    match decider.decide(&q, &input, &imgs).await {
+                                    let est_in = (input.len() as u64)
+                                        .div_ceil(4)
+                                        .saturating_add(
+                                            (imgs.len() as u64)
+                                                .saturating_mul(crate::guards::ESTIMATED_TOKENS_PER_IMAGE),
+                                        );
+                                    let res = decider.decide(&q, &input, &imgs).await;
+                                    if !decider.is_offline() {
+                                        session.budget.record_usage(
+                                            est_in,
+                                            16,
+                                            crate::guards::DEFAULT_REMOTE_INPUT_MICRO_PER_1K,
+                                            crate::guards::DEFAULT_REMOTE_OUTPUT_MICRO_PER_1K,
+                                        );
+                                    }
+                                    match res {
                                         Ok(ans) => {
                                             let score = ans
                                                 .iter()

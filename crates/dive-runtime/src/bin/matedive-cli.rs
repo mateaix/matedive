@@ -9,15 +9,17 @@ use dive_protocol::{
     parse_line,
 };
 use dive_runtime::{
-    Brain, RunStatus, Session, SessionMcpHandler, format_diagnostic_text, run_core_diagnostics,
-    safe_command_summary,
+    AgentHost, Brain, RunStatus, Session, SessionMcpHandler, connect_host, format_diagnostic_text,
+    run_core_diagnostics, safe_command_summary,
 };
 use dive_safety::{GateConfig, GateContext, SafetyGate, Verdict, redact};
 use serde::Serialize;
-use std::io::{BufRead, Read};
+use std::collections::VecDeque;
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const MAX_REPLAY_BYTES: usize = 256 * 1024;
 const MAX_REPLAY_LINES: usize = 2_000;
@@ -66,6 +68,26 @@ enum Commands {
         #[arg(long)]
         http: Option<String>,
     },
+    /// Register (or remove) MateDive's stdio MCP entry in a coding-agent host config.
+    Connect {
+        /// Target host (`claude-code`, `codex`, `opencode`, `cursor`, `antigravity`).
+        host: AgentHost,
+        /// Remove only the `matedive` MCP entry instead of adding/updating it.
+        #[arg(long)]
+        disconnect: bool,
+        /// Preview outcome without writing to disk.
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+        /// Override target host configuration file path.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Override `matedive-cli` binary path written into host config.
+        #[arg(long)]
+        binary: Option<PathBuf>,
+    },
 }
 
 #[tokio::main]
@@ -79,12 +101,233 @@ async fn main() -> anyhow::Result<()> {
             run_replay(file.as_deref(), &mode, drive_consent, json)
         }
         Commands::Mcp { stdio, http } => run_mcp(stdio, http).await,
+        Commands::Connect { host, disconnect, dry_run, json, config, binary } => {
+            run_connect(host, disconnect, dry_run, json, config.as_deref(), binary.as_deref())
+        }
     }
+}
+
+fn run_connect(
+    host: AgentHost,
+    disconnect: bool,
+    dry_run: bool,
+    json: bool,
+    config: Option<&Path>,
+    binary: Option<&Path>,
+) -> anyhow::Result<()> {
+    let bin_path = match binary {
+        Some(p) => p.to_path_buf(),
+        None => std::env::current_exe()?,
+    };
+    let report =
+        connect_host(host, &bin_path, config, disconnect, dry_run).map_err(anyhow::Error::msg)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        let mode_label = if report.dry_run { " (dry-run)" } else { "" };
+        println!(
+            "matedive-cli connect {}: {:?}{} -> {}",
+            report.host.as_str(),
+            report.outcome,
+            mode_label,
+            report.path.display()
+        );
+    }
+    Ok(())
+}
+
+fn parse_budget_limit_env() -> Option<u64> {
+    std::env::var("MATEDIVE_MAX_BUDGET_MICRO_USD").ok().and_then(|v| v.trim().parse::<u64>().ok())
+}
+
+fn is_stop_tool_call(line: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(line)
+        .is_ok_and(|v| v["method"] == "tools/call" && v["params"]["name"] == "matedive_stop")
+}
+
+#[derive(Default)]
+struct LineReaderState {
+    buf: Vec<u8>,
+    exceeded: bool,
+}
+
+/// Cancel-safe bounded line reader: partial bytes consumed before cancellation remain in `state`.
+async fn read_bounded_line_async(
+    reader: &mut (impl AsyncBufReadExt + Unpin),
+    state: &mut LineReaderState,
+    max_line: usize,
+) -> std::io::Result<Option<Result<String, &'static str>>> {
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if !state.exceeded {
+                if state.buf.len() + take > max_line {
+                    state.exceeded = true;
+                } else {
+                    state.buf.extend_from_slice(&available[..take]);
+                }
+            }
+            reader.consume(take);
+            break;
+        }
+        let len = available.len();
+        if !state.exceeded {
+            if state.buf.len() + len > max_line {
+                state.exceeded = true;
+            } else {
+                state.buf.extend_from_slice(available);
+            }
+        }
+        reader.consume(len);
+    }
+    if state.buf.is_empty() && !state.exceeded {
+        return Ok(None);
+    }
+    let exceeded = state.exceeded;
+    let buf = std::mem::take(&mut state.buf);
+    state.exceeded = false;
+    if exceeded {
+        return Ok(Some(Err("oversized")));
+    }
+    match String::from_utf8(buf) {
+        Ok(s) => Ok(Some(Ok(s))),
+        Err(_) => Ok(Some(Err("utf8"))),
+    }
+}
+
+async fn write_json_line(
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    val: &serde_json::Value,
+) -> anyhow::Result<()> {
+    writer.write_all(format!("{val}\n").as_bytes()).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+async fn serve_mcp_stdio_async(
+    handler: Arc<dyn dive_mcp::McpHandler>,
+    reader: impl tokio::io::AsyncRead + Unpin,
+    mut writer: impl tokio::io::AsyncWrite + Unpin,
+) -> anyhow::Result<()> {
+    let mut reader = BufReader::new(reader);
+    let mut line_state = LineReaderState::default();
+    let max_line = dive_mcp::MAX_MCP_BODY_BYTES + 2;
+    let mut queued: VecDeque<String> = VecDeque::new();
+    let mut eof = false;
+
+    loop {
+        let next_line = match queued.pop_front() {
+            Some(line) => line,
+            None if eof => break,
+            None => match read_bounded_line_async(&mut reader, &mut line_state, max_line).await? {
+                None => break,
+                Some(Err("oversized")) => {
+                    write_json_line(
+                        &mut writer,
+                        &serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": serde_json::Value::Null,
+                            "error": { "code": -32600, "message": "Request exceeded max size" }
+                        }),
+                    )
+                    .await?;
+                    continue;
+                }
+                Some(Err(_)) => {
+                    write_json_line(
+                        &mut writer,
+                        &serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": serde_json::Value::Null,
+                            "error": { "code": -32700, "message": "Parse error" }
+                        }),
+                    )
+                    .await?;
+                    continue;
+                }
+                Some(Ok(s)) => s,
+            },
+        };
+
+        // Preemptively execute incoming `matedive_stop` calls while another request awaits.
+        // Never pause reads on full queue so urgent `matedive_stop` cannot be starved.
+        let active = handle_jsonrpc_line(handler.as_ref(), &next_line);
+        tokio::pin!(active);
+        let resp = loop {
+            tokio::select! {
+                biased;
+                res = &mut active => break res,
+                incoming = read_bounded_line_async(&mut reader, &mut line_state, max_line), if !eof => {
+                    match incoming? {
+                        None => eof = true,
+                        Some(Err("oversized")) => {
+                            write_json_line(
+                                &mut writer,
+                                &serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": serde_json::Value::Null,
+                                    "error": { "code": -32600, "message": "Request exceeded max size" }
+                                }),
+                            )
+                            .await?;
+                        }
+                        Some(Err(_)) => {
+                            write_json_line(
+                                &mut writer,
+                                &serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": serde_json::Value::Null,
+                                    "error": { "code": -32700, "message": "Parse error" }
+                                }),
+                            )
+                            .await?;
+                        }
+                        Some(Ok(s)) => {
+                            if is_stop_tool_call(&s) {
+                                if let Some(stop_resp) = handle_jsonrpc_line(handler.as_ref(), &s).await {
+                                    writer.write_all(format!("{stop_resp}\n").as_bytes()).await?;
+                                    writer.flush().await?;
+                                }
+                            } else if queued.len() >= 32 {
+                                let req_id = serde_json::from_str::<serde_json::Value>(&s)
+                                    .ok()
+                                    .and_then(|v| v.get("id").cloned())
+                                    .unwrap_or(serde_json::Value::Null);
+                                write_json_line(
+                                    &mut writer,
+                                    &serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req_id,
+                                        "error": { "code": -32000, "message": "Request queue full" }
+                                    }),
+                                )
+                                .await?;
+                            } else {
+                                queued.push_back(s);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        if let Some(reply) = resp {
+            writer.write_all(format!("{reply}\n").as_bytes()).await?;
+            writer.flush().await?;
+        }
+    }
+    Ok(())
 }
 
 async fn run_mcp(stdio: bool, http: Option<String>) -> anyhow::Result<()> {
     let gov = Arc::new(LocalGovernance::new(None));
     let session = Arc::new(Session::new(fake_backends(), gov));
+    if let Some(limit) = parse_budget_limit_env() {
+        session.set_budget_limit_micro_usd(Some(limit));
+    }
     let mut mcp_handler = SessionMcpHandler::new(session, Arc::new(LocalDecider));
     if let Some(cfg) = ProviderConfig::from_env() {
         match build_provider(cfg) {
@@ -99,7 +342,7 @@ async fn run_mcp(stdio: bool, http: Option<String>) -> anyhow::Result<()> {
             }
         }
     }
-    let handler = Arc::new(mcp_handler);
+    let handler: Arc<dyn dive_mcp::McpHandler> = Arc::new(mcp_handler);
     if let Some(bind_str) = http {
         let bind: SocketAddr = bind_str.parse()?;
         let token = std::env::var("MATEDIVE_MCP_TOKEN")
@@ -113,69 +356,7 @@ async fn run_mcp(stdio: bool, http: Option<String>) -> anyhow::Result<()> {
         return Ok(());
     }
     if stdio {
-        let stdin = std::io::stdin();
-        let mut reader = stdin.lock();
-        let max_line = dive_mcp::MAX_MCP_BODY_BYTES + 2;
-        loop {
-            let mut buf = Vec::new();
-            let mut exceeded = false;
-            loop {
-                let available = reader.fill_buf()?;
-                if available.is_empty() {
-                    break;
-                }
-                if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-                    let take = pos + 1;
-                    if !exceeded {
-                        if buf.len() + take > max_line {
-                            exceeded = true;
-                        } else {
-                            buf.extend_from_slice(&available[..take]);
-                        }
-                    }
-                    reader.consume(take);
-                    break;
-                }
-                let len = available.len();
-                if !exceeded {
-                    if buf.len() + len > max_line {
-                        exceeded = true;
-                    } else {
-                        buf.extend_from_slice(available);
-                    }
-                }
-                reader.consume(len);
-            }
-            if buf.is_empty() && !exceeded {
-                break;
-            }
-            if exceeded {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": serde_json::Value::Null,
-                        "error": { "code": -32600, "message": "Request exceeded max size" }
-                    })
-                );
-                continue;
-            }
-            let Ok(line) = std::str::from_utf8(&buf) else {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": serde_json::Value::Null,
-                        "error": { "code": -32700, "message": "Parse error" }
-                    })
-                );
-                continue;
-            };
-            if let Some(resp) = handle_jsonrpc_line(handler.as_ref(), line).await {
-                println!("{resp}");
-            }
-        }
-        return Ok(());
+        return serve_mcp_stdio_async(handler, tokio::io::stdin(), tokio::io::stdout()).await;
     }
     Err(anyhow::anyhow!("pass --stdio or --http 127.0.0.1:PORT"))
 }
@@ -183,6 +364,9 @@ async fn run_mcp(stdio: bool, http: Option<String>) -> anyhow::Result<()> {
 async fn run_plan(prompt: &str, fake: bool, max_turns: u32) -> anyhow::Result<()> {
     let gov = Arc::new(LocalGovernance::new(None));
     let session = Arc::new(Session::new(fake_backends(), gov));
+    if let Some(limit) = parse_budget_limit_env() {
+        session.set_budget_limit_micro_usd(Some(limit));
+    }
     let provider: Arc<dyn dive_model::Provider> = if fake {
         Arc::new(FakeProvider::scripted(vec![
             "say \"Planning task\"\ndone \"offline fake plan complete\"\n".to_string(),
@@ -645,5 +829,114 @@ mod tests {
         assert!(replay_script(&many_lines, Mode::DryRun, false).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_stdio_preempts_matedive_stop_while_request_is_blocked() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct PreemptHandler {
+            stopped: AtomicBool,
+            stop_notify: tokio::sync::Notify,
+        }
+        #[async_trait::async_trait]
+        impl dive_mcp::McpHandler for PreemptHandler {
+            async fn call_tool(
+                &self,
+                name: &str,
+                _args: serde_json::Value,
+            ) -> Result<serde_json::Value, dive_mcp::McpToolError> {
+                if name == "matedive_stop" {
+                    self.stopped.store(true, Ordering::SeqCst);
+                    self.stop_notify.notify_waiters();
+                    return Ok(serde_json::json!({ "stopped": true }));
+                }
+                self.stop_notify.notified().await;
+                Ok(serde_json::json!({ "unblocked_by_stop": self.stopped.load(Ordering::SeqCst) }))
+            }
+        }
+
+        let handler = Arc::new(PreemptHandler {
+            stopped: AtomicBool::new(false),
+            stop_notify: tokio::sync::Notify::new(),
+        });
+        let input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"matedive_observe\",\"arguments\":{}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"matedive_stop\",\"arguments\":{}}}\n"
+        );
+        let mut out = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            serve_mcp_stdio_async(handler.clone(), input.as_bytes(), &mut out),
+        )
+        .await
+        .expect("stdio loop must preempt matedive_stop instead of deadlocking")
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<serde_json::Value> =
+            text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.len(), 2, "got: {text}");
+        assert_eq!(lines[0]["id"], 2, "matedive_stop must preempt id=1: {text}");
+        assert_eq!(lines[0]["result"]["isError"], false);
+        assert!(
+            lines[0]["result"]["content"][0]["text"].as_str().unwrap().contains("\"stopped\":true")
+        );
+        assert_eq!(lines[1]["id"], 1);
+        assert!(
+            lines[1]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("\"unblocked_by_stop\":true")
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_stdio_preserves_partial_line_across_select_cancellation() {
+        use tokio::io::AsyncWriteExt;
+        struct QuickHandler;
+        #[async_trait::async_trait]
+        impl dive_mcp::McpHandler for QuickHandler {
+            async fn call_tool(
+                &self,
+                name: &str,
+                _args: serde_json::Value,
+            ) -> Result<serde_json::Value, dive_mcp::McpToolError> {
+                if name == "matedive_observe" {
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                }
+                Ok(serde_json::json!({ "ok": name }))
+            }
+        }
+
+        let (mut client, server) = tokio::io::duplex(4096);
+        let mut out = Vec::new();
+        let server_task = tokio::spawn(async move {
+            serve_mcp_stdio_async(Arc::new(QuickHandler), server, &mut out).await.unwrap();
+            out
+        });
+
+        client
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"matedive_observe\",\"arguments\":{}}}\n")
+            .await
+            .unwrap();
+        // Send first half of line 2 while request 1 is sleeping, then second half after request 1 finishes.
+        client
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",")
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        client
+            .write_all(b"\"params\":{\"name\":\"matedive_tasks\",\"arguments\":{}}}\n")
+            .await
+            .unwrap();
+        drop(client);
+
+        let out = server_task.await.unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<serde_json::Value> =
+            text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.len(), 2, "got: {text}");
+        assert_eq!(lines[0]["id"], 1);
+        assert_eq!(lines[1]["id"], 2);
+        assert_eq!(lines[1]["result"]["isError"], false);
     }
 }

@@ -1,3 +1,4 @@
+use dive_capture::Frame;
 use dive_protocol::{Command, Mode};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,7 @@ pub struct PendingApproval {
     pub mode: Mode,
     pub created_at: Instant,
     pub expires_at: Instant,
+    pub baseline_frame: Option<Frame>,
 }
 
 /// Serializable view of a pending approval (never includes raw command payloads/secrets).
@@ -51,6 +53,20 @@ impl ApprovalStore {
         mode: Mode,
         ttl_secs: u64,
     ) {
+        self.set_with_frame(confirm_id, command, summary, reason, mode, ttl_secs, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_with_frame(
+        &self,
+        confirm_id: String,
+        command: Command,
+        summary: String,
+        reason: String,
+        mode: Mode,
+        ttl_secs: u64,
+        baseline_frame: Option<Frame>,
+    ) {
         let now = Instant::now();
         let ttl = Duration::from_secs(ttl_secs.clamp(5, 300));
         *self.slot.lock() = Some(PendingApproval {
@@ -61,6 +77,7 @@ impl ApprovalStore {
             mode,
             created_at: now,
             expires_at: now + ttl,
+            baseline_frame,
         });
     }
 

@@ -2,7 +2,9 @@
 //! Channel 3 (streaming planner loop), 4 operating modes, `SafetyGate`, and `Governance`.
 
 pub mod approval;
+pub mod connect;
 pub mod diagnostics;
+pub mod guards;
 pub mod harness;
 pub mod history;
 pub mod instant;
@@ -14,9 +16,14 @@ pub mod session;
 pub mod tasks;
 
 pub use approval::{ApprovalError, ApprovalStore, PendingApproval, PendingApprovalView};
+pub use connect::{AgentHost, ConnectOutcome, ConnectReport, connect_host};
 pub use diagnostics::{
     DiagnosticCheck, DiagnosticReport, DiagnosticStatus, format_diagnostic_text,
     run_core_diagnostics,
+};
+pub use guards::{
+    BudgetGuard, DEFAULT_PROGRESS_STALL_LIMIT, DEFAULT_REPEAT_ACTION_LIMIT,
+    DEFAULT_REPEAT_CLICK_TOLERANCE_PX, ProgressGuard, RepeatGuard,
 };
 pub use harness::{
     Brain, BusyGuard, HarnessEvent, HarnessObserver, RunReport, RunStatus, TaskDelegator,

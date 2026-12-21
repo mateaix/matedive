@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 bytes.workspace = true
 dive-protocol.workspace = true
+image.workspace = true
 jpeg-encoder.workspace = true
 parking_lot.workspace = true
 tokio.workspace = true

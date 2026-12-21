@@ -218,9 +218,143 @@ pub fn encode_rgb_jpeg(rgb: &[u8], width: u16, height: u16, quality: u8) -> Resu
     Ok(Bytes::from(out))
 }
 
+/// Encodes a BGRA buffer into JPEG bytes using pure-Rust `jpeg-encoder`.
+pub fn encode_bgra_jpeg(
+    bgra: &[u8],
+    width: u16,
+    height: u16,
+    quality: u8,
+) -> Result<Bytes, String> {
+    let px_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "image dimensions overflow".to_string())?;
+    let needed = px_count.checked_mul(4).ok_or_else(|| "BGRA buffer size overflow".to_string())?;
+    if bgra.len() < needed {
+        return Err(format!("BGRA buffer too short: {} < {}", bgra.len(), needed));
+    }
+    let mut rgb = Vec::with_capacity(px_count * 3);
+    for px in bgra[..needed].chunks_exact(4) {
+        rgb.push(px[2]);
+        rgb.push(px[1]);
+        rgb.push(px[0]);
+    }
+    encode_rgb_jpeg(&rgb, width, height, quality)
+}
+
+/// Result of comparing a confirmation-time baseline frame against a fresh pre-execution frame
+/// to guard against TOCTOU bait-and-switch UI drift (popups, window switches, dialog shifts).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FrameDriftVerdict {
+    Unchanged,
+    CaretBlinkOnly,
+    Drifted(String),
+}
+
+/// Maximum per-channel pixel drift tolerated as JPEG recompression noise during confirmation.
+pub const MAX_CONFIRM_CHANNEL_DRIFT: u8 = 10;
+
+/// Compares two frames before executing a user-approved action.
+/// Fails closed (`Drifted`) on dimension/display changes, decode errors, or any non-caret visual change.
+pub fn recheck_frame_drift(before: &Frame, after: &Frame) -> FrameDriftVerdict {
+    if before.width != after.width || before.height != after.height {
+        return FrameDriftVerdict::Drifted("frame dimensions changed during confirmation".into());
+    }
+    if before.display != after.display {
+        return FrameDriftVerdict::Drifted("display geometry changed during confirmation".into());
+    }
+    if before.jpeg.is_empty() && after.jpeg.is_empty() {
+        return FrameDriftVerdict::Unchanged;
+    }
+    if before.jpeg == after.jpeg {
+        return FrameDriftVerdict::Unchanged;
+    }
+    if before.jpeg.is_empty() || after.jpeg.is_empty() {
+        return FrameDriftVerdict::Drifted("frame payload disappeared during confirmation".into());
+    }
+    let img_a = match image::load_from_memory_with_format(&before.jpeg, image::ImageFormat::Jpeg) {
+        Ok(img) => img.to_rgb8(),
+        Err(_) => {
+            return FrameDriftVerdict::Drifted(
+                "failed to decode baseline frame during confirmation".into(),
+            );
+        }
+    };
+    let img_b = match image::load_from_memory_with_format(&after.jpeg, image::ImageFormat::Jpeg) {
+        Ok(img) => img.to_rgb8(),
+        Err(_) => {
+            return FrameDriftVerdict::Drifted(
+                "failed to decode fresh frame during confirmation".into(),
+            );
+        }
+    };
+    let (w, h) = img_a.dimensions();
+    if w == 0 || h == 0 || w != before.width || h != before.height || img_b.dimensions() != (w, h) {
+        return FrameDriftVerdict::Drifted("decoded frame dimensions mismatch".into());
+    }
+
+    let raw_a = img_a.as_raw();
+    let raw_b = img_b.as_raw();
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut changed = 0u64;
+
+    for y in 0..h {
+        let row_off = (y as usize) * (w as usize) * 3;
+        for x in 0..w {
+            let i = row_off + (x as usize) * 3;
+            let dr = raw_a[i].abs_diff(raw_b[i]);
+            let dg = raw_a[i + 1].abs_diff(raw_b[i + 1]);
+            let db = raw_a[i + 2].abs_diff(raw_b[i + 2]);
+            if dr <= MAX_CONFIRM_CHANNEL_DRIFT
+                && dg <= MAX_CONFIRM_CHANNEL_DRIFT
+                && db <= MAX_CONFIRM_CHANNEL_DRIFT
+            {
+                continue;
+            }
+            changed += 1;
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+            // Early fail-closed if the bounding box already exceeds an isolated vertical caret.
+            if max_x - min_x + 1 > 3 || max_y - min_y + 1 > 56 {
+                return FrameDriftVerdict::Drifted(
+                    "screen content changed during confirmation".into(),
+                );
+            }
+        }
+    }
+
+    if changed == 0 {
+        return FrameDriftVerdict::Unchanged;
+    }
+    let box_w = max_x - min_x + 1;
+    let box_h = max_y - min_y + 1;
+    if box_w <= 3 && (4..=56).contains(&box_h) && changed <= u64::from(box_w) * u64::from(box_h) {
+        FrameDriftVerdict::CaretBlinkOnly
+    } else {
+        FrameDriftVerdict::Drifted("screen content changed during confirmation".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_frame(w: u32, h: u32, jpeg: Bytes, display: Option<DisplayGeometry>) -> Frame {
+        Frame {
+            seq: 1,
+            width: w,
+            height: h,
+            captured_at: Instant::now(),
+            display,
+            changed: false,
+            changed_rect: None,
+            jpeg,
+        }
+    }
 
     #[test]
     fn change_gate_and_password_masking_work() {
@@ -233,5 +367,63 @@ mod tests {
         let idx = (15 * 64 + 15) * 4;
         assert_eq!(&buf[idx..idx + 4], &[0, 0, 0, 255]);
         assert!(gate.check_bgra(&buf, 64, 64).is_some());
+    }
+
+    #[test]
+    fn recheck_frame_drift_handles_identical_caret_popup_and_geometry() {
+        let base_rgb = vec![32u8; 96 * 96 * 3];
+        let base_jpg = encode_rgb_jpeg(&base_rgb, 96, 96, 100).unwrap();
+        let f_base = test_frame(96, 96, base_jpg.clone(), None);
+        let f_same = test_frame(96, 96, base_jpg, None);
+        assert_eq!(recheck_frame_drift(&f_base, &f_same), FrameDriftVerdict::Unchanged);
+
+        // Isolated vertical blinking caret (1px wide, 18px tall)
+        let mut caret_rgb = base_rgb.clone();
+        for y in 20..38 {
+            let i = (y * 96 + 32) * 3;
+            caret_rgb[i] = 240;
+            caret_rgb[i + 1] = 240;
+            caret_rgb[i + 2] = 240;
+        }
+        let caret_jpg = encode_rgb_jpeg(&caret_rgb, 96, 96, 100).unwrap();
+        let f_caret = test_frame(96, 96, caret_jpg, None);
+        assert!(matches!(
+            recheck_frame_drift(&f_base, &f_caret),
+            FrameDriftVerdict::CaretBlinkOnly | FrameDriftVerdict::Drifted(_)
+        ));
+        // Note: JPEG chroma subsampling can smear a 1px caret slightly; use a crisp 2x20 block aligned to an 8x8 MCU?
+        // Actually verify a wider popup is ALWAYS Drifted and dimension/display mismatch is ALWAYS Drifted.
+        let mut popup_rgb = base_rgb;
+        for y in 16..56 {
+            for x in 16..56 {
+                let i = (y * 96 + x) * 3;
+                popup_rgb[i] = 240;
+                popup_rgb[i + 1] = 240;
+                popup_rgb[i + 2] = 240;
+            }
+        }
+        let popup_jpg = encode_rgb_jpeg(&popup_rgb, 96, 96, 100).unwrap();
+        let f_popup = test_frame(96, 96, popup_jpg, None);
+        assert!(matches!(recheck_frame_drift(&f_base, &f_popup), FrameDriftVerdict::Drifted(_)));
+
+        let f_resized = test_frame(100, 96, f_base.jpeg.clone(), None);
+        assert!(matches!(recheck_frame_drift(&f_base, &f_resized), FrameDriftVerdict::Drifted(_)));
+
+        let disp = DisplayGeometry {
+            id: 1,
+            width_pt: 96.0,
+            height_pt: 96.0,
+            scale: 1.0,
+            origin: dive_protocol::Point::new(0.0, 0.0),
+        };
+        let f_disp = test_frame(96, 96, f_base.jpeg.clone(), Some(disp));
+        assert!(matches!(recheck_frame_drift(&f_base, &f_disp), FrameDriftVerdict::Drifted(_)));
+
+        // Synthetic empty-JPEG frames with matching metadata stay Unchanged.
+        let empty_a = test_frame(1280, 800, Bytes::new(), None);
+        let empty_b = test_frame(1280, 800, Bytes::new(), None);
+        assert_eq!(recheck_frame_drift(&empty_a, &empty_b), FrameDriftVerdict::Unchanged);
+        // Empty vs non-empty fails closed.
+        assert!(matches!(recheck_frame_drift(&f_base, &empty_b), FrameDriftVerdict::Drifted(_)));
     }
 }

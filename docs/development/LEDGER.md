@@ -1803,3 +1803,32 @@ service, Python assertions, logs and JSON. It found no false passing paths or
 remaining blockers, and confirmed the previously reported P1 is closed. The
 CoreAudio property is device-level lifecycle evidence, not per-process PCM
 content or speech-recognition quality evidence.
+
+## R47 Execution Log — Runtime Guards, TOCTOU Frame Drift, `matedive-cli connect` & Preemptible MCP Stdio
+
+### Completed Capabilities
+- `crates/dive-capture/src/lib.rs`: added `encode_bgra_jpeg`, `FrameDriftVerdict`, and fail-closed `recheck_frame_drift` (dimensions/display/zero-dim/decode-error checks, per-channel JPEG drift tolerance `10`, isolated vertical caret blink allow-list) + unit tests.
+- `crates/dive-runtime/src/guards.rs`: added `RepeatGuard` (`limit = 4`, `8.0px` tolerance), `ProgressGuard` (`limit = 3`), and thread-safe saturating `BudgetGuard` with conservative remote tariff constants.
+- `crates/dive-runtime/src/{approval,session,harness,mcp}.rs`:
+  - `ApprovalStore::set_with_frame` + `Session::queue_approval` snapshot `baseline_frame`; `Session::resolve_approval` grabs a fresh frame, runs `recheck_frame_drift`, re-checks `kill_switch`/`is_interrupted`, and fails closed (audited as `command.approval_denied`) on drift or stop.
+  - Pre-execution `RepeatGuard` (`CommandOutcome::Stuck`) blocks the 4th consecutive identical/nearby mutating action before OS dispatch (both intra-turn and cross-turn).
+  - `ProgressGuard` pauses after 3 ineffective mutating turns; `prev_el_count` resets cleanly on user steering.
+  - `BudgetGuard` checks & records conservative remote token spend in `Brain::run_with_guard`, `Brain::check_decider`, and `SessionMcpHandler` (`MATEDIVE_MAX_BUDGET_MICRO_USD` in CLI).
+- `crates/dive-runtime/src/connect.rs` & `crates/dive-runtime/src/bin/matedive-cli.rs`:
+  - Added `matedive-cli connect <claude-code|codex|opencode|cursor|antigravity>` (`--disconnect`, `--dry-run`, `--json`, `--config`, `--binary`) using `toml_edit` for Codex and JSON preserving unrelated entries, deepest-ancestor symlink rejection, parentless filename normalization, bounded `O_NOFOLLOW | O_NONBLOCK` reads, and atomic replacement without altering `$HOME` permissions.
+  - Upgraded `matedive-cli mcp --stdio` with cancel-safe `LineReaderState` inside `tokio::select!` so `matedive_stop` preempts immediately even while an earlier request blocks or the 32-item queue is full (`-32000 Request queue full` for non-stop overflow).
+
+### Test Evidence (R47)
+- `cd apps/desktop && npm test && npm run build`: **22/22 passed** (Vitest, 233 ms); `tsc --noEmit && vite build` **PASS** (272 ms).
+- `cargo run -p xtask -- check`: **PASS** (`fmt --check`, `clippy --workspace --all-targets -- -D warnings`, `Info.plist` parity).
+- `cargo run -p xtask -- verify-schemas`: **PASS** (`schema_spec` 4/4, `governance_spi` 3/3).
+- `cargo test --workspace`: **181 passed, 0 failed, 0 ignored** (47 suites).
+- `matedive-cli smoke`: **OK** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- `matedive-cli doctor`: **6/6 `[PASS]`**.
+- `matedive-cli connect cursor --dry-run --json`: **OK** (`"outcome": "added"`, `"dry_run": true`).
+
+### Adversarial Review Summary (R47)
+Independent reviewer subagent (`R47 Adversarial Reviewer`) initially returned **NO-GO** (0 P0 / 4 P1 / 5 P2). Fixed all 4 P1 + 5 P2 (`LineReaderState` cancel-safety + full-queue `-32000` reply; remote `BudgetGuard` accounting & Decider check; pre-execution `RepeatGuard`; deepest-ancestor symlink guard + bounded `O_NOFOLLOW | O_NONBLOCK` read + parentless normalization; zero/mismatch decoded JPEG check; post-grab kill/interrupt re-check; `prev_el_count` update on steer). Re-review returned **Verdict: GO (0 P0 / 0 P1)**.
+
+### Next Round (R48)
+Add 3-OS GitHub Actions CI & Release workflows (`.github/workflows/{ci,release}.yml`) and implement `dive-windows` W1 (`win_capture.rs`: live monitor/DPI enumeration, RAII GDI DIB capture, JPEG encoding, `WDA_EXCLUDEFROMCAPTURE` HUD exclusion wired into `src-tauri`).

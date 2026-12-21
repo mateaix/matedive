@@ -54,7 +54,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2.0.21"
 anyhow = "1.0.105"
-tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "sync", "time", "io-util", "fs", "signal", "net", "process"] }
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "sync", "time", "io-std", "io-util", "fs", "signal", "net", "process"] }
 futures-util = "0.3.34"
 bytes = "1.12.2"
 async-trait = "0.1.92"
@@ -67,6 +67,7 @@ url = "2.5.9"
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 chrono = { version = "0.4.46", features = ["serde"] }
 clap = { version = "4.6.10", features = ["derive"] }
+toml_edit = "0.25.22"
 jpeg-encoder = "0.7.1"
 image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 libc = "0.2.192"

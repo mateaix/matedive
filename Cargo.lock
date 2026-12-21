@@ -1209,6 +1209,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "dive-protocol",
+ "image",
  "jpeg-encoder",
  "parking_lot 0.13.0",
  "tokio",
@@ -1384,6 +1385,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "toml_edit",
  "uuid",
 ]
 
@@ -5266,6 +5268,7 @@ dependencies = [
  "indexmap 2.15.0",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow 1.0.5",
 ]
 

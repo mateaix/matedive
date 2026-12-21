@@ -101,6 +101,7 @@ enum CommandOutcome {
     SteerInterrupt,
     Stop,
     Deny,
+    Stuck,
     NeedsConfirm((Command, String)),
 }
 
@@ -113,6 +114,7 @@ struct TurnExecState<'a> {
     turn_summaries: &'a mut Vec<String>,
     turn_notes: &'a mut Vec<String>,
     pending_inspect: &'a mut Option<dive_capture::Frame>,
+    repeat_guard: &'a mut crate::guards::RepeatGuard,
 }
 
 #[derive(Debug, Clone)]
@@ -506,6 +508,13 @@ impl Brain {
             if self.session.kill_switch.is_killed() || self.session.is_interrupted() {
                 return Err("kill switch or user takeover active".to_string());
             }
+            if let Err(budget_err) = self.session.budget.check() {
+                self.emit(HarnessEvent::Status {
+                    status: "budget_exceeded",
+                    detail: Some(budget_err.clone()),
+                });
+                return Err(budget_err);
+            }
             match self.provider.stream(req.clone()).await {
                 Ok(stream) => return Ok(stream),
                 Err(ProviderError::Transient(msg)) if attempt < MAX_TRANSIENT_RETRIES => {
@@ -578,8 +587,27 @@ impl Brain {
             (false, false, Some(f)) => vec![f.clone()],
             _ => Vec::new(),
         };
+        if !decider.is_offline()
+            && let Err(reason) = self.session.budget.check()
+        {
+            return Some(Verdict::Confirm {
+                reason: format!("decider skipped ({reason}); manual approval required"),
+            });
+        }
         let input = decider_prompt_text(cmd);
-        match decider.decide(&q, &input, &imgs).await {
+        let est_in = (input.len() as u64).div_ceil(4).saturating_add(
+            (imgs.len() as u64).saturating_mul(crate::guards::ESTIMATED_TOKENS_PER_IMAGE),
+        );
+        let res = decider.decide(&q, &input, &imgs).await;
+        if !decider.is_offline() {
+            self.session.budget.record_usage(
+                est_in,
+                16,
+                crate::guards::DEFAULT_REMOTE_INPUT_MICRO_PER_1K,
+                crate::guards::DEFAULT_REMOTE_OUTPUT_MICRO_PER_1K,
+            );
+        }
+        match res {
             Ok(answers) => {
                 let score = answers
                     .iter()
@@ -688,6 +716,25 @@ impl Brain {
         // SafetyGate + Governance run FIRST; Decider may only monotonically tighten
         // Allow -> Confirm, and every verdict is audited.
         let mutating = cmd.is_mutating();
+        // Pre-execution RepeatGuard blocks the 4th consecutive identical/nearby mutating action
+        // BEFORE it can hit the OS (works both intra-turn and across turns).
+        if mutating && state.repeat_guard.record_and_blocks(&cmd) {
+            let deny =
+                Verdict::Deny { reason: "repeated identical action limit reached".to_string() };
+            self.emit(HarnessEvent::CommandEvaluated {
+                summary,
+                verdict: deny.clone(),
+                executed: false,
+                target,
+            });
+            state.records.push(DispatchRecord {
+                command: cmd,
+                verdict: deny,
+                executed: false,
+                via: None,
+            });
+            return Ok(CommandOutcome::Stuck);
+        }
         let frame_for_decider = state.frame.clone();
         let mut rec = self
             .session
@@ -1165,6 +1212,10 @@ impl Brain {
         let mut stall_streak = 0u32;
         let mut last_sig: Option<String> = None;
         let mut pending_inspect: Option<dive_capture::Frame> = None;
+        let mut repeat_guard = crate::guards::RepeatGuard::new();
+        let mut progress_guard = crate::guards::ProgressGuard::new();
+        let mut prev_el_count =
+            self.session.elements.latest().map(|t| t.elements.len()).unwrap_or(0);
 
         while turns < self.max_turns {
             if self.session.kill_switch.is_killed() || self.session.is_interrupted() {
@@ -1243,9 +1294,27 @@ impl Brain {
             if let Some(zoom_frame) = pending_inspect.take() {
                 images.push(zoom_frame);
             }
+            let est_input_tokens = if !self.provider.is_offline() {
+                let msg_chars: u64 = messages.iter().map(|m| m.content.len() as u64).sum();
+                msg_chars.div_ceil(4).saturating_add(
+                    (images.len() as u64).saturating_mul(crate::guards::ESTIMATED_TOKENS_PER_IMAGE),
+                )
+            } else {
+                0
+            };
             let req = StreamRequest { messages, images, max_tokens: 512 };
             let mut stream = match self.stream_with_retry(req).await {
                 Ok(s) => s,
+                Err(e) if e.starts_with("session budget limit reached") => {
+                    self.emit(HarnessEvent::Finished { status: RunStatus::Denied, turns });
+                    return Ok(RunReport {
+                        status: RunStatus::Denied,
+                        used_instant_channel: false,
+                        turns,
+                        records,
+                        pending_confirm: None,
+                    });
+                }
                 Err(_) if self.session.kill_switch.is_killed() || self.session.is_interrupted() => {
                     self.session.release_all_inputs();
                     self.emit(HarnessEvent::Finished { status: RunStatus::Stopped, turns });
@@ -1273,6 +1342,7 @@ impl Brain {
             let mut parsed: Vec<(Result<Command, dive_protocol::LineError>, Option<u32>)> =
                 Vec::new();
             let mut raw_buf = String::new();
+            let mut streamed_bytes: u64 = 0;
             let mut grounding_err: Option<String> = None;
             let mut parse_err: Option<String> = None;
             let mut done = false;
@@ -1326,6 +1396,7 @@ impl Brain {
                 };
                 let chunk = item.map_err(|e| e.to_string())?;
                 if let Some(text) = guard.push(chunk) {
+                    streamed_bytes = streamed_bytes.saturating_add(text.len() as u64);
                     raw_buf.push_str(&text);
                     // Parse & ground ALL complete lines currently buffered in this chunk before
                     // executing any of them (prevents partial side effects on malformed tails).
@@ -1374,6 +1445,7 @@ impl Brain {
                                 turn_summaries: &mut turn_summaries,
                                 turn_notes: &mut turn_notes,
                                 pending_inspect: &mut pending_inspect,
+                                repeat_guard: &mut repeat_guard,
                             };
                             match self.execute_single_command(cmd, gn, &mut exec_state).await? {
                                 CommandOutcome::Continue { executed, mutating, done: is_done } => {
@@ -1410,6 +1482,20 @@ impl Brain {
                                     });
                                     break;
                                 }
+                                CommandOutcome::Stuck => {
+                                    self.emit(HarnessEvent::Finished {
+                                        status: RunStatus::Stuck,
+                                        turns,
+                                    });
+                                    early_return = Some(RunReport {
+                                        status: RunStatus::Stuck,
+                                        used_instant_channel: false,
+                                        turns,
+                                        records: std::mem::take(&mut records),
+                                        pending_confirm: None,
+                                    });
+                                    break;
+                                }
                                 CommandOutcome::NeedsConfirm(pending) => {
                                     self.emit(HarnessEvent::Finished {
                                         status: RunStatus::NeedsConfirm,
@@ -1437,6 +1523,14 @@ impl Brain {
             }
             // Drop the model stream immediately on early exit / steering / cancel.
             drop(stream);
+            if !self.provider.is_offline() {
+                self.session.budget.record_usage(
+                    est_input_tokens,
+                    streamed_bytes.div_ceil(4),
+                    crate::guards::DEFAULT_REMOTE_INPUT_MICRO_PER_1K,
+                    crate::guards::DEFAULT_REMOTE_OUTPUT_MICRO_PER_1K,
+                );
+            }
             if cancelled_mid_turn
                 || self.session.kill_switch.is_killed()
                 || self.session.is_interrupted()
@@ -1519,6 +1613,7 @@ impl Brain {
                         turn_summaries: &mut turn_summaries,
                         turn_notes: &mut turn_notes,
                         pending_inspect: &mut pending_inspect,
+                        repeat_guard: &mut repeat_guard,
                     };
                     match self.execute_single_command(cmd, grounded_el, &mut exec_state).await? {
                         CommandOutcome::Continue { executed, mutating, done: is_done } => {
@@ -1552,6 +1647,16 @@ impl Brain {
                             self.emit(HarnessEvent::Finished { status: RunStatus::Denied, turns });
                             return Ok(RunReport {
                                 status: RunStatus::Denied,
+                                used_instant_channel: false,
+                                turns,
+                                records,
+                                pending_confirm: None,
+                            });
+                        }
+                        CommandOutcome::Stuck => {
+                            self.emit(HarnessEvent::Finished { status: RunStatus::Stuck, turns });
+                            return Ok(RunReport {
+                                status: RunStatus::Stuck,
                                 used_instant_channel: false,
                                 turns,
                                 records,
@@ -1668,6 +1773,9 @@ impl Brain {
                 }
                 stall_streak = 0;
                 last_sig = None;
+                prev_el_count = el_count;
+                repeat_guard.reset();
+                progress_guard.reset();
                 let assistant_msg = if turn_summaries.is_empty() {
                     "(interrupted by user steering)".to_string()
                 } else {
@@ -1694,7 +1802,12 @@ impl Brain {
                 }
                 last_sig = Some(sig);
 
-                if stall_streak >= MAX_STALL_TURNS {
+                let el_changed = el_count != prev_el_count;
+                prev_el_count = el_count;
+                let progress_blocked =
+                    any_mutating && progress_guard.record_and_blocks(changed || el_changed);
+
+                if stall_streak >= MAX_STALL_TURNS || progress_blocked {
                     self.emit(HarnessEvent::Finished { status: RunStatus::Stuck, turns });
                     return Ok(RunReport {
                         status: RunStatus::Stuck,
@@ -3328,5 +3441,62 @@ mod tests {
             .unwrap_err();
         assert_eq!(*d_reads.lock(), 1);
         assert!(d_err.contains("safety/governance policy"), "unexpected err: {d_err}");
+    }
+
+    #[tokio::test]
+    async fn repeat_guard_blocks_fourth_identical_click_before_execution() {
+        let gov = Arc::new(LocalGovernance::new(None));
+        let session = Arc::new(Session::new(fake_backends(), gov));
+        session.set_drive_consent(true);
+        session.set_mode(Mode::Drive).await.unwrap();
+        let script = "click 100 100\nclick 102 98\nclick 100 101\nclick 100 100\n";
+        let provider = Arc::new(dive_model::FakeProvider::scripted(vec![script.to_string()]));
+        let brain = Brain::new(session, provider, 2).with_settle_delay(Duration::ZERO);
+        let rep = brain.run("click repeatedly").await.unwrap();
+        assert_eq!(rep.status, RunStatus::Stuck);
+        let executed_clicks = rep.records.iter().filter(|r| r.executed).count();
+        assert_eq!(executed_clicks, 3, "4th click must be blocked pre-execution");
+        assert!(!rep.records.last().unwrap().executed);
+    }
+
+    #[tokio::test]
+    async fn budget_guard_records_remote_spend_and_halts_next_turn() {
+        struct CountingRemoteProvider {
+            calls: Arc<std::sync::atomic::AtomicU32>,
+        }
+        #[async_trait::async_trait]
+        impl Provider for CountingRemoteProvider {
+            fn name(&self) -> &str {
+                "openai:test"
+            }
+            fn endpoint_url(&self) -> Option<&str> {
+                Some("https://api.openai.com/v1/chat/completions")
+            }
+            fn is_offline(&self) -> bool {
+                false
+            }
+            async fn stream(
+                &self,
+                _req: StreamRequest,
+            ) -> Result<dive_model::ProviderStream, ProviderError> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let s = futures_util::stream::iter(vec![
+                    Ok(dive_model::StreamChunk::Plain("wait 1\n".to_string())),
+                    Ok(dive_model::StreamChunk::Done { truncated: false }),
+                ]);
+                Ok(Box::pin(s))
+            }
+        }
+
+        let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let gov = Arc::new(LocalGovernance::new(None));
+        let session = Arc::new(Session::new(fake_backends(), gov));
+        session.set_budget_limit_micro_usd(Some(100));
+        let provider = Arc::new(CountingRemoteProvider { calls: calls.clone() });
+        let brain = Brain::new(session.clone(), provider, 3).with_settle_delay(Duration::ZERO);
+        let rep = brain.run("budget check").await.unwrap();
+        assert_eq!(rep.status, RunStatus::Denied);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(session.budget.spent_micro_usd() >= 100);
     }
 }

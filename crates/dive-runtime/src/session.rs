@@ -151,6 +151,7 @@ pub struct Session {
     pub tasks: TaskManager,
     pub notes: AppNotesStore,
     pub history: RunHistoryStore,
+    pub budget: crate::guards::BudgetGuard,
     pub egress: Mutex<EgressPolicy>,
     pub agent_busy: Arc<AtomicBool>,
     user_interrupted: AtomicBool,
@@ -183,6 +184,7 @@ impl Session {
             tasks: TaskManager::new(),
             notes: AppNotesStore::new(),
             history: RunHistoryStore::new(),
+            budget: crate::guards::BudgetGuard::new(None),
             egress: Mutex::new(EgressPolicy::default()),
             agent_busy: Arc::new(AtomicBool::new(false)),
             user_interrupted: AtomicBool::new(false),
@@ -225,6 +227,11 @@ impl Session {
 
     pub fn set_keep_local(&self, enabled: bool) {
         self.egress.lock().keep_local = enabled;
+    }
+
+    /// Configures a hard cumulative micro-USD session spending ceiling (`None` = unlimited).
+    pub fn set_budget_limit_micro_usd(&self, limit: Option<u64>) {
+        self.budget.set_limit_micro_usd(limit);
     }
 
     /// Attaches a crash-safe persistent `HeldJournal` used to record held inputs before
@@ -454,7 +461,16 @@ impl Session {
             return false;
         }
         let summary = crate::harness::safe_command_summary(&cmd);
-        self.approvals.set(confirm_id, cmd, summary, reason, self.mode(), ttl_secs);
+        let baseline_frame = self.frames.latest();
+        self.approvals.set_with_frame(
+            confirm_id,
+            cmd,
+            summary,
+            reason,
+            self.mode(),
+            ttl_secs,
+            baseline_frame,
+        );
         if self.kill_switch.is_killed() {
             self.approvals.cancel();
             return false;
@@ -665,6 +681,64 @@ impl Session {
                 executed: false,
                 via: None,
             });
+        }
+        // TOCTOU confirmation screen-drift guard: if a real JPEG baseline existed when the
+        // approval card was shown, grab a fresh frame and abort fail-closed on non-caret drift.
+        if !matches!(pending.command, Command::Copy { .. })
+            && current_mode != Mode::DryRun
+            && let Some(ref baseline) = pending.baseline_frame
+            && !baseline.jpeg.is_empty()
+        {
+            let scope = self.scope();
+            let this = Arc::clone(self);
+            let fresh_res =
+                tokio::task::spawn_blocking(move || this.backends.capture.grab(scope)).await;
+            let drift_reason = match fresh_res {
+                Ok(Ok(fresh)) => match dive_capture::recheck_frame_drift(baseline, &fresh) {
+                    dive_capture::FrameDriftVerdict::Unchanged
+                    | dive_capture::FrameDriftVerdict::CaretBlinkOnly => None,
+                    dive_capture::FrameDriftVerdict::Drifted(r) => Some(r),
+                },
+                Ok(Err(e)) => Some(format!("fresh capture failed during confirmation: {e}")),
+                Err(e) => Some(format!("confirmation capture task failed: {e}")),
+            };
+            if let Some(reason) = drift_reason {
+                let err_verdict = Verdict::Deny {
+                    reason: format!("confirmation cancelled due to screen drift: {reason}"),
+                };
+                self.record_typed_audit(
+                    "command.approval_denied",
+                    &pending.command,
+                    current_mode,
+                    &err_verdict,
+                    Some(confirm_id.to_string()),
+                )
+                .await;
+                return Ok(DispatchRecord {
+                    command: pending.command,
+                    verdict: err_verdict,
+                    executed: false,
+                    via: None,
+                });
+            }
+            if self.kill_switch.is_killed() || self.is_interrupted() {
+                let err_verdict =
+                    Verdict::Deny { reason: "interrupted or kill switch active".to_string() };
+                self.record_typed_audit(
+                    "command.approval_denied",
+                    &pending.command,
+                    current_mode,
+                    &err_verdict,
+                    Some(confirm_id.to_string()),
+                )
+                .await;
+                return Ok(DispatchRecord {
+                    command: pending.command,
+                    verdict: err_verdict,
+                    executed: false,
+                    via: None,
+                });
+            }
         }
         if let Command::Copy { rect } = pending.command
             && current_mode != Mode::DryRun
@@ -1382,5 +1456,76 @@ mod tests {
 
         // Capabilities are exposed truthfully.
         assert!(session.platform_capabilities().supports_physical_pointer);
+    }
+
+    #[tokio::test]
+    async fn resolve_approval_fails_closed_when_screen_drifts() {
+        struct DriftCapture {
+            seq: parking_lot::Mutex<u64>,
+            frame_a: bytes::Bytes,
+            frame_b: bytes::Bytes,
+        }
+        impl dive_capture::CaptureBackend for DriftCapture {
+            fn displays(&self) -> Vec<dive_protocol::DisplayGeometry> {
+                vec![dive_protocol::DisplayGeometry {
+                    id: 1,
+                    width_pt: 64.0,
+                    height_pt: 64.0,
+                    scale: 1.0,
+                    origin: Point::new(0.0, 0.0),
+                }]
+            }
+            fn grab(
+                &self,
+                _scope: dive_capture::CaptureScope,
+            ) -> Result<dive_capture::Frame, String> {
+                let mut seq = self.seq.lock();
+                *seq += 1;
+                let jpeg = if *seq == 1 { self.frame_a.clone() } else { self.frame_b.clone() };
+                Ok(dive_capture::Frame {
+                    seq: *seq,
+                    width: 64,
+                    height: 64,
+                    captured_at: Instant::now(),
+                    display: Some(self.displays()[0].clone()),
+                    changed: true,
+                    changed_rect: None,
+                    jpeg,
+                })
+            }
+        }
+
+        let dark = dive_capture::encode_rgb_jpeg(&vec![16u8; 64 * 64 * 3], 64, 64, 95).unwrap();
+        let bright = dive_capture::encode_rgb_jpeg(&vec![240u8; 64 * 64 * 3], 64, 64, 95).unwrap();
+        let session = Arc::new(Session::new(
+            Backends {
+                capture: Box::new(DriftCapture {
+                    seq: parking_lot::Mutex::new(0),
+                    frame_a: dark,
+                    frame_b: bright,
+                }),
+                ax: Box::new(dive_action::FakeAccessibility::default()),
+                input: Box::new(dive_action::FakeInput::default()),
+                probe: Box::new(dive_action::FakeProbe),
+            },
+            Arc::new(LocalGovernance::new(None)),
+        ));
+        session.set_drive_consent(true);
+        session.set_mode(Mode::Drive).await.unwrap();
+        // Capture baseline frame (dark)
+        session.observe_once(CaptureScope::FullScreen).unwrap();
+        assert!(session.queue_approval(
+            "cid-drift".into(),
+            Command::Click { x: 10.0, y: 10.0, button: dive_protocol::MouseButton::Left, count: 1 },
+            "test confirm".into(),
+            60,
+        ));
+        // Approving grabs fresh frame (bright) -> TOCTOU drift cancels fail-closed!
+        let rec = session.resolve_approval("cid-drift", true).await.unwrap();
+        assert!(!rec.executed);
+        assert!(matches!(
+            rec.verdict,
+            Verdict::Deny { ref reason } if reason.contains("screen drift")
+        ));
     }
 }
