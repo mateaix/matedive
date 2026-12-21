@@ -27,6 +27,7 @@ export interface HudPillProps {
   setPrompt: (value: string) => void;
   onSubmit: (text: string) => void;
   onTalk: (active: boolean) => void;
+  onTalkCancel?: () => void;
   onToggleKill: () => void;
   onToggleExpand: () => void;
   t: TranslateFn;
@@ -34,7 +35,7 @@ export interface HudPillProps {
 
 export function HudPill({
   modeLabel, stateLabel, disabled, liveConnected, agentBusy, working = false, killed,
-  listening, expanded, prompt, setPrompt, onSubmit, onTalk,
+  listening, expanded, prompt, setPrompt, onSubmit, onTalk, onTalkCancel,
   onToggleKill, onToggleExpand, t,
 }: HudPillProps) {
   const composing = useRef(false);
@@ -107,16 +108,33 @@ export function HudPill({
         aria-label={t('command.talk')}
         aria-pressed={listening}
         disabled={disabled && !listening}
-        onPointerDown={(e) => { e.currentTarget.setPointerCapture(e.pointerId); onTalk(true); }}
-        onPointerUp={() => onTalk(false)}
-        onPointerCancel={() => onTalk(false)}
-        onLostPointerCapture={() => onTalk(false)}
-        onBlur={() => onTalk(false)}
+        onPointerDown={(e) => {
+          e.stopPropagation();
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            // Pointer capture can throw on synthetic or cancelled events in WebKit.
+          }
+          onTalk(true);
+        }}
+        onPointerUp={(e) => {
+          e.stopPropagation();
+          onTalk(false);
+        }}
+        onPointerCancel={() => {
+          if (onTalkCancel) onTalkCancel();
+        }}
         onKeyDown={(e) => {
-          if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) { e.preventDefault(); onTalk(true); }
+          if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) {
+            e.preventDefault();
+            onTalk(true);
+          }
         }}
         onKeyUp={(e) => {
-          if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); onTalk(false); }
+          if (e.key === ' ' || e.key === 'Enter') {
+            e.preventDefault();
+            onTalk(false);
+          }
         }}
       ><Mic aria-hidden="true" size={16} /></button>
       <button type="button" className={`intent-tool ${killed ? 'intent-tool--reset' : agentBusy || listening || liveConnected ? 'intent-tool--stop' : 'intent-tool--quiet-stop'}`} title={stopLabel} aria-label={stopLabel} onClick={onToggleKill} disabled={!isTauriHost()}>

@@ -46,6 +46,16 @@ struct SttHolder {
     provider: Arc<dyn SttProvider>,
 }
 
+fn locale_stt_language(locale: dive_protocol::Locale) -> &'static str {
+    match locale {
+        dive_protocol::Locale::En => "en",
+        dive_protocol::Locale::ZhCn => "zh",
+        dive_protocol::Locale::Ja => "ja",
+        dive_protocol::Locale::Es => "es",
+        dive_protocol::Locale::Ko => "ko",
+    }
+}
+
 /// Manages real microphone capture, bounded PCM buffering, instant-interruptible
 /// native TTS playback (barge-in & kill-switch), and OpenAI-compatible STT.
 /// Uses an atomic generation counter so concurrent `stop_all()` / kill-switch events
@@ -57,6 +67,7 @@ pub struct VoiceController {
     #[cfg(test)]
     drained_bytes: Arc<AtomicUsize>,
     mic: Mutex<Option<MicCapture>>,
+    capture_started_at: Mutex<Option<Instant>>,
     drain_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     spec_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     early: Arc<Mutex<EarlyTranscriber>>,
@@ -90,6 +101,7 @@ impl VoiceController {
             #[cfg(test)]
             drained_bytes: Arc::new(AtomicUsize::new(0)),
             mic: Mutex::new(None),
+            capture_started_at: Mutex::new(None),
             drain_task: Mutex::new(None),
             spec_task: Arc::new(Mutex::new(None)),
             early: Arc::new(Mutex::new(EarlyTranscriber::new(DEFAULT_CAPTURE_RATE))),
@@ -211,6 +223,19 @@ impl VoiceController {
         overlay: Arc<crate::overlay::OverlayController>,
         expected_generation: u64,
     ) -> Result<u64, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let auth = dive_macos::microphone_auth_status();
+            if matches!(
+                auth,
+                dive_macos::MicAuthStatus::Denied | dive_macos::MicAuthStatus::Restricted
+            ) {
+                return Err(
+                    "microphone permission denied — enable MateDive in System Settings → Privacy & Security → Microphone"
+                        .to_string(),
+                );
+            }
+        }
         let (my_gen, my_cap_gen, cancel) = self.prepare_capture(expected_generation)?;
         let (mut cap, rx) = MicCapture::start(DEFAULT_CAPTURE_RATE)?;
         if self.generation.load(Ordering::SeqCst) != my_gen {
@@ -227,6 +252,7 @@ impl VoiceController {
             return Err("listening cancelled".to_string());
         }
         *mic_slot = Some(cap);
+        *self.capture_started_at.lock() = Some(Instant::now());
         *self.drain_task.lock() = Some(task);
         Ok(my_gen)
     }
@@ -409,6 +435,7 @@ impl VoiceController {
                             return;
                         }
                         let (trimmed, _) = trim_silence_with_vad(&snap_audio, DEFAULT_CAPTURE_RATE);
+                        let lang_hint = locale_stt_language(s_clone.locale());
                         let res = tokio::select! {
                             biased;
                             _ = c_clone.notified() => {
@@ -417,7 +444,7 @@ impl VoiceController {
                                 }
                                 return;
                             }
-                            r = provider.transcribe(&trimmed, DEFAULT_CAPTURE_RATE) => r,
+                            r = provider.transcribe_with_language(&trimmed, DEFAULT_CAPTURE_RATE, Some(lang_hint)) => r,
                         };
                         match res {
                             Ok(raw) if g_clone.load(Ordering::SeqCst) == my_gen => {
@@ -475,21 +502,65 @@ impl VoiceController {
                 speculative_hit: false,
             })
         };
-        let audio = {
+        let (cap_opt, drain_opt, started_at) = {
             let mut mic_slot = self.mic.lock();
             if self.generation.load(Ordering::SeqCst) != my_gen {
                 return cancelled(0, 0, None);
             }
-            // Bump capture_gen BEFORE aborting drain_task so any in-flight poll stops
-            // before mark_speculated(), on_meter(), or replacing spec_task.
-            self.capture_gen.fetch_add(1, Ordering::SeqCst);
-            if let Some(mut cap) = mic_slot.take() {
-                cap.stop();
+            (mic_slot.take(), self.drain_task.lock().take(), self.capture_started_at.lock().take())
+        };
+        let (had_real_mic, cap_err, frames, audio) = if let Some(mut cap) = cap_opt {
+            cap.stop();
+            let err = cap.take_error();
+            let frames = cap.received_frames();
+            if let Some(mut task) = drain_opt {
+                let abort = task.abort_handle();
+                let notified = cancel.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.generation.load(Ordering::SeqCst) != my_gen {
+                    abort.abort();
+                    return cancelled(0, 0, None);
+                }
+                tokio::select! {
+                    biased;
+                    _ = &mut notified => {
+                        abort.abort();
+                        return cancelled(0, 0, None);
+                    }
+                    res = tokio::time::timeout(Duration::from_millis(150), &mut task) => {
+                        if res.is_err() {
+                            abort.abort();
+                        }
+                    }
+                }
             }
-            if let Some(task) = self.drain_task.lock().take() {
+            let mic_slot = self.mic.lock();
+            if self.generation.load(Ordering::SeqCst) != my_gen {
+                drop(mic_slot);
+                return cancelled(0, 0, None);
+            }
+            // Bump capture_gen after draining buffered CoreAudio chunks so late polls
+            // cannot mutate early/on_meter/spec_task.
+            self.capture_gen.fetch_add(1, Ordering::SeqCst);
+            let buf = std::mem::take(&mut *self.pcm_buf.lock());
+            drop(mic_slot);
+            (true, err, frames, buf)
+        } else {
+            let mic_slot = self.mic.lock();
+            if self.generation.load(Ordering::SeqCst) != my_gen {
+                if let Some(task) = drain_opt {
+                    task.abort();
+                }
+                return cancelled(0, 0, None);
+            }
+            self.capture_gen.fetch_add(1, Ordering::SeqCst);
+            if let Some(task) = drain_opt {
                 task.abort();
             }
-            std::mem::take(&mut *self.pcm_buf.lock())
+            let buf = std::mem::take(&mut *self.pcm_buf.lock());
+            drop(mic_slot);
+            (false, None, 0, buf)
         };
         let raw_ms = ((audio.len() / 2) as u64 * 1000 / DEFAULT_CAPTURE_RATE as u64) as u32;
         if !heard_speech(&audio, DEFAULT_CAPTURE_RATE) {
@@ -498,6 +569,28 @@ impl VoiceController {
                     st.abort();
                 }
                 self.early.lock().reset();
+            }
+            if let Some(err) = cap_err {
+                return Err(format!("microphone stream interrupted: {err}"));
+            }
+            let open_elapsed = started_at.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
+            if had_real_mic
+                && frames == 0
+                && raw_ms == 0
+                && open_elapsed >= Duration::from_millis(300)
+            {
+                #[cfg(target_os = "macos")]
+                if matches!(
+                    dive_macos::microphone_auth_status(),
+                    dive_macos::MicAuthStatus::Denied | dive_macos::MicAuthStatus::Restricted
+                ) {
+                    return Err(
+                        "microphone permission denied — enable MateDive in System Settings → Privacy & Security → Microphone"
+                            .to_string(),
+                    );
+                }
+                return Err("microphone delivered no audio frames (check selected input device)"
+                    .to_string());
             }
             return Ok(TranscriptResult {
                 transcript: String::new(),
@@ -559,23 +652,35 @@ impl VoiceController {
             session.record_egress_blocked(&provider_name, "disallowed by allowed_providers").await;
             return Err("STT provider disallowed by governance policy".to_string());
         }
-        // Check for a valid speculative pre-transcription hit (brief 250ms join; abort on timeout).
+        // Check for a valid speculative pre-transcription hit (brief join: 1500ms local / 400ms remote; abort on timeout).
         let pending_spec = {
             if self.generation.load(Ordering::SeqCst) != my_gen {
                 return cancelled(raw_ms, sent_ms, vad_end_reason);
             }
             self.spec_task.lock().take()
         };
+        let spec_wait = if provider.is_local() {
+            Duration::from_millis(1500)
+        } else {
+            Duration::from_millis(400)
+        };
         let cached = if self.early.lock().has_active_speculation() {
             if let Some(jh) = pending_spec {
                 let abort = jh.abort_handle();
+                let notified = cancel.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.generation.load(Ordering::SeqCst) != my_gen {
+                    abort.abort();
+                    return cancelled(raw_ms, sent_ms, vad_end_reason);
+                }
                 tokio::select! {
                     biased;
-                    _ = cancel.notified() => {
+                    _ = &mut notified => {
                         abort.abort();
                         return cancelled(raw_ms, sent_ms, vad_end_reason);
                     }
-                    res = tokio::time::timeout(Duration::from_millis(250), jh) => {
+                    res = tokio::time::timeout(spec_wait, jh) => {
                         if res.is_err() {
                             abort.abort();
                         }
@@ -647,12 +752,13 @@ impl VoiceController {
         if self.generation.load(Ordering::SeqCst) != my_gen {
             return cancelled(raw_ms, sent_ms, vad_end_reason);
         }
+        let lang_hint = locale_stt_language(session.locale());
         let raw = tokio::select! {
             biased;
             _ = cancel.notified() => {
                 return cancelled(raw_ms, sent_ms, vad_end_reason);
             }
-            res = provider.transcribe(&trimmed_audio, DEFAULT_CAPTURE_RATE) => {
+            res = provider.transcribe_with_language(&trimmed_audio, DEFAULT_CAPTURE_RATE, Some(lang_hint)) => {
                 res.map_err(|e| e.to_string())?
             }
         };
@@ -709,6 +815,7 @@ impl VoiceController {
         if let Some(mut cap) = mic_slot.take() {
             cap.stop();
         }
+        *self.capture_started_at.lock() = None;
         if let Some(task) = self.drain_task.lock().take() {
             task.abort();
         }
@@ -789,6 +896,7 @@ mod tests {
         delay_ms: Mutex<u64>,
         seen_auth: Mutex<Vec<Option<String>>>,
         seen_multipart_ok: Mutex<Vec<bool>>,
+        seen_bodies: Mutex<Vec<String>>,
     }
 
     async fn mock_transcribe(
@@ -800,10 +908,11 @@ mod tests {
         st.seen_auth
             .lock()
             .push(headers.get("authorization").and_then(|v| v.to_str().ok()).map(str::to_string));
-        let body_lossy = String::from_utf8_lossy(&body);
+        let body_lossy = String::from_utf8_lossy(&body).into_owned();
         let has_file = body_lossy.contains("name=\"file\"");
         let has_model = body_lossy.contains("name=\"model\"");
         st.seen_multipart_ok.lock().push(has_file && has_model);
+        st.seen_bodies.lock().push(body_lossy);
         st.started_notify.notify_waiters();
         let delay = *st.delay_ms.lock();
         if delay > 0 {
@@ -828,6 +937,7 @@ mod tests {
             delay_ms: Mutex::new(delay_ms),
             seen_auth: Mutex::new(Vec::new()),
             seen_multipart_ok: Mutex::new(Vec::new()),
+            seen_bodies: Mutex::new(Vec::new()),
         });
         let app = axum::Router::new()
             .route("/v1/audio/transcriptions", post(mock_transcribe))
@@ -1240,6 +1350,39 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(250),
             "stop_all must cancel in-flight STT promptly (took {elapsed:?})"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn stt_multipart_includes_session_locale_language_hint() {
+        let (base_url, state, srv) = spawn_mock_stt(vec!["你好"], 0).await;
+        let (session, _gov) = make_session();
+        session.set_locale(dive_protocol::Locale::ZhCn);
+        let voice = VoiceController::new();
+        voice
+            .hydrate_stt_config(SttConfigInput {
+                model: "gemma4:latest".into(),
+                base_url: Some(base_url),
+                api_key: None,
+            })
+            .unwrap();
+
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let speech = tone_pcm(0.5, 450);
+        let total = speech.len();
+        voice.start_with_test_rx(session.clone(), rx);
+        tx.send(speech).await.unwrap();
+        voice.wait_for_drained_bytes(total).await;
+
+        let res = voice.stop_and_transcribe(&session).await.unwrap();
+        assert_eq!(res.transcript, "你好");
+        let bodies = state.seen_bodies.lock();
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            bodies[0].contains("name=\"language\"") && bodies[0].contains("\r\n\r\nzh\r\n"),
+            "expected multipart language=zh, got: {}",
+            &bodies[0][..bodies[0].len().min(400)]
         );
         srv.abort();
     }

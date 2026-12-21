@@ -1660,7 +1660,7 @@ fn set_stt_config(
 }
 
 #[tauri::command]
-fn voice_start_listening(
+async fn voice_start_listening(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
@@ -1675,15 +1675,22 @@ fn voice_start_listening(
     let Some(token) = state.talk.try_acquire(TALK_UI) else {
         return Err("microphone is already active".to_string());
     };
-    let generation = match state.voice.start_listening_with_hooks(
-        state.session.clone(),
-        state.overlay.clone(),
-        expected_generation,
-    ) {
-        Ok(generation) => generation,
-        Err(err) => {
+    let voice = state.voice.clone();
+    let session = state.session.clone();
+    let overlay = state.overlay.clone();
+    let open_res = tauri::async_runtime::spawn_blocking(move || {
+        voice.start_listening_with_hooks(session, overlay, expected_generation)
+    })
+    .await;
+    let generation = match open_res {
+        Ok(Ok(generation)) => generation,
+        Ok(Err(err)) => {
             state.talk.release_token(TALK_UI, token);
             return Err(err);
+        }
+        Err(join_err) => {
+            state.talk.release_token(TALK_UI, token);
+            return Err(format!("microphone open task failed: {join_err}"));
         }
     };
     if !state.talk.is_current(token)
@@ -2494,7 +2501,6 @@ pub fn run() {
                     }
                 }
                 tauri::WindowEvent::Focused(false) => {
-                    tray::cancel_ui_talk(app, false);
                     branding::sync(app);
                 }
                 tauri::WindowEvent::Resized(_) => {

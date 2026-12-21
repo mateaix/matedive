@@ -10,8 +10,8 @@ pub mod stt;
 pub mod tts;
 
 pub use audio::{
-    AudioDeviceInfo, AudioPlayer, DEFAULT_CAPTURE_RATE, MicCapture, encode_wav_pcm16,
-    has_default_mic, list_input_devices, resample_pcm16_mono,
+    AudioDeviceInfo, AudioPlayer, DEFAULT_CAPTURE_RATE, MicCapture, StreamingResampler,
+    encode_wav_pcm16, has_default_mic, list_input_devices, resample_pcm16_mono,
 };
 pub use early::{EarlyTranscriber, normalized_mic_level};
 pub use pipeline::{MAX_UTTERANCE_BYTES, VoiceEvent, VoiceSession};
@@ -38,6 +38,15 @@ pub trait SttProvider: Send + Sync {
     fn name(&self) -> &str;
     fn is_local(&self) -> bool;
     async fn transcribe(&self, pcm16_le: &[u8], sample_rate: u32) -> Result<String, SttError>;
+    async fn transcribe_with_language(
+        &self,
+        pcm16_le: &[u8],
+        sample_rate: u32,
+        language: Option<&str>,
+    ) -> Result<String, SttError> {
+        let _ = language;
+        self.transcribe(pcm16_le, sample_rate).await
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

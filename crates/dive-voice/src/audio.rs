@@ -4,6 +4,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc;
 
 pub const DEFAULT_CAPTURE_RATE: u32 = 16_000;
@@ -87,8 +88,73 @@ pub fn encode_wav_pcm16(pcm16_le: &[u8], sample_rate: u32) -> Vec<u8> {
     wav
 }
 
-fn push_ch0_i16(out: &mut Vec<u8>, sample_i16: i16) {
-    out.extend_from_slice(&sample_i16.to_le_bytes());
+/// Stateful streaming linear resampler preserving phase and boundary sample across CoreAudio
+/// callbacks so chunked capture (e.g. 48 kHz / 44.1 kHz -> 16 kHz) has zero drift or clicks.
+#[derive(Debug, Clone)]
+pub struct StreamingResampler {
+    src_rate: u32,
+    dst_rate: u32,
+    phase: f64,
+    prev_sample: Option<f32>,
+}
+
+impl StreamingResampler {
+    pub fn new(src_rate: u32, dst_rate: u32) -> Self {
+        Self { src_rate, dst_rate, phase: 0.0, prev_sample: None }
+    }
+
+    pub fn push_f32(&mut self, samples: &[f32], out: &mut Vec<u8>) {
+        if samples.is_empty() || self.src_rate == 0 || self.dst_rate == 0 {
+            return;
+        }
+        if self.src_rate == self.dst_rate {
+            out.reserve(samples.len() * 2);
+            for &raw in samples {
+                let s = if raw.is_finite() { raw.clamp(-1.0, 1.0) } else { 0.0 };
+                let v = (s * 32767.0).round() as i16;
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            self.prev_sample = samples
+                .last()
+                .copied()
+                .map(|v| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 });
+            return;
+        }
+        let step = self.src_rate as f64 / self.dst_rate as f64;
+        let len_f = samples.len() as f64;
+        let limit = len_f - 1.0;
+        let est = (((len_f / step) + 2.0).max(0.0) as usize).min(MAX_RESAMPLED_SAMPLES);
+        out.reserve(est * 2);
+        let prev = self.prev_sample.unwrap_or(samples[0]);
+        let sample_at = |idx: isize| -> f32 {
+            let v = if idx < 0 {
+                prev
+            } else if (idx as usize) < samples.len() {
+                samples[idx as usize]
+            } else {
+                samples[samples.len() - 1]
+            };
+            if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 }
+        };
+        let mut emitted = 0usize;
+        while self.phase < limit && emitted < MAX_RESAMPLED_SAMPLES {
+            let idx = self.phase.floor() as isize;
+            let frac = self.phase - idx as f64;
+            let s0 = sample_at(idx) as f64;
+            let s1 = sample_at(idx + 1) as f64;
+            let val = ((s0 + (s1 - s0) * frac) * 32767.0).clamp(-32768.0, 32767.0).round() as i16;
+            out.extend_from_slice(&val.to_le_bytes());
+            self.phase += step;
+            emitted += 1;
+        }
+        let last = samples[samples.len() - 1];
+        self.prev_sample = Some(if last.is_finite() { last.clamp(-1.0, 1.0) } else { 0.0 });
+        self.phase = if emitted == MAX_RESAMPLED_SAMPLES && self.phase < limit {
+            0.0
+        } else {
+            (self.phase - len_f).max(-1.0)
+        };
+    }
 }
 
 /// Real-time microphone capture extracting discrete channel 0 (avoiding macOS
@@ -97,6 +163,8 @@ fn push_ch0_i16(out: &mut Vec<u8>, sample_i16: i16) {
 pub struct MicCapture {
     stream: Option<Stream>,
     pub sample_rate: u32,
+    stream_error: Arc<Mutex<Option<String>>>,
+    received_frames: Arc<AtomicU64>,
 }
 
 // `cpal::Stream` on macOS wraps CoreAudio handles; dropping it stops capture cleanly.
@@ -117,27 +185,43 @@ impl MicCapture {
         let sample_format = supported.sample_format();
         let config: StreamConfig = supported.into();
 
-        let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(256);
         let dst_rate = target_rate.max(8_000);
-        let err_fn = |_err| {
-            // Never log audio internals or panic on the CoreAudio thread.
+        let stream_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let received_frames = Arc::new(AtomicU64::new(0));
+        let err_slot = stream_error.clone();
+        let err_fn = move |err| {
+            // Store first sanitized error only; never log raw audio data or panic on CoreAudio thread.
+            if let Some(mut slot) = err_slot.try_lock()
+                && slot.is_none()
+            {
+                let msg: String = format!("{err}").chars().take(160).collect();
+                *slot = Some(msg);
+            }
         };
 
+        let frames_cb = received_frames.clone();
         let stream = match sample_format {
             SampleFormat::F32 => {
                 let tx_cb = tx.clone();
+                let mut resampler = StreamingResampler::new(src_rate, dst_rate);
+                let mut scratch = Vec::<f32>::new();
                 device.build_input_stream(
                     config,
                     move |data: &[f32], _| {
-                        let mut raw = Vec::with_capacity((data.len() / channels + 1) * 2);
+                        scratch.clear();
+                        scratch.reserve(data.len() / channels + 1);
                         for frame in data.chunks(channels) {
-                            let sample = if frame[0].is_finite() { frame[0] } else { 0.0 };
-                            let s = (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-                            push_ch0_i16(&mut raw, s);
+                            let s = if frame[0].is_finite() { frame[0] } else { 0.0 };
+                            scratch.push(s);
                         }
-                        let resampled = resample_pcm16_mono(&raw, src_rate, dst_rate);
-                        if !resampled.is_empty() {
-                            let _ = tx_cb.try_send(resampled);
+                        if !scratch.is_empty() {
+                            frames_cb.fetch_add(scratch.len() as u64, Ordering::Relaxed);
+                            let mut out = Vec::new();
+                            resampler.push_f32(&scratch, &mut out);
+                            if !out.is_empty() {
+                                let _ = tx_cb.try_send(out);
+                            }
                         }
                     },
                     err_fn,
@@ -146,16 +230,23 @@ impl MicCapture {
             }
             SampleFormat::I16 => {
                 let tx_cb = tx.clone();
+                let mut resampler = StreamingResampler::new(src_rate, dst_rate);
+                let mut scratch = Vec::<f32>::new();
                 device.build_input_stream(
                     config,
                     move |data: &[i16], _| {
-                        let mut raw = Vec::with_capacity((data.len() / channels + 1) * 2);
+                        scratch.clear();
+                        scratch.reserve(data.len() / channels + 1);
                         for frame in data.chunks(channels) {
-                            push_ch0_i16(&mut raw, frame[0]);
+                            scratch.push(frame[0] as f32 / 32768.0);
                         }
-                        let resampled = resample_pcm16_mono(&raw, src_rate, dst_rate);
-                        if !resampled.is_empty() {
-                            let _ = tx_cb.try_send(resampled);
+                        if !scratch.is_empty() {
+                            frames_cb.fetch_add(scratch.len() as u64, Ordering::Relaxed);
+                            let mut out = Vec::new();
+                            resampler.push_f32(&scratch, &mut out);
+                            if !out.is_empty() {
+                                let _ = tx_cb.try_send(out);
+                            }
                         }
                     },
                     err_fn,
@@ -164,17 +255,74 @@ impl MicCapture {
             }
             SampleFormat::U16 => {
                 let tx_cb = tx.clone();
+                let mut resampler = StreamingResampler::new(src_rate, dst_rate);
+                let mut scratch = Vec::<f32>::new();
                 device.build_input_stream(
                     config,
                     move |data: &[u16], _| {
-                        let mut raw = Vec::with_capacity((data.len() / channels + 1) * 2);
+                        scratch.clear();
+                        scratch.reserve(data.len() / channels + 1);
                         for frame in data.chunks(channels) {
-                            let s = (frame[0] as i32 - 32768).clamp(-32768, 32767) as i16;
-                            push_ch0_i16(&mut raw, s);
+                            scratch.push((frame[0] as f32 - 32768.0) / 32768.0);
                         }
-                        let resampled = resample_pcm16_mono(&raw, src_rate, dst_rate);
-                        if !resampled.is_empty() {
-                            let _ = tx_cb.try_send(resampled);
+                        if !scratch.is_empty() {
+                            frames_cb.fetch_add(scratch.len() as u64, Ordering::Relaxed);
+                            let mut out = Vec::new();
+                            resampler.push_f32(&scratch, &mut out);
+                            if !out.is_empty() {
+                                let _ = tx_cb.try_send(out);
+                            }
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+            }
+            SampleFormat::I32 => {
+                let tx_cb = tx.clone();
+                let mut resampler = StreamingResampler::new(src_rate, dst_rate);
+                let mut scratch = Vec::<f32>::new();
+                device.build_input_stream(
+                    config,
+                    move |data: &[i32], _| {
+                        scratch.clear();
+                        scratch.reserve(data.len() / channels + 1);
+                        for frame in data.chunks(channels) {
+                            scratch.push((frame[0] as f64 / 2_147_483_648.0) as f32);
+                        }
+                        if !scratch.is_empty() {
+                            frames_cb.fetch_add(scratch.len() as u64, Ordering::Relaxed);
+                            let mut out = Vec::new();
+                            resampler.push_f32(&scratch, &mut out);
+                            if !out.is_empty() {
+                                let _ = tx_cb.try_send(out);
+                            }
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+            }
+            SampleFormat::F64 => {
+                let tx_cb = tx.clone();
+                let mut resampler = StreamingResampler::new(src_rate, dst_rate);
+                let mut scratch = Vec::<f32>::new();
+                device.build_input_stream(
+                    config,
+                    move |data: &[f64], _| {
+                        scratch.clear();
+                        scratch.reserve(data.len() / channels + 1);
+                        for frame in data.chunks(channels) {
+                            let s = if frame[0].is_finite() { frame[0] as f32 } else { 0.0 };
+                            scratch.push(s);
+                        }
+                        if !scratch.is_empty() {
+                            frames_cb.fetch_add(scratch.len() as u64, Ordering::Relaxed);
+                            let mut out = Vec::new();
+                            resampler.push_f32(&scratch, &mut out);
+                            if !out.is_empty() {
+                                let _ = tx_cb.try_send(out);
+                            }
                         }
                     },
                     err_fn,
@@ -186,7 +334,18 @@ impl MicCapture {
         .map_err(|e| format!("failed to build input stream: {e}"))?;
 
         stream.play().map_err(|e| format!("failed to start mic stream: {e}"))?;
-        Ok((Self { stream: Some(stream), sample_rate: dst_rate }, rx))
+        Ok((
+            Self { stream: Some(stream), sample_rate: dst_rate, stream_error, received_frames },
+            rx,
+        ))
+    }
+
+    pub fn take_error(&self) -> Option<String> {
+        self.stream_error.lock().take()
+    }
+
+    pub fn received_frames(&self) -> u64 {
+        self.received_frames.load(Ordering::Relaxed)
     }
 
     pub fn stop(&mut self) {
@@ -297,5 +456,88 @@ impl Drop for AudioPlayer {
     fn drop(&mut self) {
         self.interrupt();
         self.stream.take();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sine_f32(freq: f32, rate: u32, frames: usize) -> Vec<f32> {
+        (0..frames)
+            .map(|i| (i as f32 * freq * std::f32::consts::TAU / rate as f32).sin() * 0.5)
+            .collect()
+    }
+
+    #[test]
+    fn streaming_resampler_preserves_phase_and_exact_count_across_chunks() {
+        // 48 kHz -> 16 kHz (3:1 integer ratio) over 30 x 512-frame chunks = 15,360 in => 5,120 out.
+        let src_48 = sine_f32(440.0, 48_000, 30 * 512);
+        let mut r48 = StreamingResampler::new(48_000, 16_000);
+        let mut chunked_48 = Vec::new();
+        for ch in src_48.chunks(512) {
+            r48.push_f32(ch, &mut chunked_48);
+        }
+        let out_samples = chunked_48.len() / 2;
+        assert_eq!(out_samples, 30 * 512 / 3);
+
+        // Compare against single-shot resample of identical PCM16 input.
+        let mut src_pcm = Vec::with_capacity(src_48.len() * 2);
+        for &s in &src_48 {
+            let v = (s * 32767.0).round() as i16;
+            src_pcm.extend_from_slice(&v.to_le_bytes());
+        }
+        let ref_48 = resample_pcm16_mono(&src_pcm, 48_000, 16_000);
+        let max_diff = chunked_48
+            .chunks_exact(2)
+            .zip(ref_48.chunks_exact(2))
+            .map(|(a, b)| {
+                (i16::from_le_bytes([a[0], a[1]]) as i32 - i16::from_le_bytes([b[0], b[1]]) as i32)
+                    .abs()
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(max_diff <= 2, "boundary phase drift too large: max_diff={max_diff}");
+
+        // 44.1 kHz -> 16 kHz (fractional ratio) over 512-frame chunks.
+        let total_44 = 30 * 512;
+        let src_44 = sine_f32(440.0, 44_100, total_44);
+        let mut r44 = StreamingResampler::new(44_100, 16_000);
+        let mut chunked_44 = Vec::new();
+        for ch in src_44.chunks(512) {
+            r44.push_f32(ch, &mut chunked_44);
+        }
+        let expected_44 = (total_44 as u64 * 16_000) / 44_100;
+        let actual_44 = (chunked_44.len() / 2) as u64;
+        assert!(
+            actual_44.abs_diff(expected_44) <= 1,
+            "unexpected 44.1k->16k sample count: {actual_44} vs {expected_44}"
+        );
+        // Verify smooth continuity (no boundary spike between adjacent samples).
+        let samples_44: Vec<i32> =
+            chunked_44.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as i32).collect();
+        let max_step = samples_44.windows(2).map(|w| (w[1] - w[0]).abs()).max().unwrap_or(0);
+        assert!(max_step < 4000, "unexpected discontinuity spike in 44.1k stream: {max_step}");
+
+        // Edge cases: single-sample chunks, identity rate, upsampling, NaN/Inf, zero rate.
+        let mut r_id = StreamingResampler::new(16_000, 16_000);
+        let mut id_out = Vec::new();
+        r_id.push_f32(&[0.0, f32::NAN, f32::INFINITY, -2.0], &mut id_out);
+        assert_eq!(id_out.len(), 8);
+        assert_eq!(i16::from_le_bytes([id_out[2], id_out[3]]), 0);
+        assert_eq!(i16::from_le_bytes([id_out[4], id_out[5]]), 0);
+        assert_eq!(i16::from_le_bytes([id_out[6], id_out[7]]), -32767);
+
+        let mut r_up = StreamingResampler::new(8_000, 16_000);
+        let mut up_out = Vec::new();
+        for s in sine_f32(440.0, 8_000, 100) {
+            r_up.push_f32(&[s], &mut up_out);
+        }
+        assert!(up_out.len() / 2 >= 196 && up_out.len() / 2 <= 200);
+
+        let mut r_zero = StreamingResampler::new(0, 16_000);
+        let mut zero_out = Vec::new();
+        r_zero.push_f32(&[0.5, -0.5], &mut zero_out);
+        assert!(zero_out.is_empty());
     }
 }

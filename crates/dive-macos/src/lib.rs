@@ -26,7 +26,8 @@ pub use clipboard::{
 };
 pub use input::MacInput;
 pub use permissions::{
-    MacPermissions, check_permissions, privacy_pane_url, request_permission_for_pane,
+    MacPermissions, MicAuthStatus, check_permissions, microphone_auth_status, privacy_pane_url,
+    request_permission_for_pane,
 };
 pub use process::{FrontmostApp, MacProcessProbe, frontmost_app};
 pub use tap::{MacInputTap, TapCallback};

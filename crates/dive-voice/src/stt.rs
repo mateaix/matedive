@@ -279,6 +279,15 @@ impl SttProvider for OpenAISttProvider {
     }
 
     async fn transcribe(&self, pcm16_le: &[u8], sample_rate: u32) -> Result<String, SttError> {
+        self.transcribe_with_language(pcm16_le, sample_rate, None).await
+    }
+
+    async fn transcribe_with_language(
+        &self,
+        pcm16_le: &[u8],
+        sample_rate: u32,
+        language: Option<&str>,
+    ) -> Result<String, SttError> {
         if sample_rate == 0 {
             return Err(SttError::Failed("invalid sample rate 0".to_string()));
         }
@@ -296,8 +305,10 @@ impl SttProvider for OpenAISttProvider {
             .mime_str("audio/wav")
             .map_err(|_| SttError::Failed("invalid audio MIME type".to_string()))?;
         let mut form = Form::new().text("model", self.model.clone()).part("file", file_part);
-        if let Some(lang) = &self.language {
-            form = form.text("language", lang.clone());
+        let self_lang = self.language.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let hint_lang = language.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(lang) = self_lang.or(hint_lang) {
+            form = form.text("language", lang.to_string());
         }
 
         let mut req = self.client.post(self.endpoint.clone()).multipart(form);

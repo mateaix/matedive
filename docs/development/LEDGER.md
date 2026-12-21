@@ -2151,6 +2151,26 @@ Independent reviewer subagent (`R57 Grand Final Adversarial Reviewer`) initially
 - `./scripts/verify.sh`: **ALL PASS** (`101s`) — Vitest **28/28** (5-locale parity **273 keys × 5**), `tsc --noEmit && vite build`, `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (**207 passed, 0 failed, 0 ignored** across 48 suites), `verify-schemas`, `matedive-cli smoke` & `doctor`, `dive-windows`/`dive-linux` compile-only checks.
 - Independent review (`Stuck & Idle Cursor Fix Reviewer`): **Verdict: GO (0 P0 / 0 P1 / 5 P2)**; applied 4 P2 fixes (steering guard, `self.max_turns.min(2)`, `terminal_pending_idle` + `error_shake_t` reset, `s.confirm.is_none()` guard) and re-verified with `./scripts/verify.sh` (**ALL PASS**).
 
+---
+
+## Live-Test Fix: macOS Microphone Stability & Hybrid Click-or-Hold Capture
+
+### Root Causes
+1. **Stateless chunk resampling & missing format/error visibility**: `MicCapture` resampled each CoreAudio callback independently (phase discontinuity/drift across `48 kHz`/`44.1 kHz -> 16 kHz` chunks), only supported `F32`/`I16`/`U16`, and silently discarded `err_fn` errors and zero-frame capture failures.
+2. **Main-thread blocking & brittle PTT release**: `voice_start_listening` opened CoreAudio synchronously on the main/command thread; `WindowEvent::Focused(false)`, `onLostPointerCapture`, and `onBlur` prematurely cancelled active recordings; and fast taps `< 300ms` could not latch the mic open.
+3. **Truncated final PCM & slow local STT speculation**: Stopping capture immediately aborted `drain_task` without draining buffered chunks, joined local speculative STT for only `250ms`, and omitted the active UI locale language hint.
+
+### Changes
+- `crates/dive-voice/src/audio.rs` & `lib.rs`: Added stateful `StreamingResampler` (phase + boundary sample preserved across callbacks, clamped phase on cap, edge-case unit tests), added `F64`/`I32` input support, increased channel capacity `64 -> 256`, and exposed `MicCapture::take_error()` / `received_frames()`.
+- `crates/dive-macos/src/permissions.rs` & `lib.rs`: Added non-prompting `microphone_auth_status()` (`AVCaptureDevice` / `AVMediaTypeAudio` -> `MicAuthStatus`).
+- `crates/dive-voice/src/stt.rs` & `apps/desktop/src-tauri/src/voice.rs`: Added `SttProvider::transcribe_with_language` (independent whitespace trimming, locale hint from `session.locale()`), macOS mic TCC pre-check, graceful `150ms` PCM drain with `.enable()`d `cancel.notified()`, `300ms` startup grace window before zero-frames device error (re-checking TCC before reporting permission error), and `1500ms` local / `400ms` remote speculative join window.
+- `apps/desktop/src-tauri/src/lib.rs`: Converted `voice_start_listening` to `async fn` running CoreAudio open inside `spawn_blocking`, and removed `tray::cancel_ui_talk(app, false)` from `WindowEvent::Focused(false)` (Close/Minimize/Kill/Esc/toggle still stop capture).
+- `apps/desktop/src/lib/talkGesture.ts` (+ `talkGesture.test.ts`), `HudPill.tsx`, `FloatingAssistant.tsx`, & 5 locale JSONs (**275 keys × 5 locales**): Added hybrid tap-to-latch (`< 300ms`) / hold-to-talk (`>= 300ms`), `stopPropagation()` on mic button inside drag region, `onTalkCancel` on `onPointerCancel` (never latches aborted taps), quiet discard on release-while-opening and `Escape`, and localized `command.errMicrophonePermission` / `command.openMicrophoneSettings` + updated `command.talk`.
+
+### Verification Evidence
+- `./scripts/verify.sh`: **ALL PASS** (`51s`) — Vitest **33/33** (incl. `talkGesture.test.ts` & 5-locale parity **275 keys × 5**), `tsc --noEmit && vite build`, `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (**210 passed, 0 failed, 0 ignored** across 48 suites), `verify-schemas`, `matedive-cli smoke` & `doctor`, `dive-windows`/`dive-linux` compile-only checks.
+- Independent review (`macOS Mic Stability Reviewer`): Initial **NO-GO** (0 P0 / 2 P1 / 6 P2) -> fixed both P1s (`onPointerCancel` abort path; quiet release-while-opening + `300ms` grace + TCC check on zero-frames) and 4 P2s (`Escape` discard + `[]` deps, `cancel.notified().enable()`, resampler phase clamp + edge-case tests, independent language trim). Re-review verdict: **GO (0 P0 / 0 P1)**.
+
 
 
 

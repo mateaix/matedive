@@ -17,6 +17,7 @@ import {
   type HudLayoutMode,
 } from '../lib/overlayMath';
 import { isPlatformCapabilities } from '../lib/readiness';
+import { decideTalkRelease } from '../lib/talkGesture';
 import type {
   AgentRunResult,
   AppNote,
@@ -82,7 +83,7 @@ export function FloatingAssistant() {
   const [output, setOutput] = useState('');
   const [outputTone, setOutputTone] = useState<'info' | 'error'>('info');
   const [outputAction, setOutputAction] = useState<{
-    pane: 'screen' | 'accessibility' | 'input';
+    pane: 'screen' | 'accessibility' | 'input' | 'microphone';
     labelKey: string;
   } | null>(null);
   const [visualState, setVisualState] = useState<BuddyVisualState>('idle');
@@ -126,10 +127,15 @@ export function FloatingAssistant() {
   const [capabilities, setCapabilities] = useState<PlatformCapabilities | null>(null);
 
   const talkHeldRef = useRef(false);
+  const talkLatchedRef = useRef(false);
+  const talkDownAtRef = useRef<number | null>(null);
+  const talkStopRequestedRef = useRef(false);
+  const talkCancelDiscardRef = useRef(false);
   const talkGestureRef = useRef(0);
   const talkTokenRef = useRef<string | null>(null);
   const talkCancelledThroughRef = useRef(-1n);
   const talkStoppingRef = useRef(false);
+  const handleTalkCancelRef = useRef<() => void>(() => {});
   const prevVisualStateRef = useRef<BuddyVisualState>('idle');
   const statusRef = useRef<RuntimeStatus | null>(null);
   const lastLayoutModeRef = useRef<HudLayoutMode>('pill');
@@ -269,6 +275,10 @@ export function FloatingAssistant() {
         talkGestureRef.current += 1;
         talkTokenRef.current = null;
         talkHeldRef.current = false;
+        talkLatchedRef.current = false;
+        talkDownAtRef.current = null;
+        talkStopRequestedRef.current = false;
+        talkCancelDiscardRef.current = false;
         talkStoppingRef.current = false;
         setVisualState((previous) => previous === 'listening' ? 'idle' : previous);
       }
@@ -303,6 +313,9 @@ export function FloatingAssistant() {
     void listen<string>('voice://error', (ev) => {
       if (cancelled) return;
       showError(ev.payload);
+      setExpanded(true);
+      setDeckTab('session');
+      setSessionScrollSignal((n) => n + 1);
     }).then((fn) => {
       if (cancelled) fn();
       else unlistenErr = fn;
@@ -557,6 +570,16 @@ export function FloatingAssistant() {
           ? { pane: 'accessibility', labelKey: 'command.openAccessibilitySettings' }
           : null,
       );
+    } else if (
+      lower.includes('microphone') &&
+      (lower.includes('permission') || lower.includes('denied'))
+    ) {
+      setOutput(tRef.current('command.errMicrophonePermission'));
+      setOutputAction(
+        statusRef.current?.platform === 'macos'
+          ? { pane: 'microphone', labelKey: 'command.openMicrophoneSettings' }
+          : null,
+      );
     } else {
       setOutput(tRef.current('command.error', { error: msg }));
       setOutputAction(null);
@@ -783,29 +806,114 @@ export function FloatingAssistant() {
     applyRoutesResult(res);
   };
 
+  const stopAndDiscard = async (gesture: number, token: string) => {
+    talkHeldRef.current = false;
+    talkLatchedRef.current = false;
+    talkDownAtRef.current = null;
+    talkStopRequestedRef.current = false;
+    talkCancelDiscardRef.current = false;
+    talkStoppingRef.current = true;
+    setVisualState((previous) => (previous === 'listening' ? 'idle' : previous));
+    try {
+      await invoke<TranscriptResult>('voice_stop_and_transcribe', { token }).catch(() => undefined);
+    } finally {
+      if (gesture === talkGestureRef.current) {
+        talkStoppingRef.current = false;
+        talkTokenRef.current = null;
+      }
+      void refreshMicrophone();
+    }
+  };
+
+  const stopAndTranscribe = async (gesture: number, token: string) => {
+    talkHeldRef.current = false;
+    talkLatchedRef.current = false;
+    talkDownAtRef.current = null;
+    talkStopRequestedRef.current = false;
+    talkCancelDiscardRef.current = false;
+    talkStoppingRef.current = true;
+    void refreshMicrophone();
+    try {
+      const res = await invoke<TranscriptResult>('voice_stop_and_transcribe', { token });
+      if (
+        gesture !== talkGestureRef.current ||
+        (BigInt(token) >> 2n) <= talkCancelledThroughRef.current ||
+        res.cancelled
+      ) {
+        return;
+      }
+      if (res.stopped) {
+        showInfo(t('voice.stopped'));
+        setVisualState('error');
+        await refresh();
+      } else if (res.silence || !res.transcript.trim()) {
+        showInfo(t('voice.silence'));
+        setVisualState('idle');
+      } else {
+        setPrompt(res.transcript);
+        await handleRun(res.transcript);
+      }
+    } catch (err) {
+      if (gesture === talkGestureRef.current) {
+        showError(err);
+        setExpanded(true);
+        setDeckTab('session');
+        setSessionScrollSignal((n) => n + 1);
+        setVisualState('error');
+      }
+    } finally {
+      if (gesture === talkGestureRef.current) {
+        talkStoppingRef.current = false;
+        talkTokenRef.current = null;
+      }
+      void refreshMicrophone();
+    }
+  };
+
   const handleTalk = async (active: boolean) => {
     if (!isTauriHost()) {
       showInfo(t('status.browserPreview'));
       return;
     }
     if (active) {
-      if (talkHeldRef.current) return;
+      if (talkStoppingRef.current) return;
+      if (talkHeldRef.current) {
+        if (talkLatchedRef.current) {
+          const gesture = talkGestureRef.current;
+          const token = talkTokenRef.current;
+          if (!token) {
+            talkStopRequestedRef.current = true;
+            return;
+          }
+          await stopAndTranscribe(gesture, token);
+        }
+        return;
+      }
       const gesture = ++talkGestureRef.current;
       talkHeldRef.current = true;
+      talkLatchedRef.current = false;
+      talkStopRequestedRef.current = false;
+      talkCancelDiscardRef.current = false;
+      talkDownAtRef.current = Date.now();
       talkTokenRef.current = null;
       talkStoppingRef.current = false;
       try {
         const token = await invoke<string>('voice_start_listening');
         const cancelled = (BigInt(token) >> 2n) <= talkCancelledThroughRef.current;
-        if (gesture !== talkGestureRef.current || cancelled || !talkHeldRef.current) {
-          // Even a late start reply can only release its own capture, never a newer one.
+        if (gesture !== talkGestureRef.current || cancelled || talkCancelDiscardRef.current || talkStopRequestedRef.current) {
+          // Released or cancelled before device finished opening: close quietly without surfacing
+          // a false-positive "zero audio frames" or permission error.
           await invoke<TranscriptResult>('voice_stop_and_transcribe', { token }).catch(() => undefined);
           if (gesture === talkGestureRef.current) {
             talkHeldRef.current = false;
+            talkLatchedRef.current = false;
+            talkDownAtRef.current = null;
+            talkStopRequestedRef.current = false;
+            talkCancelDiscardRef.current = false;
             talkTokenRef.current = null;
             talkStoppingRef.current = false;
             void refreshMicrophone();
-            setVisualState('idle');
+            setVisualState((previous) => (previous === 'listening' ? 'idle' : previous));
           }
           return;
         }
@@ -814,49 +922,73 @@ export function FloatingAssistant() {
         if (gesture === talkGestureRef.current) setVisualState('listening');
       } catch (err) {
         if (gesture !== talkGestureRef.current) return;
+        const discarded = talkCancelDiscardRef.current || talkStopRequestedRef.current;
         talkHeldRef.current = false;
+        talkLatchedRef.current = false;
+        talkDownAtRef.current = null;
+        talkStopRequestedRef.current = false;
+        talkCancelDiscardRef.current = false;
         talkTokenRef.current = null;
         void refreshMicrophone();
+        if (discarded) {
+          setVisualState((previous) => (previous === 'listening' ? 'idle' : previous));
+          return;
+        }
         setVisualState('error');
         showError(err);
+        setExpanded(true);
+        setDeckTab('session');
+        setSessionScrollSignal((n) => n + 1);
       }
     } else {
-      if (!talkHeldRef.current || talkStoppingRef.current) return;
+      if (talkStoppingRef.current) return;
+      const action = decideTalkRelease(
+        talkHeldRef.current,
+        talkLatchedRef.current,
+        talkDownAtRef.current,
+        Date.now(),
+      );
+      if (action === 'noop') return;
+      if (action === 'latch') {
+        talkLatchedRef.current = true;
+        return;
+      }
       const gesture = talkGestureRef.current;
       const token = talkTokenRef.current;
-      talkHeldRef.current = false;
-      // A start still opening the device will release itself when its reply arrives.
-      if (!token) return;
-      talkStoppingRef.current = true;
-      void refreshMicrophone();
-      try {
-        const res = await invoke<TranscriptResult>('voice_stop_and_transcribe', { token });
-        if (gesture !== talkGestureRef.current || (BigInt(token) >> 2n) <= talkCancelledThroughRef.current || res.cancelled) return;
-        if (res.stopped) {
-          showInfo(t('voice.stopped'));
-          setVisualState('error');
-          await refresh();
-        } else if (res.silence || !res.transcript.trim()) {
-          showInfo(t('voice.silence'));
-          setVisualState('idle');
-        } else {
-          setPrompt(res.transcript);
-          await handleRun(res.transcript);
-        }
-      } catch (err) {
-        if (gesture === talkGestureRef.current) {
-          showError(err);
-          setVisualState('error');
-        }
-      } finally {
-        if (gesture === talkGestureRef.current) {
-          talkStoppingRef.current = false;
-          talkTokenRef.current = null;
-        }
-        void refreshMicrophone();
+      if (!token) {
+        talkStopRequestedRef.current = true;
+        return;
       }
+      await stopAndTranscribe(gesture, token);
     }
   };
+
+  const handleTalkCancel = (discardLatched = false) => {
+    if (!isTauriHost() || talkStoppingRef.current || !talkHeldRef.current) return;
+    if (talkLatchedRef.current && !discardLatched) return;
+    const gesture = talkGestureRef.current;
+    const token = talkTokenRef.current;
+    if (!token) {
+      talkStopRequestedRef.current = true;
+      talkCancelDiscardRef.current = true;
+      return;
+    }
+    void stopAndDiscard(gesture, token);
+  };
+
+  useEffect(() => {
+    handleTalkCancelRef.current = () => handleTalkCancel(true);
+  });
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && talkHeldRef.current && !talkStoppingRef.current) {
+        handleTalkCancelRef.current();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const handleSaveStt = async () => {
     if (!isTauriHost() || saveSttBusyRef.current) return;
@@ -950,7 +1082,7 @@ export function FloatingAssistant() {
     }
   };
 
-  const openPrivacy = (pane: 'screen' | 'accessibility' | 'input') => {
+  const openPrivacy = (pane: 'screen' | 'accessibility' | 'input' | 'microphone') => {
     if (isTauriHost()) {
       void invoke('open_macos_privacy_pane', { pane }).catch((err) => showError(err));
     }
@@ -1054,6 +1186,7 @@ export function FloatingAssistant() {
         setPrompt={setPrompt}
         onSubmit={(text) => void handleRun(text)}
         onTalk={(active) => void handleTalk(active)}
+        onTalkCancel={() => handleTalkCancel(false)}
         onToggleKill={() => void toggleKill()}
         onToggleExpand={() => setExpanded((prev) => !prev)}
         t={t}

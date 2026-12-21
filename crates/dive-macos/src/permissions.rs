@@ -8,6 +8,45 @@ pub struct MacPermissions {
     pub post_events: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MicAuthStatus {
+    NotDetermined,
+    Restricted,
+    Denied,
+    Authorized,
+}
+
+/// Non-prompting check of macOS microphone TCC authorization status via `AVCaptureDevice`.
+pub fn microphone_auth_status() -> MicAuthStatus {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::runtime::{AnyClass, AnyObject};
+
+        #[link(name = "AVFoundation", kind = "framework")]
+        unsafe extern "C" {
+            static AVMediaTypeAudio: *const AnyObject;
+        }
+
+        let Some(cls) = AnyClass::get(c"AVCaptureDevice") else {
+            return MicAuthStatus::NotDetermined;
+        };
+        let status: isize =
+            unsafe { objc2::msg_send![cls, authorizationStatusForMediaType: AVMediaTypeAudio] };
+        match status {
+            0 => MicAuthStatus::NotDetermined,
+            1 => MicAuthStatus::Restricted,
+            2 => MicAuthStatus::Denied,
+            3 => MicAuthStatus::Authorized,
+            _ => MicAuthStatus::NotDetermined,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        MicAuthStatus::Authorized
+    }
+}
+
 /// Returns the allowlisted macOS System Settings Privacy deep-link URL for a known pane key.
 pub fn privacy_pane_url(pane: &str) -> Option<&'static str> {
     match pane {
@@ -138,5 +177,17 @@ mod tests {
         assert!(!request_permission_for_pane("unknown"));
         assert!(!request_permission_for_pane("javascript:alert(1)"));
         assert!(!request_permission_for_pane(""));
+    }
+
+    #[test]
+    fn microphone_auth_status_runs_without_panicking() {
+        let st = microphone_auth_status();
+        assert!(matches!(
+            st,
+            MicAuthStatus::NotDetermined
+                | MicAuthStatus::Restricted
+                | MicAuthStatus::Denied
+                | MicAuthStatus::Authorized
+        ));
     }
 }
