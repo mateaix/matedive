@@ -2203,6 +2203,13 @@ Independent reviewer subagent (`R57 Grand Final Adversarial Reviewer`) initially
 - Added `apps/desktop/src/lib/errorGuide.ts` + `errorGuide.test.ts` and wired `FloatingAssistant.tsx` to translate raw runtime/permission/wiring errors into actionable localized messages with quick-fix buttons (Settings / Privacy panes), auto-scanning models when opening Settings, and distinguishing `DryRun` simulations without masking `[Deny]`/`[Confirm]` lines. Updated all 5 locales (`en`, `zh-CN`, `ja`, `es`, `ko`) to **293 keys × 5** (aligned `ja`/`ko` Drive terminology).
 - Verification: `./scripts/verify.sh` **ALL PASS** (`242s`; Vitest **41/41**, `tsc` + Vite build, `cargo fmt`, `clippy -D warnings`, workspace tests, schemas, CLI `smoke`/`doctor`, cross checks); Independent review (`Calculator & Error Guide Reviewer`): initial **NO-GO** (0 P0 / 2 P1 / 5 P2) -> fixed -> re-review **GO (0 P0 / 0 P1)**.
 
+### Feature — Skydive-Style Guided macOS Permission Onboarding
+- Extended `crates/dive-macos/src/permissions.rs` (+ `lib.rs` re-exports): registered `CGRequestPostEventAccess` only when `!CGPreflightPostEventAccess()` alongside `AXIsProcessTrustedWithOptions` for `"accessibility"`, added `app_bundle_from_exe` (strictly validates `<name>.app/Contents/MacOS/<bin>`), symlink-safe `current_app_bundle_path`, and `reveal_app_in_finder` using `/usr/bin/open -R -- <verified bundle>`. Zero TCC bypass.
+- Added `reveal_app_in_finder` and `relaunch_app` (`app.request_restart()`) Tauri commands in `apps/desktop/src-tauri/src/lib.rs`, both guarded with `require_window(&window, "main")?`.
+- Added guided stepper helpers in `apps/desktop/src/lib/readiness.ts` + `readiness.test.ts` ordering instant-effect panes first (`accessibility` requiring both AX and `post_events` -> `input` -> `screen` requiring relaunch).
+- Built the Skydive-style onboarding card in `ReadinessPanel.tsx` with `1200ms` + window `focus` lightweight polling (`pollPermissions` in `FloatingAssistant.tsx` with field-equality guard to avoid redundant re-renders), single-shot auto-advance guarded on `open && guiding` (never loops), `activeStepId` reset on pause, Finder reveal, one-click Relaunch for Screen Recording, and `motion-safe:animate-pulse`. Added 16 `readiness.guide.*` keys across all 5 locales (**309 keys × 5**).
+- Verification: `./scripts/verify.sh` **ALL PASS** (`59s`; Vitest **42/42**, `tsc` + Vite build, `cargo fmt`, `clippy -D warnings`, workspace tests, schemas, CLI `smoke`/`doctor`, cross checks); Independent review (`macOS Permission Onboarding Reviewer`): **GO (0 P0 / 0 P1 / 6 P2)**, P2-1..P2-5 applied and re-verified.
+
 
 
 

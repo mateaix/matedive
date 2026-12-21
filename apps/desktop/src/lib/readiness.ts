@@ -55,6 +55,69 @@ export function computeReadinessSummary(perms: MacPermissions | null): Readiness
   };
 }
 
+export type PermissionGuideStepId = 'accessibility' | 'input' | 'screen';
+
+export interface PermissionGuideStep {
+  id: PermissionGuideStepId;
+  pane: PrivacyPane;
+  titleKey: string;
+  hintKey: string;
+  requiresRelaunch: boolean;
+  granted: boolean;
+}
+
+/**
+ * Returns guided macOS permission steps ordered for lowest friction:
+ * instant-effect panes first, restart-required Screen Recording last.
+ */
+export function computePermissionGuideSteps(
+  perms: MacPermissions | null,
+): PermissionGuideStep[] {
+  return [
+    {
+      id: 'accessibility',
+      pane: 'accessibility',
+      titleKey: 'readiness.guide.stepAxTitle',
+      hintKey: 'readiness.guide.stepAxHint',
+      requiresRelaunch: false,
+      granted: Boolean(perms?.accessibility && perms?.post_events),
+    },
+    {
+      id: 'input',
+      pane: 'input',
+      titleKey: 'readiness.guide.stepInputTitle',
+      hintKey: 'readiness.guide.stepInputHint',
+      requiresRelaunch: false,
+      granted: Boolean(perms?.listen_events),
+    },
+    {
+      id: 'screen',
+      pane: 'screen',
+      titleKey: 'readiness.guide.stepScreenTitle',
+      hintKey: 'readiness.guide.stepScreenHint',
+      requiresRelaunch: true,
+      granted: Boolean(perms?.screen_recording),
+    },
+  ];
+}
+
+export function nextMissingGuideStep(
+  perms: MacPermissions | null,
+): PermissionGuideStep | null {
+  return computePermissionGuideSteps(perms).find((step) => !step.granted) ?? null;
+}
+
+export function guideStepForPane(pane: PrivacyPane): PermissionGuideStepId {
+  switch (pane) {
+    case 'accessibility':
+      return 'accessibility';
+    case 'input':
+      return 'input';
+    case 'screen':
+      return 'screen';
+  }
+}
+
 export interface DiagnosticCounts {
   passCount: number;
   warnCount: number;

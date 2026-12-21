@@ -398,6 +398,26 @@ fn open_macos_privacy_pane(
 }
 
 #[tauri::command]
+fn reveal_app_in_finder(window: WebviewWindow) -> Result<String, String> {
+    require_window(&window, "main")?;
+    #[cfg(target_os = "macos")]
+    {
+        dive_macos::reveal_app_in_finder()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("Finder is only available on macOS".to_string())
+    }
+}
+
+#[tauri::command]
+fn relaunch_app(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
+    require_window(&window, "main")?;
+    app.request_restart();
+    Ok(())
+}
+
+#[tauri::command]
 fn list_target_windows(window: WebviewWindow) -> Result<Vec<NativeWindowInfo>, String> {
     require_window(&window, "main")?;
     #[cfg(target_os = "macos")]
@@ -2531,6 +2551,8 @@ pub fn run() {
             get_platform_capabilities,
             get_macos_permissions,
             open_macos_privacy_pane,
+            reveal_app_in_finder,
+            relaunch_app,
             list_target_windows,
             set_target_window,
             probe_observe_once,

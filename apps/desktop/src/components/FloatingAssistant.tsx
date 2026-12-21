@@ -1044,6 +1044,23 @@ export function FloatingAssistant() {
     }
   };
 
+  const pollPermissions = useCallback(() => {
+    if (!isTauriHost()) return;
+    void invoke<MacPermissions>('get_macos_permissions')
+      .then((p) => {
+        setPerms((prev) =>
+          prev &&
+          prev.screen_recording === p.screen_recording &&
+          prev.accessibility === p.accessibility &&
+          prev.listen_events === p.listen_events &&
+          prev.post_events === p.post_events
+            ? prev
+            : p,
+        );
+      })
+      .catch(() => undefined);
+  }, []);
+
   const handleTargetChange = async (value: string) => {
     setTargetPid(value);
     if (!isTauriHost()) return;
@@ -1291,6 +1308,7 @@ export function FloatingAssistant() {
           keepLocal={Boolean(status?.keep_local)}
           capabilities={capabilities}
           onRefresh={() => void refresh()}
+          onPollPermissions={pollPermissions}
           onOpenPrivacy={openPrivacy}
           t={t}
         />

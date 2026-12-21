@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
+  computePermissionGuideSteps,
   computeReadinessSummary,
   formatDiagnosticError,
+  guideStepForPane,
   isDiagnosticReport,
   isPlatformCapabilities,
+  nextMissingGuideStep,
   summarizeDiagnostics,
   summarizePlatformCapabilities,
 } from './readiness';
@@ -156,5 +159,49 @@ describe('readiness helpers', () => {
       ['inputTap', 'readiness.cap.inputTap', true],
       ['activation', 'readiness.cap.activation', false],
     ]);
+  });
+
+  it('orders guided permission steps and advances across partial grants', () => {
+    const none = computePermissionGuideSteps(null);
+    expect(none.map((s) => s.id)).toEqual(['accessibility', 'input', 'screen']);
+    expect(none.every((s) => !s.granted)).toBe(true);
+    expect(none[2].requiresRelaunch).toBe(true);
+    expect(nextMissingGuideStep(null)?.id).toBe('accessibility');
+
+    // accessibility without post_events is still incomplete.
+    const axOnly = {
+      screen_recording: false,
+      accessibility: true,
+      listen_events: false,
+      post_events: false,
+    };
+    expect(nextMissingGuideStep(axOnly)?.id).toBe('accessibility');
+
+    const axAndPost = {
+      screen_recording: false,
+      accessibility: true,
+      listen_events: false,
+      post_events: true,
+    };
+    expect(nextMissingGuideStep(axAndPost)?.id).toBe('input');
+
+    const needScreen = {
+      screen_recording: false,
+      accessibility: true,
+      listen_events: true,
+      post_events: true,
+    };
+    expect(nextMissingGuideStep(needScreen)?.id).toBe('screen');
+
+    const all = {
+      screen_recording: true,
+      accessibility: true,
+      listen_events: true,
+      post_events: true,
+    };
+    expect(nextMissingGuideStep(all)).toBeNull();
+    expect(guideStepForPane('accessibility')).toBe('accessibility');
+    expect(guideStepForPane('input')).toBe('input');
+    expect(guideStepForPane('screen')).toBe('screen');
   });
 });

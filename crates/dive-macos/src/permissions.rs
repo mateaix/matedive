@@ -98,6 +98,7 @@ unsafe extern "C" {
     fn CGPreflightListenEventAccess() -> bool;
     fn CGRequestListenEventAccess() -> bool;
     fn CGPreflightPostEventAccess() -> bool;
+    fn CGRequestPostEventAccess() -> bool;
 }
 
 /// Actively requests/registers the macOS TCC permission for an allowlisted privacy pane key
@@ -127,7 +128,9 @@ pub fn request_permission_for_pane(pane: &str) -> bool {
                 }
                 let trusted = AXIsProcessTrustedWithOptions(dict);
                 CFRelease(dict);
-                trusted
+                let post_ok =
+                    if CGPreflightPostEventAccess() { true } else { CGRequestPostEventAccess() };
+                trusted && post_ok
             },
             _ => false,
         }
@@ -136,6 +139,59 @@ pub fn request_permission_for_pane(pane: &str) -> bool {
     {
         let _ = pane;
         false
+    }
+}
+
+/// Pure helper that verifies standard macOS `<name>.app/Contents/MacOS/<bin>` layout
+/// and returns the enclosing `.app` bundle path (rejects arbitrary folders ending in `.app`).
+pub fn app_bundle_from_exe(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+        return None;
+    }
+    let bundle_dir = contents_dir.parent()?;
+    if bundle_dir.extension().and_then(|ext| ext.to_str()) != Some("app") {
+        return None;
+    }
+    Some(bundle_dir.to_path_buf())
+}
+
+/// Returns the enclosing non-symlink `.app` bundle path when running from a macOS bundle.
+pub fn current_app_bundle_path() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let bundle = app_bundle_from_exe(&exe)?;
+    let meta = std::fs::symlink_metadata(&bundle).ok()?;
+    if !meta.file_type().is_dir() {
+        return None;
+    }
+    Some(bundle)
+}
+
+/// Reveals the currently running `MateDive.app` bundle in Finder so the user can drag it
+/// into macOS System Settings if needed. Uses only the verified running bundle path.
+pub fn reveal_app_in_finder() -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let bundle = current_app_bundle_path()
+            .ok_or_else(|| "MateDive is not running from an .app bundle".to_string())?;
+        let status = std::process::Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg("--")
+            .arg(&bundle)
+            .status()
+            .map_err(|e| format!("failed to launch Finder: {e}"))?;
+        if !status.success() {
+            return Err(format!("Finder reveal exited with status {status}"));
+        }
+        Ok(bundle.display().to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("Finder is only available on macOS".to_string())
     }
 }
 
@@ -189,5 +245,19 @@ mod tests {
                 | MicAuthStatus::Denied
                 | MicAuthStatus::Authorized
         ));
+    }
+
+    #[test]
+    fn app_bundle_from_exe_extracts_enclosing_bundle() {
+        let bundled =
+            std::path::Path::new("/Applications/MateDive.app/Contents/MacOS/matedive-desktop");
+        assert_eq!(
+            app_bundle_from_exe(bundled),
+            Some(std::path::PathBuf::from("/Applications/MateDive.app"))
+        );
+        let cli = std::path::Path::new("/usr/local/bin/matedive-cli");
+        assert_eq!(app_bundle_from_exe(cli), None);
+        let fake_dir = std::path::Path::new("/tmp/foo.app/target/debug/matedive-desktop");
+        assert_eq!(app_bundle_from_exe(fake_dir), None);
     }
 }

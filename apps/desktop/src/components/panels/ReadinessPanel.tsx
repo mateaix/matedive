@@ -5,17 +5,25 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ExternalLink,
+  FolderOpen,
+  RotateCw,
   ShieldCheck,
+  Sparkles,
   Stethoscope,
   XCircle,
 } from 'lucide-react';
 import { isTauriHost } from '../../lib/overlayMath';
 import {
+  computePermissionGuideSteps,
   computeReadinessSummary,
   formatDiagnosticError,
+  guideStepForPane,
   isDiagnosticReport,
+  nextMissingGuideStep,
   summarizeDiagnostics,
   summarizePlatformCapabilities,
+  type PermissionGuideStepId,
   type PrivacyPane,
 } from '../../lib/readiness';
 import type {
@@ -31,6 +39,7 @@ interface ReadinessPanelProps {
   keepLocal: boolean;
   capabilities?: PlatformCapabilities | null;
   onRefresh: () => void;
+  onPollPermissions?: () => void;
   onOpenPrivacy: (pane: PrivacyPane) => void;
   t: TranslateFn;
 }
@@ -41,12 +50,14 @@ export function ReadinessPanel({
   keepLocal,
   capabilities = null,
   onRefresh,
+  onPollPermissions,
   onOpenPrivacy,
   t,
 }: ReadinessPanelProps) {
   const bodyId = useId();
   const permsLoaded = perms !== null;
   const summary = computeReadinessSummary(perms);
+  const guideSteps = computePermissionGuideSteps(perms);
   const [open, setOpen] = useState(false);
   const userToggledRef = useRef(false);
   const prevAllGrantedRef = useRef<boolean | null>(null);
@@ -55,7 +66,27 @@ export function ReadinessPanel({
   const [running, setRunning] = useState(false);
   const [diagError, setDiagError] = useState<string | null>(null);
   const [report, setReport] = useState<DiagnosticReport | null>(null);
+  const [guiding, setGuiding] = useState(false);
+  const [activeStepId, setActiveStepId] = useState<PermissionGuideStepId | null>(null);
+  const [guideNote, setGuideNote] = useState<{ tone: 'info' | 'error'; text: string } | null>(null);
+  const [justCompleted, setJustCompleted] = useState(false);
+  const [actionBusy, setActionBusy] = useState(false);
+  const prevStepGrantedRef = useRef<{ id: PermissionGuideStepId; granted: boolean } | null>(null);
+  const pollRef = useRef(onPollPermissions ?? onRefresh);
+  const refreshRef = useRef(onRefresh);
+  const openPrivacyRef = useRef(onOpenPrivacy);
   const inTauri = isTauriHost();
+
+  pollRef.current = onPollPermissions ?? onRefresh;
+  refreshRef.current = onRefresh;
+  openPrivacyRef.current = onOpenPrivacy;
+
+  const activeStep =
+    (activeStepId ? guideSteps.find((s) => s.id === activeStepId) : undefined) ??
+    nextMissingGuideStep(perms);
+  const activeStepIndex = activeStep
+    ? guideSteps.findIndex((s) => s.id === activeStep.id) + 1
+    : guideSteps.length;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -71,6 +102,7 @@ export function ReadinessPanel({
     // Re-expand automatically on first load when missing perms OR when a permission is revoked.
     if (prev === true && !summary.allGranted) {
       userToggledRef.current = false;
+      setJustCompleted(false);
       setOpen(true);
       return;
     }
@@ -78,6 +110,93 @@ export function ReadinessPanel({
       setOpen(!summary.allGranted);
     }
   }, [permsLoaded, summary.allGranted]);
+
+  // Lightweight permission polling + focus refresh ONLY while actively guiding setup.
+  useEffect(() => {
+    if (!isMacos || !inTauri || !open || !guiding || summary.allGranted) return;
+    const poll = () => pollRef.current();
+    const id = window.setInterval(poll, 1200);
+    window.addEventListener('focus', poll);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener('focus', poll);
+    };
+  }, [isMacos, inTauri, open, guiding, summary.allGranted]);
+
+  // Auto-advance exactly once when the currently guided permission flips false -> true.
+  useEffect(() => {
+    if (!open || !guiding || !permsLoaded) {
+      prevStepGrantedRef.current = null;
+      return;
+    }
+    if (summary.allGranted) {
+      setGuiding(false);
+      setActiveStepId(null);
+      setGuideNote(null);
+      setJustCompleted(true);
+      prevStepGrantedRef.current = null;
+      refreshRef.current();
+      return;
+    }
+    if (!activeStep) return;
+    const prev = prevStepGrantedRef.current;
+    prevStepGrantedRef.current = { id: activeStep.id, granted: activeStep.granted };
+    if (prev && prev.id === activeStep.id && !prev.granted && activeStep.granted) {
+      refreshRef.current();
+      const next = nextMissingGuideStep(perms);
+      if (next) {
+        setGuideNote(null);
+        setActiveStepId(next.id);
+        prevStepGrantedRef.current = { id: next.id, granted: next.granted };
+        openPrivacyRef.current(next.pane);
+      } else {
+        setGuiding(false);
+        setActiveStepId(null);
+        setJustCompleted(true);
+      }
+    }
+  }, [guiding, permsLoaded, perms, activeStep, summary.allGranted]);
+
+  const startGuideFor = (pane: PrivacyPane) => {
+    const stepId = guideStepForPane(pane);
+    setJustCompleted(false);
+    setGuideNote(null);
+    setGuiding(true);
+    setActiveStepId(stepId);
+    const step = guideSteps.find((s) => s.id === stepId);
+    prevStepGrantedRef.current = step ? { id: step.id, granted: step.granted } : null;
+    onOpenPrivacy(pane);
+  };
+
+  const handleRevealApp = async () => {
+    if (!inTauri || actionBusy) return;
+    setActionBusy(true);
+    try {
+      await invoke<string>('reveal_app_in_finder');
+      if (mountedRef.current) {
+        setGuideNote({ tone: 'info', text: t('readiness.guide.revealedHint') });
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setGuideNote({ tone: 'error', text: formatDiagnosticError(err) });
+      }
+    } finally {
+      if (mountedRef.current) setActionBusy(false);
+    }
+  };
+
+  const handleRelaunch = async () => {
+    if (!inTauri || actionBusy) return;
+    setActionBusy(true);
+    try {
+      await invoke('relaunch_app');
+    } catch (err) {
+      if (mountedRef.current) {
+        setGuideNote({ tone: 'error', text: formatDiagnosticError(err) });
+        setActionBusy(false);
+      }
+    }
+  };
 
   const handleRunDiagnostics = async () => {
     if (busyRef.current || !inTauri) return;
@@ -156,7 +275,13 @@ export function ReadinessPanel({
                     type="button"
                     disabled={!inTauri}
                     aria-label={`${label}: ${stateText}`}
-                    onClick={() => onOpenPrivacy(item.pane)}
+                    onClick={() => {
+                      if (item.granted) {
+                        onOpenPrivacy(item.pane);
+                      } else {
+                        startGuideFor(item.pane);
+                      }
+                    }}
                     className={`flex items-center justify-between gap-1 rounded-md border px-2 py-1.5 text-[10px] font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70 disabled:cursor-not-allowed disabled:opacity-50 ${
                       item.granted
                         ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-200'
@@ -178,6 +303,107 @@ export function ReadinessPanel({
                   </button>
                 );
               })}
+            </div>
+          )}
+
+          {isMacos && permsLoaded && !summary.allGranted && activeStep && (
+            <div className="space-y-2 rounded-lg border border-sky-500/35 bg-sky-500/8 p-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-1.5 text-[10px] font-medium text-sky-200">
+                  <Sparkles aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-sky-300" />
+                  <span className="truncate">{t('readiness.guide.title')}</span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {guiding && (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-sky-400/40 bg-sky-400/15 px-1.5 py-0.5 text-[9px] text-sky-200">
+                      <span
+                        aria-hidden="true"
+                        className="h-1.5 w-1.5 rounded-full bg-sky-300 motion-safe:animate-pulse"
+                      />
+                      {t('readiness.guide.waiting')}
+                    </span>
+                  )}
+                  <span className="rounded border border-slate-700 bg-slate-900/80 px-1.5 py-0.5 font-mono text-[9px] text-slate-300">
+                    {t('readiness.guide.stepProgress', {
+                      step: activeStepIndex,
+                      total: guideSteps.length,
+                    })}
+                  </span>
+                </div>
+              </div>
+
+              <div className="space-y-0.5">
+                <p className="text-[10px] font-semibold text-slate-100">{t(activeStep.titleKey)}</p>
+                <p className="text-[10px] leading-relaxed text-slate-300">{t(activeStep.hintKey)}</p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={!inTauri}
+                  onClick={() => startGuideFor(activeStep.pane)}
+                  className="inline-flex items-center gap-1 rounded-md border border-sky-400/50 bg-sky-500/20 px-2 py-1 text-[10px] font-medium text-sky-100 hover:bg-sky-500/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <ExternalLink aria-hidden="true" className="h-3 w-3 shrink-0" />
+                  <span>{guiding ? t('readiness.guide.openAgain') : t('readiness.guide.start')}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!inTauri || actionBusy}
+                  onClick={() => void handleRevealApp()}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900/70 px-2 py-1 text-[10px] font-medium text-slate-200 hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <FolderOpen aria-hidden="true" className="h-3 w-3 shrink-0" />
+                  <span>{t('readiness.guide.revealApp')}</span>
+                </button>
+                {activeStep.requiresRelaunch && (
+                  <button
+                    type="button"
+                    disabled={!inTauri || actionBusy}
+                    onClick={() => void handleRelaunch()}
+                    className="inline-flex items-center gap-1 rounded-md border border-amber-400/40 bg-amber-500/15 px-2 py-1 text-[10px] font-medium text-amber-200 hover:bg-amber-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <RotateCw aria-hidden="true" className="h-3 w-3 shrink-0" />
+                    <span>{t('readiness.guide.relaunch')}</span>
+                  </button>
+                )}
+                {guiding && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setGuiding(false);
+                      setActiveStepId(null);
+                      setGuideNote(null);
+                    }}
+                    className="ml-auto px-1.5 py-0.5 text-[10px] text-slate-400 hover:text-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70"
+                  >
+                    {t('readiness.guide.stop')}
+                  </button>
+                )}
+              </div>
+
+              {guideNote && (
+                <p
+                  role={guideNote.tone === 'error' ? 'alert' : 'status'}
+                  className={`rounded border px-2 py-1 text-[10px] leading-relaxed ${
+                    guideNote.tone === 'error'
+                      ? 'border-rose-500/40 bg-rose-500/10 text-rose-200'
+                      : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+                  }`}
+                >
+                  {guideNote.text}
+                </p>
+              )}
+            </div>
+          )}
+
+          {isMacos && permsLoaded && summary.allGranted && justCompleted && (
+            <div
+              role="status"
+              className="flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/12 px-2.5 py-2 text-[10px] font-medium text-emerald-200"
+            >
+              <CheckCircle2 aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+              <span>{t('readiness.guide.allDone')}</span>
             </div>
           )}
 
