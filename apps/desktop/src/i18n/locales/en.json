@@ -45,6 +45,7 @@
   "command.openInputSettings": "Open Input Monitoring Settings",
   "command.errInvalidModelCommand": "The model returned an invalid command format. Retry directly, or switch to a more capable model in Settings (tip: simple app launches like \"open Calculator\" run directly without an LLM).",
   "command.errGroundingFailed": "Could not locate the target UI element on screen. Check Accessibility permission, refresh the target window, or retry in Drive mode.",
+  "command.errSecureFieldBlocked": "Blocked for safety: MateDive refuses to click or type into password or secure fields.",
   "command.errNoTargetApp": "No target app is bound for Background mode. Pick a target window in Workspace, or switch to Drive mode and enable Drive consent.",
   "command.errOffTargetWindow": "The target app window is occluded or not active. Bring it to the front or re-select it in Workspace.",
   "command.errDriveConsent": "Drive mode is locked. Turn on \"Allow Drive mode\" in Workspace (or check governance policy) before running real desktop actions.",

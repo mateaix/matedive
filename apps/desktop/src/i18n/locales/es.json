@@ -45,6 +45,7 @@
   "command.openInputSettings": "Abrir Monitorización de entrada",
   "command.errInvalidModelCommand": "El modelo devolvió un formato de comando no válido. Reintenta o cambia de modelo en Ajustes (acciones simples como abrir Calculadora se ejecutan al instante sin LLM).",
   "command.errGroundingFailed": "No se pudo localizar el elemento en pantalla. Revisa el permiso de Accesibilidad y la ventana objetivo e inténtalo de nuevo.",
+  "command.errSecureFieldBlocked": "Bloqueado por seguridad: MateDive no interactúa con campos de contraseña o seguros.",
   "command.errNoTargetApp": "No hay una aplicación objetivo vinculada para el modo Segundo plano. Elige una ventana en Espacio o cambia a modo Control con autorización.",
   "command.errOffTargetWindow": "La ventana objetivo está oculta o inactiva. Tráela al frente o vuelve a seleccionarla en Espacio.",
   "command.errDriveConsent": "El modo Control está bloqueado. Activa «Permitir modo Control» en Espacio (o revisa la política) antes de ejecutar acciones reales.",

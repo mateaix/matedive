@@ -71,6 +71,28 @@ describe('errorGuide', () => {
     });
   });
 
+  it('distinguishes secure-field grounding blocks from generic accessibility errors', () => {
+    expect(
+      classifyErrorGuide(
+        'grounding failed: refusing click targeting secure password field',
+        'macos',
+        t,
+      ),
+    ).toEqual({
+      tone: 'error',
+      text: 'command.errSecureFieldBlocked',
+      action: null,
+    });
+
+    expect(
+      classifyErrorGuide('grounding failed: no matching AX target found for `click`', 'macos', t),
+    ).toEqual({
+      tone: 'error',
+      text: 'command.errGroundingFailed',
+      action: { kind: 'privacy', pane: 'accessibility', labelKey: 'command.openAccessibilitySettings' },
+    });
+  });
+
   it('falls back to raw command.error for unknown messages', () => {
     expect(classifyErrorGuide('unexpected cosmic ray', 'macos', t)).toEqual({
       tone: 'error',

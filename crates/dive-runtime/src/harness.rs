@@ -38,6 +38,7 @@ impl Drop for BusyGuard {
 const MAX_HISTORY_MESSAGES: usize = 17; // 1 goal + 8 (assistant, user) pairs
 const MAX_TRANSIENT_RETRIES: u32 = 2;
 const MAX_STALL_TURNS: u32 = 3;
+const MAX_GROUNDING_RECOVERIES: u32 = 2;
 const DECIDER_ESCALATE_SCORE: f64 = 0.7;
 const DECIDER_PRECHECK_RISK: f64 = 0.35;
 pub use crate::session::{MAX_CLIPBOARD_READBACK_BYTES, sanitize_clipboard_readback};
@@ -426,7 +427,12 @@ pub(crate) fn resolve_line_with_grounding_scaled(
             | "point" => {
                 let toks: Vec<&str> = tail.split_whitespace().collect();
                 let (fallback, extra_start) = if toks.len() >= 2
-                    && let (Ok(fx), Ok(fy)) = (toks[0].parse::<f64>(), toks[1].parse::<f64>())
+                    && let (Ok(fx), Ok(fy)) = (
+                        toks[0].strip_suffix(',').unwrap_or(toks[0]).parse::<f64>(),
+                        toks[1].strip_suffix(',').unwrap_or(toks[1]).parse::<f64>(),
+                    )
+                    && fx.is_finite()
+                    && fy.is_finite()
                 {
                     let pt = match ctx.space {
                         CoordinateSpace::Pixel => Point::new(
@@ -481,7 +487,11 @@ pub(crate) fn resolve_line_with_grounding_scaled(
         };
         let mut parts = after_hash.split_whitespace();
         let num_tok = parts.next().ok_or_else(|| format!("missing element id for `{verb}`"))?;
-        let n = num_tok.parse::<u32>().map_err(|_| format!("invalid element id for `{verb}`"))?;
+        let n = num_tok
+            .strip_suffix(',')
+            .unwrap_or(num_tok)
+            .parse::<u32>()
+            .map_err(|_| format!("invalid element id for `{verb}`"))?;
         let gt =
             Resolver::resolve_element(table, n, None).map_err(|e| grounding_err_msg(e, &verb))?;
         let (x, y) = shot_to_space(gt.point, ctx);
@@ -505,8 +515,21 @@ fn is_pressable_ax_role(role: &str) -> bool {
 fn format_parse_recovery_note(err: &str) -> String {
     let safe_err: String = dive_safety::redact(err, &[]).chars().take(120).collect();
     format!(
-        "Command syntax error ({safe_err:?}); the malformed line was NOT executed. Emit ONLY valid single-line commands from the supported grammar (one command per line, no prose, properly quoted strings, valid coordinates/keys)."
+        "Command syntax error ({safe_err:?}); the malformed line was NOT executed. Emit ONLY valid single-line commands from the supported grammar (one command per line, no prose, properly quoted strings, valid coordinates/keys; use \\n for line breaks inside say/done)."
     )
+}
+
+fn format_grounding_recovery_note(err: &str) -> String {
+    let safe_err: String = dive_safety::redact(err, &[]).chars().take(120).collect();
+    let lower = err.to_ascii_lowercase();
+    let hint = if lower.contains("out of bounds") {
+        "That element is off-screen or out of bounds. Scroll to bring it into view, use visible pixel coordinates (click x y) from the screenshot, or read the screenshot directly and reply with done \"...\"."
+    } else if lower.contains("is disabled") {
+        "That element is disabled. Do NOT retry it; pick an enabled control, use visible pixel coordinates (click x y) from the screenshot, or reply with done \"...\"."
+    } else {
+        "Do NOT repeat that @\"...\" or #N target. Use an exact #N from <UNTRUSTED_UI_ELEMENTS>, visible pixel coordinates (click x y) from the screenshot, press return to submit, or read the screenshot directly and reply with done \"...\" if no click is needed."
+    };
+    format!("Semantic grounding failed ({safe_err:?}): {hint}")
 }
 
 fn is_recoverable_grounding_error(err: &str) -> bool {
@@ -514,7 +537,15 @@ fn is_recoverable_grounding_error(err: &str) -> bool {
     !lower.contains("secure")
         && (lower.contains("no matching ax target")
             || lower.contains("is stale")
-            || lower.contains("without element table"))
+            || lower.contains("without element table")
+            || lower.contains("is disabled")
+            || lower.contains("out of bounds")
+            || lower.contains("expected quoted semantic label")
+            || lower.contains("unterminated semantic label quote")
+            || lower.contains("unexpected trailing args")
+            || lower.contains("missing text payload")
+            || lower.contains("missing element id")
+            || lower.contains("invalid element id"))
 }
 
 fn is_recoverable_open_not_found<'a>(cmd: &'a Command, verdict: &Verdict) -> Option<&'a str> {
@@ -1445,6 +1476,7 @@ impl Brain {
         let mut turns = 0u32;
         let mut stall_streak = 0u32;
         let mut parse_recovery_used = false;
+        let mut grounding_recoveries = 0u32;
         let mut last_sig: Option<String> = None;
         let mut pending_inspect: Option<dive_capture::Frame> = None;
         let mut repeat_guard = crate::guards::RepeatGuard::new();
@@ -1919,12 +1951,12 @@ impl Brain {
                 return Ok(report);
             }
             if let Some(err) = grounding_err {
-                if is_recoverable_grounding_error(&err) && turns < effective_max_turns {
-                    let safe_err: String =
-                        dive_safety::redact(&err, &[]).chars().take(120).collect();
-                    turn_notes.push(format!(
-                        "Semantic grounding failed ({safe_err:?}): that label is not in <UNTRUSTED_UI_ELEMENTS>. Do NOT repeat that @\"...\" target; use an exact #N from <UNTRUSTED_UI_ELEMENTS>, pixel coordinates (click x y) from the screenshot, or press return to submit."
-                    ));
+                if is_recoverable_grounding_error(&err)
+                    && grounding_recoveries < MAX_GROUNDING_RECOVERIES
+                    && turns < effective_max_turns
+                {
+                    grounding_recoveries += 1;
+                    turn_notes.push(format_grounding_recovery_note(&err));
                     end_turn = true;
                 } else {
                     self.emit(HarnessEvent::Finished { status: RunStatus::Denied, turns });
@@ -1961,13 +1993,11 @@ impl Brain {
                             }
                             Err(err) => {
                                 if is_recoverable_grounding_error(&err)
+                                    && grounding_recoveries < MAX_GROUNDING_RECOVERIES
                                     && turns < effective_max_turns
                                 {
-                                    let safe_err: String =
-                                        dive_safety::redact(&err, &[]).chars().take(120).collect();
-                                    turn_notes.push(format!(
-                                        "Semantic grounding failed ({safe_err:?}): that label is not in <UNTRUSTED_UI_ELEMENTS>. Do NOT repeat that @\"...\" target; use an exact #N from <UNTRUSTED_UI_ELEMENTS>, pixel coordinates (click x y) from the screenshot, or press return to submit."
-                                    ));
+                                    grounding_recoveries += 1;
+                                    turn_notes.push(format_grounding_recovery_note(&err));
                                     end_turn = true;
                                 } else {
                                     self.emit(HarnessEvent::Finished {
@@ -4880,6 +4910,237 @@ mod tests {
         assert_eq!(say.line, "say \"正在搜索“AI新闻”\"");
         let parsed_say = dive_protocol::command::parse_line(&say.line, &ctx).unwrap();
         assert_eq!(parsed_say, Command::Say { text: "正在搜索“AI新闻”".to_string() });
+
+        // Trailing commas on fallback coordinates and element IDs parse cleanly.
+        let el = dive_protocol::AxElement {
+            n: 1,
+            role: "AXButton".into(),
+            title: Some("Search".into()),
+            label: None,
+            placeholder: None,
+            id: None,
+            value: None,
+            help: None,
+            ancestor: None,
+            dialog: None,
+            frame: dive_protocol::Rect::new(100.0, 200.0, 80.0, 30.0),
+            enabled: true,
+            layer: None,
+        };
+        let table = ElementTable {
+            id: "t-comma".into(),
+            frame_seq: 1,
+            width: 1280,
+            height: 800,
+            display: None,
+            elements: vec![el],
+        };
+        let fb =
+            resolve_line_with_grounding("click @\"MissingLabel\" 500, 300", Some(&table), &ctx)
+                .unwrap();
+        assert_eq!(fb.line, "click 500 300");
+        assert!(fb.already_scaled);
+        let id_comma = resolve_line_with_grounding("click #1,", Some(&table), &ctx).unwrap();
+        assert_eq!(id_comma.line, "click 140 215");
+        assert_eq!(id_comma.grounded_element, Some(1));
+    }
+
+    #[tokio::test]
+    async fn grounding_recovers_on_out_of_bounds_disabled_and_syntax_capped_while_secure_fails_closed()
+     {
+        use dive_protocol::{AxElement, Rect};
+
+        struct MixedAx;
+        impl dive_action::AccessibilityBackend for MixedAx {
+            fn elements(&self, _scope: CaptureScope) -> Vec<AxElement> {
+                vec![
+                    AxElement {
+                        n: 1,
+                        role: "AXSecureTextField".into(),
+                        title: Some("Password".into()),
+                        label: None,
+                        placeholder: None,
+                        id: Some("pw".into()),
+                        value: None,
+                        help: None,
+                        ancestor: None,
+                        dialog: None,
+                        frame: Rect::new(100.0, 200.0, 200.0, 30.0),
+                        enabled: true,
+                        layer: None,
+                    },
+                    AxElement {
+                        n: 2,
+                        role: "AXButton".into(),
+                        title: Some("DisabledBtn".into()),
+                        label: None,
+                        placeholder: None,
+                        id: None,
+                        value: None,
+                        help: None,
+                        ancestor: None,
+                        dialog: None,
+                        frame: Rect::new(100.0, 260.0, 100.0, 30.0),
+                        enabled: false,
+                        layer: None,
+                    },
+                    AxElement {
+                        n: 3,
+                        role: "AXLink".into(),
+                        title: Some("OffscreenLink".into()),
+                        label: None,
+                        placeholder: None,
+                        id: None,
+                        value: None,
+                        help: None,
+                        ancestor: None,
+                        dialog: None,
+                        frame: Rect::new(100.0, 2000.0, 100.0, 30.0),
+                        enabled: true,
+                        layer: None,
+                    },
+                ]
+            }
+            fn secure_rects(&self, _scope: CaptureScope) -> Vec<Rect> {
+                Vec::new()
+            }
+            fn is_focused_secure(&self) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn perform_press(&self, _n: u32) -> Result<(), String> {
+                Ok(())
+            }
+            fn perform_focus(&self, _n: u32) -> Result<(), String> {
+                Ok(())
+            }
+            fn perform_type(&self, _n: u32, _text: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        struct ScriptSeqProvider {
+            turn: Arc<std::sync::atomic::AtomicUsize>,
+            notes: Arc<parking_lot::Mutex<Vec<String>>>,
+            script: &'static [&'static str],
+        }
+        #[async_trait::async_trait]
+        impl dive_model::Provider for ScriptSeqProvider {
+            fn name(&self) -> &str {
+                "test-grounding-cap"
+            }
+            async fn stream(
+                &self,
+                req: dive_model::StreamRequest,
+            ) -> Result<dive_model::ProviderStream, dive_model::ProviderError> {
+                let idx = self.turn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(last) = req.messages.last()
+                    && last.content.contains("Semantic grounding failed")
+                {
+                    self.notes.lock().push(last.content.clone());
+                }
+                let out = self.script.get(idx).copied().unwrap_or("done \"fallback\"\n");
+                Ok(Box::pin(futures_util::stream::iter(vec![
+                    Ok(dive_model::StreamChunk::Plain(out.to_string())),
+                    Ok(dive_model::StreamChunk::Done { truncated: false }),
+                ])))
+            }
+        }
+
+        struct NoopCountInput(Arc<std::sync::atomic::AtomicUsize>);
+        impl dive_action::InputBackend for NoopCountInput {
+            fn execute(
+                &self,
+                _mode: Mode,
+                events: &[dive_action::PlannedEvent],
+            ) -> Result<dive_protocol::ObservedVia, String> {
+                if events.iter().any(|e| !matches!(e, dive_action::PlannedEvent::Noop)) {
+                    self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(dive_protocol::ObservedVia::HidEvents)
+            }
+            fn release_all(&self, _held: &mut dive_action::HeldState) {}
+        }
+
+        let execs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut backends = fake_backends();
+        backends.ax = Box::new(MixedAx);
+        backends.input = Box::new(NoopCountInput(execs.clone()));
+        let session = Arc::new(Session::new(backends, Arc::new(LocalGovernance::new(None))));
+        session.set_drive_consent(true);
+        session.set_mode(Mode::Drive).await.unwrap();
+
+        // 1. OutOfBounds + Disabled recover (2 recoveries), then Turn 3 finishes with done.
+        let notes = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let brain = Brain::new(
+            session.clone(),
+            Arc::new(ScriptSeqProvider {
+                turn: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                notes: notes.clone(),
+                script: &[
+                    "click #3\ntype \"SHOULD_NOT_RUN\"\n",
+                    "click #2\ntype \"SHOULD_NOT_RUN\"\n",
+                    "done \"organized results\"\n",
+                ],
+            }),
+            5,
+        )
+        .with_settle_delay(Duration::ZERO);
+        let rep = brain.run("找出一些合适的整理出来").await.unwrap();
+        assert_eq!(rep.status, RunStatus::Completed);
+        assert_eq!(rep.turns, 3);
+        assert_eq!(execs.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let captured = notes.lock().clone();
+        assert_eq!(captured.len(), 2);
+        assert!(captured[0].contains("out of bounds") && captured[0].contains("Scroll"));
+        assert!(captured[1].contains("is disabled"));
+
+        // 2. Unquoted @label recovers on Turn 2.
+        let syntax_turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let syntax_brain = Brain::new(
+            session.clone(),
+            Arc::new(ScriptSeqProvider {
+                turn: syntax_turns.clone(),
+                notes: Arc::new(parking_lot::Mutex::new(Vec::new())),
+                script: &["click @Search\n", "done \"ok\"\n"],
+            }),
+            4,
+        )
+        .with_settle_delay(Duration::ZERO);
+        let syntax_rep = syntax_brain.run("organize results").await.unwrap();
+        assert_eq!(syntax_rep.status, RunStatus::Completed);
+        assert_eq!(syntax_rep.turns, 2);
+
+        // 3. 3rd consecutive non-secure grounding failure hits MAX_GROUNDING_RECOVERIES cap.
+        let cap_turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cap_brain = Brain::new(
+            session.clone(),
+            Arc::new(ScriptSeqProvider {
+                turn: cap_turns.clone(),
+                notes: Arc::new(parking_lot::Mutex::new(Vec::new())),
+                script: &["click #3\n", "click #2\n", "click @Bad\n"],
+            }),
+            5,
+        )
+        .with_settle_delay(Duration::ZERO);
+        let cap_err = cap_brain.run("organize results").await.unwrap_err();
+        assert!(cap_err.starts_with("grounding failed:"), "err={cap_err}");
+        assert_eq!(cap_turns.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        // 4. Secure field STILL fails closed immediately on Turn 1 without recovery.
+        let sec_turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sec_brain = Brain::new(
+            session,
+            Arc::new(ScriptSeqProvider {
+                turn: sec_turns.clone(),
+                notes: Arc::new(parking_lot::Mutex::new(Vec::new())),
+                script: &["press @\"Password\"\n", "done \"bypass\"\n"],
+            }),
+            5,
+        )
+        .with_settle_delay(Duration::ZERO);
+        let sec_err = sec_brain.run("click password").await.unwrap_err();
+        assert!(sec_err.contains("grounding failed") && sec_err.contains("secure"));
+        assert_eq!(sec_turns.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

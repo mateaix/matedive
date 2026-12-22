@@ -45,6 +45,7 @@
   "command.openInputSettings": "입력 모니터링 설정 열기",
   "command.errInvalidModelCommand": "모델이 반환한 명령 형식을 해석할 수 없습니다. 다시 시도하거나 설정에서 모델을 변경해 주세요(앱 실행 등은 로컬 즉시 명령으로 바로 실행됩니다).",
   "command.errGroundingFailed": "화면에서 대상 UI 요소를 찾지 못했습니다. 손쉬운 사용 권한과 대상 창 선택을 확인한 뒤 다시 시도해 주세요.",
+  "command.errSecureFieldBlocked": "보안을 위해 차단됨: 비밀번호 등 보안 입력란은 조작하지 않습니다.",
   "command.errNoTargetApp": "백그라운드 모드에 연결된 대상 앱 창이 없습니다. 작업 공간에서 대상 창을 선택하거나 드라이브 모드로 전환해 허용해 주세요.",
   "command.errOffTargetWindow": "대상 앱 창이 가려져 있거나 비활성 상태입니다. 창을 앞으로 가져오거나 작업 공간에서 다시 선택해 주세요.",
   "command.errDriveConsent": "드라이브 모드가 허용되지 않았습니다. 작업 공간에서 ‘드라이브 모드 허용’을 켜거나 거버넌스 정책을 확인해 주세요.",

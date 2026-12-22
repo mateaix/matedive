@@ -75,6 +75,16 @@ export function matchKnownErrorGuide(
       action: openSettingsAction(),
     };
   }
+  if (
+    lower.includes('secure password field') ||
+    (lower.includes('grounding failed') && lower.includes('secure'))
+  ) {
+    return {
+      tone: 'error',
+      text: t('command.errSecureFieldBlocked'),
+      action: null,
+    };
+  }
   if (lower.includes('grounding failed')) {
     return {
       tone: 'error',

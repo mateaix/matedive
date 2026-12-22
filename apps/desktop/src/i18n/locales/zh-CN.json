@@ -45,6 +45,7 @@
   "command.openInputSettings": "打开输入监控设置",
   "command.errInvalidModelCommand": "模型返回的指令格式无法解析（例如引号未正确转义）。请重试，或在「设置」中切换模型（常见操作如「打开计算器」可直接走本地即时通道）。",
   "command.errGroundingFailed": "未能在当前屏幕定位目标控件。请检查「辅助功能」权限、重新选择目标窗口后重试。",
+  "command.errSecureFieldBlocked": "已安全拦截：MateDive 拒绝点击或输入密码等敏感输入框。",
   "command.errNoTargetApp": "当前「后台」模式尚未绑定目标应用窗口。请在「工作台」中选择目标窗口，或切换到「接管」模式并勾选授权。",
   "command.errOffTargetWindow": "目标应用窗口被其他窗口遮挡或已失去焦点。请将其置前或在「工作台」重新选择。",
   "command.errDriveConsent": "当前「接管」模式尚未授权。请在「工作台」勾选「允许接管模式（真实鼠标/键盘）」（或检查治理策略）后再执行真实操作。",

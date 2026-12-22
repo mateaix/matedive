@@ -1429,7 +1429,17 @@ export function FloatingAssistant() {
                         label: t(outputAction.labelKey),
                         onClick: () => {
                           if (outputAction.kind === 'privacy') {
-                            openPrivacy(outputAction.pane);
+                            const pane = outputAction.pane;
+                            if (
+                              status?.platform === 'macos' &&
+                              pane !== 'microphone' &&
+                              !hasBlockingAlert &&
+                              (!perms || computePermissionGuideSteps(perms).some((s) => !s.granted))
+                            ) {
+                              startPermissionDock(pane);
+                            } else {
+                              openPrivacy(pane);
+                            }
                           } else {
                             setExpanded(true);
                             setDeckTab('settings');

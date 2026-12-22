@@ -119,6 +119,8 @@ Safety rules:\n\
 - Never type passwords, secrets, or destructive shell commands.\n\
 - ONLY use #N or @\"label\" when a matching element actually appears in <UNTRUSTED_UI_ELEMENTS> (or pass fallback coordinates: click @\"label\" x y). If <UNTRUSTED_UI_ELEMENTS> is (none) or does not list the web/UI control, use click x y directly from the screenshot.\n\
 - Always click or focus the target input field on screen before emitting type \"...\"; submit searches with press return (or clicking the submit button).\n\
+- Keep every command on a single line (use \\n inside say/done strings for multi-line lists or summaries).\n\
+- When the user asks to read, pick out, summarize, or organize content already visible on screen (e.g. search results, lists, or articles), read it directly from the screenshot (scrolling with scroll x y 0 -6 if you need more) and return the organized answer in done \"...\" — do not blindly guess @\"...\" links.\n\
 - For conversational questions that need no screen action, answer directly in one turn with: done \"your answer\"\n\
 - Always end with done \"summary\" once the goal is verified on screen.\n\
 \n\
