@@ -1071,10 +1071,28 @@ async fn run_agent_prompt(
     let rep = match brain.run_with_guard(trimmed, busy).await {
         Ok(r) => r,
         Err(e) => {
-            if !state.session.is_interrupted() {
+            let interrupted = state.session.is_interrupted();
+            if !interrupted {
                 state.session.clear_paused_prompt();
             }
-            return Err(e);
+            let hist_session = state.session.clone();
+            let hist_prompt = trimmed.to_string();
+            let hist_mode = state.session.mode();
+            let hist_status = if interrupted { "Stopped" } else { "Error" };
+            let safe_err = dive_safety::redact(&e, &extra_secrets);
+            let safe_err_hist = safe_err.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                let _ = hist_session.history.record(
+                    &hist_prompt,
+                    hist_mode,
+                    hist_status,
+                    &safe_err_hist,
+                    0,
+                    false,
+                );
+            })
+            .await;
+            return Err(safe_err);
         }
     };
     if !matches!(rep.status, RunStatus::Stopped) || !state.session.is_interrupted() {

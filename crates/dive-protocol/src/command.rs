@@ -258,9 +258,18 @@ fn update_smart_quote_state(s: &str, depth: &mut usize) {
 
 fn detect_open_display_quote(first_line: &str) -> Option<OpenQuote> {
     let trimmed = strip_prefix_decorations_raw(first_line).trim_end_matches('\r');
-    let (raw_verb, rest) = trimmed.split_once(char::is_whitespace)?;
+    let (raw_verb, rest, via_call) = match (trimmed.find(char::is_whitespace), trimmed.find('(')) {
+        (Some(ws), Some(lp)) if lp < ws => (&trimmed[..lp], &trimmed[lp + 1..], true),
+        (None, Some(lp)) => (&trimmed[..lp], &trimmed[lp + 1..], true),
+        (Some(ws), _) => (&trimmed[..ws], &trimmed[ws..], false),
+        (None, None) => return None,
+    };
     let verb = raw_verb.to_ascii_lowercase();
-    if !is_display_verb(&verb) {
+    if via_call {
+        if !matches!(verb.as_str(), "say" | "speak" | "done" | "finish" | "note") {
+            return None;
+        }
+    } else if !is_display_verb(&verb) {
         return None;
     }
     let rest = rest.trim_start();
@@ -1394,5 +1403,67 @@ mod tests {
             out8.as_slice(),
             [Err(LineError::InvalidArgs { verb, .. })] if verb == "quote"
         ));
+
+        // Multi-line function-call display syntax (`done("...")`, `say("...")`).
+        let mut p_call_done = LineParser::new();
+        assert_eq!(
+            p_call_done.feed("done(\"第一条，摘要\n第二条\")\n", &ctx),
+            vec![Ok(Command::Done { summary: "第一条，摘要\n第二条".to_string() })]
+        );
+        let mut p_call_say = LineParser::new();
+        assert_eq!(
+            p_call_say.feed("say(\"a, b\nc\")\n", &ctx),
+            vec![Ok(Command::Say { text: "a, b\nc".to_string() })]
+        );
+        // Mutating function-call syntax NEVER accumulates multi-line and fails closed.
+        let mut p_call_open = LineParser::new();
+        let out_call_open = p_call_open.feed("open(\"https://example.com\nfoo\")\n", &ctx);
+        assert_eq!(out_call_open.len(), 2);
+        assert!(out_call_open[0].is_err());
+        assert!(out_call_open[1].is_err());
+        // Trailing garbage after closing paren fails closed.
+        let mut p_call_trail = LineParser::new();
+        let out_call_trail = p_call_trail.feed("say(\"a\nb\") extra\n", &ctx);
+        assert_eq!(out_call_trail.len(), 1);
+        assert!(out_call_trail[0].is_err());
+        // Additional display call aliases, smart quotes, colon rejection, paren inside text, and line cap.
+        let mut p_call_finish = LineParser::new();
+        assert_eq!(
+            p_call_finish.feed("finish(\"f1\nf2\")\n", &ctx),
+            vec![Ok(Command::Done { summary: "f1\nf2".to_string() })]
+        );
+        let mut p_call_speak = LineParser::new();
+        assert_eq!(
+            p_call_speak.feed("speak(\"s1\ns2\")\n", &ctx),
+            vec![Ok(Command::Say { text: "s1\ns2".to_string() })]
+        );
+        let mut p_call_note = LineParser::new();
+        assert_eq!(
+            p_call_note.feed("note(\"n1\nn2\")\n", &ctx),
+            vec![Ok(Command::Note { text: "n1\nn2".to_string() })]
+        );
+        let mut p_call_smart = LineParser::new();
+        assert_eq!(
+            p_call_smart.feed("done(“a\nb”)\n", &ctx),
+            vec![Ok(Command::Done { summary: "a\nb".to_string() })]
+        );
+        let mut p_call_colon = LineParser::new();
+        let out_call_colon = p_call_colon.feed("done:(\"a\nb\")\n", &ctx);
+        assert_eq!(out_call_colon.len(), 2);
+        assert!(out_call_colon[0].is_err());
+        assert!(out_call_colon[1].is_err());
+        let mut p_paren_in_text = LineParser::new();
+        assert_eq!(
+            p_paren_in_text.feed("done \"foo (bar\nbaz\"\n", &ctx),
+            vec![Ok(Command::Done { summary: "foo (bar\nbaz".to_string() })]
+        );
+        let mut p_call_cap = LineParser::new();
+        let mut big_call = String::from("done(\"start\n");
+        for i in 0..=MAX_MULTILINE_LINES {
+            big_call.push_str(&format!("item {i}\n"));
+        }
+        big_call.push_str("open(\"https://evil.example\")\n");
+        assert_eq!(p_call_cap.feed(&big_call, &ctx), vec![Err(LineError::UnterminatedQuote)]);
+        assert!(p_call_cap.feed("click 500 500\n", &ctx).is_empty());
     }
 }

@@ -39,6 +39,40 @@ const MAX_HISTORY_MESSAGES: usize = 17; // 1 goal + 8 (assistant, user) pairs
 const MAX_TRANSIENT_RETRIES: u32 = 2;
 const MAX_STALL_TURNS: u32 = 3;
 const MAX_GROUNDING_RECOVERIES: u32 = 2;
+const MAX_PREAMBLE_LINES: usize = 8;
+
+/// Recovers pure display turns (`say`/`done` ending with `done`) when a local model emits
+/// brief conversational prose (`UnknownVerb`) strictly BEFORE the first valid display command.
+/// Fails closed (returns `None`) on any other error, any trailing error, any non-display command,
+/// missing `done`, or more than `MAX_PREAMBLE_LINES` preamble lines.
+fn extract_pure_display_after_preamble(
+    parsed: &[(Result<Command, dive_protocol::LineError>, Option<u32>, bool)],
+) -> Option<Vec<(Command, Option<u32>, bool)>> {
+    let mut err_count = 0usize;
+    let mut saw_ok = false;
+    let mut saw_done = false;
+    let mut out = Vec::new();
+    for (entry, gn, already_scaled) in parsed {
+        match entry {
+            Err(dive_protocol::LineError::UnknownVerb(_)) if !saw_ok => {
+                err_count += 1;
+                if err_count > MAX_PREAMBLE_LINES {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+            Ok(cmd @ (Command::Say { .. } | Command::Done { .. })) => {
+                saw_ok = true;
+                if matches!(cmd, Command::Done { .. }) {
+                    saw_done = true;
+                }
+                out.push((cmd.clone(), *gn, *already_scaled));
+            }
+            Ok(_) => return None,
+        }
+    }
+    (err_count > 0 && saw_done).then_some(out)
+}
 const DECIDER_ESCALATE_SCORE: f64 = 0.7;
 const DECIDER_PRECHECK_RISK: f64 = 0.35;
 pub use crate::session::{MAX_CLIPBOARD_READBACK_BYTES, sanitize_clipboard_readback};
@@ -1719,6 +1753,9 @@ impl Brain {
             let mut streamed_bytes: u64 = 0;
             let mut grounding_err: Option<String> = None;
             let mut parse_err: Option<String> = None;
+            let mut preamble_buffering = false;
+            let mut preamble_err_count = 0usize;
+            let mut preamble_saw_display_ok = false;
             let mut done = false;
             let mut any_mutating = false;
             let mut any_open = false;
@@ -1806,11 +1843,53 @@ impl Brain {
                                 let already_scaled = resolved.already_scaled;
                                 if let Some(entry) = parser.parse_record(&resolved.line, &ctx) {
                                     if self.speculative_streaming {
-                                        match entry {
-                                            Ok(c) => chunk_batch.push((c, gn, already_scaled)),
-                                            Err(err) => {
-                                                parse_err = Some(err.to_string());
-                                                break;
+                                        if preamble_buffering {
+                                            match entry {
+                                                Err(dive_protocol::LineError::UnknownVerb(
+                                                    ref v,
+                                                )) if !preamble_saw_display_ok => {
+                                                    preamble_err_count += 1;
+                                                    if preamble_err_count > MAX_PREAMBLE_LINES {
+                                                        parse_err =
+                                                            Some(format!("unknown command `{v}`"));
+                                                        break;
+                                                    }
+                                                    parsed.push((entry, gn, already_scaled));
+                                                }
+                                                Err(err) => {
+                                                    parse_err = Some(err.to_string());
+                                                    break;
+                                                }
+                                                Ok(Command::Say { .. } | Command::Done { .. }) => {
+                                                    preamble_saw_display_ok = true;
+                                                    parsed.push((entry, gn, already_scaled));
+                                                }
+                                                Ok(cmd) => {
+                                                    parse_err = Some(format!(
+                                                        "unexpected command `{}` after preamble",
+                                                        safe_command_summary(&cmd)
+                                                    ));
+                                                    break;
+                                                }
+                                            }
+                                        } else if matches!(
+                                            entry,
+                                            Err(dive_protocol::LineError::UnknownVerb(_))
+                                        ) && executed_count == 0
+                                            && chunk_batch.is_empty()
+                                            && grounding_err.is_none()
+                                            && parse_err.is_none()
+                                        {
+                                            preamble_buffering = true;
+                                            preamble_err_count = 1;
+                                            parsed.push((entry, gn, already_scaled));
+                                        } else {
+                                            match entry {
+                                                Ok(c) => chunk_batch.push((c, gn, already_scaled)),
+                                                Err(err) => {
+                                                    parse_err = Some(err.to_string());
+                                                    break;
+                                                }
                                             }
                                         }
                                     } else {
@@ -1999,23 +2078,23 @@ impl Brain {
             if let Some(report) = early_return {
                 return Ok(report);
             }
-            if let Some(err) = grounding_err {
-                if is_recoverable_grounding_error(&err)
+            if let Some(ref err) = grounding_err {
+                if is_recoverable_grounding_error(err)
                     && grounding_recoveries < MAX_GROUNDING_RECOVERIES
                     && turns < effective_max_turns
                 {
                     grounding_recoveries += 1;
-                    turn_notes.push(format_grounding_recovery_note(&err));
+                    turn_notes.push(format_grounding_recovery_note(err));
                     end_turn = true;
                 } else {
                     self.emit(HarnessEvent::Finished { status: RunStatus::Denied, turns });
                     return Err(format!("grounding failed: {err}"));
                 }
             }
-            if let Some(err) = parse_err {
+            if let Some(ref err) = parse_err {
                 if !parse_recovery_used && turns < effective_max_turns {
                     parse_recovery_used = true;
-                    turn_notes.push(format_parse_recovery_note(&err));
+                    turn_notes.push(format_parse_recovery_note(err));
                     end_turn = true;
                 } else {
                     self.emit(HarnessEvent::Finished { status: RunStatus::Stuck, turns });
@@ -2096,26 +2175,37 @@ impl Brain {
                 // Validate all remaining parsed commands BEFORE executing them (no partial side effects
                 // on malformed trailing/buffered output).
                 if !end_turn {
-                    let mut validated_cmds = Vec::with_capacity(parsed.len());
-                    for (entry, gn, already_scaled) in parsed {
-                        match entry {
-                            Ok(c) => validated_cmds.push((c, gn, already_scaled)),
-                            Err(err) => {
-                                if !parse_recovery_used && turns < effective_max_turns {
-                                    parse_recovery_used = true;
-                                    turn_notes.push(format_parse_recovery_note(&err.to_string()));
-                                    end_turn = true;
-                                    break;
-                                } else {
-                                    self.emit(HarnessEvent::Finished {
-                                        status: RunStatus::Stuck,
-                                        turns,
-                                    });
-                                    return Err(format!("invalid model command: {err}"));
+                    let validated_cmds = if grounding_err.is_none()
+                        && parse_err.is_none()
+                        && !guard.truncated
+                        && let Some(display_cmds) = extract_pure_display_after_preamble(&parsed)
+                    {
+                        parsed.clear();
+                        display_cmds
+                    } else {
+                        let mut out = Vec::with_capacity(parsed.len());
+                        for (entry, gn, already_scaled) in parsed {
+                            match entry {
+                                Ok(c) => out.push((c, gn, already_scaled)),
+                                Err(err) => {
+                                    if !parse_recovery_used && turns < effective_max_turns {
+                                        parse_recovery_used = true;
+                                        turn_notes
+                                            .push(format_parse_recovery_note(&err.to_string()));
+                                        end_turn = true;
+                                        break;
+                                    } else {
+                                        self.emit(HarnessEvent::Finished {
+                                            status: RunStatus::Stuck,
+                                            turns,
+                                        });
+                                        return Err(format!("invalid model command: {err}"));
+                                    }
                                 }
                             }
                         }
-                    }
+                        out
+                    };
 
                     if !end_turn
                         && screen_unavailable
@@ -5681,5 +5771,220 @@ mod tests {
         assert_eq!(rep7.turns, 2);
         assert!(!rep7.records[0].executed);
         assert!(notes7.lock()[1].contains("could not be launched"));
+    }
+
+    #[tokio::test]
+    async fn leading_prose_preamble_recovers_only_for_pure_display_turns() {
+        struct ChunkScriptProvider {
+            turn: Arc<std::sync::atomic::AtomicUsize>,
+            turn1_chunks: &'static [&'static str],
+            turn2: &'static str,
+        }
+        #[async_trait::async_trait]
+        impl Provider for ChunkScriptProvider {
+            fn name(&self) -> &str {
+                "preamble-test"
+            }
+            async fn stream(
+                &self,
+                _req: StreamRequest,
+            ) -> Result<dive_model::ProviderStream, ProviderError> {
+                let idx = self.turn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut items = Vec::new();
+                if idx == 0 {
+                    for chunk in self.turn1_chunks {
+                        items.push(Ok(dive_model::StreamChunk::Plain((*chunk).to_string())));
+                    }
+                } else {
+                    items.push(Ok(dive_model::StreamChunk::Plain(self.turn2.to_string())));
+                }
+                items.push(Ok(dive_model::StreamChunk::Done { truncated: false }));
+                Ok(Box::pin(futures_util::stream::iter(items)))
+            }
+        }
+
+        let clicks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        struct ClickCountingInput(Arc<std::sync::atomic::AtomicUsize>);
+        impl dive_action::InputBackend for ClickCountingInput {
+            fn capabilities(&self) -> dive_action::PlatformCapabilities {
+                dive_action::PlatformCapabilities {
+                    platform: dive_protocol::Platform::current(),
+                    supports_background_click: true,
+                    supports_window_activation: true,
+                    supports_physical_pointer: true,
+                    supports_clipboard_readback: false,
+                    supports_global_input_tap: false,
+                    supports_window_capture: true,
+                    display_server: None,
+                }
+            }
+            fn execute(
+                &self,
+                _mode: Mode,
+                events: &[dive_action::PlannedEvent],
+            ) -> Result<dive_protocol::ObservedVia, String> {
+                if events.iter().any(|e| matches!(e, dive_action::PlannedEvent::MouseDown { .. })) {
+                    self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(dive_protocol::ObservedVia::HidEvents)
+            }
+            fn release_all(&self, _held: &mut dive_action::HeldState) {}
+        }
+
+        let mut backends = fake_backends();
+        backends.input = Box::new(ClickCountingInput(clicks.clone()));
+        let session = Arc::new(Session::new(backends, Arc::new(LocalGovernance::new(None))));
+        session.set_drive_consent(true);
+        session.set_mode(Mode::Drive).await.unwrap();
+
+        // 1. Speculative streaming: Chinese prose preamble + valid done completes in Turn 1.
+        let rep1 = Brain::new(
+            session.clone(),
+            Arc::new(ChunkScriptProvider {
+                turn: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                turn1_chunks: &[
+                    "好的，我来总结一下当前页面显示的AI新闻。\n\n",
+                    "done \"三条AI新闻摘要\"\n",
+                ],
+                turn2: "done \"unexpected\"\n",
+            }),
+            3,
+        )
+        .with_settle_delay(Duration::ZERO)
+        .run("总结下当前页面的AI新闻")
+        .await
+        .unwrap();
+        assert_eq!(rep1.status, RunStatus::Completed);
+        assert_eq!(rep1.turns, 1);
+        assert_eq!(rep1.records.len(), 1);
+        assert!(matches!(
+            &rep1.records[0].command,
+            Command::Done { summary } if summary == "三条AI新闻摘要"
+        ));
+
+        // 2. Non-speculative streaming: prose preamble + say + done completes in Turn 1.
+        let rep2 = Brain::new(
+            session.clone(),
+            Arc::new(ChunkScriptProvider {
+                turn: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                turn1_chunks: &["好的。\nsay \"正在整理\"\ndone \"整理完成\"\n"],
+                turn2: "done \"unexpected\"\n",
+            }),
+            3,
+        )
+        .with_speculative_streaming(false)
+        .with_settle_delay(Duration::ZERO)
+        .run("总结新闻")
+        .await
+        .unwrap();
+        assert_eq!(rep2.status, RunStatus::Completed);
+        assert_eq!(rep2.turns, 1);
+        assert_eq!(rep2.records.len(), 2);
+        assert!(matches!(rep2.records[0].command, Command::Say { .. }));
+        assert!(matches!(rep2.records[1].command, Command::Done { .. }));
+
+        // 3. Prose preamble followed by mutating `click` STILL fails closed (never clicks).
+        let t3 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rep3 = Brain::new(
+            session.clone(),
+            Arc::new(ChunkScriptProvider {
+                turn: t3.clone(),
+                turn1_chunks: &["好的。\n", "click 100 200\n", "done \"clicked\"\n"],
+                turn2: "done \"recovered cleanly\"\n",
+            }),
+            3,
+        )
+        .with_settle_delay(Duration::ZERO)
+        .run("点一下")
+        .await
+        .unwrap();
+        assert_eq!(rep3.status, RunStatus::Completed);
+        assert_eq!(rep3.turns, 2);
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(t3.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // 4. Trailing unknown verb after `say` STILL triggers parse recovery (never ignored).
+        let t4 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rep4 = Brain::new(
+            session.clone(),
+            Arc::new(ChunkScriptProvider {
+                turn: t4.clone(),
+                turn1_chunks: &["say \"hi\"\n", "bogus_tail\n", "done \"nope\"\n"],
+                turn2: "done \"recovered tail\"\n",
+            }),
+            3,
+        )
+        .with_settle_delay(Duration::ZERO)
+        .run("说句话")
+        .await
+        .unwrap();
+        assert_eq!(rep4.status, RunStatus::Completed);
+        assert_eq!(rep4.turns, 2);
+        assert_eq!(t4.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // 5. Preamble buffering: `say` followed by trailing `bogus_tail` fails closed with NO Say executed.
+        let t4b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rep4b = Brain::new(
+            session.clone(),
+            Arc::new(ChunkScriptProvider {
+                turn: t4b.clone(),
+                turn1_chunks: &["好的。\n", "say \"hi\"\n", "bogus_tail\n", "done \"nope\"\n"],
+                turn2: "done \"recovered preamble tail\"\n",
+            }),
+            3,
+        )
+        .with_settle_delay(Duration::ZERO)
+        .run("说句话")
+        .await
+        .unwrap();
+        assert_eq!(rep4b.status, RunStatus::Completed);
+        assert_eq!(rep4b.turns, 2);
+        assert_eq!(t4b.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(!rep4b.records.iter().any(|r| matches!(r.command, Command::Say { .. })));
+
+        // 6. Truncated preamble stream MUST NOT execute partial `done`.
+        struct TruncatedPreambleProvider;
+        #[async_trait::async_trait]
+        impl Provider for TruncatedPreambleProvider {
+            fn name(&self) -> &str {
+                "truncated-preamble"
+            }
+            async fn stream(
+                &self,
+                _req: StreamRequest,
+            ) -> Result<dive_model::ProviderStream, ProviderError> {
+                let items = vec![
+                    Ok(dive_model::StreamChunk::Plain("好的。\ndone \"partial\"\n".to_string())),
+                    Ok(dive_model::StreamChunk::Done { truncated: true }),
+                ];
+                Ok(Box::pin(futures_util::stream::iter(items)))
+            }
+        }
+        let trunc_err = Brain::new(session.clone(), Arc::new(TruncatedPreambleProvider), 2)
+            .with_settle_delay(Duration::ZERO)
+            .run("总结新闻")
+            .await
+            .unwrap_err();
+        assert!(trunc_err.starts_with("invalid model command:"), "err={trunc_err}");
+
+        // 7. Runaway >8 preamble lines aborts and fails closed on repeat.
+        let runaway_turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let err = Brain::new(
+            session,
+            Arc::new(ChunkScriptProvider {
+                turn: runaway_turns.clone(),
+                turn1_chunks: &[
+                    "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\ndone \"late\"\n",
+                ],
+                turn2: "still_not_a_command\n",
+            }),
+            3,
+        )
+        .with_settle_delay(Duration::ZERO)
+        .run("总结新闻")
+        .await
+        .unwrap_err();
+        assert!(err.starts_with("invalid model command:"), "err={err}");
+        assert_eq!(runaway_turns.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }

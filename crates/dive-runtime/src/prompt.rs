@@ -93,6 +93,7 @@ pub fn build_system_prompt_with_frame(
         if el_lines.is_empty() { "(none)".to_string() } else { el_lines.join("\n") };
     let browser_chord =
         if platform == Platform::Macos { "cmd+l / cmd+t" } else { "ctrl+l / ctrl+t" };
+    let focus_url_chord = if platform == Platform::Macos { "cmd+l" } else { "ctrl+l" };
 
     format!(
         "You are MateDive, a real-time Computer Use Agent on {platform}.\n\
@@ -108,8 +109,8 @@ Emit ONLY one command per line (no prose, no markdown fences). Supported grammar
 - scroll x y dx dy (pixels: positive dy scrolls down e.g. 240, negative dy scrolls up e.g. -240)\n\
 - type \"text\"\n\
 - type #N \"text\" | type @\"label\" \"text\"\n\
-- press <combo>\n\
-- press #N | press @\"label\"\n\
+- press <key-or-combo> (e.g. return, tab, escape, {focus_url_chord} — NEVER prefix key names with #)\n\
+- press #N | press @\"label\" (only when #N is an integer ID in <UNTRUSTED_UI_ELEMENTS>)\n\
 - focus #N | focus @\"label\"\n\
 - click @\"label\" [fallback_x fallback_y]\n\
 - wait <ms>\n\
@@ -129,6 +130,7 @@ Safety rules:\n\
 - Keep every command on a single line (use \\n inside say/done strings for multi-line lists or summaries).\n\
 - When the user asks to read, pick out, summarize, or organize content already visible on screen (e.g. search results, lists, or articles), read it directly from the screenshot (scrolling with scroll x y 0 240 if you need more) and return the organized answer in done \"...\" — do not blindly guess @\"...\" links.\n\
 - After open, navigation, form submission, or any action that changes the screen, end your turn and wait for the next screenshot to verify the result — do NOT chain speculative clicks or done \"...\" in the same turn as open or unverified screen-changing actions.\n\
+- NEVER write any greeting, explanation, or prose line before done \"...\" — emit done \"...\" directly as the first line.\n\
 - For conversational questions that need no screen action, answer directly in one turn with: done \"your answer\"\n\
 - Always end with done \"summary\" once the goal is verified on screen.\n\
 \n\
