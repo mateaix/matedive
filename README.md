@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/brand/matedive-logo.svg" alt="MateDive" width="332" height="80" />
+  <img src="assets/brand/matedive-logo.svg" alt="MateDive" width="316" height="76" />
 </p>
 
 <p align="center">
@@ -14,127 +14,239 @@
 <h2 align="center">Intent. In motion.</h2>
 
 <p align="center">
-  A Rust-native, local-first desktop agent that sees your screen, acts inside real apps, and leaves you in control.<br />
-  No JVM. No external database. MIT licensed.
+  A Rust-native, local-first desktop agent that understands your screen,<br />
+  acts inside real apps, and leaves you in control.
 </p>
 
 <p align="center">
-  <code>v0.1.0</code> ·
-  <code>Rust 2024</code> ·
-  <code>Tauri 2 + React 19</code> ·
-  <code>macOS / Windows / Linux</code> ·
-  <code>MIT</code>
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#safety--control">Safety</a> ·
+  <a href="#model-integrations">Models</a> ·
+  <a href="#license">MIT License</a>
+</p>
+
+---
+
+## Product Preview
+
+<p align="center">
+  <img src="assets/screenshots/workspace-hud.png" alt="MateDive floating pill and Workspace deck" width="520" />
 </p>
 
 <p align="center">
-  <img src="assets/screenshots/workspace-hud.png" alt="MateDive Workspace HUD" width="48%" />
-  &nbsp;
-  <img src="assets/screenshots/settings-models.png" alt="MateDive Minimalist Model Settings" width="48%" />
-</p>
-
-<p align="center">
-  <sub>Real screenshots from the built desktop frontend (browser preview mode without a Tauri host attached).</sub>
+  <sub>Real capture of the built desktop frontend (browser preview without an attached Tauri host).</sub>
 </p>
 
 ---
 
 ## Why MateDive
 
-**Native speed. Zero bloat.**
-The execution plane is written in Rust (`Edition 2024`, Cargo Resolver `3`). Simple commands (`open`, `scroll`, `zoom`, `undo`) take a deterministic local path (target `<= 25ms` p50) without calling a model.
+**Native speed, nothing extra.**
+The execution path runs in Rust with zero JVM and zero external database. Everyday commands like `open`, `scroll`, `zoom`, and `undo` skip the model and target `<= 25ms` p50.
 
-**Use the models you already have.**
-Auto-detects installed `Codex CLI`, `Claude Code CLI`, and `Gemini CLI` — each isolated in an `0o700` read-only / tool-disabled temp sandbox with `0o600` redacted JPEGs cleaned up on drop. Also supports local engines (`Ollama`, `LM Studio`, `vLLM`) and 11 global and China API presets (17 built-in presets total), with macOS Keychain storage (private local file on Windows/Linux) and secret-free JSON export/import.
+**Works with what you already have.**
+Reuse installed `Codex CLI`, `Claude Code CLI`, or `Gemini CLI` logins inside isolated read-only temp sandboxes. Prefer fully local models? Connect `Ollama`, `LM Studio`, or `vLLM`. Or bring an API key for one of 11 cloud presets.
 
-**Quiet until you need it.**
-A floating pill HUD stays out of your way. Per-display click-through overlay windows draw an independent AI cursor, highlights, and a drag-to-grant `PermissionDock`. The desktop UI ships in 5 languages (`en`, `zh-CN`, `ja`, `es`, `ko` — 333 keys × 5).
+**Present when you ask. Quiet when you don't.**
+A compact floating pill stays near the edge of your screen until needed, paired with click-through overlays, an independent AI cursor, and a drag-to-grant permission dock.
 
-**Safety that cannot be talked around.**
-Moving your mouse or typing pauses execution immediately. `Esc ×2` stops everything. Password fields are masked before frames leave the device. `keep_local` blocks all cloud egress, including cloud-backed CLIs. Optional enterprise governance (`MateGovern`, `MateHive`, `MateOne`) communicates over a decoupled SPI that can only tighten rules — never weaken `dive-safety`.
+**Control is built in, not bolted on.**
+Move your mouse or type, and MateDive pauses immediately. Press `Esc ×2` to stop everything. Password fields are masked before frames leave your machine.
 
 ---
 
 ## How It Works
 
+MateDive runs a continuous, safety-gated loop: observe the screen and UI tree, choose the fastest valid path (local instant command or model/CLI), perform native OS actions, and verify the result on screen before finishing.
+
 <p align="center">
-  <img src="assets/diagrams/execution-flow.png" alt="MateDive Real-Time Execution Pipeline" width="100%" />
+  <img src="assets/diagrams/execution-flow.png" alt="MateDive execution loop: Observe, Understand, Act, Verify" width="100%" />
 </p>
 
 <p align="center">
-  <sub>Vector source: <a href="assets/diagrams/execution-flow.svg">assets/diagrams/execution-flow.svg</a></sub>
+  <sub>Editable source: <a href="assets/diagrams/execution-flow.svg">assets/diagrams/execution-flow.svg</a></sub>
 </p>
 
-### Operating Modes
+### Four Operating Modes
 
-| Mode | Acts on OS | Behavior |
+| Mode | Acts on OS | Best for |
 | :--- | :--- | :--- |
-| **Dry-run** | No | Plans and audits actions without posting OS events. |
-| **Guide** | Never | Points, highlights, and explains using non-mutating verbs only. |
-| **Background** | Target app | Acts via Accessibility and targeted events without stealing focus. |
-| **Drive** | Real HID | Drives mouse and keyboard under safety gates. Default on desktop startup unless restricted by governance policy. |
+| **Dry-run** | No | Previewing plans and safety decisions without touching your desktop. |
+| **Guide** | Never | Pointing, highlighting, and explaining what to click next. |
+| **Background** | Target app | Acting through Accessibility and targeted events without stealing focus. |
+| **Drive** | Real mouse & keyboard | Full desktop execution under safety gates. Default on desktop startup unless restricted by policy. |
+
+---
+
+## Key Features
+
+- **Floating Pill & Overlay** — Minimal workspace deck, independent AI cursor, screen highlights, and a step-by-step `PermissionDock` for macOS privacy permissions.
+- **Three Execution Channels** — Deterministic local commands (`<= 25ms` p50 target), live voice and vision sessions (`OpenAI Realtime` / `Gemini Live`), and a multi-turn streaming planner with mid-flight steering.
+- **Bring Any Model or CLI** — Auto-detects local CLIs and local model engines, supports 17 built-in presets, speed/resolution tuning, session spend limits, and secret-free JSON export/import.
+- **Five-Language Desktop UI** — Ships in `en`, `zh-CN`, `ja`, `es`, and `ko` (333 keys kept in parity).
+- **MCP Ready** — Built-in 9-tool MCP server (loopback HTTP and cancel-safe, preemptible `stdio`) with one-command setup for `claude-code`, `codex`, `opencode`, `cursor`, and `antigravity`.
 
 ---
 
 ## Architecture
 
+Four clean layers keep real-time desktop control fast and standalone. Models, CLIs, and enterprise governance plug in from the side as optional capabilities.
+
 <p align="center">
-  <img src="assets/diagrams/architecture.png" alt="MateDive System Architecture" width="100%" />
+  <img src="assets/diagrams/architecture.png" alt="MateDive four-layer architecture" width="100%" />
 </p>
 
 <p align="center">
-  <sub>Vector source: <a href="assets/diagrams/architecture.svg">assets/diagrams/architecture.svg</a></sub>
+  <sub>Editable source: <a href="assets/diagrams/architecture.svg">assets/diagrams/architecture.svg</a> · Detailed 16-crate dependency graph: <a href="docs/architecture/overview.md">docs/architecture/overview.md</a></sub>
 </p>
 
-### Workspace Layout
+---
 
-| Path | Responsibility |
-| :--- | :--- |
-| `apps/desktop/` | Tauri 2 (`src-tauri`) + React 19 + TypeScript + Vite + Tailwind CSS 4 desktop app and 5-language UI. |
-| `crates/dive-protocol`, `dive-safety`, `dive-governance` | Wire v1 protocol, typed `Command` AST, fail-closed `SafetyGate`, `keep_local` egress, `LocalGovernance` SPI, and rotating `0o600` audit JSONL. |
-| `crates/dive-runtime`, `dive-model`, `dive-live`, `dive-voice` | Agent Harness, instant channel, `StreamGuard`, multimodal CLI/local/cloud adapters, live audio (`OpenAI Realtime` / `Gemini Live`), and `EnergyVAD`. |
-| `crates/dive-capture`, `dive-vision`, `dive-grounding`, `dive-action`, `dive-overlay` | Delta-gated capture, Accessibility table & 3-tier resolver, coordinate mapping, action execution, and platform-agnostic overlay math/state. |
-| `crates/dive-macos`, `dive-windows`, `dive-linux`, `dive-mcp` | Native OS adapters and 9-tool typed MCP server (loopback HTTP & cancel-safe, preemptible `stdio`). |
-| `protocols/`, `integrations/java-governance/`, `tests/e2e/`, `benchmarks/`, `xtask/` | JSON Schema v1 contracts, optional Java/Spring Boot SPI spec, 5 E2E tests, 11 Criterion benchmarks, and verification tasks. |
+## Safety & Control
 
-### Platform Support
+Every action — whether from voice, a local command, a cloud model, a CLI, or MCP — passes through the same fail-closed safety gate.
 
-| Platform | Implementation | Status |
-| :--- | :--- | :--- |
-| **macOS** | Quartz, `SCStream`, Accessibility API, transparent click-through `NSWindow` | Runtime-verified locally & in CI |
-| **Windows** | Pure Rust `windows-sys` GDI, `SendInput`, UIPI gate, low-level hooks, `windows 0.62` UIA | Cross-compiled locally; built & tested on CI (`windows-latest`) |
-| **Linux (X11)** | `x11rb` X11/RandR/XTest, `XInput2` takeover monitor, `zbus 6.8` AT-SPI2 | Cross-compiled locally; built & tested on CI (`ubuntu-24.04`) |
-| **Linux (Wayland)** | `grim` screen capture | Capture-only; input injection fail-closed pending RemoteDesktop/EIS portal consent |
+- **Instant takeover** — Physical mouse movement or typing pauses execution immediately.
+- **Emergency stop** — Double-tap `Esc` to halt all actions and release held keys or mouse buttons.
+- **Privacy by default** — Password fields are masked before screenshots leave the device. Turning on `keep_local` blocks all cloud egress, including cloud-backed CLIs.
+- **Isolated CLI execution** — `Codex`, `Claude Code`, and `Gemini` CLIs run in fresh `0o700` read-only / tool-disabled temp directories with `0o600` JPEGs removed on exit.
+- **Local-only governance by default** — Audit logs write to rotating `0o600` local JSONL files. Optional Java/Spring Boot control planes (`MateGovern`, `MateHive`, `MateOne`) communicate over a decoupled SPI that can only tighten rules — never weaken local safety.
 
 ---
 
 ## Quick Start
 
+### Prerequisites
+
+- **Rust** `1.95+` stable toolchain (Edition `2024`, Cargo Resolver `3`)
+- **Node.js** `20+` and `npm`
+- **macOS 14+** for the runtime-verified desktop app (see [Platform Support](#platform-support) for Windows & Linux)
+
+### Run & Build
+
 ```bash
-# Run full verification (frontend, fmt, clippy -D warnings, tests, schemas, smoke, doctor, cross-checks)
+# Verify frontend, formatting, lints, tests, schemas, CLI smoke/doctor, and cross-checks
 ./scripts/verify.sh
 
 # Run the desktop app in development
 cd apps/desktop && npm install && npx tauri dev
 
-# Build macOS desktop bundles (.app / .dmg)
+# Build macOS desktop bundles (.app and .dmg)
 cd apps/desktop && npx tauri build --bundles app,dmg
-
-# CLI diagnostics, instant safety replay, and MCP host wiring
-cargo run -p dive-runtime --bin matedive-cli -- smoke
-cargo run -p dive-runtime --bin matedive-cli -- doctor
-cargo run -p dive-runtime --bin matedive-cli -- connect cursor --dry-run --json
-printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | cargo run -p dive-runtime --bin matedive-cli -- mcp --stdio
 ```
+
+### First Launch & macOS Permissions
+
+On macOS, open **Workspace → Readiness & Privacy** and click any missing permission to open the drag-to-grant `PermissionDock`:
+
+1. **Screen Recording** — Required to read the screen *(macOS requires relaunching MateDive after granting)*.
+2. **Accessibility** — Required to inspect UI controls and send actions.
+3. **Input Monitoring** — Required to detect `Esc ×2` and physical takeover.
+4. **Microphone** *(optional)* — Only needed for voice input.
+
+### Configuration Examples
+
+**Desktop app (recommended):**
+Open **Settings → Models**. Detected CLIs (such as `Codex CLI`) or local engines (`Ollama`) appear at the top — click **Enable** to start right away.
+
+**CLI with environment variables:**
+
+```bash
+# Local Ollama (OpenAI-compatible)
+export MATEDIVE_PROVIDER=openai-compat
+export MATEDIVE_BASE_URL=http://127.0.0.1:11434/v1
+export MATEDIVE_MODEL=qwen2.5vl:7b
+
+# Or a multimodal CLI
+export MATEDIVE_PROVIDER=cli
+export MATEDIVE_BASE_URL=cli://codex
+export MATEDIVE_MODEL=default
+
+# Run diagnostics, an offline smoke test, or a single plan
+cargo run -p dive-runtime --bin matedive-cli -- doctor
+cargo run -p dive-runtime --bin matedive-cli -- smoke
+cargo run -p dive-runtime --bin matedive-cli -- plan --prompt "open Calculator" --fake
+
+# Preview MCP host integration (claude-code | codex | opencode | cursor | antigravity)
+cargo run -p dive-runtime --bin matedive-cli -- connect cursor --dry-run --json
+```
+
+---
+
+## Platform Support
+
+| Platform | Status | Notes |
+| :--- | :--- | :--- |
+| **macOS** | **Available** | Runtime-verified locally and in CI (`Quartz`, `SCStream`, Accessibility, transparent click-through `NSWindow`). |
+| **Windows** | **Experimental** | Pure-Rust backend (`windows-sys` GDI, `SendInput`, UIPI gate, UIA). Cross-compiled locally; built and tested in CI (`windows-latest`). |
+| **Linux (X11)** | **Experimental** | Pure-Rust backend (`x11rb` X11/XTest, `XInput2`, AT-SPI2). Cross-compiled locally; built and tested in CI (`ubuntu-24.04`). |
+| **Linux (Wayland)** | **Capture-only / Planned** | Screen capture works via `grim`. Pointer and keyboard injection remain fail-closed pending RemoteDesktop/EIS portal consent. |
+
+---
+
+## Model Integrations
+
+MateDive ships with **17 built-in presets**. Credentials are stored in **macOS Keychain** (private local credential file on Windows and Linux) and are never exported in JSON configs.
+
+| Category | Supported | Details |
+| :--- | :--- | :--- |
+| **Local CLIs** | `Codex CLI`, `Claude Code CLI`, `Gemini CLI` | Auto-detected; isolated `0o700` read-only / tool-disabled temp sandbox; blocked under `keep_local`. |
+| **Local Engines** | `Ollama`, `LM Studio`, `vLLM` | Auto-discovered on localhost; screenshots stay on device. |
+| **Cloud APIs** | 11 presets (`OpenAI`, `Anthropic`, `Gemini`, `OpenRouter`, `xAI`, `DeepSeek`, `Bailian`, `Zhipu`, `Moonshot`, `Volcengine`, `SiliconFlow`) | Shared credentials across roles, stratified HTTP/WS probes, speed & resolution tuning. |
+| **Live Audio** | `OpenAI Realtime`, `Gemini Live` | Full-duplex voice with `EnergyVAD`, barge-in, and safety-gated tool calls. |
+
+<p align="center">
+  <img src="assets/screenshots/settings-models.png" alt="MateDive minimalist model and CLI settings" width="520" />
+</p>
+
+<p align="center">
+  <sub>Minimalist Settings → Models view (real frontend capture; CLI cloud processing is explicitly disclosed inline).</sub>
+</p>
+
+---
+
+## FAQ, Known Limitations & Roadmap
+
+**Does `keep_local` block `Codex`, `Claude Code`, and `Gemini` CLIs?**
+Yes. Those CLIs process screenshots through their cloud services, so `keep_local` blocks them fail-closed. Use `Ollama`, `LM Studio`, or `vLLM` for strictly offline operation.
+
+**Why didn't Screen Recording take effect immediately on macOS?**
+macOS requires restarting the app after enabling Screen Recording. Use the **Relaunch** button inside the `PermissionDock`.
+
+**Where are API keys stored?**
+In macOS Keychain on macOS, or in a private owner-only file on Windows and Linux. Exported JSON configs never include secrets.
+
+**Why won't MateDive click or type on Wayland?**
+Wayland blocks unconsented synthetic input by design. MateDive stays fail-closed until RemoteDesktop/EIS portal support lands.
+
+### Known Limitations
+
+- Wayland input injection is not yet available (capture-only).
+- macOS Screen Recording requires an app relaunch after initial authorization.
+- Windows and Linux native runtime behavior is verified in CI rather than on macOS development machines.
+
+### Roadmap
+
+- **Wayland input** — RemoteDesktop / EIS portal consent flow.
+- **Windows & Linux parity** — Installer polish and live desktop runtime verification across common apps.
+- **Native `NSPanel` upgrade** — Full non-activating panel subclassing on macOS for zero focus disturbance.
+- **Enterprise governance** — Reference Java/Spring Boot control plane integration for `MateGovern`, `MateHive`, and `MateOne`.
 
 ---
 
 ## Documentation
 
-- [System Architecture](docs/architecture/overview.md)
+- [System Architecture & Crate DAG](docs/architecture/overview.md)
+- [Multi-Platform Roadmap](docs/architecture/multi-platform-roadmap.md)
 - [Freefall Parity Matrix](docs/architecture/freefall-parity-matrix.md)
-- [Engineering Standards](docs/harness/engineering-standards.md)
+- [Engineering & Safety Standards](docs/harness/engineering-standards.md)
 - [Development Ledger](docs/development/LEDGER.md)
-- [Java Governance Integration Spec](integrations/java-governance/README.md)
+- [Java Governance SPI Specification](integrations/java-governance/README.md)
+
+## Contributing
+
+Contributions are welcome. Keep changes minimal, preserve fail-closed safety invariants, and run `./scripts/verify.sh` before opening a pull request. See [Engineering & Safety Standards](docs/harness/engineering-standards.md) for testing and review expectations.
 
 ## License
 

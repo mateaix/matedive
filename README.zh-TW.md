@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/brand/matedive-logo.svg" alt="MateDive" width="332" height="80" />
+  <img src="assets/brand/matedive-logo.svg" alt="MateDive" width="316" height="76" />
 </p>
 
 <p align="center">
@@ -14,22 +14,24 @@
 <h2 align="center">意圖，即行動。</h2>
 
 <p align="center">
-  一個基於 Rust 的本機優先桌面 AI 代理人：看見你的螢幕，在真實應用中完成操作，並始終將控制權留在你手中。<br />
-  無 JVM，無外部資料庫，MIT 開源。
+  一個基於 Rust 的本機優先桌面 AI 代理人：<br />
+  理解螢幕、操作真實應用，並始終將控制權留在你手中。
 </p>
 
 <p align="center">
-  <code>v0.1.0</code> ·
-  <code>Rust 2024</code> ·
-  <code>Tauri 2 + React 19</code> ·
-  <code>macOS / Windows / Linux</code> ·
-  <code>MIT</code>
+  <a href="#快速開始">快速開始</a> ·
+  <a href="#架構">架構</a> ·
+  <a href="#安全與控制">安全</a> ·
+  <a href="#模型整合">模型</a> ·
+  <a href="#開源授權">MIT 授權</a>
 </p>
 
+---
+
+## 產品預覽
+
 <p align="center">
-  <img src="assets/screenshots/workspace-hud.png" alt="MateDive 工作台懸浮窗" width="48%" />
-  &nbsp;
-  <img src="assets/screenshots/settings-models.png" alt="MateDive 極簡模型設定" width="48%" />
+  <img src="assets/screenshots/workspace-hud.png" alt="MateDive 懸浮膠囊與工作台" width="520" />
 </p>
 
 <p align="center">
@@ -40,101 +42,211 @@
 
 ## 為什麼是 MateDive
 
-**原生速度，零冗餘負擔。**
-執行平面完全由 Rust（`Edition 2024`，Cargo Resolver `3`）撰寫。常見指令（`open`、`scroll`、`zoom`、`undo`）走本機確定性通道，無需呼叫大型模型，目標延遲 `<= 25ms`（p50）。
+**原生速度，零多餘負擔。**
+執行路徑由 Rust 原生建置，無 JVM，無外部資料庫。`open`、`scroll`、`zoom`、`undo` 等常見指令跳過大型模型，目標延遲 `<= 25ms`（p50）。
 
 **直接使用你已有的模型。**
-自動偵測本機 `Codex CLI`、`Claude Code CLI` 與 `Gemini CLI`——每次呼叫皆在獨立的 `0o700` 唯讀 / 停用工具暫存目錄中執行，遮罩截圖以 `0o600` 權限寫入並在結束時立即清理。同時支援本機引擎（`Ollama`、`LM Studio`、`vLLM`）以及 11 個國際/中國 API 預設（共 17 個內建預設），金鑰存於 macOS 鑰匙圈（Windows/Linux 使用私有本機憑證檔），設定支援無金鑰 JSON 匯出匯入。
+自動偵測本機已登入的 `Codex CLI`、`Claude Code CLI` 與 `Gemini CLI`，並在隔離的唯讀暫存目錄中執行。偏好完全離線？直連 `Ollama`、`LM Studio` 或 `vLLM`；也可填入 11 個主流雲端預設的 API Key。
 
 **需要時出現，平時安靜。**
-極簡懸浮膠囊貼合桌面邊緣，盡量不干擾目前工作；多螢幕穿透覆蓋層提供獨立 AI 游標、目標醒目提示及可拖入授權的 `PermissionDock`。桌面介面支援 5 種語言（`en`、`zh-CN`、`ja`、`es`、`ko` — **333 個 key × 5**）。
+極簡懸浮膠囊停靠於螢幕邊緣，搭配透明穿透覆蓋層、獨立 AI 游標與可拖入授權的引導框，盡量不干擾目前工作。
 
-**安全預設失敗阻斷，控制權始終歸你。**
-當你移動滑鼠或鍵入文字時，執行會立刻暫停；連按兩下 `Esc` 立即停止所有動作。密碼欄位在截圖離開裝置前即完成遮蔽；開啟 `keep_local` 會攔截所有雲端外傳（包含雲端驅動的 CLI）。選用的 Java/Spring Boot 企業治理介面（`MateGovern`、`MateHive`、`MateOne`）只允許收緊規則，絕不能削弱本機 `dive-safety`。
+**安全是結構，不是補丁。**
+一旦移動滑鼠或鍵入文字，執行會立刻暫停；連按兩下 `Esc` 緊急停止所有動作。密碼欄位在截圖離開裝置前即完成遮蔽。
 
 ---
 
 ## 運作方式
 
+MateDive 執行一個受安全閘門約束的極簡閉環：觀察螢幕與元件樹，選擇最快可用路徑（本機即時指令或受隔離的 CLI/模型），執行原生系統操作，並在完成後驗證螢幕變化。
+
 <p align="center">
-  <img src="assets/diagrams/execution-flow.png" alt="MateDive 即時執行管線" width="100%" />
+  <img src="assets/diagrams/execution-flow.png" alt="MateDive 執行閉環：Observe、Understand、Act、Verify" width="100%" />
 </p>
 
 <p align="center">
-  <sub>向量原始檔：<a href="assets/diagrams/execution-flow.svg">assets/diagrams/execution-flow.svg</a></sub>
+  <sub>可編輯原始檔：<a href="assets/diagrams/execution-flow.svg">assets/diagrams/execution-flow.svg</a></sub>
 </p>
 
 ### 四種協作模式
 
-| 模式 | 操作真實系統 | 行為說明 |
+| 模式 | 操作真實系統 | 適用情境 |
 | :--- | :--- | :--- |
-| **Dry-run（演練）** | 否 | 僅規劃並記錄稽核，不發送任何系統事件。 |
-| **Guide（引導）** | 否 | 僅使用無副作用指令進行指向、醒目提示與說明。 |
-| **Background（背景）** | 目標應用 | 透過無障礙樹與定向事件操作目標視窗，不搶焦點。 |
-| **Drive（接管）** | 真實鍵鼠 | 在安全閘門保護下驅動真實鍵鼠。桌面端預設以此模式就緒（仍受治理策略限制）。 |
+| **Dry-run（演練）** | 否 | 預覽執行計畫與安全判定，不觸碰真實桌面。 |
+| **Guide（引導）** | 否 | 僅用指向、醒目提示與文字引導下一步操作。 |
+| **Background（背景）** | 目標應用 | 透過無障礙樹與定向事件操作目標視窗，盡量不搶焦點。 |
+| **Drive（接管）** | 真實鍵鼠 | 在安全閘門保護下驅動真實鍵鼠。桌面端預設以此模式就緒（仍受策略限制）。 |
 
 ---
 
-## 系統架構
+## 核心特色
+
+- **極簡懸浮窗與覆蓋層** — 輕量工作台、獨立 AI 游標、目標醒目提示，以及分步引導授權的 macOS `PermissionDock`。
+- **三條執行通道** — 確定性本機即時指令（目標 `<= 25ms` p50）、全雙工即時語音與視覺（`OpenAI Realtime` / `Gemini Live`），以及支援中途修正的多輪串流規劃。
+- **模型與 CLI 自由切換** — 自動偵測本機 CLI 與本機引擎，內建 17 個預設，支援清晰度/速度檔位、工作階段預算上限與無金鑰 JSON 匯出匯入。
+- **五語言桌面介面** — 支援 `en`、`zh-CN`、`ja`、`es`、`ko`（333 個 key 完整對齊）。
+- **原生 MCP 接入** — 內建 9 工具 MCP 服務（迴路 HTTP 與可取消、可搶佔 `stdio`），一行指令對接 `claude-code`、`codex`、`opencode`、`cursor` 與 `antigravity`。
+
+---
+
+## 架構
+
+四層清晰邊界讓即時桌面控制維持快速、獨立與可驗證。模型、CLI 與企業治理皆作為選用的側向能力接入。
 
 <p align="center">
-  <img src="assets/diagrams/architecture.png" alt="MateDive 系統架構圖" width="100%" />
+  <img src="assets/diagrams/architecture.png" alt="MateDive 四層系統架構" width="100%" />
 </p>
 
 <p align="center">
-  <sub>向量原始檔：<a href="assets/diagrams/architecture.svg">assets/diagrams/architecture.svg</a></sub>
+  <sub>可編輯原始檔：<a href="assets/diagrams/architecture.svg">assets/diagrams/architecture.svg</a> · 完整 16 個 crate 相依圖：<a href="docs/architecture/overview.md">docs/architecture/overview.md</a></sub>
 </p>
 
-### 專案結構
+---
 
-| 目錄 | 職責 |
-| :--- | :--- |
-| `apps/desktop/` | Tauri 2（`src-tauri`）+ React 19 + TypeScript + Vite + Tailwind CSS 4 桌面應用與五語言介面。 |
-| `crates/dive-protocol`, `dive-safety`, `dive-governance` | Wire v1 協定、型別化 `Command` AST、fail-closed `SafetyGate`、`keep_local` 外傳控制、`LocalGovernance` SPI 與 `0o600` 輪替稽核 JSONL。 |
-| `crates/dive-runtime`, `dive-model`, `dive-live`, `dive-voice` | Agent Harness、本機即時通道、`StreamGuard`、多模態 CLI/本機/雲端轉接器、即時語音（`OpenAI Realtime` / `Gemini Live`）與 `EnergyVAD`。 |
-| `crates/dive-capture`, `dive-vision`, `dive-grounding`, `dive-action`, `dive-overlay` | 變化閘控擷取、無障礙元件表與三層定位、座標映射、動作執行與跨平台覆蓋層狀態/動畫邏輯。 |
-| `crates/dive-macos`, `dive-windows`, `dive-linux`, `dive-mcp` | 三端原生轉接器 crate 與 9 工具型別化 MCP 服務（迴路 HTTP 與可取消、可搶佔 `stdio`）。 |
-| `protocols/`, `integrations/java-governance/`, `tests/e2e/`, `benchmarks/`, `xtask/` | JSON Schema v1 契約、選用 Java/Spring Boot 治理規範、5 項 E2E 測試、11 項 Criterion 基準與驗證工具。 |
+## 安全與控制
 
-### 多平台支援狀態
+所有指令——無論來自語音、本機快捷詞、雲端模型、CLI 或 MCP——都必須通過同一道預設失敗阻斷（fail-closed）的安全閘門。
 
-| 平台 | 實作方式 | 目前狀態 |
-| :--- | :--- | :--- |
-| **macOS** | Quartz、`SCStream`、Accessibility API、透明穿透 `NSWindow` | 已於本機與 CI 完成執行期實測 |
-| **Windows** | 純 Rust `windows-sys` GDI、`SendInput`、UIPI 閘門、低階鉤子、`windows 0.62` UIA | 本機已跨目標編譯；CI 原生建置與測試（`windows-latest`） |
-| **Linux (X11)** | `x11rb` X11/RandR/XTest、`XInput2` 接管監聽、`zbus 6.8` AT-SPI2 | 本機已跨目標編譯；CI 原生建置與測試（`ubuntu-24.04`） |
-| **Linux (Wayland)** | `grim` 螢幕擷取 | 僅擷取；鍵鼠注入在取得 RemoteDesktop/EIS Portal 授權前保持 fail-closed |
+- **隨時接管** — 偵測到真實滑鼠移動或鍵盤輸入，立刻暫停執行。
+- **緊急停止** — 連按兩下 `Esc` 停止所有動作，並自動釋放按住的按鍵與滑鼠按鈕。
+- **隱私優先** — 密碼欄位在截圖離開裝置前完成遮蔽；開啟 `keep_local` 後會攔截一切雲端外傳（包含雲端驅動的 CLI）。
+- **CLI 沙箱隔離** — `Codex`、`Claude Code`、`Gemini` CLI 在獨立的 `0o700` 唯讀 / 停用工具暫存目錄執行，暫存 `0o600` JPEG 結束即刪。
+- **預設純本機治理** — 稽核紀錄寫入 `0o600` 輪替本機 JSONL。選用的 Java/Spring Boot 控制平面（`MateGovern`、`MateHive`、`MateOne`）透過解耦 SPI 接入，只能收緊規則，絕不能削弱本機安全。
 
 ---
 
 ## 快速開始
 
+### 安裝前提
+
+- **Rust** `1.95+` stable 工具鏈（Edition `2024`，Cargo Resolver `3`）
+- **Node.js** `20+` 與 `npm`
+- **macOS 14+**（用於執行已實測的 macOS 桌面應用；Windows/Linux 狀態見[平台支援](#平台支援)）
+
+### 執行與建置
+
 ```bash
-# 執行全量驗證（前端、fmt、clippy -D warnings、全部測試、schema、smoke、doctor、跨端編譯）
+# 執行完整驗證（前端、fmt、clippy -D warnings、全部測試、schema、smoke、doctor、跨端編譯）
 ./scripts/verify.sh
 
 # 開發模式啟動桌面應用
 cd apps/desktop && npm install && npx tauri dev
 
-# 建置 macOS 安裝檔（.app / .dmg）
+# 建置 macOS 安裝檔（.app 與 .dmg）
 cd apps/desktop && npx tauri build --bundles app,dmg
+```
 
-# CLI 診斷、安全重放與 MCP 宿主接入
-cargo run -p dive-runtime --bin matedive-cli -- smoke
+### 首次使用與 macOS 權限
+
+開啟 **工作台 → 就緒檢查與隱私**，點擊未授權項目即可喚起可拖入授權的 `PermissionDock`：
+
+1. **螢幕錄製** — 用於讀取螢幕畫面（*授權後需重新啟動 MateDive 才會生效*）。
+2. **輔助使用** — 用於讀取介面元件並執行操作。
+3. **輸入監控** — 用於監聽連按兩下 `Esc` 與真實鍵鼠接管。
+4. **麥克風**（*選用*）— 僅語音輸入時需要。
+
+### 設定範例
+
+**桌面端（推薦）：**
+開啟 **設定 → 模型**。本機已偵測到的 CLI（如 `Codex CLI`）或本機引擎（如 `Ollama`）會置頂顯示，點擊 **啟用** 即可開始使用。
+
+**命令列環境變數：**
+
+```bash
+# 連線本機 Ollama（OpenAI 相容介面）
+export MATEDIVE_PROVIDER=openai-compat
+export MATEDIVE_BASE_URL=http://127.0.0.1:11434/v1
+export MATEDIVE_MODEL=qwen2.5vl:7b
+
+# 或使用多模態 CLI
+export MATEDIVE_PROVIDER=cli
+export MATEDIVE_BASE_URL=cli://codex
+export MATEDIVE_MODEL=default
+
+# 執行診斷、離線冒煙或單次規劃
 cargo run -p dive-runtime --bin matedive-cli -- doctor
+cargo run -p dive-runtime --bin matedive-cli -- smoke
+cargo run -p dive-runtime --bin matedive-cli -- plan --prompt "open Calculator" --fake
+
+# 預覽 MCP 宿主接入（claude-code | codex | opencode | cursor | antigravity）
 cargo run -p dive-runtime --bin matedive-cli -- connect cursor --dry-run --json
-printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | cargo run -p dive-runtime --bin matedive-cli -- mcp --stdio
 ```
 
 ---
 
-## 相關文件
+## 平台支援
 
-- [系統架構說明](docs/architecture/overview.md)
+| 平台 | 狀態 | 說明 |
+| :--- | :--- | :--- |
+| **macOS** | **已可用** | 已於本機與 CI 完成執行期實測（`Quartz`、`SCStream`、Accessibility、透明穿透 `NSWindow`）。 |
+| **Windows** | **實驗性** | 純 Rust 後端（`windows-sys` GDI、`SendInput`、UIPI 閘門、UIA）。本機已跨目標編譯；CI 原生建置與測試（`windows-latest`）。 |
+| **Linux (X11)** | **實驗性** | 純 Rust 後端（`x11rb` X11/XTest、`XInput2`、AT-SPI2）。本機已跨目標編譯；CI 原生建置與測試（`ubuntu-24.04`）。 |
+| **Linux (Wayland)** | **僅擷取 / 規劃中** | 可透過 `grim` 擷取畫面；鍵鼠注入在取得 RemoteDesktop/EIS Portal 授權前保持 fail-closed。 |
+
+---
+
+## 模型整合
+
+內建 **17 個預設**。金鑰儲存於 **macOS 鑰匙圈**（Windows 與 Linux 使用私有本機憑證檔），匯出 JSON 時絕不包含金鑰。
+
+| 類別 | 支援清單 | 說明 |
+| :--- | :--- | :--- |
+| **本機 CLI** | `Codex CLI`、`Claude Code CLI`、`Gemini CLI` | 自動偵測；`0o700` 唯讀 / 停用工具暫存沙箱；開啟 `keep_local` 時自動攔截。 |
+| **本機引擎** | `Ollama`、`LM Studio`、`vLLM` | 自動發現本機服務；截圖全程不離機。 |
+| **雲端 API** | 11 個預設（`OpenAI`、`Anthropic`、`Gemini`、`OpenRouter`、`xAI`、`DeepSeek`、百煉、智譜、Moonshot、火山引擎、矽基流動） | 憑證跨角色共用，分層 HTTP/WS 測試，支援速度與清晰度調校。 |
+| **即時語音** | `OpenAI Realtime`、`Gemini Live` | 全雙工語音，`EnergyVAD`、隨時打斷與受安全閘門保護的工具呼叫。 |
+
+<p align="center">
+  <img src="assets/screenshots/settings-models.png" alt="MateDive 極簡模型與 CLI 設定" width="520" />
+</p>
+
+<p align="center">
+  <sub>極簡「設定 → 模型」介面（真實前端擷取；CLI 雲端處理截圖已於介面內明確揭露）。</sub>
+</p>
+
+---
+
+## 常見問題、已知限制與 Roadmap
+
+**開啟 `keep_local` 後，`Codex`、`Claude Code`、`Gemini` CLI 會被攔截嗎？**
+會。這些 CLI 會透過各自雲端服務處理截圖，因此 `keep_local` 會 fail-closed 攔截。如需嚴格離線，請使用 `Ollama`、`LM Studio` 或 `vLLM`。
+
+**為什麼在 macOS 上開啟「螢幕錄製」後沒有立即生效？**
+macOS 機制要求重新啟動應用才會生效。點擊 `PermissionDock` 裡的 **重新啟動** 按鈕即可。
+
+**API Key 儲存在哪裡？**
+macOS 儲存於系統鑰匙圈；Windows 與 Linux 儲存於僅目前使用者可讀寫的私有本機檔案。匯出的 JSON 永不包含金鑰。
+
+**為什麼 Wayland 下無法點擊或輸入？**
+Wayland 預設禁止未經授權的合成輸入。在 RemoteDesktop/EIS Portal 授權流程接入前，MateDive 保持 fail-closed。
+
+### 已知限制
+
+- Wayland 暫不支援鍵鼠注入（僅支援畫面擷取）。
+- macOS 首次開啟「螢幕錄製」後需要重新啟動應用。
+- Windows 與 Linux 原生執行期驗證目前在 CI 中執行，尚未於本機 macOS 開發機覆蓋。
+
+### Roadmap
+
+- **Wayland 輸入支援** — 接入 RemoteDesktop / EIS Portal 授權流程。
+- **Windows 與 Linux 體驗對齊** — 完善安裝檔與真實桌面應用相容性測試。
+- **原生 `NSPanel` 升級** — 在 macOS 上升級為完整的無焦點 `NSPanel` 子類。
+- **企業治理對接** — 提供面向 `MateGovern`、`MateHive`、`MateOne` 的 Java/Spring Boot 控制平面參考實作。
+
+---
+
+## 文件
+
+- [系統架構與 Crate 相依圖](docs/architecture/overview.md)
+- [多平台演進路線圖](docs/architecture/multi-platform-roadmap.md)
 - [Freefall 對標矩陣](docs/architecture/freefall-parity-matrix.md)
 - [工程與安全規範](docs/harness/engineering-standards.md)
 - [開發演進紀錄](docs/development/LEDGER.md)
-- [Java 企業治理整合規範](integrations/java-governance/README.md)
+- [Java 治理 SPI 規範](integrations/java-governance/README.md)
+
+## 參與貢獻
+
+歡迎提交 PR。請保持改動克制、守住 fail-closed 安全不變量，並在提交前通過 `./scripts/verify.sh`。詳細規範請參閱 [工程與安全規範](docs/harness/engineering-standards.md)。
 
 ## 開源授權
 
