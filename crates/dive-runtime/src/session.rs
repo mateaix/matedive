@@ -1002,14 +1002,35 @@ impl Session {
     }
 
     pub async fn set_mode(&self, next: Mode) -> Result<Mode, String> {
+        self.set_mode_with_consent(next, false).await
+    }
+
+    /// Atomically checks governance policy first, then updates `drive_consent` (when
+    /// `grant_consent && next.requires_consent()`) and switches `mode` under lock.
+    /// On policy denial, never mutates `drive_consent`, `mode`, approvals, or `kill_switch`.
+    pub async fn set_mode_with_consent(
+        &self,
+        next: Mode,
+        grant_consent: bool,
+    ) -> Result<Mode, String> {
         let policy = self.governance.effective_policy().await;
         if !policy.allowed_modes.contains(&next) {
             return Err(format!("mode `{}` disallowed by governance policy", next.as_str()));
         }
-        if next.requires_consent() && (!*self.drive_consent.lock() || !policy.allow_drive_mode) {
+        if next.requires_consent() && !policy.allow_drive_mode {
             return Err(
                 "Drive mode requires explicit local consent and policy approval".to_string()
             );
+        }
+        let mut consent_guard = self.drive_consent.lock();
+        if next.requires_consent() && !*consent_guard {
+            if grant_consent {
+                *consent_guard = true;
+            } else {
+                return Err(
+                    "Drive mode requires explicit local consent and policy approval".to_string()
+                );
+            }
         }
         self.approvals.cancel();
         self.clear_approved_clipboard_note();

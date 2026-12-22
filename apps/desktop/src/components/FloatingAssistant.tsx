@@ -521,16 +521,6 @@ export function FloatingAssistant() {
     }
   };
 
-  const handleConsent = async (consent: boolean) => {
-    if (!isTauriHost()) return;
-    try {
-      await invoke('set_drive_consent', { consent });
-      await refresh();
-    } catch (err) {
-      showError(err);
-    }
-  };
-
   const handleKeepLocal = async (enabled: boolean) => {
     if (!isTauriHost()) return;
     try {
@@ -1473,7 +1463,6 @@ export function FloatingAssistant() {
                 status={status}
                 attached={attached}
                 onMode={(mode) => void handleMode(mode)}
-                onConsent={(allow) => void handleConsent(allow)}
                 onKeepLocal={(enabled) => void handleKeepLocal(enabled)}
                 t={t}
               />

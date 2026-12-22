@@ -2250,6 +2250,12 @@ Independent reviewer subagent (`R57 Grand Final Adversarial Reviewer`) initially
 - Added `whitespace-pre-wrap break-words` to `IntentOverview.tsx` (and `SessionActivity.tsx`) so multi-line summaries render with preserved line breaks.
 - Verification: `./scripts/verify.sh` **ALL PASS** (`71s`; Vitest **43/43**, **322 keys × 5**, `tsc` + Vite build, `cargo fmt`, `clippy -D warnings`, workspace tests, schemas, CLI `smoke`/`doctor`, cross checks); Independent review (`Multiline Display Parser Reviewer`): initial **NO-GO** (0 P0 / 1 P1 / 3 P2) -> all fixed + regression tests added -> re-review **GO (0 P0 / 0 P1)**.
 
+### Feature — Default Desktop Startup to Drive Mode (Atomic Consent + Governance Preserved)
+- Added atomic `Session::set_mode_with_consent(&self, next: Mode, grant_consent: bool)` in `crates/dive-runtime/src/session.rs` (`set_mode` delegates with `grant_consent = false`). Checks `governance.effective_policy().await`, `allowed_modes`, and `allow_drive_mode` *before* acquiring `drive_consent` -> `mode` locks, eliminating transient consent leaks, rollbacks, and spurious `kill_switch` triggers.
+- Added `init_desktop_default_mode` (called during desktop startup) and updated `set_mode` IPC in `apps/desktop/src-tauri/src/lib.rs` to delegate to `set_mode_with_consent(mode, mode == Mode::Drive).await`. Added `desktop_default_mode_starts_in_drive_and_respects_governance_deny` covering default `Drive`, `allow_drive_mode = false`, and `allowed_modes` excluding `Drive` (all asserting `!killed`).
+- Removed the Drive lock gate and `allow Drive mode` checkbox row from `apps/desktop/src/components/deck/ModeControls.tsx` and unused `handleConsent` from `FloatingAssistant.tsx` (keeping conservative `'dry-run'` fallback when `status === null`). Narrowed `errorGuide.ts` match (`mode \`drive\` disallowed by governance policy` + `explicit local consent and policy approval`) with unit tests.
+- Verification: `./scripts/verify.sh` **ALL PASS** (`35s`; Vitest **43/43**, **322 keys × 5**, `tsc` + Vite build, `cargo fmt`, `clippy -D warnings`, workspace tests, schemas, CLI `smoke`/`doctor`, cross checks); Independent review (`Default Drive Mode Reviewer`): initial **NO-GO** (0 P0 / 1 P1 / 4 P2) -> fixed atomic `set_mode_with_consent` + P2s -> re-review **GO (0 P0 / 0 P1)** + final 1-line `errorGuide.ts` narrowing verified with `npm test && npm run build`.
+
 
 
 

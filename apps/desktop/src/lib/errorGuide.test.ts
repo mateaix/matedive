@@ -59,6 +59,13 @@ describe('errorGuide', () => {
       classifyErrorGuide('Drive mode lacks consent or policy permission', 'macos', t).text,
     ).toBe('command.errDriveConsent');
     expect(
+      classifyErrorGuide('mode `drive` disallowed by governance policy', 'macos', t).text,
+    ).toBe('command.errDriveConsent');
+    expect(
+      classifyErrorGuide('Drive mode requires explicit local consent and policy approval', 'macos', t)
+        .text,
+    ).toBe('command.errDriveConsent');
+    expect(
       classifyErrorGuide('mutating commands are disabled in Guide mode', 'macos', t).text,
     ).toBe('command.errGuideReadOnly');
     expect(classifyErrorGuide('open exited with status exit status: 1', 'macos', t).text).toBe(

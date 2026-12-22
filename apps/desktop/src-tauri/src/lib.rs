@@ -548,6 +548,10 @@ fn set_locale(
     Ok(parsed)
 }
 
+pub(crate) async fn init_desktop_default_mode(session: &Session) {
+    let _ = session.set_mode_with_consent(Mode::Drive, true).await;
+}
+
 #[tauri::command]
 async fn set_mode(
     window: WebviewWindow,
@@ -555,7 +559,7 @@ async fn set_mode(
     mode: Mode,
 ) -> Result<Mode, String> {
     require_window(&window, "main")?;
-    let next = state.session.set_mode(mode).await?;
+    let next = state.session.set_mode_with_consent(mode, mode == Mode::Drive).await?;
     state.session.clear_paused_prompt();
     state.overlay.cancel_confirm("Mode changed");
     state.overlay.set_state(BuddyVisualState::Idle, None);
@@ -2349,6 +2353,7 @@ pub fn run() {
     }
     session.set_keep_local(persisted.keep_local);
     session.set_budget_limit_micro_usd(persisted.max_budget_micro_usd);
+    tauri::async_runtime::block_on(init_desktop_default_mode(&session));
 
     let overlay = Arc::new(OverlayController::new());
     let voice = Arc::new(VoiceController::new());
@@ -2882,5 +2887,42 @@ mod tests {
         ];
         assert_eq!(super::extract_reply_text(&only_type, &extras), None);
         assert_eq!(super::extract_reply_text(&[], &extras), None);
+    }
+
+    #[tokio::test]
+    async fn desktop_default_mode_starts_in_drive_and_respects_governance_deny() {
+        use dive_governance::{LocalGovernance, PolicyEngine};
+        use dive_runtime::Session;
+        use std::sync::Arc;
+
+        let gov = Arc::new(LocalGovernance::new(None));
+        let session = Session::new(dive_action::fake_backends(), gov);
+        super::init_desktop_default_mode(&session).await;
+        assert_eq!(session.mode(), dive_protocol::Mode::Drive);
+        assert!(session.status().await.drive_consent);
+
+        let deny_gov = Arc::new(LocalGovernance::new(None));
+        let mut policy = deny_gov.effective_policy().await;
+        policy.version += 1;
+        policy.allow_drive_mode = false;
+        deny_gov.apply_remote_policy(policy).await.unwrap();
+        let denied_session = Session::new(dive_action::fake_backends(), deny_gov);
+        super::init_desktop_default_mode(&denied_session).await;
+        assert_eq!(denied_session.mode(), dive_protocol::Mode::DryRun);
+        assert!(!denied_session.status().await.drive_consent);
+        assert!(!denied_session.status().await.killed);
+
+        // Governance excluding Mode::Drive from allowed_modes also fails closed cleanly.
+        let excl_gov = Arc::new(LocalGovernance::new(None));
+        let mut excl_policy = excl_gov.effective_policy().await;
+        excl_policy.version += 1;
+        excl_policy.allowed_modes = vec![dive_protocol::Mode::DryRun, dive_protocol::Mode::Guide];
+        excl_policy.allow_drive_mode = true;
+        excl_gov.apply_remote_policy(excl_policy).await.unwrap();
+        let excl_session = Session::new(dive_action::fake_backends(), excl_gov);
+        super::init_desktop_default_mode(&excl_session).await;
+        assert_eq!(excl_session.mode(), dive_protocol::Mode::DryRun);
+        assert!(!excl_session.status().await.drive_consent);
+        assert!(!excl_session.status().await.killed);
     }
 }

@@ -100,6 +100,8 @@ export function matchKnownErrorGuide(
   }
   if (
     lower.includes('drive mode lacks consent') ||
+    lower.includes('mode `drive` disallowed by governance policy') ||
+    lower.includes('explicit local consent and policy approval') ||
     (lower.includes('drive mode') && lower.includes('policy permission'))
   ) {
     return { tone: 'error', text: t('command.errDriveConsent'), action: null };
