@@ -190,7 +190,7 @@ export function IntentOverview({
             />
           ) : null}
           <div className="min-w-0 flex-1 space-y-2">
-            <div>{output}</div>
+            <div className="whitespace-pre-wrap break-words">{output}</div>
             {!working && outputAction && (
               <button
                 type="button"

@@ -515,7 +515,7 @@ fn is_pressable_ax_role(role: &str) -> bool {
 fn format_parse_recovery_note(err: &str) -> String {
     let safe_err: String = dive_safety::redact(err, &[]).chars().take(120).collect();
     format!(
-        "Command syntax error ({safe_err:?}); the malformed line was NOT executed. Emit ONLY valid single-line commands from the supported grammar (one command per line, no prose, properly quoted strings, valid coordinates/keys; use \\n for line breaks inside say/done)."
+        "Command syntax error ({safe_err:?}); the malformed line was NOT executed. Emit ONLY valid commands from the supported grammar (no prose, properly quoted strings, valid coordinates/keys; for summaries or answers wrap your entire reply in done \"...\", using \\n for line breaks)."
     )
 }
 
@@ -1746,9 +1746,20 @@ impl Brain {
                     // Parse & ground ALL complete lines currently buffered in this chunk before
                     // executing any of them (prevents partial side effects on malformed tails).
                     let mut chunk_batch: Vec<(Command, Option<u32>, bool)> = Vec::new();
-                    while let Some(nl) = raw_buf.find('\n') {
-                        let line = raw_buf[..nl].to_string();
-                        raw_buf.drain(..=nl);
+                    loop {
+                        let line = match dive_protocol::command::take_next_command_record(
+                            &mut raw_buf,
+                            false,
+                        ) {
+                            dive_protocol::command::CommandRecord::Pending => break,
+                            dive_protocol::command::CommandRecord::Capped => {
+                                raw_buf.clear();
+                                parse_err =
+                                    Some(dive_protocol::LineError::UnterminatedQuote.to_string());
+                                break;
+                            }
+                            dive_protocol::command::CommandRecord::Complete(line) => line,
+                        };
                         match resolve_line_with_grounding_scaled(
                             &line,
                             latest_table.as_ref(),
@@ -1759,8 +1770,7 @@ impl Brain {
                             Ok(resolved) => {
                                 let gn = resolved.grounded_element;
                                 let already_scaled = resolved.already_scaled;
-                                let entries = parser.feed(&format!("{}\n", resolved.line), &ctx);
-                                for entry in entries {
+                                if let Some(entry) = parser.parse_record(&resolved.line, &ctx) {
                                     if self.speculative_streaming {
                                         match entry {
                                             Ok(c) => chunk_batch.push((c, gn, already_scaled)),
@@ -1772,9 +1782,6 @@ impl Brain {
                                     } else {
                                         parsed.push((entry, gn, already_scaled));
                                     }
-                                }
-                                if parse_err.is_some() {
-                                    break;
                                 }
                             }
                             Err(err) => {
@@ -1977,34 +1984,53 @@ impl Brain {
             if !steered_mid_turn && !done && !end_turn {
                 if !guard.diverged {
                     if !guard.truncated && !raw_buf.trim().is_empty() {
-                        match resolve_line_with_grounding_scaled(
-                            &raw_buf,
-                            latest_table.as_ref(),
-                            &ctx,
-                            coord_scale_x,
-                            coord_scale_y,
-                        ) {
-                            Ok(resolved) => {
-                                let gn = resolved.grounded_element;
-                                let already_scaled = resolved.already_scaled;
-                                for entry in parser.feed(&format!("{}\n", resolved.line), &ctx) {
-                                    parsed.push((entry, gn, already_scaled));
+                        loop {
+                            let line = match dive_protocol::command::take_next_command_record(
+                                &mut raw_buf,
+                                true,
+                            ) {
+                                dive_protocol::command::CommandRecord::Pending => break,
+                                dive_protocol::command::CommandRecord::Capped => {
+                                    raw_buf.clear();
+                                    parsed.push((
+                                        Err(dive_protocol::LineError::UnterminatedQuote),
+                                        None,
+                                        false,
+                                    ));
+                                    break;
                                 }
-                            }
-                            Err(err) => {
-                                if is_recoverable_grounding_error(&err)
-                                    && grounding_recoveries < MAX_GROUNDING_RECOVERIES
-                                    && turns < effective_max_turns
-                                {
-                                    grounding_recoveries += 1;
-                                    turn_notes.push(format_grounding_recovery_note(&err));
-                                    end_turn = true;
-                                } else {
-                                    self.emit(HarnessEvent::Finished {
-                                        status: RunStatus::Denied,
-                                        turns,
-                                    });
-                                    return Err(format!("grounding failed: {err}"));
+                                dive_protocol::command::CommandRecord::Complete(line) => line,
+                            };
+                            match resolve_line_with_grounding_scaled(
+                                &line,
+                                latest_table.as_ref(),
+                                &ctx,
+                                coord_scale_x,
+                                coord_scale_y,
+                            ) {
+                                Ok(resolved) => {
+                                    let gn = resolved.grounded_element;
+                                    let already_scaled = resolved.already_scaled;
+                                    if let Some(entry) = parser.parse_record(&resolved.line, &ctx) {
+                                        parsed.push((entry, gn, already_scaled));
+                                    }
+                                }
+                                Err(err) => {
+                                    if is_recoverable_grounding_error(&err)
+                                        && grounding_recoveries < MAX_GROUNDING_RECOVERIES
+                                        && turns < effective_max_turns
+                                    {
+                                        grounding_recoveries += 1;
+                                        turn_notes.push(format_grounding_recovery_note(&err));
+                                        end_turn = true;
+                                        break;
+                                    } else {
+                                        self.emit(HarnessEvent::Finished {
+                                            status: RunStatus::Denied,
+                                            turns,
+                                        });
+                                        return Err(format!("grounding failed: {err}"));
+                                    }
                                 }
                             }
                         }
@@ -5141,6 +5167,117 @@ mod tests {
         let sec_err = sec_brain.run("click password").await.unwrap_err();
         assert!(sec_err.contains("grounding failed") && sec_err.contains("secure"));
         assert_eq!(sec_turns.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn multiline_done_streams_cleanly_while_multiline_open_fails_closed() {
+        struct ChunkedProvider(&'static [&'static str]);
+        #[async_trait::async_trait]
+        impl dive_model::Provider for ChunkedProvider {
+            fn name(&self) -> &str {
+                "test-multiline"
+            }
+            async fn stream(
+                &self,
+                _req: dive_model::StreamRequest,
+            ) -> Result<dive_model::ProviderStream, dive_model::ProviderError> {
+                let mut items: Vec<Result<dive_model::StreamChunk, dive_model::ProviderError>> =
+                    self.0
+                        .iter()
+                        .map(|s| Ok(dive_model::StreamChunk::Plain((*s).to_string())))
+                        .collect();
+                items.push(Ok(dive_model::StreamChunk::Done { truncated: false }));
+                Ok(Box::pin(futures_util::stream::iter(items)))
+            }
+        }
+
+        let execs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        struct CountingInput(Arc<std::sync::atomic::AtomicUsize>);
+        impl dive_action::InputBackend for CountingInput {
+            fn execute(
+                &self,
+                _mode: Mode,
+                events: &[dive_action::PlannedEvent],
+            ) -> Result<dive_protocol::ObservedVia, String> {
+                if events.iter().any(|e| !matches!(e, dive_action::PlannedEvent::Noop)) {
+                    self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(dive_protocol::ObservedVia::HidEvents)
+            }
+            fn release_all(&self, _held: &mut dive_action::HeldState) {}
+        }
+
+        let mut backends = fake_backends();
+        backends.input = Box::new(CountingInput(execs.clone()));
+        let session = Arc::new(Session::new(backends, Arc::new(LocalGovernance::new(None))));
+        session.set_drive_consent(true);
+        session.set_mode(Mode::Drive).await.unwrap();
+
+        let brain = Brain::new(
+            session.clone(),
+            Arc::new(ChunkedProvider(&[
+                "done \"为您总结：\n",
+                "1. “AI”新闻\n",
+                "2. 模型发布\n",
+                "3. 芯片动态\"\n",
+            ])),
+            3,
+        )
+        .with_settle_delay(Duration::ZERO);
+        let rep = brain.run("直接总结").await.unwrap();
+        assert_eq!(rep.status, RunStatus::Completed);
+        assert_eq!(rep.turns, 1);
+        assert!(matches!(
+            &rep.records[0].command,
+            Command::Done { summary } if summary == "为您总结：\n1. “AI”新闻\n2. 模型发布\n3. 芯片动态"
+        ));
+
+        let bad_brain = Brain::new(
+            session.clone(),
+            Arc::new(ChunkedProvider(&["open \"https://a.com\nfoo\"\n"])),
+            2,
+        )
+        .with_settle_delay(Duration::ZERO);
+        let err = bad_brain.run("please launch bad url").await.unwrap_err();
+        assert!(err.starts_with("invalid model command:"), "err={err}");
+        assert_eq!(execs.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Non-speculative streaming mode handles multi-line done cleanly as well.
+        let buf_brain = Brain::new(
+            session.clone(),
+            Arc::new(ChunkedProvider(&["done \"第一条\n", "第二条\"\n"])),
+            2,
+        )
+        .with_speculative_streaming(false)
+        .with_settle_delay(Duration::ZERO);
+        let buf_rep = buf_brain.run("直接总结").await.unwrap();
+        assert_eq!(buf_rep.status, RunStatus::Completed);
+        assert!(matches!(
+            &buf_rep.records[0].command,
+            Command::Done { summary } if summary == "第一条\n第二条"
+        ));
+
+        // Truncated stream mid-multi-line `done` is dropped cleanly (never executes Done).
+        struct TruncatedMultilineProvider;
+        #[async_trait::async_trait]
+        impl dive_model::Provider for TruncatedMultilineProvider {
+            fn name(&self) -> &str {
+                "test-multiline-truncated"
+            }
+            async fn stream(
+                &self,
+                _req: dive_model::StreamRequest,
+            ) -> Result<dive_model::ProviderStream, dive_model::ProviderError> {
+                Ok(Box::pin(futures_util::stream::iter(vec![
+                    Ok(dive_model::StreamChunk::Plain("done \"partial\nline2".to_string())),
+                    Ok(dive_model::StreamChunk::Done { truncated: true }),
+                ])))
+            }
+        }
+        let trunc_brain = Brain::new(session, Arc::new(TruncatedMultilineProvider), 1)
+            .with_settle_delay(Duration::ZERO);
+        let trunc_rep = trunc_brain.run("直接总结").await.unwrap();
+        assert!(trunc_rep.records.is_empty());
     }
 
     #[tokio::test]

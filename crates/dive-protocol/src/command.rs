@@ -189,11 +189,190 @@ impl<'a> ParseContext<'a> {
     }
 }
 
+const MAX_MULTILINE_BYTES: usize = 16_384;
+const MAX_MULTILINE_LINES: usize = 80;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenQuote {
+    Ascii { escaped: bool, unescaped_quotes: usize },
+    Smart { depth: usize },
+}
+
+fn strip_prefix_decorations_raw(raw: &str) -> &str {
+    let mut s = raw.trim_start();
+    for prefix in ["- ", "* ", "• "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim_start();
+            break;
+        }
+    }
+    if let Some(dot) = s.find(". ")
+        && dot > 0
+        && s[..dot].bytes().all(|b| b.is_ascii_digit())
+    {
+        s = s[dot + 2..].trim_start();
+    }
+    if let Some(rest) = s.strip_prefix('`') {
+        s = rest.trim_start();
+    }
+    s
+}
+
+fn is_display_verb(verb: &str) -> bool {
+    matches!(
+        verb,
+        "say"
+            | "speak"
+            | "done"
+            | "finish"
+            | "note"
+            | "say:"
+            | "speak:"
+            | "done:"
+            | "finish:"
+            | "note:"
+    )
+}
+
+fn update_ascii_quote_state(s: &str, escaped: &mut bool, unescaped_quotes: &mut usize) {
+    for ch in s.chars() {
+        if *escaped {
+            *escaped = false;
+        } else if ch == '\\' {
+            *escaped = true;
+        } else if ch == '"' {
+            *unescaped_quotes += 1;
+        }
+    }
+}
+
+fn update_smart_quote_state(s: &str, depth: &mut usize) {
+    for ch in s.chars() {
+        if ch == '\u{201c}' {
+            *depth = depth.saturating_add(1);
+        } else if ch == '\u{201d}' {
+            *depth = depth.saturating_sub(1);
+        }
+    }
+}
+
+fn detect_open_display_quote(first_line: &str) -> Option<OpenQuote> {
+    let trimmed = strip_prefix_decorations_raw(first_line).trim_end_matches('\r');
+    let (raw_verb, rest) = trimmed.split_once(char::is_whitespace)?;
+    let verb = raw_verb.to_ascii_lowercase();
+    if !is_display_verb(&verb) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    if rest.starts_with('"') {
+        let mut escaped = false;
+        let mut unescaped_quotes = 0usize;
+        update_ascii_quote_state(rest, &mut escaped, &mut unescaped_quotes);
+        if unescaped_quotes % 2 == 1 {
+            // Trailing `\` at EOL is consumed by the `\r`/`\n` separator before line 2.
+            return Some(OpenQuote::Ascii { escaped: false, unescaped_quotes });
+        }
+    } else if !trimmed.contains('"') && rest.starts_with('\u{201c}') {
+        let mut depth = 0usize;
+        update_smart_quote_state(rest, &mut depth);
+        if depth > 0 {
+            return Some(OpenQuote::Smart { depth });
+        }
+    }
+    None
+}
+
+/// Outcome of extracting the next logical command record from a streaming buffer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CommandRecord {
+    Pending,
+    Complete(String),
+    /// A multi-line display command exceeded `MAX_MULTILINE_BYTES` or `MAX_MULTILINE_LINES`.
+    /// Callers must fail closed with `LineError::UnterminatedQuote` and discard continuation data.
+    Capped,
+}
+
+/// Extracts the next logical command record from `buf`.
+/// Normal commands are always split at a single `\n`. Only non-mutating display commands
+/// (`say`/`speak`/`done`/`finish`/`note`, with optional trailing `:`) that begin with an
+/// unclosed quote accumulate across lines up to `MAX_MULTILINE_BYTES` / `MAX_MULTILINE_LINES`.
+pub fn take_next_command_record(buf: &mut String, eof: bool) -> CommandRecord {
+    let Some(first_nl) = buf.find('\n') else {
+        if eof && !buf.is_empty() {
+            return CommandRecord::Complete(std::mem::take(buf));
+        }
+        return CommandRecord::Pending;
+    };
+
+    let first_line = &buf[..first_nl];
+    let Some(mut quote_state) = detect_open_display_quote(first_line) else {
+        let rec = buf[..first_nl].trim_end_matches('\r').to_string();
+        buf.drain(..=first_nl);
+        return CommandRecord::Complete(rec);
+    };
+
+    let mut end_pos = first_nl + 1;
+    let mut line_count = 1usize;
+
+    loop {
+        if end_pos > MAX_MULTILINE_BYTES || line_count >= MAX_MULTILINE_LINES {
+            buf.drain(..end_pos);
+            return CommandRecord::Capped;
+        }
+        if end_pos >= buf.len() {
+            if eof {
+                return CommandRecord::Complete(std::mem::take(buf));
+            }
+            return CommandRecord::Pending;
+        }
+        let Some(rel_nl) = buf[end_pos..].find('\n') else {
+            if eof {
+                if buf.len() > MAX_MULTILINE_BYTES {
+                    buf.clear();
+                    return CommandRecord::Capped;
+                }
+                return CommandRecord::Complete(std::mem::take(buf));
+            }
+            if buf.len() > MAX_MULTILINE_BYTES {
+                buf.drain(..end_pos);
+                return CommandRecord::Capped;
+            }
+            return CommandRecord::Pending;
+        };
+        let line_end = end_pos + rel_nl;
+        let segment = &buf[end_pos..line_end];
+        end_pos = line_end + 1;
+        line_count += 1;
+        if end_pos > MAX_MULTILINE_BYTES {
+            buf.drain(..end_pos);
+            return CommandRecord::Capped;
+        }
+        let closed = match &mut quote_state {
+            OpenQuote::Ascii { escaped, unescaped_quotes } => {
+                update_ascii_quote_state(segment, escaped, unescaped_quotes);
+                // Trailing `\` at EOL is consumed by the `\r`/`\n` separator before the next line.
+                *escaped = false;
+                *unescaped_quotes % 2 == 0
+            }
+            OpenQuote::Smart { depth } => {
+                update_smart_quote_state(segment, depth);
+                *depth == 0
+            }
+        };
+        if closed {
+            let rec = buf[..end_pos].trim_end_matches('\n').trim_end_matches('\r').to_string();
+            buf.drain(..end_pos);
+            return CommandRecord::Complete(rec);
+        }
+    }
+}
+
 /// Incremental line-oriented streaming parser for model output.
 #[derive(Debug, Default)]
 pub struct LineParser {
     buffer: String,
     in_fence: bool,
+    halted_capped: bool,
 }
 
 impl LineParser {
@@ -203,29 +382,67 @@ impl LineParser {
 
     /// Feeds a streamed text delta and returns completed parsed commands or errors.
     pub fn feed(&mut self, chunk: &str, ctx: &ParseContext<'_>) -> Vec<Result<Command, LineError>> {
+        if self.halted_capped {
+            return Vec::new();
+        }
         self.buffer.push_str(chunk);
         let mut out = Vec::new();
-        while let Some(pos) = self.buffer.find('\n') {
-            let line = self.buffer[..pos].to_string();
-            self.buffer.drain(..=pos);
-            if let Some(res) = self.handle_line(&line, ctx) {
-                out.push(res);
+        loop {
+            match take_next_command_record(&mut self.buffer, false) {
+                CommandRecord::Pending => break,
+                CommandRecord::Capped => {
+                    self.halted_capped = true;
+                    self.buffer.clear();
+                    out.push(Err(LineError::UnterminatedQuote));
+                    break;
+                }
+                CommandRecord::Complete(rec) => {
+                    if let Some(res) = self.handle_line(&rec, ctx) {
+                        out.push(res);
+                    }
+                }
             }
         }
         out
     }
 
-    /// Flushes the final line (skipped if the stream was truncated mid-line).
+    /// Flushes the final record (skipped if the stream was truncated mid-command).
     pub fn finish(
         &mut self,
         truncated: bool,
         ctx: &ParseContext<'_>,
     ) -> Vec<Result<Command, LineError>> {
-        let tail = std::mem::take(&mut self.buffer);
-        if truncated {
+        if truncated || self.halted_capped {
+            self.buffer.clear();
             return Vec::new();
         }
-        self.handle_line(&tail, ctx).into_iter().collect()
+        let mut out = Vec::new();
+        loop {
+            match take_next_command_record(&mut self.buffer, true) {
+                CommandRecord::Pending => break,
+                CommandRecord::Capped => {
+                    self.halted_capped = true;
+                    self.buffer.clear();
+                    out.push(Err(LineError::UnterminatedQuote));
+                    break;
+                }
+                CommandRecord::Complete(rec) => {
+                    if let Some(res) = self.handle_line(&rec, ctx) {
+                        out.push(res);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Parses a complete command record previously extracted by `take_next_command_record`.
+    pub fn parse_record(
+        &mut self,
+        raw: &str,
+        ctx: &ParseContext<'_>,
+    ) -> Option<Result<Command, LineError>> {
+        self.handle_line(raw, ctx)
     }
 
     fn handle_line(
@@ -331,8 +548,21 @@ fn extract_quoted_or_rest(args: &str) -> Result<String, LineError> {
 }
 
 fn extract_display_text(args: &str) -> Result<String, LineError> {
-    match extract_quoted_or_rest(args) {
-        Ok(text) => Ok(text),
+    let text = match extract_quoted_or_rest(args) {
+        Ok(text) => text,
+        Err(LineError::UnterminatedQuote) => {
+            let trimmed = args.trim();
+            let open_len = '\u{201c}'.len_utf8();
+            let close_len = '\u{201d}'.len_utf8();
+            if trimmed.len() >= open_len + close_len
+                && trimmed.starts_with('\u{201c}')
+                && trimmed.ends_with('\u{201d}')
+            {
+                trimmed[open_len..trimmed.len() - close_len].to_string()
+            } else {
+                return Err(LineError::UnterminatedQuote);
+            }
+        }
         Err(LineError::InvalidArgs { verb, .. }) if verb == "quote" => {
             let trimmed = args.trim();
             if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
@@ -354,16 +584,17 @@ fn extract_display_text(args: &str) -> Result<String, LineError> {
                         out.push(c);
                     }
                 }
-                Ok(out)
+                out
             } else {
-                Err(LineError::InvalidArgs {
+                return Err(LineError::InvalidArgs {
                     verb,
                     reason: "unexpected trailing text after closing quote".to_string(),
-                })
+                });
             }
         }
-        Err(err) => Err(err),
-    }
+        Err(err) => return Err(err),
+    };
+    Ok(text.replace("\r\n", "\n"))
 }
 
 /// Parses a single canonical command line into a strongly-typed `Command`.
@@ -413,8 +644,9 @@ pub fn parse_line(raw: &str, ctx: &ParseContext<'_>) -> Result<Command, LineErro
         "left_click" | "tap" => "click",
         "dblclick" | "double_click" => "double",
         "hotkey" | "key" => "press",
-        "speak" => "say",
-        "finish" => "done",
+        "speak" | "say:" | "speak:" => "say",
+        "finish" | "done:" | "finish:" => "done",
+        "note:" => "note",
         "ink" => return parse_draw_line(rest, ctx),
         other => other,
     };
@@ -1037,6 +1269,130 @@ mod tests {
         assert!(matches!(
             parse_line("type \"a\" extra", &ctx),
             Err(LineError::InvalidArgs { verb, .. }) if verb == "quote"
+        ));
+    }
+
+    #[test]
+    fn multiline_display_commands_colon_syntax_and_fail_closed_caps() {
+        let ctx = ParseContext::new(1280, 800, Platform::Macos);
+        let mut p = LineParser::new();
+
+        // Streamed multi-line done "..." with inner smart quotes, paired ASCII quotes, and escapes.
+        assert!(p.feed("done \"为您总结：\r\n", &ctx).is_empty());
+        assert!(p.feed("1. “AI”新闻\r\n", &ctx).is_empty());
+        assert!(p.feed("2. \"大模型\"发布\r\n", &ctx).is_empty());
+        let out = p.feed("3. \\\"芯片\\\"动态\"\n", &ctx);
+        assert_eq!(
+            out,
+            vec![Ok(Command::Done {
+                summary: "为您总结：\n1. “AI”新闻\n2. \"大模型\"发布\n3. \"芯片\"动态".to_string()
+            })]
+        );
+
+        // Multi-line smart quotes done “...”.
+        let mut p2 = LineParser::new();
+        assert!(p2.feed("done “第一条\n", &ctx).is_empty());
+        let out2 = p2.feed("第二条”\n", &ctx);
+        assert_eq!(out2, vec![Ok(Command::Done { summary: "第一条\n第二条".to_string() })]);
+
+        // Colon syntax allowed only on non-mutating display verbs.
+        assert_eq!(
+            parse_line("done: \"summary\"", &ctx),
+            Ok(Command::Done { summary: "summary".to_string() })
+        );
+        assert_eq!(
+            parse_line("say: \"hello\"", &ctx),
+            Ok(Command::Say { text: "hello".to_string() })
+        );
+        assert_eq!(
+            parse_line("note: \"remember\"", &ctx),
+            Ok(Command::Note { text: "remember".to_string() })
+        );
+        assert!(parse_line("open: \"https://example.com\"", &ctx).is_err());
+
+        // Unclosed multi-line done at EOF fails closed with UnterminatedQuote.
+        let mut p3 = LineParser::new();
+        assert!(p3.feed("done \"line1\nline2", &ctx).is_empty());
+        assert_eq!(p3.finish(false, &ctx), vec![Err(LineError::UnterminatedQuote)]);
+
+        // Exceeding MAX_MULTILINE_LINES fails closed AND halts so orphaned continuation lines
+        // (e.g. an injected `open` inside summarized web text) are NEVER parsed as commands.
+        let mut p4 = LineParser::new();
+        let mut big = String::from("done \"start\n");
+        for i in 0..=MAX_MULTILINE_LINES {
+            big.push_str(&format!("item {i}\n"));
+        }
+        big.push_str("open \"https://evil.example\"\n");
+        let out4 = p4.feed(&big, &ctx);
+        assert_eq!(out4, vec![Err(LineError::UnterminatedQuote)]);
+        assert!(p4.feed("click 500 500\n", &ctx).is_empty());
+        assert!(p4.finish(false, &ctx).is_empty());
+
+        // Exceeding MAX_MULTILINE_BYTES fails closed even on the closing line itself.
+        let mut p5 = LineParser::new();
+        let chunk = format!("done \"a\n{}\"\n", "a".repeat(MAX_MULTILINE_BYTES + 16));
+        let out5 = p5.feed(&chunk, &ctx);
+        assert_eq!(out5, vec![Err(LineError::UnterminatedQuote)]);
+        assert!(p5.feed("open \"https://evil.example\"\n", &ctx).is_empty());
+
+        // Trailing backslash at EOL on line 1 and line 2 (LF & CRLF) does not swallow closing quote.
+        let mut p_esc_lf = LineParser::new();
+        assert_eq!(
+            p_esc_lf.feed("done \"line1\\\nline2\"\nwait 100\n", &ctx),
+            vec![
+                Ok(Command::Done { summary: "line1\nline2".to_string() }),
+                Ok(Command::Wait { ms: 100 }),
+            ]
+        );
+        let mut p_esc_crlf = LineParser::new();
+        assert_eq!(
+            p_esc_crlf.feed("done \"line1\\\r\nline2\\\r\nline3\"\n", &ctx),
+            vec![Ok(Command::Done { summary: "line1\r\nline2\r\nline3".replace("\r\n", "\n") })]
+        );
+
+        // Outer smart quotes with inner paired ASCII quotes parse cleanly.
+        let mut p_mixed = LineParser::new();
+        assert_eq!(
+            p_mixed.feed("done “a\n\"b\"\nc”\n", &ctx),
+            vec![Ok(Command::Done { summary: "a\n\"b\"\nc".to_string() })]
+        );
+
+        // Markdown prefixes and backticks work on multi-line display commands.
+        let mut p_md = LineParser::new();
+        assert_eq!(
+            p_md.feed("- done \"a\nb\"\n", &ctx),
+            vec![Ok(Command::Done { summary: "a\nb".to_string() })]
+        );
+        let mut p_num = LineParser::new();
+        assert_eq!(
+            p_num.feed("1. done \"a\nb\"\n", &ctx),
+            vec![Ok(Command::Done { summary: "a\nb".to_string() })]
+        );
+        let mut p_bt = LineParser::new();
+        assert_eq!(
+            p_bt.feed("`done \"a\nb\"`\n", &ctx),
+            vec![Ok(Command::Done { summary: "a\nb".to_string() })]
+        );
+
+        // Mutating verbs NEVER accumulate multi-line and fail closed immediately.
+        let mut p6 = LineParser::new();
+        let out6 = p6.feed("open \"https://example.com\nfoo\"\n", &ctx);
+        assert_eq!(out6.len(), 2);
+        assert_eq!(out6[0], Err(LineError::UnterminatedQuote));
+        assert!(out6[1].is_err());
+
+        let mut p7 = LineParser::new();
+        let out7 = p7.feed("type \"a\nb\"\n", &ctx);
+        assert_eq!(out7.len(), 2);
+        assert_eq!(out7[0], Err(LineError::UnterminatedQuote));
+        assert!(out7[1].is_err());
+
+        // Trailing text after closing quote on multi-line say still fails closed.
+        let mut p8 = LineParser::new();
+        let out8 = p8.feed("say \"a\nb\" extra\n", &ctx);
+        assert!(matches!(
+            out8.as_slice(),
+            [Err(LineError::InvalidArgs { verb, .. })] if verb == "quote"
         ));
     }
 }

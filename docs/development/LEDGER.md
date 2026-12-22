@@ -2243,6 +2243,13 @@ Independent reviewer subagent (`R57 Grand Final Adversarial Reviewer`) initially
 - Added `command.errSecureFieldBlocked` across all 5 locales (**322 keys × 5**), classified secure-field blocks ahead of generic `grounding failed` in `apps/desktop/src/lib/errorGuide.ts` (+ `errorGuide.test.ts`), and routed macOS non-microphone privacy quick-fix buttons in `apps/desktop/src/components/FloatingAssistant.tsx` to `startPermissionDock` when `!hasBlockingAlert` and a permission step is still missing (preventing `allDone` from overwriting grounding errors).
 - Verification: `./scripts/verify.sh` **ALL PASS** (`97s`; Vitest **43/43**, **322 keys × 5**, `tsc` + Vite build, `cargo fmt`, `clippy -D warnings`, workspace tests, schemas, CLI `smoke`/`doctor`, cross checks); Independent review (`Grounding Recovery & Prompt Reviewer`): **GO (0 P0 / 0 P1 / 6 P2)**, P2-1 & P2-2 applied and re-verified.
 
+### Fix — Bounded Multi-Line Display Commands, Colon Syntax & Summary Line Wrapping
+- Added `CommandRecord::{Pending, Complete, Capped}` and `take_next_command_record` in `crates/dive-protocol/src/command.rs` (capped at `MAX_MULTILINE_BYTES = 16_384` and `MAX_MULTILINE_LINES = 80`) strictly for non-mutating display verbs (`say`/`speak`/`done`/`finish`/`note` and trailing `:`). Mutating verbs stay strictly single-line / fail closed.
+- Added `LineParser::halted_capped` latching on `CommandRecord::Capped` so orphaned continuation lines after a cap error are never parsed as commands; reset `escaped` across LF/CRLF line boundaries; enforced `MAX_MULTILINE_BYTES` on closing lines; added outer smart-quote unwrap (`done “a\n"b"\nc”`) in display-only `extract_display_text`; normalized `\r\n` -> `\n`; and exposed `LineParser::parse_record`.
+- Switched `crates/dive-runtime/src/harness.rs` streaming loop and EOF flush to `take_next_command_record` + `parser.parse_record` (eliminating double-buffering), handled `CommandRecord::Capped` explicitly as `UnterminatedQuote`, and updated `format_parse_recovery_note` to guide wrapping summaries in `done "..."`.
+- Added `whitespace-pre-wrap break-words` to `IntentOverview.tsx` (and `SessionActivity.tsx`) so multi-line summaries render with preserved line breaks.
+- Verification: `./scripts/verify.sh` **ALL PASS** (`71s`; Vitest **43/43**, **322 keys × 5**, `tsc` + Vite build, `cargo fmt`, `clippy -D warnings`, workspace tests, schemas, CLI `smoke`/`doctor`, cross checks); Independent review (`Multiline Display Parser Reviewer`): initial **NO-GO** (0 P0 / 1 P1 / 3 P2) -> all fixed + regression tests added -> re-review **GO (0 P0 / 0 P1)**.
+
 
 
 

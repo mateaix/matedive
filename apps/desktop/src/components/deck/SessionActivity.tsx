@@ -14,7 +14,7 @@ export function SessionActivity({ tasks, output, t }: { tasks: TaskSummary[]; ou
           ))}
         </ol>
       )}
-      {output && <p className="deck-output">{output}</p>}
+      {output && <p className="deck-output whitespace-pre-wrap break-words">{output}</p>}
     </section>
   );
 }
