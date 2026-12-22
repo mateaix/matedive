@@ -22,3 +22,6 @@ npm-debug.log*
 !.env.example
 .matedive-local/
 *.log
+
+# Local video production workspace (not committed)
+/video-studio/

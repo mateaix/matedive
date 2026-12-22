@@ -31,12 +31,22 @@
 ## 제품 미리 보기
 
 <p align="center">
-  <img src="assets/screenshots/workspace-hud.png" alt="MateDive 플로팅 필과 워크스페이스" width="520" />
+  <img src="assets/demo/matedive-demo.gif" alt="MateDive 애니메이션 데모: 플로팅 필, 격리 CLI 계획, 독립 AI 커서, 즉시 제어권 회수" width="640" />
 </p>
 
 <p align="center">
+  <sub>핵심 흐름 애니메이션 데모(로컬 Three.js 생성). 플로팅 필, 비밀번호 마스킹, 격리 CLI 계획, 독립 AI 커서 및 즉시 제어권 회수를 보여줍니다.</sub>
+</p>
+
+<details>
+<summary>정적 데스크톱 UI 스크린샷</summary>
+<p align="center">
+  <img src="assets/screenshots/workspace-hud.png" alt="MateDive 플로팅 필과 워크스페이스" width="520" />
+</p>
+<p align="center">
   <sub>실제 빌드된 데스크톱 프런트엔드 캡처(Tauri 호스트 미연결 브라우저 미리 보기).</sub>
 </p>
+</details>
 
 ---
 

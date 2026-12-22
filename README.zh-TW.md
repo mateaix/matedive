@@ -31,12 +31,22 @@
 ## 產品預覽
 
 <p align="center">
-  <img src="assets/screenshots/workspace-hud.png" alt="MateDive 懸浮膠囊與工作台" width="520" />
+  <img src="assets/demo/matedive-demo.gif" alt="MateDive 動態流程演示：懸浮膠囊、沙箱 CLI 規劃、獨立 AI 游標與即時人工接管" width="640" />
 </p>
 
 <p align="center">
+  <sub>產品核心流程動態演示（本機 Three.js 生成），展示懸浮喚醒、密碼遮蔽、沙箱 CLI 規劃、獨立 AI 游標及即時人工接管。</sub>
+</p>
+
+<details>
+<summary>檢視桌面前端靜態截圖</summary>
+<p align="center">
+  <img src="assets/screenshots/workspace-hud.png" alt="MateDive 懸浮膠囊與工作台" width="520" />
+</p>
+<p align="center">
   <sub>由真實建置的桌面前端擷取（未掛載 Tauri 宿主時的瀏覽器預覽畫面）。</sub>
 </p>
+</details>
 
 ---
 

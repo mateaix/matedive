@@ -31,12 +31,22 @@
 ## Product Preview
 
 <p align="center">
-  <img src="assets/screenshots/workspace-hud.png" alt="MateDive floating pill and Workspace deck" width="520" />
+  <img src="assets/demo/matedive-demo.gif" alt="MateDive animated walkthrough: floating pill, sandboxed CLI plan, independent AI cursor, and instant human takeover" width="640" />
 </p>
 
 <p align="center">
+  <sub>Animated product walkthrough (generated locally with Three.js) illustrating the floating pill, password masking, sandboxed CLI planning, AI cursor, and instant human takeover.</sub>
+</p>
+
+<details>
+<summary>Static desktop UI screenshot</summary>
+<p align="center">
+  <img src="assets/screenshots/workspace-hud.png" alt="MateDive floating pill and Workspace deck" width="520" />
+</p>
+<p align="center">
   <sub>Real capture of the built desktop frontend (browser preview without an attached Tauri host).</sub>
 </p>
+</details>
 
 ---
 

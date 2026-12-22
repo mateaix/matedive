@@ -31,12 +31,22 @@
 ## Vista del producto
 
 <p align="center">
-  <img src="assets/screenshots/workspace-hud.png" alt="MateDive píldora flotante y espacio de trabajo" width="520" />
+  <img src="assets/demo/matedive-demo.gif" alt="Demostración animada de MateDive: píldora flotante, planificación CLI aislada, cursor IA independiente y toma de control instantánea" width="640" />
 </p>
 
 <p align="center">
+  <sub>Recorrido animado del producto (generado localmente con Three.js) que ilustra la píldora flotante, el enmascarado de contraseñas, la planificación CLI aislada, el cursor IA y la toma de control inmediata.</sub>
+</p>
+
+<details>
+<summary>Captura estática de la interfaz de escritorio</summary>
+<p align="center">
+  <img src="assets/screenshots/workspace-hud.png" alt="MateDive píldora flotante y espacio de trabajo" width="520" />
+</p>
+<p align="center">
   <sub>Captura real del frontend de escritorio compilado (vista previa en navegador sin host Tauri adjunto).</sub>
 </p>
+</details>
 
 ---
 

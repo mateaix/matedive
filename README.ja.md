@@ -31,12 +31,22 @@
 ## 製品プレビュー
 
 <p align="center">
-  <img src="assets/screenshots/workspace-hud.png" alt="MateDive フローティングピルとワークスペース" width="520" />
+  <img src="assets/demo/matedive-demo.gif" alt="MateDive アニメーションデモ：フローティングピル、隔離 CLI 計画、独立 AI カーソル、即時引き継ぎ" width="640" />
 </p>
 
 <p align="center">
+  <sub>主要フローのアニメーションデモ（ローカル Three.js 生成）。フローティングピル、パスワードマスク、隔離 CLI 計画、独立 AI カーソル、即時ユーザー引き継ぎを示します。</sub>
+</p>
+
+<details>
+<summary>デスクトップ UI の静的スクリーンショット</summary>
+<p align="center">
+  <img src="assets/screenshots/workspace-hud.png" alt="MateDive フローティングピルとワークスペース" width="520" />
+</p>
+<p align="center">
   <sub>ビルド済みデスクトップフロントエンドの実キャプチャ（Tauri ホスト未接続のブラウザプレビュー）。</sub>
 </p>
+</details>
 
 ---
 
