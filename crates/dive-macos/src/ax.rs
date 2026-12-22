@@ -50,11 +50,23 @@ impl AccessibilityBackend for MacAccessibility {
         let pid = match scope {
             CaptureScope::Private(b) => b.pid,
             CaptureScope::FullScreen => {
-                let Some(front) = crate::process::frontmost_app() else {
+                let own_pid = std::process::id();
+                let front_pid = crate::process::frontmost_app().map(|a| a.pid);
+                let pid_opt = if let Some(p) = front_pid
+                    && p > 0
+                    && p <= i32::MAX as u32
+                    && p != own_pid
+                {
+                    Some(p)
+                } else {
+                    let wins = crate::windows::list_onscreen_windows();
+                    crate::windows::topmost_foreign_app_pid(front_pid, &wins, own_pid)
+                };
+                let Some(pid) = pid_opt else {
                     self.clear_state();
                     return Vec::new();
                 };
-                front.pid
+                pid
             }
         };
         // Guard against invalid PIDs and macOS AppKit/WebKit deadlock when scanning own PID.

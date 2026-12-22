@@ -11,6 +11,36 @@ pub struct WindowInfo {
     pub layer: i32,
 }
 
+/// Resolves the best foreign app PID to inspect in `FullScreen` mode.
+/// Prefers `front_pid` when it is a valid non-self process; otherwise falls back to the
+/// topmost layer-0 foreign window larger than 40×40 pt (skipping own HUD/overlay windows).
+pub fn topmost_foreign_app_pid(
+    front_pid: Option<u32>,
+    windows: &[WindowInfo],
+    own_pid: u32,
+) -> Option<u32> {
+    if let Some(p) = front_pid
+        && p > 0
+        && p <= i32::MAX as u32
+        && p != own_pid
+    {
+        return Some(p);
+    }
+    windows
+        .iter()
+        .find(|w| {
+            w.layer == 0
+                && w.pid > 0
+                && w.pid <= i32::MAX as u32
+                && w.pid != own_pid
+                && w.bounds.w.is_finite()
+                && w.bounds.h.is_finite()
+                && w.bounds.w > 40.0
+                && w.bounds.h > 40.0
+        })
+        .map(|w| w.pid)
+}
+
 /// Finds the topmost layer-0 window belonging to `pid` that contains `pt`
 /// (required for `CGEventPostToPid` private fields 91 & 92).
 pub fn window_id_at_point(windows: &[WindowInfo], pid: u32, pt: Point) -> Option<u32> {
@@ -217,5 +247,88 @@ mod tests {
         assert_eq!(occluding_owner_at_point(&wins, 100, 200, Point::new(100.0, 100.0)), None);
         let bounds = target_app_bounds(&wins, 100).unwrap();
         assert_eq!(bounds, Rect::new(42.0, 42.0, 416.0, 316.0));
+    }
+
+    #[test]
+    fn topmost_foreign_app_pid_falls_back_when_self_frontmost() {
+        let own = 999u32;
+        let wins = vec![
+            WindowInfo {
+                window_id: 1,
+                pid: own,
+                owner_name: "MateDive".into(),
+                title: "MateDive".into(),
+                bounds: Rect::new(0.0, 0.0, 480.0, 640.0),
+                layer: 0,
+            },
+            WindowInfo {
+                window_id: 2,
+                pid: 300,
+                owner_name: "Dialog".into(),
+                title: "".into(),
+                bounds: Rect::new(0.0, 0.0, 300.0, 200.0),
+                layer: 25,
+            },
+            WindowInfo {
+                window_id: 3,
+                pid: 301,
+                owner_name: "TinyStrip".into(),
+                title: "".into(),
+                bounds: Rect::new(0.0, 0.0, 30.0, 30.0),
+                layer: 0,
+            },
+            WindowInfo {
+                window_id: 4,
+                pid: 500,
+                owner_name: "Google Chrome".into(),
+                title: "Baidu".into(),
+                bounds: Rect::new(0.0, 0.0, 1280.0, 800.0),
+                layer: 0,
+            },
+        ];
+        // Valid foreign front_pid wins directly.
+        assert_eq!(topmost_foreign_app_pid(Some(777), &wins, own), Some(777));
+        // Self frontmost falls back past own window, non-zero layer, and tiny strip to Chrome.
+        assert_eq!(topmost_foreign_app_pid(Some(own), &wins, own), Some(500));
+        assert_eq!(topmost_foreign_app_pid(None, &wins, own), Some(500));
+        // No eligible foreign window -> None.
+        assert_eq!(topmost_foreign_app_pid(Some(own), &wins[..3], own), None);
+        // Invalid front PIDs and non-finite / exact-boundary windows fail closed.
+        let edge_wins = vec![
+            WindowInfo {
+                window_id: 5,
+                pid: 0,
+                owner_name: "Zero".into(),
+                title: "".into(),
+                bounds: Rect::new(0.0, 0.0, 500.0, 500.0),
+                layer: 0,
+            },
+            WindowInfo {
+                window_id: 6,
+                pid: u32::MAX,
+                owner_name: "Huge".into(),
+                title: "".into(),
+                bounds: Rect::new(0.0, 0.0, 500.0, 500.0),
+                layer: 0,
+            },
+            WindowInfo {
+                window_id: 7,
+                pid: 601,
+                owner_name: "NaN".into(),
+                title: "".into(),
+                bounds: Rect::new(0.0, 0.0, f64::NAN, 500.0),
+                layer: 0,
+            },
+            WindowInfo {
+                window_id: 8,
+                pid: 602,
+                owner_name: "Exact40".into(),
+                title: "".into(),
+                bounds: Rect::new(0.0, 0.0, 40.0, 40.0),
+                layer: 0,
+            },
+        ];
+        assert_eq!(topmost_foreign_app_pid(Some(0), &edge_wins, own), None);
+        assert_eq!(topmost_foreign_app_pid(Some(u32::MAX), &edge_wins, own), None);
     }
 }

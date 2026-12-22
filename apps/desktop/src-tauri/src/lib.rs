@@ -1025,6 +1025,20 @@ async fn run_agent_prompt(
         state.session.clear_interrupt();
     }
     state.session.set_paused_prompt(Some(trimmed.to_string()));
+    #[cfg(target_os = "macos")]
+    if state.session.mode() == Mode::Drive {
+        let preferred_pid = match state.session.scope() {
+            CaptureScope::Private(b) => Some(b.pid),
+            CaptureScope::FullScreen => None,
+        };
+        if let Ok(Some(_)) = tauri::async_runtime::spawn_blocking(move || {
+            dive_macos::yield_focus_to_foreign_app(preferred_pid)
+        })
+        .await
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        }
+    }
     let brain = Brain::new(state.session.clone(), provider, 6)
         .with_decider(Arc::new(dive_model::LocalDecider))
         .with_observer(observer);

@@ -522,6 +522,14 @@ fn is_pressable_ax_role(role: &str) -> bool {
     matches!(role, "AXButton" | "AXMenuItem" | "AXCheckBox" | "AXRadioButton" | "AXLink" | "AXTab")
 }
 
+fn is_recoverable_grounding_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    !lower.contains("secure")
+        && (lower.contains("no matching ax target")
+            || lower.contains("is stale")
+            || lower.contains("without element table"))
+}
+
 fn is_recoverable_open_not_found<'a>(cmd: &'a Command, verdict: &Verdict) -> Option<&'a str> {
     let Command::Open { target } = cmd else {
         return None;
@@ -1923,8 +1931,17 @@ impl Brain {
                 return Ok(report);
             }
             if let Some(err) = grounding_err {
-                self.emit(HarnessEvent::Finished { status: RunStatus::Denied, turns });
-                return Err(format!("grounding failed: {err}"));
+                if is_recoverable_grounding_error(&err) && turns < effective_max_turns {
+                    let safe_err: String =
+                        dive_safety::redact(&err, &[]).chars().take(120).collect();
+                    turn_notes.push(format!(
+                        "Semantic grounding failed ({safe_err:?}): that label is not in <UNTRUSTED_UI_ELEMENTS>. Do NOT repeat that @\"...\" target; use an exact #N from <UNTRUSTED_UI_ELEMENTS>, pixel coordinates (click x y) from the screenshot, or press return to submit."
+                    ));
+                    end_turn = true;
+                } else {
+                    self.emit(HarnessEvent::Finished { status: RunStatus::Denied, turns });
+                    return Err(format!("grounding failed: {err}"));
+                }
             }
             if let Some(err) = parse_err {
                 self.emit(HarnessEvent::Finished { status: RunStatus::Stuck, turns });
@@ -1949,16 +1966,29 @@ impl Brain {
                                 }
                             }
                             Err(err) => {
-                                self.emit(HarnessEvent::Finished {
-                                    status: RunStatus::Denied,
-                                    turns,
-                                });
-                                return Err(format!("grounding failed: {err}"));
+                                if is_recoverable_grounding_error(&err)
+                                    && turns < effective_max_turns
+                                {
+                                    let safe_err: String =
+                                        dive_safety::redact(&err, &[]).chars().take(120).collect();
+                                    turn_notes.push(format!(
+                                        "Semantic grounding failed ({safe_err:?}): that label is not in <UNTRUSTED_UI_ELEMENTS>. Do NOT repeat that @\"...\" target; use an exact #N from <UNTRUSTED_UI_ELEMENTS>, pixel coordinates (click x y) from the screenshot, or press return to submit."
+                                    ));
+                                    end_turn = true;
+                                } else {
+                                    self.emit(HarnessEvent::Finished {
+                                        status: RunStatus::Denied,
+                                        turns,
+                                    });
+                                    return Err(format!("grounding failed: {err}"));
+                                }
                             }
                         }
                     }
-                    for entry in parser.finish(guard.truncated, &ctx) {
-                        parsed.push((entry, None, false));
+                    if !end_turn {
+                        for entry in parser.finish(guard.truncated, &ctx) {
+                            parsed.push((entry, None, false));
+                        }
                     }
                 } else {
                     self.emit(HarnessEvent::Finished { status: RunStatus::Stuck, turns });
@@ -1973,131 +2003,146 @@ impl Brain {
 
                 // Validate all remaining parsed commands BEFORE executing them (no partial side effects
                 // on malformed trailing/buffered output).
-                let mut validated_cmds = Vec::with_capacity(parsed.len());
-                for (entry, gn, already_scaled) in parsed {
-                    match entry {
-                        Ok(c) => validated_cmds.push((c, gn, already_scaled)),
-                        Err(err) => {
-                            self.emit(HarnessEvent::Finished { status: RunStatus::Stuck, turns });
-                            return Err(format!("invalid model command: {err}"));
+                if !end_turn {
+                    let mut validated_cmds = Vec::with_capacity(parsed.len());
+                    for (entry, gn, already_scaled) in parsed {
+                        match entry {
+                            Ok(c) => validated_cmds.push((c, gn, already_scaled)),
+                            Err(err) => {
+                                self.emit(HarnessEvent::Finished {
+                                    status: RunStatus::Stuck,
+                                    turns,
+                                });
+                                return Err(format!("invalid model command: {err}"));
+                            }
                         }
                     }
-                }
 
-                if screen_unavailable
-                    && let Some((denied_cmd, _, _)) = validated_cmds
-                        .iter()
-                        .find(|(c, _, _)| !matches!(c, Command::Say { .. } | Command::Done { .. }))
-                {
-                    let deny = Verdict::Deny {
-                        reason: "screen recording permission required".to_string(),
-                    };
-                    let summary = safe_command_summary(denied_cmd);
-                    self.emit(HarnessEvent::CommandEvaluated {
-                        summary,
-                        verdict: deny.clone(),
-                        executed: false,
-                        target: denied_cmd.target_point(),
-                    });
-                    records.push(DispatchRecord {
-                        command: denied_cmd.clone(),
-                        verdict: deny,
-                        executed: false,
-                        via: None,
-                    });
-                    self.emit(HarnessEvent::Finished { status: RunStatus::Denied, turns });
-                    return Err("screen recording permission required".to_string());
-                }
-
-                for (raw_cmd, grounded_el, already_scaled) in validated_cmds {
-                    let cmd = if !already_scaled
-                        && grounded_el.is_none()
-                        && let Some(frame) = frame_opt.as_ref()
+                    if screen_unavailable
+                        && let Some((denied_cmd, _, _)) = validated_cmds.iter().find(|(c, _, _)| {
+                            !matches!(c, Command::Say { .. } | Command::Done { .. })
+                        })
                     {
-                        scale_command_from_send_frame(
-                            raw_cmd,
-                            coord_scale_x,
-                            coord_scale_y,
-                            frame.width,
-                            frame.height,
-                        )
-                    } else {
-                        raw_cmd
-                    };
-                    let mut exec_state = TurnExecState {
-                        scope,
-                        turns,
-                        frame: frame_opt.as_ref(),
-                        latest_table: latest_table.as_ref(),
-                        records: &mut records,
-                        turn_summaries: &mut turn_summaries,
-                        turn_notes: &mut turn_notes,
-                        pending_inspect: &mut pending_inspect,
-                        repeat_guard: &mut repeat_guard,
-                    };
-                    match self.execute_single_command(cmd, grounded_el, &mut exec_state).await? {
-                        CommandOutcome::Continue { executed, mutating, done: is_done } => {
-                            if executed {
-                                executed_count += 1;
-                                if mutating {
-                                    any_mutating = true;
+                        let deny = Verdict::Deny {
+                            reason: "screen recording permission required".to_string(),
+                        };
+                        let summary = safe_command_summary(denied_cmd);
+                        self.emit(HarnessEvent::CommandEvaluated {
+                            summary,
+                            verdict: deny.clone(),
+                            executed: false,
+                            target: denied_cmd.target_point(),
+                        });
+                        records.push(DispatchRecord {
+                            command: denied_cmd.clone(),
+                            verdict: deny,
+                            executed: false,
+                            via: None,
+                        });
+                        self.emit(HarnessEvent::Finished { status: RunStatus::Denied, turns });
+                        return Err("screen recording permission required".to_string());
+                    }
+
+                    for (raw_cmd, grounded_el, already_scaled) in validated_cmds {
+                        let cmd = if !already_scaled
+                            && grounded_el.is_none()
+                            && let Some(frame) = frame_opt.as_ref()
+                        {
+                            scale_command_from_send_frame(
+                                raw_cmd,
+                                coord_scale_x,
+                                coord_scale_y,
+                                frame.width,
+                                frame.height,
+                            )
+                        } else {
+                            raw_cmd
+                        };
+                        let mut exec_state = TurnExecState {
+                            scope,
+                            turns,
+                            frame: frame_opt.as_ref(),
+                            latest_table: latest_table.as_ref(),
+                            records: &mut records,
+                            turn_summaries: &mut turn_summaries,
+                            turn_notes: &mut turn_notes,
+                            pending_inspect: &mut pending_inspect,
+                            repeat_guard: &mut repeat_guard,
+                        };
+                        match self.execute_single_command(cmd, grounded_el, &mut exec_state).await?
+                        {
+                            CommandOutcome::Continue { executed, mutating, done: is_done } => {
+                                if executed {
+                                    executed_count += 1;
+                                    if mutating {
+                                        any_mutating = true;
+                                    }
+                                }
+                                if is_done {
+                                    done = true;
+                                    break;
                                 }
                             }
-                            if is_done {
-                                done = true;
+                            CommandOutcome::EndTurn => {
                                 break;
                             }
-                        }
-                        CommandOutcome::EndTurn => {
-                            break;
-                        }
-                        CommandOutcome::SteerInterrupt => {
-                            steered_mid_turn = true;
-                            break;
-                        }
-                        CommandOutcome::Stop => {
-                            self.session.release_all_inputs();
-                            self.emit(HarnessEvent::Finished { status: RunStatus::Stopped, turns });
-                            return Ok(RunReport {
-                                status: RunStatus::Stopped,
-                                used_instant_channel: false,
-                                turns,
-                                records,
-                                pending_confirm: None,
-                            });
-                        }
-                        CommandOutcome::Deny => {
-                            self.emit(HarnessEvent::Finished { status: RunStatus::Denied, turns });
-                            return Ok(RunReport {
-                                status: RunStatus::Denied,
-                                used_instant_channel: false,
-                                turns,
-                                records,
-                                pending_confirm: None,
-                            });
-                        }
-                        CommandOutcome::Stuck => {
-                            self.emit(HarnessEvent::Finished { status: RunStatus::Stuck, turns });
-                            return Ok(RunReport {
-                                status: RunStatus::Stuck,
-                                used_instant_channel: false,
-                                turns,
-                                records,
-                                pending_confirm: None,
-                            });
-                        }
-                        CommandOutcome::NeedsConfirm(pending) => {
-                            self.emit(HarnessEvent::Finished {
-                                status: RunStatus::NeedsConfirm,
-                                turns,
-                            });
-                            return Ok(RunReport {
-                                status: RunStatus::NeedsConfirm,
-                                used_instant_channel: false,
-                                turns,
-                                records,
-                                pending_confirm: Some(pending),
-                            });
+                            CommandOutcome::SteerInterrupt => {
+                                steered_mid_turn = true;
+                                break;
+                            }
+                            CommandOutcome::Stop => {
+                                self.session.release_all_inputs();
+                                self.emit(HarnessEvent::Finished {
+                                    status: RunStatus::Stopped,
+                                    turns,
+                                });
+                                return Ok(RunReport {
+                                    status: RunStatus::Stopped,
+                                    used_instant_channel: false,
+                                    turns,
+                                    records,
+                                    pending_confirm: None,
+                                });
+                            }
+                            CommandOutcome::Deny => {
+                                self.emit(HarnessEvent::Finished {
+                                    status: RunStatus::Denied,
+                                    turns,
+                                });
+                                return Ok(RunReport {
+                                    status: RunStatus::Denied,
+                                    used_instant_channel: false,
+                                    turns,
+                                    records,
+                                    pending_confirm: None,
+                                });
+                            }
+                            CommandOutcome::Stuck => {
+                                self.emit(HarnessEvent::Finished {
+                                    status: RunStatus::Stuck,
+                                    turns,
+                                });
+                                return Ok(RunReport {
+                                    status: RunStatus::Stuck,
+                                    used_instant_channel: false,
+                                    turns,
+                                    records,
+                                    pending_confirm: None,
+                                });
+                            }
+                            CommandOutcome::NeedsConfirm(pending) => {
+                                self.emit(HarnessEvent::Finished {
+                                    status: RunStatus::NeedsConfirm,
+                                    turns,
+                                });
+                                return Ok(RunReport {
+                                    status: RunStatus::NeedsConfirm,
+                                    used_instant_channel: false,
+                                    turns,
+                                    records,
+                                    pending_confirm: Some(pending),
+                                });
+                            }
                         }
                     }
                 }
@@ -4680,5 +4725,134 @@ mod tests {
         assert_eq!(guide_rep.status, RunStatus::Denied);
         assert_eq!(guide_rep.turns, 1);
         assert_eq!(guide_turn.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn grounding_not_found_recovers_on_next_turn_while_secure_fails_closed() {
+        use dive_protocol::{AxElement, Rect};
+
+        struct SecureOnlyAx;
+        impl dive_action::AccessibilityBackend for SecureOnlyAx {
+            fn elements(&self, _scope: CaptureScope) -> Vec<AxElement> {
+                vec![AxElement {
+                    n: 1,
+                    role: "AXSecureTextField".into(),
+                    title: Some("Password".into()),
+                    label: None,
+                    placeholder: None,
+                    id: Some("pw".into()),
+                    value: None,
+                    help: None,
+                    ancestor: None,
+                    dialog: None,
+                    frame: Rect::new(100.0, 200.0, 200.0, 30.0),
+                    enabled: true,
+                    layer: None,
+                }]
+            }
+            fn secure_rects(&self, _scope: CaptureScope) -> Vec<Rect> {
+                Vec::new()
+            }
+            fn is_focused_secure(&self) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn perform_press(&self, _n: u32) -> Result<(), String> {
+                Ok(())
+            }
+            fn perform_focus(&self, _n: u32) -> Result<(), String> {
+                Ok(())
+            }
+            fn perform_type(&self, _n: u32, _text: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        struct NonNoopCountInput(Arc<std::sync::atomic::AtomicUsize>);
+        impl dive_action::InputBackend for NonNoopCountInput {
+            fn execute(
+                &self,
+                _mode: Mode,
+                events: &[dive_action::PlannedEvent],
+            ) -> Result<dive_protocol::ObservedVia, String> {
+                if events.iter().any(|e| !matches!(e, dive_action::PlannedEvent::Noop)) {
+                    self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(dive_protocol::ObservedVia::HidEvents)
+            }
+            fn release_all(&self, _held: &mut dive_action::HeldState) {}
+        }
+
+        struct GroundingProvider {
+            turn: Arc<std::sync::atomic::AtomicUsize>,
+            saw_note: Arc<std::sync::atomic::AtomicBool>,
+            first_turn_out: &'static str,
+        }
+        #[async_trait::async_trait]
+        impl dive_model::Provider for GroundingProvider {
+            fn name(&self) -> &str {
+                "test-grounding-recovery"
+            }
+            async fn stream(
+                &self,
+                req: dive_model::StreamRequest,
+            ) -> Result<dive_model::ProviderStream, dive_model::ProviderError> {
+                let n = self.turn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let out = if n == 0 {
+                    self.first_turn_out
+                } else {
+                    if req.messages.iter().any(|m| m.content.contains("Semantic grounding failed"))
+                    {
+                        self.saw_note.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    "done \"clicked by coords\"\n"
+                };
+                Ok(Box::pin(futures_util::stream::iter(vec![
+                    Ok(dive_model::StreamChunk::Plain(out.to_string())),
+                    Ok(dive_model::StreamChunk::Done { truncated: false }),
+                ])))
+            }
+        }
+
+        let execs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut backends = fake_backends();
+        backends.ax = Box::new(SecureOnlyAx);
+        backends.input = Box::new(NonNoopCountInput(execs.clone()));
+        let session = Arc::new(Session::new(backends, Arc::new(LocalGovernance::new(None))));
+        session.set_drive_consent(true);
+        session.set_mode(Mode::Drive).await.unwrap();
+
+        // 1. Missing non-secure label recovers on Turn 2 without running follow-up `type` in Turn 1.
+        let saw_note = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let brain = Brain::new(
+            session.clone(),
+            Arc::new(GroundingProvider {
+                turn: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                saw_note: saw_note.clone(),
+                first_turn_out: "click @\"NonExistentButton\"\ntype \"SHOULD_NOT_RUN\"\n",
+            }),
+            3,
+        )
+        .with_settle_delay(Duration::ZERO);
+        let rep = brain.run("search AI news on Baidu").await.unwrap();
+        assert_eq!(rep.status, RunStatus::Completed);
+        assert_eq!(rep.turns, 2);
+        assert!(saw_note.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(execs.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 2. Secure field grounding MUST still fail closed immediately on Turn 1.
+        let sec_turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sec_brain = Brain::new(
+            session,
+            Arc::new(GroundingProvider {
+                turn: sec_turns.clone(),
+                saw_note: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                first_turn_out: "press @\"Password\"\n",
+            }),
+            3,
+        )
+        .with_settle_delay(Duration::ZERO);
+        let err = sec_brain.run("press password field").await.unwrap_err();
+        assert!(err.contains("grounding failed") && err.contains("secure"), "err={err}");
+        assert_eq!(sec_turns.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

@@ -568,10 +568,10 @@ export function FloatingAssistant() {
   const handleRun = async (textToRun: string) => {
     const trimmed = textToRun.trim();
     if (!trimmed) return;
-    setExpanded(true);
-    setDeckTab('session');
-    setSessionScrollSignal((n) => n + 1);
     if (!isTauriHost()) {
+      setExpanded(true);
+      setDeckTab('session');
+      setSessionScrollSignal((n) => n + 1);
       clearOutputMeta();
       setOutput(t('status.browserPreview'));
       return;
@@ -583,10 +583,23 @@ export function FloatingAssistant() {
         clearOutputMeta();
         setOutput(t('hud.steered', { count }));
       } catch (err) {
+        setExpanded(true);
+        setDeckTab('session');
         showError(err);
         await refresh();
       }
       return;
+    }
+    const isDriveMode = statusRef.current?.mode === 'drive';
+    if (isDriveMode) {
+      if (document.activeElement instanceof HTMLElement) {
+        document.activeElement.blur();
+      }
+      setExpanded(false);
+    } else {
+      setExpanded(true);
+      setDeckTab('session');
+      setSessionScrollSignal((n) => n + 1);
     }
     if (runBusyRef.current) return;
     runBusyRef.current = true;
@@ -610,6 +623,15 @@ export function FloatingAssistant() {
       setOutputTone(outcome.tone);
       setOutput(outcome.text);
       setOutputAction(outcome.action);
+      if (
+        isFailure ||
+        res.status === 'NeedsConfirm' ||
+        (res.reply_text?.trim().length ?? 0) > 0 ||
+        !isDriveMode
+      ) {
+        setExpanded(true);
+        setDeckTab('session');
+      }
       if (isFailure) {
         setVisualState('error');
       } else if (res.status === 'NeedsConfirm') {
@@ -621,6 +643,8 @@ export function FloatingAssistant() {
       await refresh();
     } catch (err) {
       const msg = String(err);
+      setExpanded(true);
+      setDeckTab('session');
       showError(msg);
       if (msg.toLowerCase().includes('no model provider configured')) {
         setExpanded(true);

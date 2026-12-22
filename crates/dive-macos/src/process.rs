@@ -108,6 +108,56 @@ pub fn frontmost_app() -> Option<FrontmostApp> {
     None
 }
 
+/// Activates a foreign macOS application by PID via `NSRunningApplication`.
+/// Never activates own PID or invalid PIDs.
+pub fn activate_app_pid(pid: u32) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if pid == 0 || pid > i32::MAX as u32 || pid == std::process::id() {
+            return false;
+        }
+        use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
+        objc2::rc::autoreleasepool(|_| {
+            let Some(app) =
+                NSRunningApplication::runningApplicationWithProcessIdentifier(pid as libc::pid_t)
+            else {
+                return false;
+            };
+            app.activateWithOptions(NSApplicationActivationOptions::empty())
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// Yields keyboard focus to `preferred_pid` (or the topmost foreign layer-0 window)
+/// ONLY when MateDive itself is currently the frontmost macOS application.
+/// Returns the activated PID when focus was transferred.
+pub fn yield_focus_to_foreign_app(preferred_pid: Option<u32>) -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        let own_pid = std::process::id();
+        if frontmost_app().is_none_or(|a| a.pid != own_pid) {
+            return None;
+        }
+        let target_pid = preferred_pid
+            .filter(|&p| p > 0 && p <= i32::MAX as u32 && p != own_pid)
+            .or_else(|| {
+            let wins = crate::windows::list_onscreen_windows();
+            crate::windows::topmost_foreign_app_pid(None, &wins, own_pid)
+        })?;
+        activate_app_pid(target_pid).then_some(target_pid)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = preferred_pid;
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
