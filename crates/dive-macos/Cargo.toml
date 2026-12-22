@@ -21,10 +21,10 @@ serde.workspace = true
 block2.workspace = true
 dispatch2.workspace = true
 objc2.workspace = true
-objc2-app-kit = { workspace = true, features = ["NSApplication", "NSImage", "NSRunningApplication", "libc"] }
+objc2-app-kit = { workspace = true, features = ["NSApplication", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSEvent", "NSGraphicsContext", "NSImage", "NSPasteboard", "NSResponder", "NSRunningApplication", "NSView", "NSWindow", "NSWorkspace", "libc"] }
 objc2-core-foundation.workspace = true
 objc2-core-graphics.workspace = true
-objc2-foundation.workspace = true
+objc2-foundation = { workspace = true, features = ["NSURL", "NSObject"] }
 objc2-screen-capture-kit.workspace = true
 
 [lints]

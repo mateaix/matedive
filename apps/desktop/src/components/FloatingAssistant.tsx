@@ -21,7 +21,14 @@ import {
   type BuddyVisualState,
   type HudLayoutMode,
 } from '../lib/overlayMath';
-import { isPlatformCapabilities } from '../lib/readiness';
+import {
+  computePermissionGuideSteps,
+  guideStepForPane,
+  isPlatformCapabilities,
+  nextMissingGuideStep,
+  type PermissionGuideStepId,
+  type PrivacyPane,
+} from '../lib/readiness';
 import { decideTalkRelease } from '../lib/talkGesture';
 import type {
   AgentRunResult,
@@ -55,6 +62,7 @@ import type {
   WindowInfo,
 } from '../lib/types';
 import { HudPill } from './HudPill';
+import { PermissionDock } from './PermissionDock';
 import { ControlDeck, type DeckTab } from './deck/ControlDeck';
 import { IntentOverview } from './deck/IntentOverview';
 import { ModeControls } from './deck/ModeControls';
@@ -89,6 +97,9 @@ export function FloatingAssistant() {
   const [outputTone, setOutputTone] = useState<'info' | 'error'>('info');
   const [outputAction, setOutputAction] = useState<OutputActionSpec | null>(null);
   const [visualState, setVisualState] = useState<BuddyVisualState>('idle');
+  const [permissionDockStep, setPermissionDockStep] = useState<PermissionGuideStepId | null>(null);
+  const dockTimersRef = useRef<number[]>([]);
+  const prevDockStepRef = useRef<{ id: PermissionGuideStepId; granted: boolean } | null>(null);
   const [micLevel, setMicLevel] = useState(0);
   const [perms, setPerms] = useState<MacPermissions | null>(null);
   const [windows, setWindows] = useState<WindowInfo[]>([]);
@@ -176,10 +187,9 @@ export function FloatingAssistant() {
   useEffect(() => {
     statusRef.current = status;
   }, [status]);
-  const hudLayoutMode = computeHudLayoutMode(
-    expanded,
-    Boolean(status?.pending_approval || status?.user_interrupted),
-  );
+  const dockActive = Boolean(permissionDockStep && status?.platform === 'macos');
+  const hasBlockingAlert = Boolean(status?.pending_approval || status?.user_interrupted);
+  const hudLayoutMode = computeHudLayoutMode(expanded, hasBlockingAlert, dockActive);
   useEffect(() => {
     if (!isTauriHost()) return;
     if (lastLayoutModeRef.current === hudLayoutMode) return;
@@ -1085,6 +1095,119 @@ export function FloatingAssistant() {
       .catch(() => undefined);
   }, []);
 
+  const clearDockTimers = useCallback(() => {
+    for (const id of dockTimersRef.current) {
+      window.clearTimeout(id);
+    }
+    dockTimersRef.current = [];
+  }, []);
+
+  const dockBelowSettings = useCallback(() => {
+    if (!isTauriHost()) return;
+    clearDockTimers();
+    const t1 = window.setTimeout(() => {
+      void invoke<boolean>('dock_hud_below_system_settings')
+        .then((docked) => {
+          if (!docked) {
+            const t2 = window.setTimeout(() => {
+              void invoke<boolean>('dock_hud_below_system_settings').catch(() => undefined);
+            }, 450);
+            dockTimersRef.current.push(t2);
+          }
+        })
+        .catch(() => undefined);
+    }, 120);
+    dockTimersRef.current.push(t1);
+  }, [clearDockTimers]);
+
+  useEffect(() => clearDockTimers, [clearDockTimers]);
+
+  const startPermissionDock = useCallback(
+    (pane: PrivacyPane) => {
+      const stepId = guideStepForPane(pane);
+      if (perms) {
+        const step = computePermissionGuideSteps(perms).find((s) => s.id === stepId);
+        prevDockStepRef.current = step ? { id: step.id, granted: step.granted } : null;
+      } else {
+        prevDockStepRef.current = null;
+      }
+      setPermissionDockStep(stepId);
+      openPrivacy(pane);
+      dockBelowSettings();
+    },
+    [perms, dockBelowSettings],
+  );
+
+  const exitPermissionDock = useCallback(() => {
+    clearDockTimers();
+    prevDockStepRef.current = null;
+    setPermissionDockStep(null);
+    setExpanded(true);
+    if (isTauriHost()) {
+      const tid = window.setTimeout(() => {
+        void invoke('recenter_hud').catch(() => undefined);
+      }, 60);
+      dockTimersRef.current.push(tid);
+    }
+  }, [clearDockTimers]);
+
+  // Cancel any pending dock repositioning timers immediately if a safety alert takes over.
+  useEffect(() => {
+    if (hasBlockingAlert) {
+      clearDockTimers();
+    }
+  }, [hasBlockingAlert, clearDockTimers]);
+
+  // Lightweight polling + focus refresh while Permission Dock is active.
+  useEffect(() => {
+    if (!dockActive || hasBlockingAlert || !isTauriHost()) return;
+    const id = window.setInterval(pollPermissions, 1200);
+    window.addEventListener('focus', pollPermissions);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener('focus', pollPermissions);
+    };
+  }, [dockActive, hasBlockingAlert, pollPermissions]);
+
+  // Single-shot auto-advance while Permission Dock is active.
+  useEffect(() => {
+    if (!dockActive || hasBlockingAlert || !permissionDockStep || !perms) {
+      prevDockStepRef.current = null;
+      return;
+    }
+    const steps = computePermissionGuideSteps(perms);
+    const active = steps.find((s) => s.id === permissionDockStep);
+    if (steps.every((s) => s.granted)) {
+      clearDockTimers();
+      prevDockStepRef.current = null;
+      setPermissionDockStep(null);
+      setExpanded(true);
+      setDeckTab('session');
+      showInfo(tRef.current('readiness.guide.allDone'));
+      void refresh();
+      if (isTauriHost()) {
+        const tid = window.setTimeout(() => {
+          void invoke('recenter_hud').catch(() => undefined);
+        }, 60);
+        dockTimersRef.current.push(tid);
+      }
+      return;
+    }
+    if (!active) return;
+    const prev = prevDockStepRef.current;
+    prevDockStepRef.current = { id: active.id, granted: active.granted };
+    if (prev && prev.id === active.id && !prev.granted && active.granted) {
+      void refresh();
+      const next = nextMissingGuideStep(perms);
+      if (next) {
+        prevDockStepRef.current = { id: next.id, granted: next.granted };
+        setPermissionDockStep(next.id);
+        openPrivacy(next.pane);
+        dockBelowSettings();
+      }
+    }
+  }, [dockActive, hasBlockingAlert, permissionDockStep, perms, clearDockTimers, dockBelowSettings, refresh, showInfo]);
+
   const handleTargetChange = async (value: string) => {
     setTargetPid(value);
     if (!isTauriHost()) return;
@@ -1189,6 +1312,24 @@ export function FloatingAssistant() {
   const targetLabel = windows.find((w) => String(w.pid) === targetPid)?.owner_name ?? t('deck.targetNone');
 
   const currentModeDef = MODES.find((m) => m.id === (status?.mode ?? 'dry-run')) ?? MODES[0];
+
+  if (dockActive && !hasBlockingAlert && permissionDockStep) {
+    return (
+      <main className="assistant-shell flex h-screen flex-col p-1.5 text-slate-100">
+        <PermissionDock
+          perms={perms}
+          activeStepId={permissionDockStep}
+          onSelectStep={(pane) => startPermissionDock(pane)}
+          onOpenPrivacy={(pane) => {
+            openPrivacy(pane);
+            dockBelowSettings();
+          }}
+          onExit={exitPermissionDock}
+          t={t}
+        />
+      </main>
+    );
+  }
 
   return (
     <main
@@ -1334,6 +1475,7 @@ export function FloatingAssistant() {
           onRefresh={() => void refresh()}
           onPollPermissions={pollPermissions}
           onOpenPrivacy={openPrivacy}
+          onStartDockGuide={startPermissionDock}
           t={t}
         />
             </>

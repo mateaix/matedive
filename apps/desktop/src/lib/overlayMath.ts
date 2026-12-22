@@ -160,12 +160,14 @@ export function stateColor(state: BuddyVisualState): string {
   }
 }
 
-export type HudLayoutMode = 'pill' | 'pill-alert' | 'drawer';
+export type HudLayoutMode = 'pill' | 'pill-alert' | 'permission-dock' | 'drawer';
 
 export function computeHudLayoutMode(
   expanded: boolean,
   hasPendingApproval: boolean,
+  permissionDock = false,
 ): HudLayoutMode {
+  if (permissionDock && !hasPendingApproval) return 'permission-dock';
   if (expanded) return 'drawer';
   return hasPendingApproval ? 'pill-alert' : 'pill';
 }

@@ -1997,8 +1997,81 @@ pub(crate) fn hud_size_for_mode(mode: &str) -> Result<(f64, f64), String> {
     match mode {
         "pill" => Ok((480.0, 76.0)),
         "pill-alert" => Ok((480.0, 232.0)),
+        "permission-dock" => Ok((480.0, 212.0)),
         "drawer" => Ok((480.0, 640.0)),
         _ => Err("invalid hud layout mode".to_string()),
+    }
+}
+
+#[tauri::command]
+fn dock_hud_below_system_settings(window: WebviewWindow) -> Result<bool, String> {
+    require_window(&window, "main")?;
+    #[cfg(target_os = "macos")]
+    {
+        let wins = dive_macos::list_onscreen_windows();
+        let Some(target) = dive_macos::system_settings_window_bounds(&wins) else {
+            return Ok(false);
+        };
+        let screens = dive_macos::window::all_screen_frames();
+        let center = target.center();
+        let screen = dive_macos::window::display_containing_point(&screens, center)
+            .or_else(|| dive_macos::window::display_for_rect(&screens, target))
+            .map(|d| Rect::new(d.origin.x, d.origin.y, d.width_pt, d.height_pt))
+            .or_else(|| {
+                let mon = window
+                    .current_monitor()
+                    .ok()
+                    .flatten()
+                    .or_else(|| window.primary_monitor().ok().flatten())?;
+                let raw_scale = mon.scale_factor();
+                let scale = if raw_scale.is_finite() && raw_scale >= 1.0 { raw_scale } else { 1.0 };
+                let mp = mon.position().to_logical::<f64>(scale);
+                let ms = mon.size().to_logical::<f64>(scale);
+                Some(Rect::new(mp.x, mp.y, ms.width, ms.height))
+            });
+        let Some(screen) = screen else {
+            return Ok(false);
+        };
+        let (dock_w, dock_h) = hud_size_for_mode("permission-dock")?;
+        let Some(origin) = dive_macos::dock_origin_around_rect(target, screen, dock_w, dock_h)
+        else {
+            return Ok(false);
+        };
+        window
+            .set_position(tauri::LogicalPosition::new(origin.x, origin.y))
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+async fn start_app_bundle_drag(window: WebviewWindow, app: AppHandle) -> Result<String, String> {
+    require_window(&window, "main")?;
+    #[cfg(target_os = "macos")]
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let handle = app.clone();
+        app.run_on_main_thread(move || {
+            let res = (|| {
+                let win = handle
+                    .get_webview_window("main")
+                    .ok_or_else(|| "main window unavailable".to_string())?;
+                let ptr = win.ns_window().map_err(|e| e.to_string())?;
+                unsafe { dive_macos::begin_app_bundle_drag(ptr) }
+            })();
+            let _ = tx.send(res);
+        })
+        .map_err(|e| e.to_string())?;
+        rx.await.map_err(|_| "drag task cancelled".to_string())?
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        Err("native app drag is only available on macOS".to_string())
     }
 }
 
@@ -2636,6 +2709,8 @@ pub fn run() {
             overlay_reply_confirm,
             overlay_emergency_stop,
             set_hud_layout,
+            dock_hud_below_system_settings,
+            start_app_bundle_drag,
             recenter_hud,
             toggle_assistant_window
         ])
@@ -2726,6 +2801,7 @@ mod tests {
     fn hud_layout_modes_validate_strictly() {
         assert_eq!(hud_size_for_mode("pill").unwrap(), (480.0, 76.0));
         assert_eq!(hud_size_for_mode("pill-alert").unwrap(), (480.0, 232.0));
+        assert_eq!(hud_size_for_mode("permission-dock").unwrap(), (480.0, 212.0));
         assert_eq!(hud_size_for_mode("drawer").unwrap(), (480.0, 640.0));
         assert!(hud_size_for_mode("fullscreen").is_err());
         assert!(hud_size_for_mode("").is_err());

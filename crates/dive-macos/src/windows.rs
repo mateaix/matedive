@@ -11,6 +11,87 @@ pub struct WindowInfo {
     pub layer: i32,
 }
 
+/// Returns the topmost layer-0 System Settings window bounds if currently on-screen.
+pub fn system_settings_window_bounds(windows: &[WindowInfo]) -> Option<Rect> {
+    windows
+        .iter()
+        .find(|w| {
+            let owner = w.owner_name.to_ascii_lowercase();
+            let is_settings = owner.contains("system settings")
+                || owner.contains("system preferences")
+                || owner.contains("ajustes del sistema")
+                || owner.contains("preferencias del sistema")
+                || w.owner_name.contains("系统设置")
+                || w.owner_name.contains("系统偏好设置")
+                || w.owner_name.contains("システム設定")
+                || w.owner_name.contains("システム環境設定")
+                || w.owner_name.contains("시스템 설정")
+                || w.owner_name.contains("시스템 환경설정");
+            is_settings
+                && w.layer == 0
+                && w.bounds.x.is_finite()
+                && w.bounds.y.is_finite()
+                && w.bounds.w.is_finite()
+                && w.bounds.h.is_finite()
+                && w.bounds.w > 200.0
+                && w.bounds.h > 200.0
+        })
+        .map(|w| w.bounds)
+}
+
+/// Computes an unobstructed origin for the Permission Dock around `target` (System Settings).
+/// Priority: below target (centered) -> right of target -> left of target -> bottom-center.
+pub fn dock_origin_around_rect(
+    target: Rect,
+    screen: Rect,
+    dock_w: f64,
+    dock_h: f64,
+) -> Option<Point> {
+    if ![
+        target.x, target.y, target.w, target.h, screen.x, screen.y, screen.w, screen.h, dock_w,
+        dock_h,
+    ]
+    .into_iter()
+    .all(f64::is_finite)
+        || target.w <= 0.0
+        || target.h <= 0.0
+        || screen.w <= 0.0
+        || screen.h <= 0.0
+        || dock_w <= 0.0
+        || dock_h <= 0.0
+    {
+        return None;
+    }
+    let gap = 12.0;
+    let margin = 12.0;
+    let top_inset = 38.0;
+    let min_x = screen.x + margin;
+    let max_x = (screen.x + screen.w - dock_w - margin).max(min_x);
+    let min_y = screen.y + top_inset;
+    let max_y = (screen.y + screen.h - dock_h - margin).max(min_y);
+
+    // 1. Directly below target (horizontally centered with target)
+    if target.y + target.h + gap + dock_h <= screen.y + screen.h - margin {
+        let x = (target.x + (target.w - dock_w) / 2.0).clamp(min_x, max_x);
+        let y = (target.y + target.h + gap).clamp(min_y, max_y);
+        return Some(Point::new(x, y));
+    }
+    // 2. Right of target (aligned near bottom edge)
+    if target.x + target.w + gap + dock_w <= screen.x + screen.w - margin {
+        let x = (target.x + target.w + gap).clamp(min_x, max_x);
+        let y = (target.y + target.h - dock_h).clamp(min_y, max_y);
+        return Some(Point::new(x, y));
+    }
+    // 3. Left of target (aligned near bottom edge)
+    if target.x - gap - dock_w >= screen.x + margin {
+        let x = (target.x - gap - dock_w).clamp(min_x, max_x);
+        let y = (target.y + target.h - dock_h).clamp(min_y, max_y);
+        return Some(Point::new(x, y));
+    }
+    // 4. Fallback: bottom-center of screen
+    Some(Point::new((screen.x + (screen.w - dock_w) / 2.0).clamp(min_x, max_x), max_y))
+}
+
 /// Resolves the best foreign app PID to inspect in `FullScreen` mode.
 /// Prefers `front_pid` when it is a valid non-self process; otherwise falls back to the
 /// topmost layer-0 foreign window larger than 40×40 pt (skipping own HUD/overlay windows).
@@ -330,5 +411,77 @@ mod tests {
         ];
         assert_eq!(topmost_foreign_app_pid(Some(0), &edge_wins, own), None);
         assert_eq!(topmost_foreign_app_pid(Some(u32::MAX), &edge_wins, own), None);
+    }
+
+    #[test]
+    fn finds_system_settings_and_docks_without_overlap() {
+        let wins = vec![
+            WindowInfo {
+                window_id: 1,
+                pid: 400,
+                owner_name: "System Settings".into(),
+                title: "Tiny".into(),
+                bounds: Rect::new(0.0, 0.0, 120.0, 30.0),
+                layer: 0,
+            },
+            WindowInfo {
+                window_id: 2,
+                pid: 400,
+                owner_name: "System Settings".into(),
+                title: "Sheet".into(),
+                bounds: Rect::new(100.0, 100.0, 500.0, 400.0),
+                layer: 1,
+            },
+            WindowInfo {
+                window_id: 3,
+                pid: 400,
+                owner_name: "System Settings".into(),
+                title: "Screen Recording".into(),
+                bounds: Rect::new(246.0, 30.0, 723.0, 773.0),
+                layer: 0,
+            },
+        ];
+        let target = system_settings_window_bounds(&wins).unwrap();
+        assert_eq!(target, Rect::new(246.0, 30.0, 723.0, 773.0));
+
+        let zh = vec![WindowInfo {
+            window_id: 4,
+            pid: 401,
+            owner_name: "系统设置".into(),
+            title: "屏幕录制".into(),
+            bounds: Rect::new(100.0, 40.0, 700.0, 700.0),
+            layer: 0,
+        }];
+        assert_eq!(system_settings_window_bounds(&zh), Some(Rect::new(100.0, 40.0, 700.0, 700.0)));
+
+        // 1. Live 1920x1080 layout -> docks directly below centered under target.
+        let screen = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        let below = dock_origin_around_rect(target, screen, 480.0, 212.0).unwrap();
+        assert_eq!(below, Point::new(367.5, 815.0));
+
+        // 2. Tall window leaving no room below -> docks to the right.
+        let tall = Rect::new(100.0, 30.0, 700.0, 960.0);
+        let right = dock_origin_around_rect(tall, screen, 480.0, 212.0).unwrap();
+        assert_eq!(right, Point::new(812.0, 778.0));
+
+        // 3. Tall window near right edge -> docks to the left.
+        let right_edge = Rect::new(1200.0, 30.0, 700.0, 960.0);
+        let left = dock_origin_around_rect(right_edge, screen, 480.0, 212.0).unwrap();
+        assert_eq!(left, Point::new(708.0, 778.0));
+
+        // 4. Fullscreen-sized target -> bottom-center fallback.
+        let full = Rect::new(0.0, 0.0, 1280.0, 800.0);
+        let fallback = dock_origin_around_rect(full, full, 480.0, 212.0).unwrap();
+        assert_eq!(fallback, Point::new(400.0, 576.0));
+
+        // 5. Invalid geometry -> None.
+        assert_eq!(
+            dock_origin_around_rect(target, Rect::new(0.0, 0.0, 0.0, 800.0), 480.0, 212.0),
+            None
+        );
+        assert_eq!(
+            dock_origin_around_rect(Rect::new(f64::NAN, 0.0, 500.0, 500.0), screen, 480.0, 212.0),
+            None
+        );
     }
 }

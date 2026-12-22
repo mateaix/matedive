@@ -41,6 +41,7 @@ interface ReadinessPanelProps {
   onRefresh: () => void;
   onPollPermissions?: () => void;
   onOpenPrivacy: (pane: PrivacyPane) => void;
+  onStartDockGuide?: (pane: PrivacyPane) => void;
   t: TranslateFn;
 }
 
@@ -52,6 +53,7 @@ export function ReadinessPanel({
   onRefresh,
   onPollPermissions,
   onOpenPrivacy,
+  onStartDockGuide,
   t,
 }: ReadinessPanelProps) {
   const bodyId = useId();
@@ -158,6 +160,10 @@ export function ReadinessPanel({
   }, [guiding, permsLoaded, perms, activeStep, summary.allGranted]);
 
   const startGuideFor = (pane: PrivacyPane) => {
+    if (onStartDockGuide) {
+      onStartDockGuide(pane);
+      return;
+    }
     const stepId = guideStepForPane(pane);
     setJustCompleted(false);
     setGuideNote(null);

@@ -195,6 +195,155 @@ pub fn reveal_app_in_finder() -> Result<String, String> {
     }
 }
 
+/// Starts a native macOS AppKit file drag session for the currently running, verified
+/// `MateDive.app` bundle (so the user can drop it directly into System Settings' privacy lists).
+///
+/// # Safety
+/// Caller must pass a valid live Objective-C `NSWindow*` pointer (or null, which returns `Err`).
+pub unsafe fn begin_app_bundle_drag(
+    ns_window_ptr: *mut std::ffi::c_void,
+) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::rc::Retained;
+        use objc2::runtime::{AnyObject, ProtocolObject};
+        use objc2::{
+            AnyThread, ClassType, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+        };
+        use objc2_app_kit::{
+            NSApplication, NSDragOperation, NSDraggingContext, NSDraggingItem, NSDraggingSession,
+            NSDraggingSource, NSEvent, NSEventModifierFlags, NSEventType, NSWindow, NSWorkspace,
+        };
+        use objc2_foundation::{
+            NSArray, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL,
+        };
+        use std::cell::RefCell;
+
+        define_class!(
+            #[unsafe(super(NSObject))]
+            #[thread_kind = MainThreadOnly]
+            #[name = "MateDiveAppDragSource"]
+            #[ivars = ()]
+            struct MateDiveAppDragSource;
+
+            unsafe impl NSObjectProtocol for MateDiveAppDragSource {}
+
+            unsafe impl NSDraggingSource for MateDiveAppDragSource {
+                #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
+                fn dragging_session_source_operation_mask(
+                    &self,
+                    _session: &NSDraggingSession,
+                    _context: NSDraggingContext,
+                ) -> NSDragOperation {
+                    NSDragOperation::Copy | NSDragOperation::Link | NSDragOperation::Generic
+                }
+            }
+        );
+
+        impl MateDiveAppDragSource {
+            fn new(mtm: MainThreadMarker) -> Retained<Self> {
+                let this = mtm.alloc::<Self>().set_ivars(());
+                unsafe { msg_send![super(this), init] }
+            }
+        }
+
+        thread_local! {
+            static DRAG_SOURCE: RefCell<Option<Retained<MateDiveAppDragSource>>> =
+                const { RefCell::new(None) };
+        }
+
+        let mtm = MainThreadMarker::new().ok_or("app drag must run on main thread")?;
+        if ns_window_ptr.is_null() {
+            return Err("null NSWindow pointer".to_string());
+        }
+        let bundle = current_app_bundle_path()
+            .ok_or_else(|| "MateDive is not running from an .app bundle".to_string())?;
+        let bundle_str = bundle
+            .to_str()
+            .ok_or_else(|| "MateDive bundle path is not valid UTF-8".to_string())?
+            .to_string();
+
+        objc2::rc::autoreleasepool(|_| {
+            let obj = unsafe { &*(ns_window_ptr as *const AnyObject) };
+            if !unsafe { objc2::msg_send![obj, isKindOfClass: NSWindow::class()] } {
+                return Err("pointer is not an NSWindow instance".to_string());
+            }
+            let ns_window = unsafe { &*(ns_window_ptr as *const NSWindow) };
+            let content_view = ns_window.contentView().ok_or("window has no content view")?;
+            let win_num = ns_window.windowNumber();
+
+            let app = NSApplication::sharedApplication(mtm);
+            let mouse_event = match app.currentEvent() {
+                Some(ev)
+                    if ev.windowNumber() == win_num
+                        && matches!(
+                            ev.r#type(),
+                            NSEventType::LeftMouseDown | NSEventType::LeftMouseDragged
+                        ) =>
+                {
+                    ev
+                }
+                _ => {
+                    if (NSEvent::pressedMouseButtons() & 1) == 0 {
+                        return Err("mouse button already released".to_string());
+                    }
+                    let loc = ns_window.mouseLocationOutsideOfEventStream();
+                    NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                        NSEventType::LeftMouseDragged,
+                        loc,
+                        NSEventModifierFlags::empty(),
+                        0.0,
+                        win_num,
+                        None,
+                        0,
+                        1,
+                        1.0,
+                    )
+                    .ok_or("failed to synthesize drag event")?
+                }
+            };
+
+            let ns_path = NSString::from_str(&bundle_str);
+            let url = NSURL::fileURLWithPath(&ns_path);
+            let writer = ProtocolObject::from_ref(&*url);
+            let dragging_item =
+                NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), writer);
+            let shared_icon = NSWorkspace::sharedWorkspace().iconForFile(&ns_path);
+            let icon: Retained<objc2_app_kit::NSImage> = unsafe { msg_send![&*shared_icon, copy] };
+            let icon_size = 48.0;
+            icon.setSize(NSSize::new(icon_size, icon_size));
+            let pt = content_view.convertPoint_fromView(mouse_event.locationInWindow(), None);
+            let frame = NSRect::new(
+                NSPoint::new(pt.x - icon_size / 2.0, pt.y - icon_size / 2.0),
+                NSSize::new(icon_size, icon_size),
+            );
+            unsafe {
+                dragging_item.setDraggingFrame_contents(frame, Some(&*icon));
+            }
+
+            let source = DRAG_SOURCE.with(|slot| {
+                let mut opt = slot.borrow_mut();
+                if opt.is_none() {
+                    *opt = Some(MateDiveAppDragSource::new(mtm));
+                }
+                opt.as_ref().unwrap().clone()
+            });
+            let items = NSArray::from_retained_slice(&[dragging_item]);
+            let _session = content_view.beginDraggingSessionWithItems_event_source(
+                &items,
+                &mouse_event,
+                ProtocolObject::from_ref(&*source),
+            );
+            Ok(bundle_str)
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = ns_window_ptr;
+        Err("native app drag is only available on macOS".to_string())
+    }
+}
+
 /// Non-prompting check of current macOS TCC permissions.
 pub fn check_permissions() -> MacPermissions {
     #[cfg(target_os = "macos")]

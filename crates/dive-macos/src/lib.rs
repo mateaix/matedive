@@ -26,8 +26,9 @@ pub use clipboard::{
 };
 pub use input::MacInput;
 pub use permissions::{
-    MacPermissions, MicAuthStatus, app_bundle_from_exe, check_permissions, current_app_bundle_path,
-    microphone_auth_status, privacy_pane_url, request_permission_for_pane, reveal_app_in_finder,
+    MacPermissions, MicAuthStatus, app_bundle_from_exe, begin_app_bundle_drag, check_permissions,
+    current_app_bundle_path, microphone_auth_status, privacy_pane_url, request_permission_for_pane,
+    reveal_app_in_finder,
 };
 pub use process::{
     FrontmostApp, MacProcessProbe, activate_app_pid, frontmost_app, yield_focus_to_foreign_app,
@@ -37,8 +38,8 @@ pub use window::{
     OverlayLayer, current_mouse_location_quartz, notch_safe_panel_origin, quartz_to_appkit_y,
 };
 pub use windows::{
-    WindowInfo, list_onscreen_windows, occluding_owner_at_point, target_app_bounds,
-    topmost_foreign_app_pid, window_id_at_point,
+    WindowInfo, dock_origin_around_rect, list_onscreen_windows, occluding_owner_at_point,
+    system_settings_window_bounds, target_app_bounds, topmost_foreign_app_pid, window_id_at_point,
 };
 
 use dive_action::Backends;

@@ -35,6 +35,11 @@ describe('overlay math helpers', () => {
     expect(computeHudLayoutMode(false, true)).toBe('pill-alert');
     expect(computeHudLayoutMode(true, false)).toBe('drawer');
     expect(computeHudLayoutMode(true, true)).toBe('drawer');
+    expect(computeHudLayoutMode(true, false, true)).toBe('permission-dock');
+    expect(computeHudLayoutMode(false, false, true)).toBe('permission-dock');
+    // Safety approval / takeover always overrides the permission dock.
+    expect(computeHudLayoutMode(false, true, true)).toBe('pill-alert');
+    expect(computeHudLayoutMode(true, true, true)).toBe('drawer');
   });
 
   it('clamps overlay pills inside viewport margins and handles non-finite inputs', () => {
