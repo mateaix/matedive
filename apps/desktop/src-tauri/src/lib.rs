@@ -1997,7 +1997,7 @@ pub(crate) fn hud_size_for_mode(mode: &str) -> Result<(f64, f64), String> {
     match mode {
         "pill" => Ok((480.0, 76.0)),
         "pill-alert" => Ok((480.0, 232.0)),
-        "permission-dock" => Ok((480.0, 212.0)),
+        "permission-dock" => Ok((460.0, 124.0)),
         "drawer" => Ok((480.0, 640.0)),
         _ => Err("invalid hud layout mode".to_string()),
     }
@@ -2801,7 +2801,7 @@ mod tests {
     fn hud_layout_modes_validate_strictly() {
         assert_eq!(hud_size_for_mode("pill").unwrap(), (480.0, 76.0));
         assert_eq!(hud_size_for_mode("pill-alert").unwrap(), (480.0, 232.0));
-        assert_eq!(hud_size_for_mode("permission-dock").unwrap(), (480.0, 212.0));
+        assert_eq!(hud_size_for_mode("permission-dock").unwrap(), (460.0, 124.0));
         assert_eq!(hud_size_for_mode("drawer").unwrap(), (480.0, 640.0));
         assert!(hud_size_for_mode("fullscreen").is_err());
         assert!(hud_size_for_mode("").is_err());

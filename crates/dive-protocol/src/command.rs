@@ -245,7 +245,7 @@ impl LineParser {
     }
 }
 
-fn strip_decorations(raw: &str) -> String {
+pub fn strip_decorations(raw: &str) -> String {
     let mut s = raw.trim();
     // Strip markdown bullets or numbering prefixes like "- ", "* ", "1. "
     for prefix in ["- ", "* ", "• "] {
@@ -276,13 +276,14 @@ fn parse_element_ref(tok: &str) -> Option<u32> {
 }
 
 fn parse_f64(tok: Option<&str>, verb: &str) -> Result<f64, LineError> {
-    let s = tok.ok_or_else(|| LineError::InvalidArgs {
+    let raw = tok.ok_or_else(|| LineError::InvalidArgs {
         verb: verb.to_string(),
         reason: "missing number".to_string(),
     })?;
+    let s = raw.strip_suffix(',').unwrap_or(raw);
     s.parse::<f64>().map_err(|_| LineError::InvalidArgs {
         verb: verb.to_string(),
-        reason: format!("invalid number: {s}"),
+        reason: format!("invalid number: {raw}"),
     })
 }
 
@@ -326,6 +327,42 @@ fn extract_quoted_or_rest(args: &str) -> Result<String, LineError> {
         Err(LineError::UnterminatedQuote)
     } else {
         Ok(trimmed.to_string())
+    }
+}
+
+fn extract_display_text(args: &str) -> Result<String, LineError> {
+    match extract_quoted_or_rest(args) {
+        Ok(text) => Ok(text),
+        Err(LineError::InvalidArgs { verb, .. }) if verb == "quote" => {
+            let trimmed = args.trim();
+            if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+                let inner = &trimmed[1..trimmed.len() - 1];
+                let mut out = String::with_capacity(inner.len());
+                let mut chars = inner.chars();
+                while let Some(c) = chars.next() {
+                    if c == '\\' {
+                        match chars.next() {
+                            Some('n') => out.push('\n'),
+                            Some('t') => out.push('\t'),
+                            Some('r') => out.push('\r'),
+                            Some('"') => out.push('"'),
+                            Some('\\') => out.push('\\'),
+                            Some(other) => out.push(other),
+                            None => return Err(LineError::UnterminatedQuote),
+                        }
+                    } else {
+                        out.push(c);
+                    }
+                }
+                Ok(out)
+            } else {
+                Err(LineError::InvalidArgs {
+                    verb,
+                    reason: "unexpected trailing text after closing quote".to_string(),
+                })
+            }
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -501,12 +538,53 @@ pub fn parse_line(raw: &str, ctx: &ParseContext<'_>) -> Result<Command, LineErro
             Ok(Command::Release { target })
         }
         "wait" => {
-            let ms = toks.first().and_then(|t| t.parse::<u64>().ok()).ok_or_else(|| {
-                LineError::InvalidArgs {
+            let tok = toks.first().copied().ok_or_else(|| LineError::InvalidArgs {
+                verb: verb.to_string(),
+                reason: "expected integer ms or duration (e.g. 2000, 1500ms, 2s)".to_string(),
+            })?;
+            let lower = tok.to_ascii_lowercase();
+            let ms = if let Some(raw_ms) = lower.strip_suffix("ms") {
+                if raw_ms.is_empty() {
+                    return Err(LineError::InvalidArgs {
+                        verb: verb.to_string(),
+                        reason: "empty ms duration".to_string(),
+                    });
+                }
+                raw_ms.parse::<u64>().map_err(|_| LineError::InvalidArgs {
+                    verb: verb.to_string(),
+                    reason: format!("invalid ms duration: {tok}"),
+                })?
+            } else if let Some(raw_s) = lower.strip_suffix('s') {
+                if raw_s.is_empty() {
+                    return Err(LineError::InvalidArgs {
+                        verb: verb.to_string(),
+                        reason: "empty seconds duration".to_string(),
+                    });
+                }
+                let secs = raw_s.parse::<f64>().map_err(|_| LineError::InvalidArgs {
+                    verb: verb.to_string(),
+                    reason: format!("invalid seconds duration: {tok}"),
+                })?;
+                if !secs.is_finite() || secs <= 0.0 {
+                    return Err(LineError::InvalidArgs {
+                        verb: verb.to_string(),
+                        reason: format!("seconds duration must be finite and positive: {tok}"),
+                    });
+                }
+                let scaled = secs * 1000.0;
+                if !scaled.is_finite() {
+                    return Err(LineError::InvalidArgs {
+                        verb: verb.to_string(),
+                        reason: format!("seconds duration out of range: {tok}"),
+                    });
+                }
+                scaled.min(30_000.0).round() as u64
+            } else {
+                tok.parse::<u64>().map_err(|_| LineError::InvalidArgs {
                     verb: verb.to_string(),
                     reason: "expected integer ms".to_string(),
-                }
-            })?;
+                })?
+            };
             Ok(Command::Wait { ms: ms.min(30_000) })
         }
         "open" => {
@@ -540,9 +618,9 @@ pub fn parse_line(raw: &str, ctx: &ParseContext<'_>) -> Result<Command, LineErro
             let rect = Rect::new(sx, sy, w, h);
             if verb == "copy" { Ok(Command::Copy { rect }) } else { Ok(Command::Inspect { rect }) }
         }
-        "say" => Ok(Command::Say { text: extract_quoted_or_rest(rest)? }),
-        "done" => Ok(Command::Done { summary: extract_quoted_or_rest(rest)? }),
-        "note" => Ok(Command::Note { text: extract_quoted_or_rest(rest)? }),
+        "say" => Ok(Command::Say { text: extract_display_text(rest)? }),
+        "done" => Ok(Command::Done { summary: extract_display_text(rest)? }),
+        "note" => Ok(Command::Note { text: extract_display_text(rest)? }),
         "task" => {
             let op = match toks.first().map(|s| s.to_ascii_lowercase()).as_deref() {
                 Some("delegate") => TaskOp::Delegate,
@@ -897,5 +975,68 @@ mod tests {
             parse_line("open “javascript:alert(1)\"", &ctx),
             Err(LineError::UnterminatedQuote)
         );
+    }
+
+    #[test]
+    fn tolerates_benign_display_quotes_commas_and_wait_units_fail_closed_on_mutating() {
+        let ctx = ParseContext::new(1280, 800, Platform::Macos);
+        // Display-only verbs allow escaped or unescaped inner ASCII quotes when outer quotes match.
+        assert_eq!(
+            parse_line("done \"已在百度搜索 \\\"AI新闻\\\"\"", &ctx),
+            Ok(Command::Done { summary: "已在百度搜索 \"AI新闻\"".to_string() })
+        );
+        assert_eq!(
+            parse_line("done \"已在百度搜索 \"AI新闻\"\"", &ctx),
+            Ok(Command::Done { summary: "已在百度搜索 \"AI新闻\"".to_string() })
+        );
+        assert_eq!(
+            parse_line("say \"点击 \"搜索\" 按钮\"", &ctx),
+            Ok(Command::Say { text: "点击 \"搜索\" 按钮".to_string() })
+        );
+        assert_eq!(
+            parse_line("note \"关键词 \"AI新闻\"\"", &ctx),
+            Ok(Command::Note { text: "关键词 \"AI新闻\"".to_string() })
+        );
+        // Trailing lone backslash or missing closing quote inside display text still fails closed.
+        assert!(parse_line("say \"a \"b\"\\", &ctx).is_err());
+        assert_eq!(parse_line("say \"a \\\"", &ctx), Err(LineError::UnterminatedQuote));
+
+        // Optional trailing commas on numeric coordinates.
+        assert_eq!(
+            parse_line("click 500, 300", &ctx),
+            Ok(Command::Click { x: 500.0, y: 300.0, button: MouseButton::Left, count: 1 })
+        );
+        assert_eq!(
+            parse_line("scroll 500, 300, 0, -5", &ctx),
+            Ok(Command::Scroll { x: 500.0, y: 300.0, dx: 0.0, dy: -5.0 })
+        );
+
+        // Wait duration units.
+        assert_eq!(parse_line("wait 2000ms", &ctx), Ok(Command::Wait { ms: 2000 }));
+        assert_eq!(parse_line("wait 2s", &ctx), Ok(Command::Wait { ms: 2000 }));
+        assert_eq!(parse_line("wait 1.5S", &ctx), Ok(Command::Wait { ms: 1500 }));
+        assert_eq!(parse_line("wait 99s", &ctx), Ok(Command::Wait { ms: 30_000 }));
+        assert!(parse_line("wait -1s", &ctx).is_err());
+        assert!(parse_line("wait 0s", &ctx).is_err());
+        assert!(parse_line("wait NaNs", &ctx).is_err());
+        assert!(parse_line("wait infs", &ctx).is_err());
+        assert!(parse_line("wait 1e308s", &ctx).is_err());
+        assert!(parse_line("wait ms", &ctx).is_err());
+        assert!(parse_line("wait s", &ctx).is_err());
+        assert!(parse_line("wait abc", &ctx).is_err());
+
+        // Security invariants for mutating verbs remain strictly enforced.
+        assert!(matches!(
+            parse_line("open \"Safari\" extra", &ctx),
+            Err(LineError::InvalidArgs { verb, .. }) if verb == "quote"
+        ));
+        assert_eq!(
+            parse_line("open “javascript:alert(1)\"", &ctx),
+            Err(LineError::UnterminatedQuote)
+        );
+        assert!(matches!(
+            parse_line("type \"a\" extra", &ctx),
+            Err(LineError::InvalidArgs { verb, .. }) if verb == "quote"
+        ));
     }
 }

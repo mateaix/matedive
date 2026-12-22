@@ -354,26 +354,6 @@ pub(crate) struct ResolvedLine {
     pub already_scaled: bool,
 }
 
-fn strip_line_decorations(raw: &str) -> String {
-    let mut s = raw.trim();
-    for prefix in ["- ", "* ", "• "] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            s = rest.trim();
-            break;
-        }
-    }
-    if let Some(dot) = s.find(". ")
-        && dot > 0
-        && s[..dot].bytes().all(|b| b.is_ascii_digit())
-    {
-        s = s[dot + 2..].trim();
-    }
-    if s.len() >= 2 && s.starts_with('`') && s.ends_with('`') {
-        s = s[1..s.len() - 1].trim();
-    }
-    s.replace(['\u{201c}', '\u{201d}'], "\"").replace(['\u{2018}', '\u{2019}'], "'")
-}
-
 /// Resolves semantic `@"label"` and pointer `#N` references through `dive_grounding::Resolver`
 /// BEFORE `LineParser::parse_line`. Fails closed on secure fields or unresolved targets and
 /// never includes typed payload text in returned errors.
@@ -393,7 +373,7 @@ pub(crate) fn resolve_line_with_grounding_scaled(
     scale_x: f64,
     scale_y: f64,
 ) -> Result<ResolvedLine, String> {
-    let trimmed = strip_line_decorations(raw_line);
+    let trimmed = dive_protocol::command::strip_decorations(raw_line);
     if trimmed.is_empty() || trimmed.starts_with("```") {
         return Ok(ResolvedLine { line: trimmed, grounded_element: None, already_scaled: false });
     }
@@ -520,6 +500,13 @@ pub(crate) fn resolve_line_with_grounding_scaled(
 
 fn is_pressable_ax_role(role: &str) -> bool {
     matches!(role, "AXButton" | "AXMenuItem" | "AXCheckBox" | "AXRadioButton" | "AXLink" | "AXTab")
+}
+
+fn format_parse_recovery_note(err: &str) -> String {
+    let safe_err: String = dive_safety::redact(err, &[]).chars().take(120).collect();
+    format!(
+        "Command syntax error ({safe_err:?}); the malformed line was NOT executed. Emit ONLY valid single-line commands from the supported grammar (one command per line, no prose, properly quoted strings, valid coordinates/keys)."
+    )
 }
 
 fn is_recoverable_grounding_error(err: &str) -> bool {
@@ -1457,6 +1444,7 @@ impl Brain {
 
         let mut turns = 0u32;
         let mut stall_streak = 0u32;
+        let mut parse_recovery_used = false;
         let mut last_sig: Option<String> = None;
         let mut pending_inspect: Option<dive_capture::Frame> = None;
         let mut repeat_guard = crate::guards::RepeatGuard::new();
@@ -1944,8 +1932,14 @@ impl Brain {
                 }
             }
             if let Some(err) = parse_err {
-                self.emit(HarnessEvent::Finished { status: RunStatus::Stuck, turns });
-                return Err(format!("invalid model command: {err}"));
+                if !parse_recovery_used && turns < effective_max_turns {
+                    parse_recovery_used = true;
+                    turn_notes.push(format_parse_recovery_note(&err));
+                    end_turn = true;
+                } else {
+                    self.emit(HarnessEvent::Finished { status: RunStatus::Stuck, turns });
+                    return Err(format!("invalid model command: {err}"));
+                }
             }
 
             if !steered_mid_turn && !done && !end_turn {
@@ -2009,16 +2003,24 @@ impl Brain {
                         match entry {
                             Ok(c) => validated_cmds.push((c, gn, already_scaled)),
                             Err(err) => {
-                                self.emit(HarnessEvent::Finished {
-                                    status: RunStatus::Stuck,
-                                    turns,
-                                });
-                                return Err(format!("invalid model command: {err}"));
+                                if !parse_recovery_used && turns < effective_max_turns {
+                                    parse_recovery_used = true;
+                                    turn_notes.push(format_parse_recovery_note(&err.to_string()));
+                                    end_turn = true;
+                                    break;
+                                } else {
+                                    self.emit(HarnessEvent::Finished {
+                                        status: RunStatus::Stuck,
+                                        turns,
+                                    });
+                                    return Err(format!("invalid model command: {err}"));
+                                }
                             }
                         }
                     }
 
-                    if screen_unavailable
+                    if !end_turn
+                        && screen_unavailable
                         && let Some((denied_cmd, _, _)) = validated_cmds.iter().find(|(c, _, _)| {
                             !matches!(c, Command::Say { .. } | Command::Done { .. })
                         })
@@ -2043,105 +2045,109 @@ impl Brain {
                         return Err("screen recording permission required".to_string());
                     }
 
-                    for (raw_cmd, grounded_el, already_scaled) in validated_cmds {
-                        let cmd = if !already_scaled
-                            && grounded_el.is_none()
-                            && let Some(frame) = frame_opt.as_ref()
-                        {
-                            scale_command_from_send_frame(
-                                raw_cmd,
-                                coord_scale_x,
-                                coord_scale_y,
-                                frame.width,
-                                frame.height,
-                            )
-                        } else {
-                            raw_cmd
-                        };
-                        let mut exec_state = TurnExecState {
-                            scope,
-                            turns,
-                            frame: frame_opt.as_ref(),
-                            latest_table: latest_table.as_ref(),
-                            records: &mut records,
-                            turn_summaries: &mut turn_summaries,
-                            turn_notes: &mut turn_notes,
-                            pending_inspect: &mut pending_inspect,
-                            repeat_guard: &mut repeat_guard,
-                        };
-                        match self.execute_single_command(cmd, grounded_el, &mut exec_state).await?
-                        {
-                            CommandOutcome::Continue { executed, mutating, done: is_done } => {
-                                if executed {
-                                    executed_count += 1;
-                                    if mutating {
-                                        any_mutating = true;
+                    if !end_turn {
+                        for (raw_cmd, grounded_el, already_scaled) in validated_cmds {
+                            let cmd = if !already_scaled
+                                && grounded_el.is_none()
+                                && let Some(frame) = frame_opt.as_ref()
+                            {
+                                scale_command_from_send_frame(
+                                    raw_cmd,
+                                    coord_scale_x,
+                                    coord_scale_y,
+                                    frame.width,
+                                    frame.height,
+                                )
+                            } else {
+                                raw_cmd
+                            };
+                            let mut exec_state = TurnExecState {
+                                scope,
+                                turns,
+                                frame: frame_opt.as_ref(),
+                                latest_table: latest_table.as_ref(),
+                                records: &mut records,
+                                turn_summaries: &mut turn_summaries,
+                                turn_notes: &mut turn_notes,
+                                pending_inspect: &mut pending_inspect,
+                                repeat_guard: &mut repeat_guard,
+                            };
+                            match self
+                                .execute_single_command(cmd, grounded_el, &mut exec_state)
+                                .await?
+                            {
+                                CommandOutcome::Continue { executed, mutating, done: is_done } => {
+                                    if executed {
+                                        executed_count += 1;
+                                        if mutating {
+                                            any_mutating = true;
+                                        }
+                                    }
+                                    if is_done {
+                                        done = true;
+                                        break;
                                     }
                                 }
-                                if is_done {
-                                    done = true;
+                                CommandOutcome::EndTurn => {
                                     break;
                                 }
-                            }
-                            CommandOutcome::EndTurn => {
-                                break;
-                            }
-                            CommandOutcome::SteerInterrupt => {
-                                steered_mid_turn = true;
-                                break;
-                            }
-                            CommandOutcome::Stop => {
-                                self.session.release_all_inputs();
-                                self.emit(HarnessEvent::Finished {
-                                    status: RunStatus::Stopped,
-                                    turns,
-                                });
-                                return Ok(RunReport {
-                                    status: RunStatus::Stopped,
-                                    used_instant_channel: false,
-                                    turns,
-                                    records,
-                                    pending_confirm: None,
-                                });
-                            }
-                            CommandOutcome::Deny => {
-                                self.emit(HarnessEvent::Finished {
-                                    status: RunStatus::Denied,
-                                    turns,
-                                });
-                                return Ok(RunReport {
-                                    status: RunStatus::Denied,
-                                    used_instant_channel: false,
-                                    turns,
-                                    records,
-                                    pending_confirm: None,
-                                });
-                            }
-                            CommandOutcome::Stuck => {
-                                self.emit(HarnessEvent::Finished {
-                                    status: RunStatus::Stuck,
-                                    turns,
-                                });
-                                return Ok(RunReport {
-                                    status: RunStatus::Stuck,
-                                    used_instant_channel: false,
-                                    turns,
-                                    records,
-                                    pending_confirm: None,
-                                });
-                            }
-                            CommandOutcome::NeedsConfirm(pending) => {
-                                self.emit(HarnessEvent::Finished {
-                                    status: RunStatus::NeedsConfirm,
-                                    turns,
-                                });
-                                return Ok(RunReport {
-                                    status: RunStatus::NeedsConfirm,
-                                    used_instant_channel: false,
-                                    turns,
-                                    records,
-                                    pending_confirm: Some(pending),
-                                });
+                                CommandOutcome::SteerInterrupt => {
+                                    steered_mid_turn = true;
+                                    break;
+                                }
+                                CommandOutcome::Stop => {
+                                    self.session.release_all_inputs();
+                                    self.emit(HarnessEvent::Finished {
+                                        status: RunStatus::Stopped,
+                                        turns,
+                                    });
+                                    return Ok(RunReport {
+                                        status: RunStatus::Stopped,
+                                        used_instant_channel: false,
+                                        turns,
+                                        records,
+                                        pending_confirm: None,
+                                    });
+                                }
+                                CommandOutcome::Deny => {
+                                    self.emit(HarnessEvent::Finished {
+                                        status: RunStatus::Denied,
+                                        turns,
+                                    });
+                                    return Ok(RunReport {
+                                        status: RunStatus::Denied,
+                                        used_instant_channel: false,
+                                        turns,
+                                        records,
+                                        pending_confirm: None,
+                                    });
+                                }
+                                CommandOutcome::Stuck => {
+                                    self.emit(HarnessEvent::Finished {
+                                        status: RunStatus::Stuck,
+                                        turns,
+                                    });
+                                    return Ok(RunReport {
+                                        status: RunStatus::Stuck,
+                                        used_instant_channel: false,
+                                        turns,
+                                        records,
+                                        pending_confirm: None,
+                                    });
+                                }
+                                CommandOutcome::NeedsConfirm(pending) => {
+                                    self.emit(HarnessEvent::Finished {
+                                        status: RunStatus::NeedsConfirm,
+                                        turns,
+                                    });
+                                    return Ok(RunReport {
+                                        status: RunStatus::NeedsConfirm,
+                                        used_instant_channel: false,
+                                        turns,
+                                        records,
+                                        pending_confirm: Some(pending),
+                                    });
+                                }
                             }
                         }
                     }
@@ -2160,7 +2166,7 @@ impl Brain {
             }
 
             if screen_unavailable {
-                if executed_count > 0 {
+                if executed_count > 0 && !end_turn {
                     self.emit(HarnessEvent::Finished { status: RunStatus::Completed, turns });
                     return Ok(RunReport {
                         status: RunStatus::Completed,
@@ -2174,10 +2180,15 @@ impl Brain {
                     && !self.session.steering.has_pending()
                     && turns < effective_max_turns
                 {
-                    history.push_back(Message {
-                        role: Role::User,
-                        content: "Your previous response contained no valid command (it was empty or truncated). Reply now with a single line: done \"<your answer in the user's language>\"".to_string(),
-                    });
+                    let content = if turn_notes.is_empty() {
+                        "Your previous response contained no valid command (it was empty or truncated). Reply now with a single line: done \"<your answer in the user's language>\"".to_string()
+                    } else {
+                        format!(
+                            "Your previous response had an error. {} Reply now with a single line: done \"<your answer in the user's language>\"",
+                            turn_notes.join(" ")
+                        )
+                    };
+                    history.push_back(Message { role: Role::User, content });
                     continue;
                 }
                 self.emit(HarnessEvent::Finished { status: RunStatus::Stuck, turns });
@@ -4854,5 +4865,168 @@ mod tests {
         let err = sec_brain.run("press password field").await.unwrap_err();
         assert!(err.contains("grounding failed") && err.contains("secure"), "err={err}");
         assert_eq!(sec_turns.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn resolve_line_with_grounding_preserves_inner_smart_quotes() {
+        let ctx = ParseContext::new(1280, 800, dive_protocol::Platform::Macos);
+        let done =
+            resolve_line_with_grounding("done \"已在百度搜索“AI新闻”\"", None, &ctx).unwrap();
+        assert_eq!(done.line, "done \"已在百度搜索“AI新闻”\"");
+        let parsed_done = dive_protocol::command::parse_line(&done.line, &ctx).unwrap();
+        assert_eq!(parsed_done, Command::Done { summary: "已在百度搜索“AI新闻”".to_string() });
+
+        let say = resolve_line_with_grounding("say \"正在搜索“AI新闻”\"", None, &ctx).unwrap();
+        assert_eq!(say.line, "say \"正在搜索“AI新闻”\"");
+        let parsed_say = dive_protocol::command::parse_line(&say.line, &ctx).unwrap();
+        assert_eq!(parsed_say, Command::Say { text: "正在搜索“AI新闻”".to_string() });
+    }
+
+    #[tokio::test]
+    async fn parse_error_recovers_once_without_executing_malformed_line_then_fails_closed_on_repeat()
+     {
+        struct ParseRecoveryProvider {
+            turn: Arc<std::sync::atomic::AtomicUsize>,
+            saw_note: Arc<std::sync::atomic::AtomicBool>,
+            turn1_chunks: &'static [&'static str],
+            turn2: &'static str,
+        }
+        #[async_trait::async_trait]
+        impl dive_model::Provider for ParseRecoveryProvider {
+            fn name(&self) -> &str {
+                "test-parse-recovery"
+            }
+            async fn stream(
+                &self,
+                req: dive_model::StreamRequest,
+            ) -> Result<dive_model::ProviderStream, dive_model::ProviderError> {
+                let n = self.turn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut items: Vec<Result<dive_model::StreamChunk, dive_model::ProviderError>> =
+                    Vec::new();
+                if n == 0 {
+                    for chunk in self.turn1_chunks {
+                        items.push(Ok(dive_model::StreamChunk::Plain((*chunk).to_string())));
+                    }
+                } else {
+                    if req.messages.iter().any(|m| m.content.contains("Command syntax error")) {
+                        self.saw_note.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    items.push(Ok(dive_model::StreamChunk::Plain(self.turn2.to_string())));
+                }
+                items.push(Ok(dive_model::StreamChunk::Done { truncated: false }));
+                Ok(Box::pin(futures_util::stream::iter(items)))
+            }
+        }
+
+        let execs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        struct CountingInput(Arc<std::sync::atomic::AtomicUsize>);
+        impl dive_action::InputBackend for CountingInput {
+            fn execute(
+                &self,
+                _mode: Mode,
+                events: &[dive_action::PlannedEvent],
+            ) -> Result<dive_protocol::ObservedVia, String> {
+                if events.iter().any(|e| !matches!(e, dive_action::PlannedEvent::Noop)) {
+                    self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(dive_protocol::ObservedVia::HidEvents)
+            }
+            fn release_all(&self, _held: &mut dive_action::HeldState) {}
+        }
+
+        let mut backends = fake_backends();
+        backends.input = Box::new(CountingInput(execs.clone()));
+        let session = Arc::new(Session::new(backends, Arc::new(LocalGovernance::new(None))));
+        session.set_drive_consent(true);
+        session.set_mode(Mode::Drive).await.unwrap();
+
+        // 1. Streaming chunk 1 executes `open`, chunk 2 is malformed -> rejects chunk 2, recovers on Turn 2.
+        let saw_note = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let brain = Brain::new(
+            session.clone(),
+            Arc::new(ParseRecoveryProvider {
+                turn: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                saw_note: saw_note.clone(),
+                turn1_chunks: &["open \"https://www.baidu.com\"\n", "bogus_verb foo bar\n"],
+                turn2: "done \"已在百度搜索“AI新闻”\"\n",
+            }),
+            3,
+        )
+        .with_settle_delay(Duration::ZERO);
+        let rep = brain.run("打开百度并搜索AI新闻").await.unwrap();
+        assert_eq!(rep.status, RunStatus::Completed);
+        assert_eq!(rep.turns, 2);
+        assert!(saw_note.load(std::sync::atomic::Ordering::SeqCst));
+        // Only `open` executed; the malformed line was never executed.
+        assert_eq!(execs.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 2. Single-chunk valid + malformed tail prevents partial execution within that chunk.
+        let batch_execs = execs.load(std::sync::atomic::Ordering::SeqCst);
+        let batch_brain = Brain::new(
+            session.clone(),
+            Arc::new(ParseRecoveryProvider {
+                turn: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                saw_note: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                turn1_chunks: &["open \"https://www.baidu.com\"\nbogus_verb foo bar\n"],
+                turn2: "done \"已在百度搜索“AI新闻”\"\n",
+            }),
+            3,
+        )
+        .with_settle_delay(Duration::ZERO);
+        let batch_rep = batch_brain.run("打开百度并搜索AI新闻").await.unwrap();
+        assert_eq!(batch_rep.status, RunStatus::Completed);
+        assert_eq!(batch_rep.turns, 2);
+        assert_eq!(execs.load(std::sync::atomic::Ordering::SeqCst), batch_execs);
+
+        // 3. Repeated parse errors across Turn 1 and Turn 2 MUST fail closed (single-retry cap).
+        let repeat_turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let repeat_brain = Brain::new(
+            session,
+            Arc::new(ParseRecoveryProvider {
+                turn: repeat_turns.clone(),
+                saw_note: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                turn1_chunks: &["bogus_one\n"],
+                turn2: "bogus_two\n",
+            }),
+            4,
+        )
+        .with_settle_delay(Duration::ZERO);
+        let err = repeat_brain.run("打开百度并搜索AI新闻").await.unwrap_err();
+        assert!(err.starts_with("invalid model command:"), "err={err}");
+        assert_eq!(repeat_turns.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // 4. Screen-unavailable: streaming `say` followed by malformed chunk MUST recover on Turn 2
+        // instead of silently returning Completed.
+        struct DeniedCapture;
+        impl dive_capture::CaptureBackend for DeniedCapture {
+            fn displays(&self) -> Vec<dive_protocol::DisplayGeometry> {
+                Vec::new()
+            }
+            fn grab(&self, _scope: CaptureScope) -> Result<dive_capture::Frame, String> {
+                Err("screen recording permission required".to_string())
+            }
+        }
+        let mut denied_backends = fake_backends();
+        denied_backends.capture = Box::new(DeniedCapture);
+        let denied_session =
+            Arc::new(Session::new(denied_backends, Arc::new(LocalGovernance::new(None))));
+        let denied_turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let denied_saw_note = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let denied_brain = Brain::new(
+            denied_session,
+            Arc::new(ParseRecoveryProvider {
+                turn: denied_turns.clone(),
+                saw_note: denied_saw_note.clone(),
+                turn1_chunks: &["say \"hi\"\n", "bogus_verb\n"],
+                turn2: "done \"recovered\"\n",
+            }),
+            2,
+        )
+        .with_settle_delay(Duration::ZERO);
+        let denied_rep = denied_brain.run("你是谁").await.unwrap();
+        assert_eq!(denied_rep.status, RunStatus::Completed);
+        assert_eq!(denied_rep.turns, 2);
+        assert!(denied_saw_note.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(denied_turns.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }

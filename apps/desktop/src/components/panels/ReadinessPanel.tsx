@@ -313,94 +313,109 @@ export function ReadinessPanel({
           )}
 
           {isMacos && permsLoaded && !summary.allGranted && activeStep && (
-            <div className="space-y-2 rounded-lg border border-sky-500/35 bg-sky-500/8 p-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-1.5 text-[10px] font-medium text-sky-200">
+            onStartDockGuide ? (
+              <button
+                type="button"
+                disabled={!inTauri}
+                onClick={() => startGuideFor(activeStep.pane)}
+                className="flex w-full items-center justify-between gap-2 rounded-lg border border-sky-400/45 bg-sky-500/15 px-3 py-2 text-[11px] font-medium text-sky-100 transition hover:bg-sky-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <span className="inline-flex min-w-0 items-center gap-1.5">
                   <Sparkles aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-sky-300" />
-                  <span className="truncate">{t('readiness.guide.title')}</span>
-                </div>
-                <div className="flex shrink-0 items-center gap-1.5">
-                  {guiding && (
-                    <span className="inline-flex items-center gap-1 rounded-full border border-sky-400/40 bg-sky-400/15 px-1.5 py-0.5 text-[9px] text-sky-200">
-                      <span
-                        aria-hidden="true"
-                        className="h-1.5 w-1.5 rounded-full bg-sky-300 motion-safe:animate-pulse"
-                      />
-                      {t('readiness.guide.waiting')}
+                  <span className="truncate">{t('readiness.guide.start')}</span>
+                </span>
+                <ExternalLink aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-sky-300/80" />
+              </button>
+            ) : (
+              <div className="space-y-2 rounded-lg border border-sky-500/35 bg-sky-500/8 p-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-1.5 text-[10px] font-medium text-sky-200">
+                    <Sparkles aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-sky-300" />
+                    <span className="truncate">{t('readiness.guide.title')}</span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {guiding && (
+                      <span className="inline-flex items-center gap-1 rounded-full border border-sky-400/40 bg-sky-400/15 px-1.5 py-0.5 text-[9px] text-sky-200">
+                        <span
+                          aria-hidden="true"
+                          className="h-1.5 w-1.5 rounded-full bg-sky-300 motion-safe:animate-pulse"
+                        />
+                        {t('readiness.guide.waiting')}
+                      </span>
+                    )}
+                    <span className="rounded border border-slate-700 bg-slate-900/80 px-1.5 py-0.5 font-mono text-[9px] text-slate-300">
+                      {t('readiness.guide.stepProgress', {
+                        step: activeStepIndex,
+                        total: guideSteps.length,
+                      })}
                     </span>
-                  )}
-                  <span className="rounded border border-slate-700 bg-slate-900/80 px-1.5 py-0.5 font-mono text-[9px] text-slate-300">
-                    {t('readiness.guide.stepProgress', {
-                      step: activeStepIndex,
-                      total: guideSteps.length,
-                    })}
-                  </span>
+                  </div>
                 </div>
-              </div>
 
-              <div className="space-y-0.5">
-                <p className="text-[10px] font-semibold text-slate-100">{t(activeStep.titleKey)}</p>
-                <p className="text-[10px] leading-relaxed text-slate-300">{t(activeStep.hintKey)}</p>
-              </div>
+                <div className="space-y-0.5">
+                  <p className="text-[10px] font-semibold text-slate-100">{t(activeStep.titleKey)}</p>
+                  <p className="text-[10px] leading-relaxed text-slate-300">{t(activeStep.hintKey)}</p>
+                </div>
 
-              <div className="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  disabled={!inTauri}
-                  onClick={() => startGuideFor(activeStep.pane)}
-                  className="inline-flex items-center gap-1 rounded-md border border-sky-400/50 bg-sky-500/20 px-2 py-1 text-[10px] font-medium text-sky-100 hover:bg-sky-500/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  <ExternalLink aria-hidden="true" className="h-3 w-3 shrink-0" />
-                  <span>{guiding ? t('readiness.guide.openAgain') : t('readiness.guide.start')}</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={!inTauri || actionBusy}
-                  onClick={() => void handleRevealApp()}
-                  className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900/70 px-2 py-1 text-[10px] font-medium text-slate-200 hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  <FolderOpen aria-hidden="true" className="h-3 w-3 shrink-0" />
-                  <span>{t('readiness.guide.revealApp')}</span>
-                </button>
-                {activeStep.requiresRelaunch && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={!inTauri}
+                    onClick={() => startGuideFor(activeStep.pane)}
+                    className="inline-flex items-center gap-1 rounded-md border border-sky-400/50 bg-sky-500/20 px-2 py-1 text-[10px] font-medium text-sky-100 hover:bg-sky-500/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <ExternalLink aria-hidden="true" className="h-3 w-3 shrink-0" />
+                    <span>{guiding ? t('readiness.guide.openAgain') : t('readiness.guide.start')}</span>
+                  </button>
                   <button
                     type="button"
                     disabled={!inTauri || actionBusy}
-                    onClick={() => void handleRelaunch()}
-                    className="inline-flex items-center gap-1 rounded-md border border-amber-400/40 bg-amber-500/15 px-2 py-1 text-[10px] font-medium text-amber-200 hover:bg-amber-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 disabled:cursor-not-allowed disabled:opacity-50"
+                    onClick={() => void handleRevealApp()}
+                    className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900/70 px-2 py-1 text-[10px] font-medium text-slate-200 hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70 disabled:cursor-not-allowed disabled:opacity-50"
                   >
-                    <RotateCw aria-hidden="true" className="h-3 w-3 shrink-0" />
-                    <span>{t('readiness.guide.relaunch')}</span>
+                    <FolderOpen aria-hidden="true" className="h-3 w-3 shrink-0" />
+                    <span>{t('readiness.guide.revealApp')}</span>
                   </button>
-                )}
-                {guiding && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setGuiding(false);
-                      setActiveStepId(null);
-                      setGuideNote(null);
-                    }}
-                    className="ml-auto px-1.5 py-0.5 text-[10px] text-slate-400 hover:text-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70"
+                  {activeStep.requiresRelaunch && (
+                    <button
+                      type="button"
+                      disabled={!inTauri || actionBusy}
+                      onClick={() => void handleRelaunch()}
+                      className="inline-flex items-center gap-1 rounded-md border border-amber-400/40 bg-amber-500/15 px-2 py-1 text-[10px] font-medium text-amber-200 hover:bg-amber-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <RotateCw aria-hidden="true" className="h-3 w-3 shrink-0" />
+                      <span>{t('readiness.guide.relaunch')}</span>
+                    </button>
+                  )}
+                  {guiding && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setGuiding(false);
+                        setActiveStepId(null);
+                        setGuideNote(null);
+                      }}
+                      className="ml-auto px-1.5 py-0.5 text-[10px] text-slate-400 hover:text-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70"
+                    >
+                      {t('readiness.guide.stop')}
+                    </button>
+                  )}
+                </div>
+
+                {guideNote && (
+                  <p
+                    role={guideNote.tone === 'error' ? 'alert' : 'status'}
+                    className={`rounded border px-2 py-1 text-[10px] leading-relaxed ${
+                      guideNote.tone === 'error'
+                        ? 'border-rose-500/40 bg-rose-500/10 text-rose-200'
+                        : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+                    }`}
                   >
-                    {t('readiness.guide.stop')}
-                  </button>
+                    {guideNote.text}
+                  </p>
                 )}
               </div>
-
-              {guideNote && (
-                <p
-                  role={guideNote.tone === 'error' ? 'alert' : 'status'}
-                  className={`rounded border px-2 py-1 text-[10px] leading-relaxed ${
-                    guideNote.tone === 'error'
-                      ? 'border-rose-500/40 bg-rose-500/10 text-rose-200'
-                      : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
-                  }`}
-                >
-                  {guideNote.text}
-                </p>
-              )}
-            </div>
+            )
           )}
 
           {isMacos && permsLoaded && summary.allGranted && justCompleted && (
@@ -413,118 +428,125 @@ export function ReadinessPanel({
             </div>
           )}
 
-          {capabilities && (
-            <div className="flex flex-wrap gap-1" aria-label={t('readiness.cap.label')}>
-              <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[9px] text-sky-200">
-                {capabilities.display_server
-                  ? `${capabilities.platform}:${capabilities.display_server}`
-                  : capabilities.platform}
-              </span>
-              {summarizePlatformCapabilities(capabilities).map((badge) => {
-                const label = t(badge.labelKey);
-                return (
+          <details className="group rounded-lg border border-slate-800/70 bg-slate-950/40 px-2 py-1.5">
+            <summary className="cursor-pointer select-none text-[10px] font-medium text-slate-400 transition hover:text-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70">
+              {t('readiness.runDiagnostics')}
+            </summary>
+            <div className="mt-2 space-y-2">
+              {capabilities && (
+                <div className="flex flex-wrap gap-1" aria-label={t('readiness.cap.label')}>
+                  <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[9px] text-sky-200">
+                    {capabilities.display_server
+                      ? `${capabilities.platform}:${capabilities.display_server}`
+                      : capabilities.platform}
+                  </span>
+                  {summarizePlatformCapabilities(capabilities).map((badge) => {
+                    const label = t(badge.labelKey);
+                    return (
+                      <span
+                        key={badge.id}
+                        aria-label={`${label}: ${badge.supported ? t('readiness.ready') : t('readiness.setupNeeded')}`}
+                        className={`rounded border px-1.5 py-0.5 font-mono text-[9px] ${
+                          badge.supported
+                            ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                            : 'border-slate-800 bg-slate-950/60 text-slate-500'
+                        }`}
+                      >
+                        <span aria-hidden="true">{badge.supported ? '✓ ' : '– '}</span>
+                        {label}
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-2">
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-1 text-[10px] font-medium text-slate-200">
+                    <ShieldCheck aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                    <span className="truncate">{t('readiness.privacyTitle')}</span>
+                  </div>
                   <span
-                    key={badge.id}
-                    aria-label={`${label}: ${badge.supported ? t('readiness.ready') : t('readiness.setupNeeded')}`}
-                    className={`rounded border px-1.5 py-0.5 font-mono text-[9px] ${
-                      badge.supported
-                        ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
-                        : 'border-slate-800 bg-slate-950/60 text-slate-500'
+                    className={`shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[9px] font-semibold ${
+                      keepLocal
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : 'bg-slate-800 text-slate-300'
                     }`}
                   >
-                    <span aria-hidden="true">{badge.supported ? '✓ ' : '– '}</span>
-                    {label}
+                    {keepLocal ? t('readiness.keepLocalOn') : t('readiness.keepLocalOff')}
                   </span>
-                );
-              })}
-            </div>
-          )}
-
-          <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-2">
-            <div className="mb-1 flex items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-1 text-[10px] font-medium text-slate-200">
-                <ShieldCheck aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-sky-400" />
-                <span className="truncate">{t('readiness.privacyTitle')}</span>
+                </div>
+                <p className="text-[10px] leading-relaxed text-slate-400">
+                  {t('readiness.privacyNote')}
+                </p>
               </div>
-              <span
-                className={`shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[9px] font-semibold ${
-                  keepLocal
-                    ? 'bg-emerald-500/20 text-emerald-300'
-                    : 'bg-slate-800 text-slate-300'
-                }`}
-              >
-                {keepLocal ? t('readiness.keepLocalOn') : t('readiness.keepLocalOff')}
-              </span>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  disabled={running || !inTauri}
+                  aria-busy={running}
+                  onClick={() => void handleRunDiagnostics()}
+                  className="flex shrink-0 items-center gap-1.5 rounded-md border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-[10px] font-medium text-sky-200 hover:bg-sky-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <Stethoscope aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+                  <span>{running ? t('readiness.running') : t('readiness.runDiagnostics')}</span>
+                </button>
+                {counts && (
+                  <span aria-live="polite" className="font-mono text-[10px] text-slate-400">
+                    {t('readiness.diagSummary', {
+                      pass: counts.passCount,
+                      warn: counts.warnCount,
+                      fail: counts.failCount,
+                    })}
+                  </span>
+                )}
+              </div>
+
+              {diagError && (
+                <p
+                  role="alert"
+                  className="rounded-md border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200"
+                >
+                  {diagError}
+                </p>
+              )}
+
+              {report && (
+                <ul
+                  aria-live="polite"
+                  className="max-h-40 space-y-1 overflow-y-auto rounded-lg border border-slate-800/80 bg-slate-950/60 p-2"
+                >
+                  {report.checks.map((chk, idx) => (
+                    <li key={`${chk.name}-${idx}`} className="flex items-start gap-1.5 text-[10px]">
+                      {chk.status === 'pass' ? (
+                        <CheckCircle2
+                          aria-hidden="true"
+                          className="mt-0.5 h-3 w-3 shrink-0 text-emerald-400"
+                        />
+                      ) : chk.status === 'warn' ? (
+                        <AlertTriangle
+                          aria-hidden="true"
+                          className="mt-0.5 h-3 w-3 shrink-0 text-amber-400"
+                        />
+                      ) : (
+                        <XCircle
+                          aria-hidden="true"
+                          className="mt-0.5 h-3 w-3 shrink-0 text-rose-400"
+                        />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <span className="font-mono font-medium text-slate-200">{chk.name}</span>
+                        <span className="ml-1.5 text-slate-400 [overflow-wrap:anywhere]">
+                          {chk.detail}
+                        </span>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
-            <p className="text-[10px] leading-relaxed text-slate-400">
-              {t('readiness.privacyNote')}
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <button
-              type="button"
-              disabled={running || !inTauri}
-              aria-busy={running}
-              onClick={() => void handleRunDiagnostics()}
-              className="flex shrink-0 items-center gap-1.5 rounded-md border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-[10px] font-medium text-sky-200 hover:bg-sky-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              <Stethoscope aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
-              <span>{running ? t('readiness.running') : t('readiness.runDiagnostics')}</span>
-            </button>
-            {counts && (
-              <span aria-live="polite" className="font-mono text-[10px] text-slate-400">
-                {t('readiness.diagSummary', {
-                  pass: counts.passCount,
-                  warn: counts.warnCount,
-                  fail: counts.failCount,
-                })}
-              </span>
-            )}
-          </div>
-
-          {diagError && (
-            <p
-              role="alert"
-              className="rounded-md border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200"
-            >
-              {diagError}
-            </p>
-          )}
-
-          {report && (
-            <ul
-              aria-live="polite"
-              className="max-h-40 space-y-1 overflow-y-auto rounded-lg border border-slate-800/80 bg-slate-950/60 p-2"
-            >
-              {report.checks.map((chk, idx) => (
-                <li key={`${chk.name}-${idx}`} className="flex items-start gap-1.5 text-[10px]">
-                  {chk.status === 'pass' ? (
-                    <CheckCircle2
-                      aria-hidden="true"
-                      className="mt-0.5 h-3 w-3 shrink-0 text-emerald-400"
-                    />
-                  ) : chk.status === 'warn' ? (
-                    <AlertTriangle
-                      aria-hidden="true"
-                      className="mt-0.5 h-3 w-3 shrink-0 text-amber-400"
-                    />
-                  ) : (
-                    <XCircle
-                      aria-hidden="true"
-                      className="mt-0.5 h-3 w-3 shrink-0 text-rose-400"
-                    />
-                  )}
-                  <div className="min-w-0 flex-1">
-                    <span className="font-mono font-medium text-slate-200">{chk.name}</span>
-                    <span className="ml-1.5 text-slate-400 [overflow-wrap:anywhere]">
-                      {chk.detail}
-                    </span>
-                  </div>
-                </li>
-              ))}
-            </ul>
-          )}
+          </details>
         </div>
       )}
     </section>
