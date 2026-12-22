@@ -807,6 +807,23 @@ fn set_provider_config(
     Ok(status)
 }
 
+fn instant_center_and_frame(
+    session: &dive_runtime::Session,
+) -> (f64, f64, Option<dive_capture::Frame>) {
+    if let Some(frame) = session.frames.latest() {
+        return ((frame.width / 2) as f64, (frame.height / 2) as f64, Some(frame));
+    }
+    let (cx, cy) = session
+        .backends
+        .capture
+        .displays()
+        .into_iter()
+        .next()
+        .map(|d| (d.width_pt / 2.0, d.height_pt / 2.0))
+        .unwrap_or((640.0, 400.0));
+    (cx, cy, None)
+}
+
 #[tauri::command]
 async fn run_agent_prompt(
     window: WebviewWindow,
@@ -831,15 +848,7 @@ async fn run_agent_prompt(
     let Some(provider) = provider_opt else {
         // No provider configured: execute Channel 1 instant commands directly through Session
         // (never instantiate FakeProvider in production desktop runs).
-        let (cx, cy) = state
-            .session
-            .backends
-            .capture
-            .displays()
-            .into_iter()
-            .next()
-            .map(|d| (d.width_pt / 2.0, d.height_pt / 2.0))
-            .unwrap_or((640.0, 400.0));
+        let (cx, cy, latest_frame) = instant_center_and_frame(&state.session);
         let cmd = match_instant(trimmed, state.session.platform, cx, cy).ok_or_else(|| {
             "no model provider configured (configure one above or use an instant command)"
                 .to_string()
@@ -853,7 +862,19 @@ async fn run_agent_prompt(
         let hist_mode = state.session.mode();
         let rec = state.session.dispatch(cmd, Some("desktop-instant".to_string())).await;
         if let Some(pt) = target {
-            state.overlay.fly_to(pt, false);
+            let mapped = if let Some(frame) = latest_frame.as_ref() {
+                overlay::project_shot_point_for_overlay(
+                    window.app_handle(),
+                    &state.overlay,
+                    frame.display.as_ref(),
+                    frame.width,
+                    frame.height,
+                    pt,
+                )
+            } else {
+                pt
+            };
+            state.overlay.fly_to(mapped, false);
         }
         let status = match &rec.verdict {
             dive_safety::Verdict::Allow => {
@@ -1043,7 +1064,8 @@ async fn run_agent_prompt(
             tokio::time::sleep(std::time::Duration::from_millis(60)).await;
         }
     }
-    let brain = Brain::new(state.session.clone(), provider, 6)
+    let brain = Brain::new(state.session.clone(), provider, 12)
+        .with_verify_after_mutation(true)
         .with_decider(Arc::new(dive_model::LocalDecider))
         .with_observer(observer);
     let rep = match brain.run_with_guard(trimmed, busy).await {
@@ -1399,22 +1421,26 @@ async fn run_instant_command(
     text: String,
 ) -> Result<String, String> {
     require_window(&window, "main")?;
-    let (cx, cy) = state
-        .session
-        .backends
-        .capture
-        .displays()
-        .into_iter()
-        .next()
-        .map(|d| (d.width_pt / 2.0, d.height_pt / 2.0))
-        .unwrap_or((640.0, 400.0));
+    let (cx, cy, latest_frame) = instant_center_and_frame(&state.session);
     let cmd = match_instant(&text, state.session.platform, cx, cy).ok_or_else(|| {
         "not a recognized local instant command; configure a model provider to plan complex tasks"
             .to_string()
     })?;
     let summary = safe_command_summary(&cmd);
     if let Some(pt) = cmd.target_point() {
-        state.overlay.fly_to(pt, false);
+        let mapped = if let Some(frame) = latest_frame.as_ref() {
+            overlay::project_shot_point_for_overlay(
+                window.app_handle(),
+                &state.overlay,
+                frame.display.as_ref(),
+                frame.width,
+                frame.height,
+                pt,
+            )
+        } else {
+            pt
+        };
+        state.overlay.fly_to(mapped, false);
     } else {
         state.overlay.set_state(BuddyVisualState::Working, None);
     }

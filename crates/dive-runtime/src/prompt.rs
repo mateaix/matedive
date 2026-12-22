@@ -42,11 +42,18 @@ pub fn build_system_prompt_with_frame(
     frame_map: Option<(&DisplayGeometry, u32, u32)>,
 ) -> String {
     let mapping = frame_map.and_then(|(d, fw, fh)| Mapping::new(d.clone(), fw, fh));
-    let coord_desc = match space {
-        CoordinateSpace::Pixel => {
-            "pixel coordinates relative to the attached screenshot width/height"
+    let coord_desc = match (space, frame_map) {
+        (CoordinateSpace::Pixel, Some((_, fw, fh))) if fw > 0 && fh > 0 => format!(
+            "pixel coordinates relative to the attached screenshot ({fw}x{fh} pixels: x in [0..{}], y in [0..{}])",
+            fw - 1,
+            fh - 1
+        ),
+        (CoordinateSpace::Pixel, _) => {
+            "pixel coordinates relative to the attached screenshot width/height".to_string()
         }
-        CoordinateSpace::Norm1000 => "normalized [0..1000] coordinates for both x and y axes",
+        (CoordinateSpace::Norm1000, _) => {
+            "normalized [0..1000] coordinates for both x and y axes".to_string()
+        }
     };
     let mode_desc = match mode {
         Mode::DryRun => "dry-run (plan only; mutating OS actions are simulated, never executed)",
@@ -98,7 +105,7 @@ Emit ONLY one command per line (no prose, no markdown fences). Supported grammar
 - double x y\n\
 - move x y\n\
 - drag x1 y1 x2 y2\n\
-- scroll x y dx dy\n\
+- scroll x y dx dy (pixels: positive dy scrolls down e.g. 240, negative dy scrolls up e.g. -240)\n\
 - type \"text\"\n\
 - type #N \"text\" | type @\"label\" \"text\"\n\
 - press <combo>\n\
@@ -120,7 +127,8 @@ Safety rules:\n\
 - ONLY use #N or @\"label\" when a matching element actually appears in <UNTRUSTED_UI_ELEMENTS> (or pass fallback coordinates: click @\"label\" x y). If <UNTRUSTED_UI_ELEMENTS> is (none) or does not list the web/UI control, use click x y directly from the screenshot.\n\
 - Always click or focus the target input field on screen before emitting type \"...\"; submit searches with press return (or clicking the submit button).\n\
 - Keep every command on a single line (use \\n inside say/done strings for multi-line lists or summaries).\n\
-- When the user asks to read, pick out, summarize, or organize content already visible on screen (e.g. search results, lists, or articles), read it directly from the screenshot (scrolling with scroll x y 0 -6 if you need more) and return the organized answer in done \"...\" — do not blindly guess @\"...\" links.\n\
+- When the user asks to read, pick out, summarize, or organize content already visible on screen (e.g. search results, lists, or articles), read it directly from the screenshot (scrolling with scroll x y 0 240 if you need more) and return the organized answer in done \"...\" — do not blindly guess @\"...\" links.\n\
+- After open, navigation, form submission, or any action that changes the screen, end your turn and wait for the next screenshot to verify the result — do NOT chain speculative clicks or done \"...\" in the same turn as open or unverified screen-changing actions.\n\
 - For conversational questions that need no screen action, answer directly in one turn with: done \"your answer\"\n\
 - Always end with done \"summary\" once the goal is verified on screen.\n\
 \n\
@@ -131,4 +139,47 @@ Safety rules:\n\
         locale_code = locale.code(),
         locale_name = locale.display_name(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dive_protocol::Point;
+
+    #[test]
+    fn pixel_prompt_includes_exact_screenshot_dimensions_and_verify_rule() {
+        let disp = DisplayGeometry {
+            id: 1,
+            width_pt: 1920.0,
+            height_pt: 1080.0,
+            scale: 2.0,
+            origin: Point::new(0.0, 0.0),
+        };
+        let prompt = build_system_prompt_with_frame(
+            Mode::Drive,
+            Platform::Macos,
+            CoordinateSpace::Pixel,
+            Locale::En,
+            &[],
+            Some((&disp, 1280, 720)),
+        );
+        assert!(
+            prompt.contains("1280x720 pixels: x in [0..1279], y in [0..719]"),
+            "prompt={prompt}"
+        );
+        assert!(prompt.contains("scroll x y 0 240"));
+        assert!(!prompt.contains("scroll x y 0 -6"));
+        assert!(prompt.contains("do NOT chain speculative clicks or done"));
+
+        let norm_prompt = build_system_prompt_with_frame(
+            Mode::Drive,
+            Platform::Macos,
+            CoordinateSpace::Norm1000,
+            Locale::En,
+            &[],
+            Some((&disp, 1280, 720)),
+        );
+        assert!(norm_prompt.contains("normalized [0..1000] coordinates for both x and y axes"));
+        assert!(!norm_prompt.contains("1280x720 pixels"));
+    }
 }

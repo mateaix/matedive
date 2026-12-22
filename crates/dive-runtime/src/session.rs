@@ -19,6 +19,44 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+/// Maps screenshot-pixel pointer coordinates into global OS points (macOS Quartz origin)
+/// using the active capture frame's `Mapping`. Preserves non-pointer commands unchanged.
+pub(crate) fn map_command_to_global(cmd: &Command, frame: Option<&dive_capture::Frame>) -> Command {
+    let Some(frame) = frame else {
+        return cmd.clone();
+    };
+    let Some(disp) = frame.display.as_ref() else {
+        return cmd.clone();
+    };
+    let Some(mapping) = Mapping::new(disp.clone(), frame.width, frame.height) else {
+        return cmd.clone();
+    };
+    match cmd {
+        Command::Move { x, y } => {
+            let p = mapping.to_global(*x, *y);
+            Command::Move { x: p.x, y: p.y }
+        }
+        Command::Click { x, y, button, count } => {
+            let p = mapping.to_global(*x, *y);
+            Command::Click { x: p.x, y: p.y, button: *button, count: *count }
+        }
+        Command::DoubleClick { x, y } => {
+            let p = mapping.to_global(*x, *y);
+            Command::DoubleClick { x: p.x, y: p.y }
+        }
+        Command::Drag { x1, y1, x2, y2 } => {
+            let p1 = mapping.to_global(*x1, *y1);
+            let p2 = mapping.to_global(*x2, *y2);
+            Command::Drag { x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y }
+        }
+        Command::Scroll { x, y, dx, dy } => {
+            let p = mapping.to_global(*x, *y);
+            Command::Scroll { x: p.x, y: p.y, dx: *dx, dy: *dy }
+        }
+        _ => cmd.clone(),
+    }
+}
+
 pub const MAX_CLIPBOARD_READBACK_BYTES: usize = 4096;
 const MAX_CLIPBOARD_SCAN_BYTES: usize = 65_536;
 
@@ -836,7 +874,10 @@ impl Session {
                 }
             }
         }
-        if let Some(pt) = pending.command.target_point() {
+        let latest_frame = self.frames.latest();
+        let map_frame = pending.baseline_frame.as_ref().or(latest_frame.as_ref());
+        let exec_cmd = map_command_to_global(&pending.command, map_frame);
+        if let Some(pt) = exec_cmd.target_point() {
             *self.pointer.lock() = pt;
         }
         let (prev_keys, prev_mouse, planned_res): (
@@ -847,9 +888,9 @@ impl Session {
             let mut held = self.held.lock();
             let prev_keys = held.held_keys.clone();
             let prev_mouse = held.mouse_pressed_at;
-            let evs = plan_command(&pending.command, &mut held, *self.pointer.lock());
+            let evs = plan_command(&exec_cmd, &mut held, *self.pointer.lock());
             if let Err(err) =
-                self.persist_held_state(&held, matches!(pending.command, Command::Hold { .. }))
+                self.persist_held_state(&held, matches!(exec_cmd, Command::Hold { .. }))
             {
                 held.held_keys = prev_keys.clone();
                 held.mouse_pressed_at = prev_mouse;
@@ -1136,6 +1177,23 @@ impl Session {
         F: FnOnce(&Command) -> Fut,
         Fut: std::future::Future<Output = Option<Verdict>>,
     {
+        self.dispatch_with_escalation_in_frame(cmd, correlation_id, None, escalate).await
+    }
+
+    /// Like `dispatch_with_escalation`, mapping pointer coordinates against `coord_frame`
+    /// when supplied (falling back to `self.frames.latest()` if `None`) so mid-turn frame
+    /// refreshes cannot skew coordinates emitted against an earlier turn screenshot.
+    pub async fn dispatch_with_escalation_in_frame<F, Fut>(
+        &self,
+        cmd: Command,
+        correlation_id: Option<String>,
+        coord_frame: Option<&dive_capture::Frame>,
+        escalate: Option<F>,
+    ) -> DispatchRecord
+    where
+        F: FnOnce(&Command) -> Fut,
+        Fut: std::future::Future<Output = Option<Verdict>>,
+    {
         let mode = self.mode();
         if self.kill_switch.is_killed() || self.is_interrupted() {
             let verdict =
@@ -1213,7 +1271,10 @@ impl Session {
             return DispatchRecord { command: cmd, verdict, executed: false, via: None };
         }
 
-        if let Some(pt) = cmd.target_point() {
+        let latest_frame = self.frames.latest();
+        let map_frame = coord_frame.or(latest_frame.as_ref());
+        let exec_cmd = map_command_to_global(&cmd, map_frame);
+        if let Some(pt) = exec_cmd.target_point() {
             *self.pointer.lock() = pt;
         }
         let (prev_keys, prev_mouse, planned_res): (
@@ -1224,8 +1285,10 @@ impl Session {
             let mut held = self.held.lock();
             let prev_keys = held.held_keys.clone();
             let prev_mouse = held.mouse_pressed_at;
-            let evs = plan_command(&cmd, &mut held, *self.pointer.lock());
-            if let Err(err) = self.persist_held_state(&held, matches!(cmd, Command::Hold { .. })) {
+            let evs = plan_command(&exec_cmd, &mut held, *self.pointer.lock());
+            if let Err(err) =
+                self.persist_held_state(&held, matches!(exec_cmd, Command::Hold { .. }))
+            {
                 held.held_keys = prev_keys.clone();
                 held.mouse_pressed_at = prev_mouse;
                 (prev_keys, prev_mouse, Err(err))
@@ -1577,5 +1640,277 @@ mod tests {
             rec.verdict,
             Verdict::Deny { ref reason } if reason.contains("screen drift")
         ));
+    }
+
+    #[tokio::test]
+    async fn dispatch_maps_shot_coords_to_global_for_scaled_and_offset_displays() {
+        let recorded = Arc::new(parking_lot::Mutex::new(Vec::<dive_action::PlannedEvent>::new()));
+        struct RecordingInput {
+            evs: Arc<parking_lot::Mutex<Vec<dive_action::PlannedEvent>>>,
+        }
+        impl dive_action::InputBackend for RecordingInput {
+            fn capabilities(&self) -> dive_action::PlatformCapabilities {
+                dive_action::PlatformCapabilities {
+                    platform: dive_protocol::Platform::current(),
+                    supports_background_click: true,
+                    supports_window_activation: true,
+                    supports_physical_pointer: true,
+                    supports_clipboard_readback: false,
+                    supports_global_input_tap: false,
+                    supports_window_capture: true,
+                    display_server: None,
+                }
+            }
+            fn execute(
+                &self,
+                _mode: Mode,
+                events: &[dive_action::PlannedEvent],
+            ) -> Result<ObservedVia, String> {
+                self.evs.lock().extend(events.iter().cloned());
+                Ok(ObservedVia::HidEvents)
+            }
+            fn release_all(&self, _held: &mut HeldState) {}
+        }
+
+        let mut backends = dive_action::fake_backends();
+        backends.input = Box::new(RecordingInput { evs: recorded.clone() });
+        let session = Arc::new(Session::new(backends, Arc::new(LocalGovernance::new(None))));
+        session.set_drive_consent(true);
+        session.set_mode(Mode::Drive).await.unwrap();
+
+        // 1920x1080 logical display downscaled to 1280x720 screenshot pixels.
+        let disp_1080 = dive_protocol::DisplayGeometry {
+            id: 1,
+            width_pt: 1920.0,
+            height_pt: 1080.0,
+            scale: 2.0,
+            origin: Point::new(0.0, 0.0),
+        };
+        session.frames.push(dive_capture::Frame {
+            seq: 1,
+            width: 1280,
+            height: 720,
+            captured_at: Instant::now(),
+            display: Some(disp_1080),
+            changed: true,
+            changed_rect: None,
+            jpeg: bytes::Bytes::new(),
+        });
+        let click_rec = session
+            .dispatch(
+                Command::Click {
+                    x: 640.0,
+                    y: 360.0,
+                    button: dive_protocol::MouseButton::Left,
+                    count: 1,
+                },
+                Some("t1".into()),
+            )
+            .await;
+        assert!(click_rec.executed);
+        // DispatchRecord keeps screenshot-space command so overlay/audit are not double-mapped.
+        assert_eq!(click_rec.command.target_point(), Some(Point::new(640.0, 360.0)));
+        let md = recorded
+            .lock()
+            .iter()
+            .find_map(|e| match e {
+                dive_action::PlannedEvent::MouseDown { x, y, .. } => Some((*x, *y)),
+                _ => None,
+            })
+            .expect("expected MouseDown");
+        assert!((md.0 - 960.8).abs() < 0.2, "got x={}", md.0);
+        assert!((md.1 - 540.8).abs() < 0.2, "got y={}", md.1);
+
+        // Non-zero crop / secondary display origin (200, 100) with 800x600 frame.
+        recorded.lock().clear();
+        session.frames.push(dive_capture::Frame {
+            seq: 2,
+            width: 800,
+            height: 600,
+            captured_at: Instant::now(),
+            display: Some(dive_protocol::DisplayGeometry {
+                id: 2,
+                width_pt: 800.0,
+                height_pt: 600.0,
+                scale: 1.0,
+                origin: Point::new(200.0, 100.0),
+            }),
+            changed: true,
+            changed_rect: None,
+            jpeg: bytes::Bytes::new(),
+        });
+        let _ = session
+            .dispatch(
+                Command::Click {
+                    x: 100.0,
+                    y: 50.0,
+                    button: dive_protocol::MouseButton::Left,
+                    count: 1,
+                },
+                Some("t2".into()),
+            )
+            .await;
+        let md2 = recorded
+            .lock()
+            .iter()
+            .find_map(|e| match e {
+                dive_action::PlannedEvent::MouseDown { x, y, .. } => Some((*x, *y)),
+                _ => None,
+            })
+            .expect("expected MouseDown");
+        assert!((md2.0 - 300.5).abs() < 0.2, "got x={}", md2.0);
+        assert!((md2.1 - 150.5).abs() < 0.2, "got y={}", md2.1);
+
+        // Drag maps both endpoints, Scroll maps origin while preserving deltas, and
+        // Move -> Hold(Mouse) -> Release(Mouse) tracks the mapped global pointer.
+        recorded.lock().clear();
+        let drag_rec = session
+            .dispatch(Command::Drag { x1: 10.0, y1: 20.0, x2: 110.0, y2: 120.0 }, None)
+            .await;
+        assert!(drag_rec.executed);
+        let drag_evs = recorded.lock().clone();
+        assert!(matches!(
+            drag_evs.first(),
+            Some(dive_action::PlannedEvent::Move { x, y })
+                if (*x - 210.5).abs() < 0.2 && (*y - 120.5).abs() < 0.2
+        ));
+        assert!(matches!(
+            drag_evs.last(),
+            Some(dive_action::PlannedEvent::MouseUp { x, y, .. })
+                if (*x - 310.5).abs() < 0.2 && (*y - 220.5).abs() < 0.2
+        ));
+
+        recorded.lock().clear();
+        let scroll_rec =
+            session.dispatch(Command::Scroll { x: 100.0, y: 50.0, dx: 0.0, dy: 240.0 }, None).await;
+        assert!(scroll_rec.executed);
+        assert!(recorded.lock().iter().any(|e| matches!(
+            e,
+            dive_action::PlannedEvent::Scroll { x, y, dx_lines: 0, dy_lines: 6 }
+                if (*x - 300.5).abs() < 0.2 && (*y - 150.5).abs() < 0.2
+        )));
+
+        recorded.lock().clear();
+        let _ = session.dispatch(Command::Move { x: 50.0, y: 60.0 }, None).await;
+        let _ = session
+            .dispatch(Command::Hold { target: dive_protocol::command::HoldTarget::Mouse }, None)
+            .await;
+        let _ = session
+            .dispatch(
+                Command::Release { target: dive_protocol::command::ReleaseTarget::Mouse },
+                None,
+            )
+            .await;
+        let hold_evs = recorded.lock().clone();
+        assert!(hold_evs.iter().any(|e| matches!(
+            e,
+            dive_action::PlannedEvent::MouseDown { x, y, .. }
+                if (*x - 250.5).abs() < 0.2 && (*y - 160.5).abs() < 0.2
+        )));
+        assert!(hold_evs.iter().any(|e| matches!(
+            e,
+            dive_action::PlannedEvent::MouseUp { x, y, .. }
+                if (*x - 250.5).abs() < 0.2 && (*y - 160.5).abs() < 0.2
+        )));
+    }
+
+    #[tokio::test]
+    async fn resolve_approval_maps_shot_coords_to_global() {
+        struct StableRetinaCapture {
+            jpeg: bytes::Bytes,
+            disp: dive_protocol::DisplayGeometry,
+        }
+        impl dive_capture::CaptureBackend for StableRetinaCapture {
+            fn displays(&self) -> Vec<dive_protocol::DisplayGeometry> {
+                vec![self.disp.clone()]
+            }
+            fn grab(
+                &self,
+                _scope: dive_capture::CaptureScope,
+            ) -> Result<dive_capture::Frame, String> {
+                Ok(dive_capture::Frame {
+                    seq: 1,
+                    width: 1280,
+                    height: 720,
+                    captured_at: Instant::now(),
+                    display: Some(self.disp.clone()),
+                    changed: false,
+                    changed_rect: None,
+                    jpeg: self.jpeg.clone(),
+                })
+            }
+        }
+        struct RecordingInput {
+            evs: Arc<parking_lot::Mutex<Vec<dive_action::PlannedEvent>>>,
+        }
+        impl dive_action::InputBackend for RecordingInput {
+            fn capabilities(&self) -> dive_action::PlatformCapabilities {
+                dive_action::PlatformCapabilities {
+                    platform: dive_protocol::Platform::current(),
+                    supports_background_click: true,
+                    supports_window_activation: true,
+                    supports_physical_pointer: true,
+                    supports_clipboard_readback: false,
+                    supports_global_input_tap: false,
+                    supports_window_capture: true,
+                    display_server: None,
+                }
+            }
+            fn execute(
+                &self,
+                _mode: Mode,
+                events: &[dive_action::PlannedEvent],
+            ) -> Result<ObservedVia, String> {
+                self.evs.lock().extend(events.iter().cloned());
+                Ok(ObservedVia::HidEvents)
+            }
+            fn release_all(&self, _held: &mut HeldState) {}
+        }
+
+        let jpeg = dive_capture::encode_rgb_jpeg(&vec![64u8; 64 * 64 * 3], 64, 64, 90).unwrap();
+        let disp = dive_protocol::DisplayGeometry {
+            id: 2,
+            width_pt: 1920.0,
+            height_pt: 1080.0,
+            scale: 2.0,
+            origin: Point::new(200.0, 100.0),
+        };
+        let recorded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let session = Arc::new(Session::new(
+            Backends {
+                capture: Box::new(StableRetinaCapture { jpeg, disp }),
+                ax: Box::new(dive_action::FakeAccessibility::default()),
+                input: Box::new(RecordingInput { evs: recorded.clone() }),
+                probe: Box::new(dive_action::FakeProbe),
+            },
+            Arc::new(LocalGovernance::new(None)),
+        ));
+        session.set_drive_consent(true);
+        session.set_mode(Mode::Drive).await.unwrap();
+        session.observe_once(CaptureScope::FullScreen).unwrap();
+        assert!(session.queue_approval(
+            "cid-scaled".into(),
+            Command::Click {
+                x: 640.0,
+                y: 360.0,
+                button: dive_protocol::MouseButton::Left,
+                count: 1,
+            },
+            "confirm scaled click".into(),
+            60,
+        ));
+        let rec = session.resolve_approval("cid-scaled", true).await.unwrap();
+        assert!(rec.executed);
+        assert_eq!(rec.command.target_point(), Some(Point::new(640.0, 360.0)));
+        let md = recorded
+            .lock()
+            .iter()
+            .find_map(|e| match e {
+                dive_action::PlannedEvent::MouseDown { x, y, .. } => Some((*x, *y)),
+                _ => None,
+            })
+            .expect("expected MouseDown");
+        assert!((md.0 - 1160.8).abs() < 0.2, "got x={}", md.0);
+        assert!((md.1 - 640.8).abs() < 0.2, "got y={}", md.1);
     }
 }

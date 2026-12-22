@@ -80,8 +80,11 @@ impl InputBackend for MacInput {
                         return Err("no_target_app".to_string());
                     };
                     let wins = list_onscreen_windows();
+                    let click_states = compute_click_states(events);
                     let mut used_ax = false;
-                    for ev in events {
+                    for (idx, ev) in events.iter().enumerate() {
+                        let next_is_mouse_down =
+                            matches!(events.get(idx + 1), Some(PlannedEvent::MouseDown { .. }));
                         match ev {
                             PlannedEvent::ElementPress { n } => {
                                 self.ax.perform_press(*n)?;
@@ -96,7 +99,12 @@ impl InputBackend for MacInput {
                                 used_ax = true;
                             }
                             other => {
-                                post_cg_event(other, Some((binding.pid, &wins)))?;
+                                post_cg_event(
+                                    other,
+                                    Some((binding.pid, &wins)),
+                                    click_states[idx],
+                                    next_is_mouse_down,
+                                )?;
                             }
                         }
                     }
@@ -105,7 +113,10 @@ impl InputBackend for MacInput {
                 Mode::Drive => {
                     let wins = list_onscreen_windows();
                     let own_pid = std::process::id();
-                    for ev in events {
+                    let click_states = compute_click_states(events);
+                    for (idx, ev) in events.iter().enumerate() {
+                        let next_is_mouse_down =
+                            matches!(events.get(idx + 1), Some(PlannedEvent::MouseDown { .. }));
                         if let CaptureScope::Private(binding) = scope {
                             if let Some(pt) = event_point(ev) {
                                 if let Some(owner) =
@@ -135,7 +146,9 @@ impl InputBackend for MacInput {
                             PlannedEvent::ElementType { n, text, .. } => {
                                 self.ax.perform_type(*n, text.as_str())?
                             }
-                            other => post_cg_event(other, None)?,
+                            other => {
+                                post_cg_event(other, None, click_states[idx], next_is_mouse_down)?
+                            }
                         }
                     }
                     Ok(ObservedVia::HidEvents)
@@ -166,7 +179,7 @@ impl InputBackend for MacInput {
                 return;
             }
             for ev in &evs {
-                let _ = post_cg_event(ev, None);
+                let _ = post_cg_event(ev, None, 0, false);
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -216,10 +229,67 @@ pub(crate) fn macos_open_args(target: &str) -> Result<Vec<String>, String> {
     }
 }
 
+/// Converts MateDive line deltas (positive `dy` = scroll down, positive `dx` = scroll right)
+/// into macOS CoreGraphics `(wheel1, wheel2)` units (negative `wheel1` = scroll down).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn macos_scroll_wheel_deltas(dx_lines: i32, dy_lines: i32) -> (i32, i32) {
+    (dy_lines.saturating_neg(), dx_lines.saturating_neg())
+}
+
+/// Computes `CGEventField::MouseEventClickState` for each planned event in a batch so
+/// consecutive clicks at the same `(x, y, button)` report click states `1, 1, 2, 2, ...`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn compute_click_states(events: &[PlannedEvent]) -> Vec<i64> {
+    let mut out = Vec::with_capacity(events.len());
+    let mut last_click: Option<(f64, f64, MouseButton, i64)> = None;
+    let mut pending_down: Option<(f64, f64, MouseButton, i64)> = None;
+    let same_pt = |ax: f64, ay: f64, bx: f64, by: f64| {
+        (ax - bx).abs() < f64::EPSILON && (ay - by).abs() < f64::EPSILON
+    };
+    for ev in events {
+        match ev {
+            PlannedEvent::Move { x, y } => {
+                if let Some((lx, ly, _, _)) = last_click
+                    && !same_pt(*x, *y, lx, ly)
+                {
+                    last_click = None;
+                }
+                out.push(0);
+            }
+            PlannedEvent::MouseDown { x, y, button } => {
+                let state = match last_click {
+                    Some((lx, ly, lb, prev)) if lb == *button && same_pt(*x, *y, lx, ly) => {
+                        prev.saturating_add(1)
+                    }
+                    _ => 1,
+                };
+                last_click = Some((*x, *y, *button, state));
+                pending_down = Some((*x, *y, *button, state));
+                out.push(state);
+            }
+            PlannedEvent::MouseUp { x, y, button } => {
+                let state = match pending_down.take() {
+                    Some((dx, dy, db, st)) if db == *button && same_pt(*x, *y, dx, dy) => st,
+                    _ => 1,
+                };
+                out.push(state);
+            }
+            _ => {
+                last_click = None;
+                pending_down = None;
+                out.push(0);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(target_os = "macos")]
 fn post_cg_event(
     ev: &PlannedEvent,
     pid_target: Option<(u32, &[crate::windows::WindowInfo])>,
+    click_state: i64,
+    next_is_mouse_down: bool,
 ) -> Result<(), String> {
     match ev {
         PlannedEvent::WaitMs { ms } => {
@@ -318,12 +388,23 @@ fn post_cg_event(
                 CGMouseButton::Left,
             ) {
                 send(&e, Some(Point::new(*x, *y)))?;
+                if next_is_mouse_down {
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
             }
         }
         PlannedEvent::MouseDown { x, y, button } => {
             let (mb, down, _, _) = map_btn(*button);
             if let Some(e) = CGEvent::new_mouse_event(Some(&src), down, CGPoint::new(*x, *y), mb) {
+                if click_state >= 1 {
+                    CGEvent::set_integer_value_field(
+                        Some(&e),
+                        CGEventField::MouseEventClickState,
+                        click_state,
+                    );
+                }
                 send(&e, Some(Point::new(*x, *y)))?;
+                std::thread::sleep(std::time::Duration::from_millis(12));
             }
         }
         PlannedEvent::MouseDrag { x, y, button } => {
@@ -336,16 +417,25 @@ fn post_cg_event(
         PlannedEvent::MouseUp { x, y, button } => {
             let (mb, _, _, up) = map_btn(*button);
             if let Some(e) = CGEvent::new_mouse_event(Some(&src), up, CGPoint::new(*x, *y), mb) {
+                if click_state >= 1 {
+                    CGEvent::set_integer_value_field(
+                        Some(&e),
+                        CGEventField::MouseEventClickState,
+                        click_state,
+                    );
+                }
                 send(&e, Some(Point::new(*x, *y)))?;
+                std::thread::sleep(std::time::Duration::from_millis(18));
             }
         }
         PlannedEvent::Scroll { x, y, dx_lines, dy_lines } => {
+            let (wheel1, wheel2) = macos_scroll_wheel_deltas(*dx_lines, *dy_lines);
             if let Some(e) = CGEvent::new_scroll_wheel_event2(
                 Some(&src),
                 CGScrollEventUnit::Line,
                 2,
-                *dy_lines,
-                *dx_lines,
+                wheel1,
+                wheel2,
                 0,
             ) {
                 CGEvent::set_location(Some(&e), CGPoint::new(*x, *y));
@@ -367,6 +457,7 @@ fn post_cg_event(
                         send(&e, None)?;
                     }
                 }
+                std::thread::sleep(std::time::Duration::from_millis(8));
             }
         }
         PlannedEvent::KeyPress { combo } => {
@@ -386,6 +477,11 @@ fn post_cg_event(
                 if let Some(e) = CGEvent::new_keyboard_event(Some(&src), kc, down) {
                     CGEvent::set_flags(Some(&e), flags);
                     send(&e, None)?;
+                    std::thread::sleep(std::time::Duration::from_millis(if down {
+                        10
+                    } else {
+                        15
+                    }));
                 }
             }
         }
@@ -415,7 +511,9 @@ fn post_cg_event(
 
 #[cfg(test)]
 mod tests {
-    use super::macos_open_args;
+    use super::{compute_click_states, macos_open_args, macos_scroll_wheel_deltas};
+    use dive_action::PlannedEvent;
+    use dive_protocol::MouseButton;
 
     #[test]
     fn macos_open_args_builds_valid_argv_and_rejects_flags() {
@@ -438,5 +536,63 @@ mod tests {
         assert!(macos_open_args("--help").is_err());
         assert!(macos_open_args("file:///etc/passwd").is_err());
         assert!(macos_open_args("/bin/sh").is_err());
+    }
+
+    #[test]
+    fn macos_scroll_wheel_deltas_matches_coregraphics_sign() {
+        assert_eq!(macos_scroll_wheel_deltas(0, 6), (-6, 0));
+        assert_eq!(macos_scroll_wheel_deltas(0, -6), (6, 0));
+        assert_eq!(macos_scroll_wheel_deltas(3, 0), (0, -3));
+        assert_eq!(macos_scroll_wheel_deltas(i32::MIN, i32::MIN), (i32::MAX, i32::MAX));
+    }
+
+    #[test]
+    fn compute_click_states_tracks_single_double_triple_and_resets() {
+        let single = vec![
+            PlannedEvent::Move { x: 10.0, y: 20.0 },
+            PlannedEvent::MouseDown { x: 10.0, y: 20.0, button: MouseButton::Left },
+            PlannedEvent::MouseUp { x: 10.0, y: 20.0, button: MouseButton::Left },
+        ];
+        assert_eq!(compute_click_states(&single), vec![0, 1, 1]);
+
+        let double = vec![
+            PlannedEvent::Move { x: 10.0, y: 20.0 },
+            PlannedEvent::MouseDown { x: 10.0, y: 20.0, button: MouseButton::Left },
+            PlannedEvent::MouseUp { x: 10.0, y: 20.0, button: MouseButton::Left },
+            PlannedEvent::MouseDown { x: 10.0, y: 20.0, button: MouseButton::Left },
+            PlannedEvent::MouseUp { x: 10.0, y: 20.0, button: MouseButton::Left },
+        ];
+        assert_eq!(compute_click_states(&double), vec![0, 1, 1, 2, 2]);
+
+        let triple = vec![
+            PlannedEvent::Move { x: 10.0, y: 20.0 },
+            PlannedEvent::MouseDown { x: 10.0, y: 20.0, button: MouseButton::Left },
+            PlannedEvent::MouseUp { x: 10.0, y: 20.0, button: MouseButton::Left },
+            PlannedEvent::MouseDown { x: 10.0, y: 20.0, button: MouseButton::Left },
+            PlannedEvent::MouseUp { x: 10.0, y: 20.0, button: MouseButton::Left },
+            PlannedEvent::MouseDown { x: 10.0, y: 20.0, button: MouseButton::Left },
+            PlannedEvent::MouseUp { x: 10.0, y: 20.0, button: MouseButton::Left },
+        ];
+        assert_eq!(compute_click_states(&triple), vec![0, 1, 1, 2, 2, 3, 3]);
+
+        let distinct = vec![
+            PlannedEvent::Move { x: 10.0, y: 20.0 },
+            PlannedEvent::MouseDown { x: 10.0, y: 20.0, button: MouseButton::Left },
+            PlannedEvent::MouseUp { x: 10.0, y: 20.0, button: MouseButton::Left },
+            PlannedEvent::Move { x: 50.0, y: 60.0 },
+            PlannedEvent::MouseDown { x: 50.0, y: 60.0, button: MouseButton::Left },
+            PlannedEvent::MouseUp { x: 50.0, y: 60.0, button: MouseButton::Left },
+        ];
+        assert_eq!(compute_click_states(&distinct), vec![0, 1, 1, 0, 1, 1]);
+
+        let drag = vec![
+            PlannedEvent::Move { x: 10.0, y: 20.0 },
+            PlannedEvent::MouseDown { x: 10.0, y: 20.0, button: MouseButton::Left },
+            PlannedEvent::MouseDrag { x: 30.0, y: 40.0, button: MouseButton::Left },
+            PlannedEvent::MouseUp { x: 30.0, y: 40.0, button: MouseButton::Left },
+            PlannedEvent::MouseDown { x: 30.0, y: 40.0, button: MouseButton::Right },
+            PlannedEvent::MouseUp { x: 30.0, y: 40.0, button: MouseButton::Right },
+        ];
+        assert_eq!(compute_click_states(&drag), vec![0, 1, 0, 1, 1, 1]);
     }
 }

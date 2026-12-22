@@ -210,6 +210,17 @@ impl HeldState {
     }
 }
 
+/// Converts a scroll delta (in pixels) to discrete wheel lines.
+/// Non-zero finite deltas smaller than half a line still produce ±1 line so
+/// small scroll commands (e.g. `scroll x y 0 -6`) are never silently dropped.
+pub fn scroll_delta_to_lines(delta: f64) -> i32 {
+    if !delta.is_finite() || delta == 0.0 {
+        return 0;
+    }
+    let rounded = (delta / SCROLL_PX_PER_LINE).round_ties_even() as i32;
+    if rounded == 0 { delta.signum() as i32 } else { rounded }
+}
+
 /// Plans concrete low-level events for a typed `Command`.
 pub fn plan_command(cmd: &Command, held: &mut HeldState, last_pointer: Point) -> Vec<PlannedEvent> {
     match cmd {
@@ -250,8 +261,8 @@ pub fn plan_command(cmd: &Command, held: &mut HeldState, last_pointer: Point) ->
             PlannedEvent::Scroll {
                 x: *x,
                 y: *y,
-                dx_lines: (*dx / SCROLL_PX_PER_LINE).round_ties_even() as i32,
-                dy_lines: (*dy / SCROLL_PX_PER_LINE).round_ties_even() as i32,
+                dx_lines: scroll_delta_to_lines(*dx),
+                dy_lines: scroll_delta_to_lines(*dy),
             },
         ],
         Command::Type { text } => chunk_utf16(text)
@@ -764,5 +775,22 @@ mod tests {
             judge_text_write_effect("abc", Some("old"), None, false),
             DeliveryOutcome::DeliveredUnverified
         );
+    }
+
+    #[test]
+    fn scroll_delta_to_lines_preserves_nonzero_small_deltas() {
+        assert_eq!(scroll_delta_to_lines(0.0), 0);
+        assert_eq!(scroll_delta_to_lines(-0.0), 0);
+        assert_eq!(scroll_delta_to_lines(6.0), 1);
+        assert_eq!(scroll_delta_to_lines(-6.0), -1);
+        assert_eq!(scroll_delta_to_lines(120.0), 3);
+        assert_eq!(scroll_delta_to_lines(-120.0), -3);
+        assert_eq!(scroll_delta_to_lines(240.0), 6);
+        assert_eq!(scroll_delta_to_lines(480.0), 12);
+        assert_eq!(scroll_delta_to_lines(f64::NAN), 0);
+        assert_eq!(scroll_delta_to_lines(f64::INFINITY), 0);
+        assert_eq!(scroll_delta_to_lines(f64::NEG_INFINITY), 0);
+        assert_eq!(scroll_delta_to_lines(f64::MAX), i32::MAX);
+        assert_eq!(scroll_delta_to_lines(f64::MIN), i32::MIN);
     }
 }

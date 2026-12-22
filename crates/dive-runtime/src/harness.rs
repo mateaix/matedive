@@ -117,6 +117,9 @@ struct TurnExecState<'a> {
     turn_notes: &'a mut Vec<String>,
     pending_inspect: &'a mut Option<dive_capture::Frame>,
     repeat_guard: &'a mut crate::guards::RepeatGuard,
+    any_mutating: bool,
+    any_open: &'a mut bool,
+    can_defer_turn: bool,
 }
 
 /// Maps raw `Pixel`-space command coordinates from a downscaled `send_frame` back into
@@ -613,6 +616,7 @@ pub struct Brain {
     observer: Option<HarnessObserver>,
     delegator: Option<TaskDelegator>,
     speculative_streaming: bool,
+    verify_after_mutation: bool,
     settle_delay: Duration,
     retry_base_delay: Duration,
 }
@@ -627,6 +631,7 @@ impl Brain {
             observer: None,
             delegator: None,
             speculative_streaming: true,
+            verify_after_mutation: false,
             settle_delay: Duration::from_millis(120),
             retry_base_delay: Duration::from_millis(150),
         }
@@ -649,6 +654,11 @@ impl Brain {
 
     pub fn with_speculative_streaming(mut self, enabled: bool) -> Self {
         self.speculative_streaming = enabled;
+        self
+    }
+
+    pub fn with_verify_after_mutation(mut self, enabled: bool) -> Self {
+        self.verify_after_mutation = enabled;
         self
     }
 
@@ -816,6 +826,13 @@ impl Brain {
             return Ok(CommandOutcome::SteerInterrupt);
         }
         let is_done = matches!(cmd, Command::Done { .. });
+        if is_done && state.can_defer_turn && state.any_mutating {
+            state.turn_notes.push(
+                "Deferred premature done after screen-changing action; inspect the refreshed screenshot first, then continue or emit done \"summary\" once verified."
+                    .to_string(),
+            );
+            return Ok(CommandOutcome::EndTurn);
+        }
 
         // Fail closed when Screen Recording permission is unavailable: only pure conversational
         // `Say`/`Done` commands may proceed; every screen/input/draw/inspect command is denied.
@@ -928,9 +945,10 @@ impl Brain {
         let frame_for_decider = state.frame.cloned();
         let mut rec = self
             .session
-            .dispatch_with_escalation(
+            .dispatch_with_escalation_in_frame(
                 cmd,
                 Some(format!("turn-{}", state.turns)),
+                state.frame,
                 Some(|c: &Command| {
                     let c = c.clone();
                     let f = frame_for_decider.clone();
@@ -1309,7 +1327,17 @@ impl Brain {
             }
             Verdict::Allow => {
                 let executed = rec.executed;
+                let defer_after_open =
+                    executed && state.can_defer_turn && matches!(rec.command, Command::Open { .. });
                 state.records.push(rec);
+                if defer_after_open {
+                    *state.any_open = true;
+                    state.turn_notes.push(
+                        "Launched target; paused remaining commands in this turn so you can observe the opened window or page in the next screenshot."
+                            .to_string(),
+                    );
+                    return Ok(CommandOutcome::EndTurn);
+                }
                 Ok(CommandOutcome::Continue { executed, mutating, done: is_done })
             }
         }
@@ -1604,10 +1632,12 @@ impl Brain {
             let latest_table =
                 if screen_unavailable { None } else { self.session.elements.latest() };
             let els = latest_table.as_ref().map(|t| t.elements.clone()).unwrap_or_default();
-            let frame_map = match (latest_table.as_ref(), send_frame_opt.as_ref()) {
-                (Some(t), Some(sf)) => t.display.as_ref().map(|d| (d, sf.width, sf.height)),
-                _ => None,
-            };
+            let frame_map = send_frame_opt.as_ref().and_then(|sf| {
+                sf.display
+                    .as_ref()
+                    .or_else(|| latest_table.as_ref().and_then(|t| t.display.as_ref()))
+                    .map(|d| (d, sf.width, sf.height))
+            });
             let mut sys_prompt = build_system_prompt_with_frame(
                 self.session.mode(),
                 self.session.platform,
@@ -1691,7 +1721,11 @@ impl Brain {
             let mut parse_err: Option<String> = None;
             let mut done = false;
             let mut any_mutating = false;
+            let mut any_open = false;
             let mut executed_count = 0usize;
+            let can_defer_turn = self.verify_after_mutation
+                && matches!(self.session.mode(), Mode::Drive | Mode::Background)
+                && turns < effective_max_turns;
             let mut turn_summaries = Vec::new();
             let mut turn_notes = Vec::new();
             let mut steered_mid_turn = false;
@@ -1836,6 +1870,7 @@ impl Brain {
                             } else {
                                 raw_cmd
                             };
+                            let prev_open = any_open;
                             let mut exec_state = TurnExecState {
                                 scope,
                                 turns,
@@ -1846,6 +1881,9 @@ impl Brain {
                                 turn_notes: &mut turn_notes,
                                 pending_inspect: &mut pending_inspect,
                                 repeat_guard: &mut repeat_guard,
+                                any_mutating,
+                                any_open: &mut any_open,
+                                can_defer_turn,
                             };
                             match self.execute_single_command(cmd, gn, &mut exec_state).await? {
                                 CommandOutcome::Continue { executed, mutating, done: is_done } => {
@@ -1861,6 +1899,10 @@ impl Brain {
                                     }
                                 }
                                 CommandOutcome::EndTurn => {
+                                    if !prev_open && any_open {
+                                        executed_count += 1;
+                                        any_mutating = true;
+                                    }
                                     end_turn = true;
                                     break;
                                 }
@@ -2117,6 +2159,7 @@ impl Brain {
                             } else {
                                 raw_cmd
                             };
+                            let prev_open = any_open;
                             let mut exec_state = TurnExecState {
                                 scope,
                                 turns,
@@ -2127,6 +2170,9 @@ impl Brain {
                                 turn_notes: &mut turn_notes,
                                 pending_inspect: &mut pending_inspect,
                                 repeat_guard: &mut repeat_guard,
+                                any_mutating,
+                                any_open: &mut any_open,
+                                can_defer_turn,
                             };
                             match self
                                 .execute_single_command(cmd, grounded_el, &mut exec_state)
@@ -2145,6 +2191,11 @@ impl Brain {
                                     }
                                 }
                                 CommandOutcome::EndTurn => {
+                                    if !prev_open && any_open {
+                                        executed_count += 1;
+                                        any_mutating = true;
+                                    }
+                                    end_turn = true;
                                     break;
                                 }
                                 CommandOutcome::SteerInterrupt => {
@@ -2258,11 +2309,16 @@ impl Brain {
             }
 
             // Settle + verify next observation frame (interruptible by cancel or mid-flight steering).
-            if any_mutating
+            if (any_mutating || any_open)
                 && !steered_mid_turn
                 && !self.session.steering.has_pending()
                 && !self.settle_delay.is_zero()
             {
+                let effective_settle = if any_open {
+                    self.settle_delay.max(Duration::from_millis(700))
+                } else {
+                    self.settle_delay
+                };
                 let steered = self.session.steering.notified();
                 let cancelled = self.session.cancel_notified();
                 tokio::pin!(steered);
@@ -2300,7 +2356,7 @@ impl Brain {
                         _ = &mut steered => {
                             steered_mid_turn = true;
                         }
-                        _ = tokio::time::sleep(self.settle_delay) => {}
+                        _ = tokio::time::sleep(effective_settle) => {}
                     }
                 }
             }
@@ -4185,21 +4241,14 @@ mod tests {
         let recorded = clicks.lock();
         assert_eq!(recorded.len(), 1);
         // Model emitted (640, 360) on the 1280x720 downscaled frame; harness maps it back to
-        // (1280, 720) in original 2560x1440 capture pixels, which maps to logical (640, 360).
-        assert!((recorded[0].0 - 1280.0).abs() < 1.5, "got raw x={}", recorded[0].0);
-        assert!((recorded[0].1 - 720.0).abs() < 1.5, "got raw y={}", recorded[0].1);
-        let disp = dive_protocol::DisplayGeometry {
-            id: 0,
-            width_pt: 1280.0,
-            height_pt: 720.0,
-            scale: 2.0,
-            origin: Point::new(0.0, 0.0),
-        };
-        let logical = dive_protocol::Mapping::new(disp, 2560, 1440)
-            .unwrap()
-            .to_global(recorded[0].0, recorded[0].1);
-        assert!((logical.x - 640.0).abs() < 1.0, "got logical x={}", logical.x);
-        assert!((logical.y - 360.0).abs() < 1.0, "got logical y={}", logical.y);
+        // (1280, 720) in original 2560x1440 capture pixels, and Session::dispatch maps that to
+        // global logical (640.3, 360.3) for the OS input backend while keeping DispatchRecord
+        // in screenshot space so overlay/audit do not double-map.
+        assert!((recorded[0].0 - 640.3).abs() < 1.0, "got global x={}", recorded[0].0);
+        assert!((recorded[0].1 - 360.3).abs() < 1.0, "got global y={}", recorded[0].1);
+        let shot_pt = rep.records[0].command.target_point().expect("click target_point");
+        assert!((shot_pt.x - 1280.0).abs() < 1.5, "got shot x={}", shot_pt.x);
+        assert!((shot_pt.y - 720.0).abs() < 1.5, "got shot y={}", shot_pt.y);
     }
 
     #[tokio::test]
@@ -5426,5 +5475,211 @@ mod tests {
         assert_eq!(denied_rep.turns, 2);
         assert!(denied_saw_note.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(denied_turns.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn verify_after_mutation_defers_open_chain_and_premature_done() {
+        struct TurnScriptProvider {
+            turn: Arc<std::sync::atomic::AtomicUsize>,
+            notes: Arc<parking_lot::Mutex<Vec<String>>>,
+            scripts: Vec<&'static str>,
+        }
+        #[async_trait::async_trait]
+        impl Provider for TurnScriptProvider {
+            fn name(&self) -> &str {
+                "turn-script"
+            }
+            async fn stream(
+                &self,
+                req: StreamRequest,
+            ) -> Result<dive_model::ProviderStream, ProviderError> {
+                let idx = self.turn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(last) = req.messages.last() {
+                    self.notes.lock().push(last.content.clone());
+                }
+                let text = self.scripts.get(idx).copied().unwrap_or("done \"fallback\"\n");
+                let chunks = vec![
+                    Ok(dive_model::StreamChunk::Plain(text.to_string())),
+                    Ok(dive_model::StreamChunk::Done { truncated: false }),
+                ];
+                Ok(Box::pin(futures_util::stream::iter(chunks)))
+            }
+        }
+
+        // 1. Open pauses remaining commands (blind click + premature done) and observes Turn 2.
+        let session = Arc::new(Session::new(fake_backends(), Arc::new(LocalGovernance::new(None))));
+        session.set_drive_consent(true);
+        session.set_mode(Mode::Drive).await.unwrap();
+        let turn1 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let notes1 = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let brain1 = Brain::new(
+            session.clone(),
+            Arc::new(TurnScriptProvider {
+                turn: turn1.clone(),
+                notes: notes1.clone(),
+                scripts: vec![
+                    "open \"Calculator\"\nclick 100 100\ndone \"opened\"\n",
+                    "done \"verified\"\n",
+                ],
+            }),
+            4,
+        )
+        .with_verify_after_mutation(true)
+        .with_settle_delay(Duration::ZERO);
+        let rep1 = brain1.run("打开计算器并点击按钮").await.unwrap();
+        assert_eq!(rep1.status, RunStatus::Completed);
+        assert_eq!(rep1.turns, 2);
+        assert_eq!(rep1.records.len(), 2);
+        assert!(matches!(rep1.records[0].command, Command::Open { .. }));
+        assert!(matches!(rep1.records[1].command, Command::Done { .. }));
+        assert!(
+            notes1.lock()[1].contains("Launched target; paused remaining commands"),
+            "notes={:?}",
+            notes1.lock()
+        );
+
+        // 2. Click + Type + Done defers premature Done to Turn 2.
+        let turn2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let notes2 = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let brain2 = Brain::new(
+            session.clone(),
+            Arc::new(TurnScriptProvider {
+                turn: turn2.clone(),
+                notes: notes2.clone(),
+                scripts: vec![
+                    "click 100 100\ntype \"hi\"\ndone \"sent\"\n",
+                    "done \"verified sent\"\n",
+                ],
+            }),
+            4,
+        )
+        .with_verify_after_mutation(true)
+        .with_settle_delay(Duration::ZERO);
+        let rep2 = brain2.run("输入 hi").await.unwrap();
+        assert_eq!(rep2.status, RunStatus::Completed);
+        assert_eq!(rep2.turns, 2);
+        assert_eq!(rep2.records.len(), 3);
+        assert!(matches!(rep2.records[0].command, Command::Click { .. }));
+        assert!(matches!(rep2.records[1].command, Command::Type { .. }));
+        assert!(matches!(rep2.records[2].command, Command::Done { .. }));
+        assert!(notes2.lock()[1].contains("Deferred premature done"), "notes={:?}", notes2.lock());
+
+        // 3. Pure conversational done completes immediately in Turn 1.
+        let brain3 = Brain::new(
+            session.clone(),
+            Arc::new(TurnScriptProvider {
+                turn: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                notes: Arc::new(parking_lot::Mutex::new(Vec::new())),
+                scripts: vec!["done \"hi\"\n"],
+            }),
+            4,
+        )
+        .with_verify_after_mutation(true)
+        .with_settle_delay(Duration::ZERO);
+        let rep3 = brain3.run("你是谁").await.unwrap();
+        assert_eq!(rep3.status, RunStatus::Completed);
+        assert_eq!(rep3.turns, 1);
+
+        // 4. Final turn (turns == max_turns) does NOT defer done.
+        let brain4 = Brain::new(
+            session.clone(),
+            Arc::new(TurnScriptProvider {
+                turn: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                notes: Arc::new(parking_lot::Mutex::new(Vec::new())),
+                scripts: vec!["click 100 100\ndone \"last turn\"\n"],
+            }),
+            1,
+        )
+        .with_verify_after_mutation(true)
+        .with_settle_delay(Duration::ZERO);
+        let rep4 = brain4.run("点一下").await.unwrap();
+        assert_eq!(rep4.status, RunStatus::Completed);
+        assert_eq!(rep4.turns, 1);
+
+        // 5. DryRun mode does NOT defer done.
+        session.set_mode(Mode::DryRun).await.unwrap();
+        let brain5 = Brain::new(
+            session.clone(),
+            Arc::new(TurnScriptProvider {
+                turn: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                notes: Arc::new(parking_lot::Mutex::new(Vec::new())),
+                scripts: vec!["open \"Calculator\"\ndone \"preview\"\n"],
+            }),
+            4,
+        )
+        .with_verify_after_mutation(true)
+        .with_settle_delay(Duration::ZERO);
+        let rep5 = brain5.run("演练打开计算器").await.unwrap();
+        assert_eq!(rep5.status, RunStatus::Completed);
+        assert_eq!(rep5.turns, 1);
+
+        // 6. Non-speculative streaming also defers open chain and premature done cleanly.
+        session.set_mode(Mode::Drive).await.unwrap();
+        let notes6 = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let brain6 = Brain::new(
+            session.clone(),
+            Arc::new(TurnScriptProvider {
+                turn: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                notes: notes6.clone(),
+                scripts: vec![
+                    "open \"Calculator\"\nclick 100 100\ndone \"premature\"\n",
+                    "click 120 120\ndone \"still premature\"\n",
+                    "done \"verified non-speculative\"\n",
+                ],
+            }),
+            4,
+        )
+        .with_speculative_streaming(false)
+        .with_verify_after_mutation(true)
+        .with_settle_delay(Duration::ZERO);
+        let rep6 = brain6.run("打开并点击").await.unwrap();
+        assert_eq!(rep6.status, RunStatus::Completed);
+        assert_eq!(rep6.turns, 3);
+        assert_eq!(rep6.records.len(), 3);
+        assert!(matches!(rep6.records[0].command, Command::Open { .. }));
+        assert!(matches!(rep6.records[1].command, Command::Click { .. }));
+        assert!(matches!(rep6.records[2].command, Command::Done { .. }));
+        assert!(notes6.lock()[1].contains("Launched target; paused remaining commands"));
+        assert!(notes6.lock()[2].contains("Deferred premature done"));
+
+        // 7. Recoverable `open` failure stops before trailing `done` and feeds error note.
+        struct FailOpenInput;
+        impl dive_action::InputBackend for FailOpenInput {
+            fn execute(
+                &self,
+                _mode: Mode,
+                events: &[dive_action::PlannedEvent],
+            ) -> Result<dive_protocol::ObservedVia, String> {
+                if events.iter().any(|e| matches!(e, dive_action::PlannedEvent::OpenTarget { .. }))
+                {
+                    return Err("open exited with status 1".to_string());
+                }
+                Ok(dive_protocol::ObservedVia::HidEvents)
+            }
+            fn release_all(&self, _held: &mut dive_action::HeldState) {}
+        }
+        let mut fail_backends = fake_backends();
+        fail_backends.input = Box::new(FailOpenInput);
+        let fail_session =
+            Arc::new(Session::new(fail_backends, Arc::new(LocalGovernance::new(None))));
+        fail_session.set_drive_consent(true);
+        fail_session.set_mode(Mode::Drive).await.unwrap();
+        let notes7 = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let brain7 = Brain::new(
+            fail_session,
+            Arc::new(TurnScriptProvider {
+                turn: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                notes: notes7.clone(),
+                scripts: vec!["open \"NoSuchApp\"\ndone \"ok\"\n", "done \"could not open\"\n"],
+            }),
+            4,
+        )
+        .with_verify_after_mutation(true)
+        .with_settle_delay(Duration::ZERO);
+        let rep7 = brain7.run("打开不存在的应用").await.unwrap();
+        assert_eq!(rep7.status, RunStatus::Completed);
+        assert_eq!(rep7.turns, 2);
+        assert!(!rep7.records[0].executed);
+        assert!(notes7.lock()[1].contains("could not be launched"));
     }
 }
