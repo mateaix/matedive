@@ -80,7 +80,7 @@ export interface ObserveSummary {
   secure_field_count: number;
 }
 
-export type ProviderKind = 'openai' | 'openai-compat' | 'anthropic' | 'gemini';
+export type ProviderKind = 'openai' | 'openai-compat' | 'anthropic' | 'gemini' | 'cli';
 
 export type CoordinateSpace = 'pixel' | 'norm1000';
 
@@ -99,7 +99,7 @@ export interface ProviderStatus {
   coordinate_space: CoordinateSpace;
 }
 
-export type PresetRegion = 'global' | 'china' | 'local';
+export type PresetRegion = 'cli' | 'global' | 'china' | 'local';
 
 export type SecretSource = 'env-var' | 'keychain' | 'private-file' | 'keyless' | 'missing';
 
@@ -167,8 +167,20 @@ export interface LocalEngineDiscovery {
   models: string[];
 }
 
+export interface CliToolDiscovery {
+  preset_id: string;
+  tool: string;
+  name: string;
+  base_url: string;
+  available: boolean;
+  version: string | null;
+  authenticated: boolean;
+  auth_detail: string | null;
+}
+
 export interface DiscoveryReport {
   local_engines: LocalEngineDiscovery[];
+  cli_tools: CliToolDiscovery[];
   env_presets: EnvPresetHint[];
 }
 

@@ -20,6 +20,7 @@ const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PresetRegion {
+    Cli,
     Global,
     China,
     Local,
@@ -52,8 +53,54 @@ pub struct ProviderPreset {
     pub docs_url: &'static str,
 }
 
-/// Curated lightweight preset catalog covering Global, China, and Local engines.
+/// Curated lightweight preset catalog covering CLI, Global, China, and Local engines.
 pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
+    // CLI (reuses existing local CLI authentication; still cloud-backed, blocked under keep_local)
+    ProviderPreset {
+        id: "codex-cli",
+        name: "Codex CLI",
+        region: PresetRegion::Cli,
+        kind: ProviderKind::Cli,
+        default_base_url: "cli://codex",
+        default_model: "default",
+        default_env_var: None,
+        is_local: false,
+        coordinate_space: CoordinateSpace::Pixel,
+        live_kind: None,
+        live_model: None,
+        stt_model: None,
+        docs_url: "https://developers.openai.com/codex/cli/",
+    },
+    ProviderPreset {
+        id: "claude-cli",
+        name: "Claude Code CLI",
+        region: PresetRegion::Cli,
+        kind: ProviderKind::Cli,
+        default_base_url: "cli://claude",
+        default_model: "default",
+        default_env_var: None,
+        is_local: false,
+        coordinate_space: CoordinateSpace::Pixel,
+        live_kind: None,
+        live_model: None,
+        stt_model: None,
+        docs_url: "https://docs.anthropic.com/en/docs/claude-code",
+    },
+    ProviderPreset {
+        id: "gemini-cli",
+        name: "Gemini CLI",
+        region: PresetRegion::Cli,
+        kind: ProviderKind::Cli,
+        default_base_url: "cli://gemini",
+        default_model: "default",
+        default_env_var: None,
+        is_local: false,
+        coordinate_space: CoordinateSpace::Norm1000,
+        live_kind: None,
+        live_model: None,
+        stt_model: None,
+        docs_url: "https://github.com/google-gemini/gemini-cli",
+    },
     // Global
     ProviderPreset {
         id: "openai",
@@ -469,7 +516,7 @@ fn implicit_preset_env_var(profile: &ProviderProfile) -> Option<String> {
             ProviderKind::Openai => find_preset("openai"),
             ProviderKind::Anthropic => find_preset("anthropic"),
             ProviderKind::Gemini => find_preset("gemini"),
-            ProviderKind::OpenaiCompat => None,
+            ProviderKind::OpenaiCompat | ProviderKind::Cli => None,
         })?;
     if matches_trusted_origin(profile.effective_base_url(), preset.default_base_url) {
         preset.default_env_var.map(str::to_string)
@@ -570,6 +617,15 @@ fn is_excluded_non_chat_model(lower: &str) -> bool {
 pub fn classify_model(model_id: &str) -> ModelDescriptor {
     let id = model_id.trim().to_string();
     let lower = id.to_ascii_lowercase();
+    if lower == "default" || lower == "auto" {
+        return ModelDescriptor {
+            id,
+            vision: true,
+            live: false,
+            stt: false,
+            text_only_warning: false,
+        };
+    }
 
     let stt = lower.contains("whisper")
         || lower.contains("transcribe")
@@ -779,6 +835,7 @@ fn models_endpoint_url(kind: ProviderKind, base_url: &Url) -> String {
                 format!("{base}/v1beta/models")
             }
         }
+        ProviderKind::Cli => base.to_string(),
     }
 }
 
@@ -822,6 +879,9 @@ fn parse_probe_models(kind: ProviderKind, body: &[u8]) -> Result<Vec<String>, St
 /// Probes a provider's models endpoint to verify connectivity, auth, latency, and available models.
 /// Validates URL against SSRF/HTTPS rules, disables redirects, caps body size, and scrubs secrets.
 pub async fn probe_provider(cfg: &ProviderConfig) -> ProbeResult {
+    if cfg.kind == ProviderKind::Cli {
+        return crate::cli::probe_cli_provider(cfg).await;
+    }
     let secret = cfg.api_key.as_ref().map(|s| s.expose().trim()).filter(|s| !s.is_empty());
     let start = Instant::now();
     let url = match cfg.validate_url() {
@@ -868,6 +928,7 @@ pub async fn probe_provider(cfg: &ProviderConfig) -> ProbeResult {
             ProviderKind::Gemini => {
                 req = req.header("x-goog-api-key", key);
             }
+            ProviderKind::Cli => {}
         }
     } else if cfg.kind == ProviderKind::Anthropic {
         req = req.header("anthropic-version", ANTHROPIC_API_VERSION);

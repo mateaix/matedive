@@ -21,13 +21,14 @@ export function ModelPresetPicker({
 }: ModelPresetPickerProps) {
   const baseId = useId();
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const [tab, setTab] = useState<TabKey>('global');
+  const [tab, setTab] = useState<TabKey>('cli');
   const shown = tab === 'custom' ? [] : filterPresetsByRegion(presets, tab);
 
   const tabs: Array<{ id: TabKey; label: string }> = [
+    { id: 'cli', label: t('models.tabCli') },
+    { id: 'local', label: t('models.tabLocal') },
     { id: 'global', label: t('models.tabGlobal') },
     { id: 'china', label: t('models.tabChina') },
-    { id: 'local', label: t('models.tabLocal') },
     { id: 'custom', label: t('models.tabCustom') },
   ];
 
@@ -40,8 +41,8 @@ export function ModelPresetPicker({
   };
 
   return (
-    <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/70 p-2">
-      <div className="flex gap-1" role="tablist" aria-label={t('models.presetGallery')}>
+    <div className="space-y-2 rounded-lg border border-white/10 bg-white/[0.02] p-2">
+      <div className="flex flex-wrap gap-1" role="tablist" aria-label={t('models.presetGallery')}>
         {tabs.map((item, idx) => {
           const active = tab === item.id;
           return (
@@ -74,8 +75,8 @@ export function ModelPresetPicker({
               }}
               className={`rounded-md border px-2 py-1 text-[10px] font-medium transition ${
                 active
-                  ? 'border-sky-500/50 bg-sky-500/20 text-sky-200'
-                  : 'border-slate-800 bg-slate-900/60 text-slate-400 hover:text-slate-200'
+                  ? 'border-white/25 bg-white/10 text-slate-100'
+                  : 'border-transparent bg-transparent text-slate-400 hover:bg-white/[0.04] hover:text-slate-200'
               }`}
             >
               {item.label}
@@ -92,35 +93,37 @@ export function ModelPresetPicker({
         >
           {shown.map((preset) => {
             const isSelected = selectedPresetId === preset.id;
+            const isCli = preset.kind === 'cli';
+            const badgeText = isCli
+              ? t('models.badgeCli')
+              : preset.is_local
+                ? t('models.badgeLocal')
+                : t('models.badgeCloud');
             return (
               <button
                 key={preset.id}
                 type="button"
                 aria-pressed={isSelected}
                 onClick={() => onSelectPreset(preset)}
-                className={`flex flex-col items-start rounded-md border px-2 py-1.5 text-left transition ${
+                className={`flex flex-col items-start rounded-md border px-2.5 py-1.5 text-left transition ${
                   isSelected
-                    ? 'border-sky-400 bg-sky-500/15 ring-1 ring-sky-400/40'
-                    : 'border-slate-800 bg-slate-900/80 hover:border-sky-500/40 hover:bg-slate-800/80'
+                    ? 'border-white/30 bg-white/10 text-slate-50'
+                    : 'border-white/10 bg-white/[0.02] hover:border-white/20 hover:bg-white/[0.05]'
                 }`}
               >
                 <div className="flex w-full items-center justify-between gap-1">
                   <span className="truncate text-[10px] font-medium text-slate-100">
                     {preset.name}
                   </span>
-                  <span
-                    className={`shrink-0 rounded px-1 py-0.5 text-[8px] font-medium ${
-                      preset.is_local
-                        ? 'bg-emerald-500/15 text-emerald-300'
-                        : 'bg-sky-500/15 text-sky-300'
-                    }`}
-                  >
-                    {preset.is_local ? t('models.badgeLocal') : t('models.badgeCloud')}
+                  <span className="shrink-0 rounded border border-white/10 bg-white/[0.04] px-1 py-0.5 text-[8px] font-medium text-slate-300">
+                    {badgeText}
                   </span>
                 </div>
-                <span className="mt-0.5 w-full truncate font-mono text-[9px] text-slate-500">
-                  {preset.default_model}
-                </span>
+                {!isCli && (
+                  <span className="mt-0.5 w-full truncate font-mono text-[9px] text-slate-500">
+                    {preset.default_model}
+                  </span>
+                )}
               </button>
             );
           })}

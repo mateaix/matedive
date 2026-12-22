@@ -243,6 +243,16 @@ export interface ClientModelDescriptor extends ModelDescriptor {
 export function classifyModelForRole(modelId: string): ClientModelDescriptor {
   const id = modelId.trim();
   const lower = id.toLowerCase();
+  if (lower === 'default' || lower === 'auto') {
+    return {
+      id,
+      vision: true,
+      live: false,
+      stt: false,
+      text_only_warning: false,
+      excluded: false,
+    };
+  }
   const excluded = EXCLUDED_NON_CHAT_TOKENS.some((tok) => lower.includes(tok));
   const stt =
     lower.includes('whisper') ||

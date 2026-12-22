@@ -48,6 +48,21 @@ const PRESETS: ProviderPreset[] = [
     docs_url: 'https://platform.deepseek.com/api_keys',
   },
   {
+    id: 'codex-cli',
+    name: 'Codex CLI',
+    region: 'cli',
+    kind: 'cli',
+    default_base_url: 'cli://codex',
+    default_model: 'default',
+    default_env_var: null,
+    is_local: false,
+    coordinate_space: 'pixel',
+    live_kind: null,
+    live_model: null,
+    stt_model: null,
+    docs_url: 'https://github.com/openai/codex',
+  },
+  {
     id: 'ollama',
     name: 'Ollama',
     region: 'local',
@@ -106,11 +121,56 @@ const LOCAL_PROFILE: ProviderProfileView = {
   has_secret: false,
 };
 
+const CODEX_CLI_PROFILE: ProviderProfileView = {
+  id: 'codex-cli',
+  name: 'Codex CLI',
+  preset_id: 'codex-cli',
+  kind: 'cli',
+  base_url: 'cli://codex',
+  effective_base_url: 'cli://codex',
+  default_model: 'default',
+  models: ['default'],
+  credential_name: null,
+  api_key_env: null,
+  is_local: false,
+  coordinate_space: 'pixel',
+  tuning: 'balanced',
+  vision_max_edge: null,
+  prompt_caching: false,
+  timeout_secs: null,
+  secret_source: 'keyless',
+  has_secret: false,
+};
+
 describe('modelHub helpers', () => {
   it('filters presets by region', () => {
-    expect(filterPresetsByRegion(PRESETS, 'all')).toHaveLength(3);
+    expect(filterPresetsByRegion(PRESETS, 'all')).toHaveLength(4);
+    expect(filterPresetsByRegion(PRESETS, 'cli').map((p) => p.id)).toEqual(['codex-cli']);
     expect(filterPresetsByRegion(PRESETS, 'china').map((p) => p.id)).toEqual(['deepseek']);
     expect(filterPresetsByRegion(PRESETS, 'local').map((p) => p.id)).toEqual(['ollama']);
+  });
+
+  it('treats CLI providers as cloud-egress non-live non-stt with default vision', () => {
+    expect(isProfileBlockedByPolicy(CODEX_CLI_PROFILE, true, null, PRESETS)).toEqual({
+      blocked: true,
+      reasonKey: 'models.blockedKeepLocal',
+    });
+    expect(isProfileBlockedByPolicy(CODEX_CLI_PROFILE, false, ['codex-cli'], PRESETS)).toEqual({
+      blocked: false,
+      reasonKey: null,
+    });
+    expect(profileSupportsLive(CODEX_CLI_PROFILE)).toBe(false);
+    expect(profileSupportsStt(CODEX_CLI_PROFILE)).toBe(false);
+    expect(classifyModelForRole('default')).toMatchObject({
+      vision: true,
+      text_only_warning: false,
+      excluded: false,
+    });
+    expect(classifyModelForRole('auto')).toMatchObject({
+      vision: true,
+      text_only_warning: false,
+      excluded: false,
+    });
   });
 
   it('enforces keep_local and canonical allowed_providers policy', () => {

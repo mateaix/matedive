@@ -1335,6 +1335,7 @@ dependencies = [
  "dive-protocol",
  "dive-safety",
  "futures-util",
+ "libc",
  "parking_lot 0.13.0",
  "reqwest",
  "serde",

@@ -4,6 +4,7 @@
 
 pub mod anthropic;
 pub mod catalog;
+pub mod cli;
 pub mod config;
 pub mod decider;
 pub mod gemini;
@@ -19,6 +20,7 @@ pub use catalog::{
     is_loopback_base_url, matches_trusted_origin, probe_provider, validate_credential_name,
     validate_env_var_name, validate_profile_id,
 };
+pub use cli::{CliProvider, CliTool, CliToolDiscovery, discover_local_clis};
 pub use config::{
     ProviderConfig, ProviderKind, RedactedSecret, TuningProfile, build_provider, scrub_secret,
 };

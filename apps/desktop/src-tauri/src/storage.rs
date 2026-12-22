@@ -246,6 +246,9 @@ pub fn delete_named_secret(name: &str) {
 /// 4. Loopback endpoint (`Keyless`)
 /// 5. Otherwise (`Missing`)
 pub fn resolve_profile_secret(profile: &ProviderProfile) -> (Option<String>, SecretSource) {
+    if profile.kind == ProviderKind::Cli {
+        return (None, SecretSource::Keyless);
+    }
     if let Some(explicit_env) = explicit_env_var_for_profile(profile)
         && let Ok(val) = std::env::var(&explicit_env)
         && !val.trim().is_empty()
@@ -341,7 +344,7 @@ impl PersistedSettings {
                 ProviderKind::Openai => Some("openai"),
                 ProviderKind::Anthropic => Some("anthropic"),
                 ProviderKind::Gemini => Some("gemini"),
-                ProviderKind::OpenaiCompat => None,
+                ProviderKind::OpenaiCompat | ProviderKind::Cli => None,
             }
             .map(str::to_string);
             let effective_base = pp

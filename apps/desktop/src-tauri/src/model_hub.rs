@@ -8,11 +8,11 @@ use crate::voice::{SttConfigInput, VoiceStatus};
 use crate::{AppState, ProviderStatus, require_window};
 use dive_live::{LiveConfig, LiveKind, LiveSecret};
 use dive_model::{
-    EnvPresetHint, LocalEngineDiscovery, ModelRoutes, PROVIDER_PRESETS, ProbeResult,
-    ProviderConfig, ProviderKind, ProviderPreset, ProviderProfile, RedactedSecret, RoleRoute,
-    SecretSource, TuningProfile, build_provider, detect_env_presets, discover_local_engines,
-    find_preset, is_loopback_base_url, matches_trusted_origin, probe_provider,
-    validate_env_var_name, validate_profile_id,
+    CliToolDiscovery, EnvPresetHint, LocalEngineDiscovery, ModelRoutes, PROVIDER_PRESETS,
+    ProbeResult, ProviderConfig, ProviderKind, ProviderPreset, ProviderProfile, RedactedSecret,
+    RoleRoute, SecretSource, TuningProfile, build_provider, detect_env_presets,
+    discover_local_clis, discover_local_engines, find_preset, is_loopback_base_url,
+    matches_trusted_origin, probe_provider, validate_env_var_name, validate_profile_id,
 };
 use dive_protocol::CoordinateSpace;
 use dive_voice::{OpenAISttConfig, OpenAISttProvider, SttSecret};
@@ -183,6 +183,7 @@ pub struct ApplyRoutesResult {
 #[derive(Debug, Clone, Serialize)]
 pub struct DiscoveryReport {
     pub local_engines: Vec<LocalEngineDiscovery>,
+    pub cli_tools: Vec<CliToolDiscovery>,
     pub env_presets: Vec<EnvPresetHint>,
 }
 
@@ -229,7 +230,7 @@ pub fn derive_live_kind(profile: &ProviderProfile) -> Option<LiveKind> {
                 None
             }
         }
-        ProviderKind::Anthropic => None,
+        ProviderKind::Anthropic | ProviderKind::Cli => None,
     }
 }
 
@@ -371,6 +372,7 @@ fn compute_auto_wired_routes(
             if let Some(stt_model) = preset.stt_model {
                 if profile.kind != ProviderKind::Anthropic
                     && profile.kind != ProviderKind::Gemini
+                    && profile.kind != ProviderKind::Cli
                     && check_policy_allowed(
                         profile.preset_id.as_deref(),
                         profile.kind,
@@ -591,7 +593,10 @@ fn prepare_routes(
             if eff_model.is_empty() || eff_model.len() > 128 {
                 return Err("STT model name must be 1..=128 characters".to_string());
             }
-            if prof.kind == ProviderKind::Anthropic || prof.kind == ProviderKind::Gemini {
+            if prof.kind == ProviderKind::Anthropic
+                || prof.kind == ProviderKind::Gemini
+                || prof.kind == ProviderKind::Cli
+            {
                 return Err(format!(
                     "provider '{}' ({}) does not support OpenAI-compatible STT",
                     prof.id,
@@ -768,7 +773,10 @@ pub fn hydrate_routes_on_startup(settings: &PersistedSettings, keep_local: bool)
     let stt = match &settings.routes.stt {
         RoleRoute::Profile { provider_id, model } => {
             settings.providers.iter().find(|p| &p.id == provider_id).and_then(|prof| {
-                if prof.kind == ProviderKind::Anthropic || prof.kind == ProviderKind::Gemini {
+                if prof.kind == ProviderKind::Anthropic
+                    || prof.kind == ProviderKind::Gemini
+                    || prof.kind == ProviderKind::Cli
+                {
                     return None;
                 }
                 if keep_local && !is_loopback_base_url(prof.effective_base_url()) {
@@ -804,9 +812,9 @@ pub async fn get_model_hub_state(
 #[tauri::command]
 pub async fn discover_local_models(window: WebviewWindow) -> Result<DiscoveryReport, String> {
     require_window(&window, "main")?;
-    let local_engines = discover_local_engines().await;
+    let (local_engines, cli_tools) = tokio::join!(discover_local_engines(), discover_local_clis());
     let env_presets = detect_env_presets();
-    Ok(DiscoveryReport { local_engines, env_presets })
+    Ok(DiscoveryReport { local_engines, cli_tools, env_presets })
 }
 
 #[tauri::command]
@@ -834,7 +842,8 @@ pub async fn upsert_provider_profile(
     {
         return Err(format!("unknown preset '{pid}'"));
     }
-    let api_key_env = clean_opt(input.api_key_env);
+    let api_key_env =
+        if input.kind == ProviderKind::Cli { None } else { clean_opt(input.api_key_env) };
     if let Some(env_name) = api_key_env.as_deref() {
         validate_env_var_name(env_name)?;
     }
@@ -849,7 +858,12 @@ pub async fn upsert_provider_profile(
     if !models.contains(&default_model) {
         models.insert(0, default_model.clone());
     }
-    let new_secret = clean_opt(input.api_key);
+    if input.kind == ProviderKind::Cli {
+        for m in &models {
+            dive_model::cli::validate_cli_model_name(m).map_err(|e| e.to_string())?;
+        }
+    }
+    let new_secret = if input.kind == ProviderKind::Cli { None } else { clean_opt(input.api_key) };
 
     let (prev_opt, existing_profiles, routes) = {
         let s = state.settings.lock();
@@ -863,7 +877,23 @@ pub async fn upsert_provider_profile(
     let is_local = input.is_local || is_loopback_base_url(candidate_base);
 
     let candidate_base_lower = candidate_base.to_ascii_lowercase();
-    if candidate_base_lower.starts_with("http://") || candidate_base_lower.starts_with("https://") {
+    if input.kind == ProviderKind::Cli {
+        let check_cfg = ProviderConfig {
+            kind: input.kind,
+            model: default_model.clone(),
+            base_url: Some(candidate_base.to_string()),
+            api_key: None,
+            timeout_secs: 30,
+            coordinate_space: input.coordinate_space,
+            tuning: input.tuning,
+            vision_max_edge: input.vision_max_edge,
+            prompt_caching: input.prompt_caching.unwrap_or(true),
+        };
+        check_cfg.validate_url().map_err(|e| e.to_string())?;
+        dive_model::cli::validate_cli_model_name(&default_model).map_err(|e| e.to_string())?;
+    } else if candidate_base_lower.starts_with("http://")
+        || candidate_base_lower.starts_with("https://")
+    {
         let check_cfg = ProviderConfig {
             kind: input.kind,
             model: default_model.clone(),
@@ -932,7 +962,8 @@ pub async fn upsert_provider_profile(
         None
     };
 
-    let is_local_profile = is_local && is_loopback_base_url(candidate_base);
+    let is_local_profile =
+        input.kind != ProviderKind::Cli && is_local && is_loopback_base_url(candidate_base);
     let profile = ProviderProfile {
         id: id.clone(),
         name,
@@ -1345,7 +1376,8 @@ fn parse_and_validate_import(
         {
             return Err(format!("unknown preset '{pid}' in import bundle"));
         }
-        let api_key_env = clean_opt(ep.api_key_env);
+        let api_key_env =
+            if ep.kind == ProviderKind::Cli { None } else { clean_opt(ep.api_key_env) };
         if let Some(env_name) = api_key_env.as_deref() {
             validate_env_var_name(env_name)?;
         }
@@ -1355,7 +1387,21 @@ fn parse_and_validate_import(
             .or_else(|| preset_id.as_deref().and_then(find_preset).map(|p| p.default_base_url))
             .unwrap_or_else(|| ep.kind.default_base_url());
         let base_lower = candidate_base.to_ascii_lowercase();
-        if base_lower.starts_with("http://") || base_lower.starts_with("https://") {
+        if ep.kind == ProviderKind::Cli {
+            let check_cfg = ProviderConfig {
+                kind: ep.kind,
+                model: default_model.clone(),
+                base_url: Some(candidate_base.to_string()),
+                api_key: None,
+                timeout_secs: 30,
+                coordinate_space: ep.coordinate_space,
+                tuning: ep.tuning,
+                vision_max_edge: ep.vision_max_edge,
+                prompt_caching: ep.prompt_caching.unwrap_or(true),
+            };
+            check_cfg.validate_url().map_err(|e| e.to_string())?;
+            dive_model::cli::validate_cli_model_name(&default_model).map_err(|e| e.to_string())?;
+        } else if base_lower.starts_with("http://") || base_lower.starts_with("https://") {
             let check_cfg = ProviderConfig {
                 kind: ep.kind,
                 model: default_model.clone(),
@@ -1386,14 +1432,18 @@ fn parse_and_validate_import(
         }
 
         // Cross-origin secret non-reuse: retain local credential_name ONLY if kind & exact origin match.
-        let credential_name = existing
-            .iter()
-            .find(|old| {
-                old.id == id
-                    && old.kind == ep.kind
-                    && matches_trusted_origin(old.effective_base_url(), candidate_base)
-            })
-            .and_then(|old| old.credential_name.clone());
+        let credential_name = if ep.kind == ProviderKind::Cli {
+            None
+        } else {
+            existing
+                .iter()
+                .find(|old| {
+                    old.id == id
+                        && old.kind == ep.kind
+                        && matches_trusted_origin(old.effective_base_url(), candidate_base)
+                })
+                .and_then(|old| old.credential_name.clone())
+        };
 
         let mut models: Vec<String> = ep
             .models
@@ -1405,8 +1455,14 @@ fn parse_and_validate_import(
         if !models.contains(&default_model) {
             models.insert(0, default_model.clone());
         }
+        if ep.kind == ProviderKind::Cli {
+            for m in &models {
+                dive_model::cli::validate_cli_model_name(m).map_err(|e| e.to_string())?;
+            }
+        }
 
-        let is_local_profile = ep.is_local && is_loopback_base_url(candidate_base);
+        let is_local_profile =
+            ep.kind != ProviderKind::Cli && ep.is_local && is_loopback_base_url(candidate_base);
         next_profiles.push(ProviderProfile {
             id,
             name,
@@ -1810,5 +1866,122 @@ mod tests {
         assert!(validate_budget_limit(Some(100)).is_err());
         assert!(validate_budget_limit(Some(250_000)).is_ok());
         assert!(validate_budget_limit(None).is_ok());
+    }
+
+    #[test]
+    fn cli_profile_enforces_keep_local_policy_and_keyless_secret_source() {
+        let codex = ProviderProfile {
+            id: "codex-cli".into(),
+            name: "Codex CLI".into(),
+            preset_id: Some("codex-cli".into()),
+            kind: ProviderKind::Cli,
+            base_url: Some("cli://codex".into()),
+            default_model: "default".into(),
+            models: vec!["default".into()],
+            credential_name: None,
+            api_key_env: None,
+            is_local: false,
+            coordinate_space: Some(CoordinateSpace::Pixel),
+            tuning: TuningProfile::Balanced,
+            vision_max_edge: None,
+            prompt_caching: None,
+            timeout_secs: None,
+        };
+        assert_eq!(storage::resolve_profile_secret(&codex), (None, SecretSource::Keyless));
+        assert!(derive_live_kind(&codex).is_none());
+        assert!(
+            check_policy_allowed(
+                codex.preset_id.as_deref(),
+                codex.kind,
+                None,
+                &codex.default_model,
+                codex.effective_base_url(),
+                true,
+                None,
+            )
+            .is_err()
+        );
+        let allow_codex = vec!["codex-cli".to_string()];
+        assert!(
+            check_policy_allowed(
+                codex.preset_id.as_deref(),
+                codex.kind,
+                None,
+                &codex.default_model,
+                codex.effective_base_url(),
+                false,
+                Some(&allow_codex),
+            )
+            .is_ok()
+        );
+        assert!(
+            check_policy_allowed(
+                Some("claude-cli"),
+                ProviderKind::Cli,
+                None,
+                "default",
+                "cli://claude",
+                false,
+                Some(&allow_codex),
+            )
+            .is_err()
+        );
+        let bad_cli_json = serde_json::json!({
+            "version": 1,
+            "providers": [{
+                "id": "bad",
+                "name": "Bad CLI",
+                "kind": "cli",
+                "base_url": "cli://bash",
+                "default_model": "default"
+            }]
+        })
+        .to_string();
+        assert!(parse_and_validate_import(&bad_cli_json, &[]).is_err());
+        let bad_model_json = serde_json::json!({
+            "version": 1,
+            "providers": [{
+                "id": "badm",
+                "name": "Bad Model",
+                "kind": "cli",
+                "base_url": "cli://codex",
+                "default_model": "-danger"
+            }]
+        })
+        .to_string();
+        assert!(parse_and_validate_import(&bad_model_json, &[]).is_err());
+
+        let bad_list_model_json = serde_json::json!({
+            "version": 1,
+            "providers": [{
+                "id": "badlist",
+                "name": "Bad List Model",
+                "kind": "cli",
+                "base_url": "cli://codex",
+                "default_model": "default",
+                "models": ["default", "--exec"]
+            }]
+        })
+        .to_string();
+        assert!(parse_and_validate_import(&bad_list_model_json, &[]).is_err());
+
+        let strip_env_cli_json = serde_json::json!({
+            "version": 1,
+            "providers": [{
+                "id": "codex-clean",
+                "name": "Codex",
+                "kind": "cli",
+                "base_url": "cli://codex",
+                "default_model": "default",
+                "api_key_env": "OPENAI_API_KEY",
+                "is_local": true
+            }]
+        })
+        .to_string();
+        let (parsed, _, _) = parse_and_validate_import(&strip_env_cli_json, &[]).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].api_key_env, None);
+        assert_eq!(parsed[0].credential_name, None);
+        assert!(!parsed[0].is_local);
     }
 }

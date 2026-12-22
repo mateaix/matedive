@@ -1,13 +1,13 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import {
+  Check,
   ChevronDown,
   ChevronRight,
   Pencil,
   Plus,
-  Radar,
   RefreshCw,
+  Terminal,
   Trash2,
-  Zap,
 } from 'lucide-react';
 import {
   buildQuickSwitchBrainOptions,
@@ -19,11 +19,11 @@ import {
   profileSupportsLive,
   profileSupportsStt,
   rolesForProfile,
-  secretSourceLabelKey,
   slugifyProfileId,
 } from '../../lib/modelHub';
 import type {
   BudgetStatus,
+  CliToolDiscovery,
   CoordinateSpace,
   DiscoveryReport,
   LiveProbeResult,
@@ -43,6 +43,59 @@ import type {
   UpsertProviderInput,
 } from '../../lib/types';
 import { ModelPresetPicker } from './ModelPresetPicker';
+
+type CliToolId = 'codex' | 'claude' | 'gemini';
+
+const CLI_TOOLS: ReadonlyArray<{
+  id: CliToolId;
+  label: string;
+  presetId: string;
+  baseUrl: string;
+  coordinateSpace: CoordinateSpace;
+  loginCommand: string;
+}> = [
+  {
+    id: 'codex',
+    label: 'Codex CLI',
+    presetId: 'codex-cli',
+    baseUrl: 'cli://codex',
+    coordinateSpace: 'pixel',
+    loginCommand: 'codex login',
+  },
+  {
+    id: 'claude',
+    label: 'Claude Code CLI',
+    presetId: 'claude-cli',
+    baseUrl: 'cli://claude',
+    coordinateSpace: 'pixel',
+    loginCommand: 'claude auth login',
+  },
+  {
+    id: 'gemini',
+    label: 'Gemini CLI',
+    presetId: 'gemini-cli',
+    baseUrl: 'cli://gemini',
+    coordinateSpace: 'norm1000',
+    loginCommand: 'gemini',
+  },
+];
+
+function cliLoginCommandForTool(tool: string): string {
+  const lower = tool.trim().toLowerCase();
+  const match = CLI_TOOLS.find((item) => item.id === lower);
+  return match?.loginCommand ?? 'codex login';
+}
+
+function parseCliToolFromUrl(rawUrl: string): CliToolId {
+  const lower = rawUrl.trim().toLowerCase();
+  if (lower.startsWith('cli://claude')) return 'claude';
+  if (lower.startsWith('cli://gemini')) return 'gemini';
+  return 'codex';
+}
+
+function cliToolSpec(tool: CliToolId) {
+  return CLI_TOOLS.find((item) => item.id === tool) ?? CLI_TOOLS[0]!;
+}
 
 interface ProviderPanelProps {
   open: boolean;
@@ -95,14 +148,14 @@ export function ProviderPanel({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [presetId, setPresetId] = useState<string | null>(null);
   const [name, setName] = useState('');
-  const [kind, setKind] = useState<ProviderKind>('openai-compat');
-  const [baseUrl, setBaseUrl] = useState('');
-  const [model, setModel] = useState('');
-  const [modelChoices, setModelChoices] = useState<string[]>([]);
+  const [kind, setKind] = useState<ProviderKind>('cli');
+  const [baseUrl, setBaseUrl] = useState('cli://codex');
+  const [model, setModel] = useState('default');
+  const [modelChoices, setModelChoices] = useState<string[]>(['default']);
   const [apiKey, setApiKey] = useState('');
   const [apiKeyEnv, setApiKeyEnv] = useState('');
   const [isLocal, setIsLocal] = useState(false);
-  const [coordinateSpace, setCoordinateSpace] = useState<CoordinateSpace | null>(null);
+  const [coordinateSpace, setCoordinateSpace] = useState<CoordinateSpace | null>('pixel');
   const [tuning, setTuning] = useState<TuningProfile>('balanced');
   const [promptCaching, setPromptCaching] = useState(true);
   const [timeoutSecs, setTimeoutSecs] = useState<number | null>(null);
@@ -118,12 +171,13 @@ export function ProviderPanel({
   const [probeDescriptors, setProbeDescriptors] = useState<ModelDescriptor[] | undefined>(
     undefined,
   );
-  const [autoWireRoles, setAutoWireRoles] = useState(true);
+  const [autoWireRoles, setAutoWireRoles] = useState(false);
   const [liveProbing, setLiveProbing] = useState(false);
   const [liveProbeResult, setLiveProbeResult] = useState<LiveProbeResult | null>(null);
   const [cardProbeMsg, setCardProbeMsg] = useState<Record<string, ProbeResult>>({});
   const [cardProbingIds, setCardProbingIds] = useState<Record<string, boolean>>({});
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [switchingId, setSwitchingId] = useState<string | null>(null);
   const [quickBusy, setQuickBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [deciderOpen, setDeciderOpen] = useState(false);
@@ -141,20 +195,35 @@ export function ProviderPanel({
   const keepLocal = hub?.keep_local ?? false;
   const allowedProviders = hub?.allowed_providers ?? null;
 
-  const resetEditor = () => {
+  const isCliMode = kind === 'cli';
+  const selectedCliTool = parseCliToolFromUrl(baseUrl);
+
+  const resetEditor = (defaultKind: ProviderKind = 'openai-compat') => {
     probeSeqRef.current += 1;
     liveProbeSeqRef.current += 1;
     setEditingId(null);
-    setPresetId(null);
-    setName('');
-    setKind('openai-compat');
-    setBaseUrl('');
-    setModel('');
-    setModelChoices([]);
+    if (defaultKind === 'cli') {
+      const spec = cliToolSpec('codex');
+      setPresetId(spec.presetId);
+      setName(spec.label);
+      setKind('cli');
+      setBaseUrl(spec.baseUrl);
+      setModel('default');
+      setModelChoices(['default']);
+      setIsLocal(false);
+      setCoordinateSpace(spec.coordinateSpace);
+    } else {
+      setPresetId(null);
+      setName('');
+      setKind(defaultKind);
+      setBaseUrl('');
+      setModel('');
+      setModelChoices([]);
+      setIsLocal(false);
+      setCoordinateSpace(null);
+    }
     setApiKey('');
     setApiKeyEnv('');
-    setIsLocal(false);
-    setCoordinateSpace(null);
     setTuning('balanced');
     setPromptCaching(true);
     setTimeoutSecs(null);
@@ -163,7 +232,7 @@ export function ProviderPanel({
     setProbing(false);
     setProbeResult(null);
     setProbeDescriptors(undefined);
-    setAutoWireRoles(true);
+    setAutoWireRoles(false);
     setLiveProbing(false);
     setLiveProbeResult(null);
     setError(null);
@@ -171,13 +240,12 @@ export function ProviderPanel({
 
   useEffect(() => {
     if (!open) {
-      resetEditor();
+      resetEditor('openai-compat');
       setEditorOpen(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
-  // Keep per-role draft inputs synced when committed routes change externally.
   useEffect(() => {
     setModelDrafts({
       brain: routes.brain.type === 'profile' ? (routes.brain.model ?? '') : '',
@@ -205,6 +273,28 @@ export function ProviderPanel({
     presets,
   );
 
+  const selectCliTool = (tool: CliToolId) => {
+    const spec = cliToolSpec(tool);
+    setPresetId(spec.presetId);
+    setKind('cli');
+    setBaseUrl(spec.baseUrl);
+    setIsLocal(false);
+    setCoordinateSpace(spec.coordinateSpace);
+    setApiKey('');
+    setApiKeyEnv('');
+    setPromptCaching(false);
+    setProbeResult(null);
+    if (!editingId) {
+      const isDefaultLabel = CLI_TOOLS.some((item) => item.label === name.trim());
+      if (!name.trim() || isDefaultLabel) {
+        setName(spec.label);
+      }
+      if (!model.trim()) {
+        setModel('default');
+      }
+    }
+  };
+
   const applyPreset = (preset: ProviderPreset) => {
     probeSeqRef.current += 1;
     setEditingId(null);
@@ -220,17 +310,17 @@ export function ProviderPanel({
     ]);
     setApiKey('');
     setApiKeyEnv('');
-    setIsLocal(preset.is_local);
+    setIsLocal(preset.kind === 'cli' ? false : preset.is_local);
     setCoordinateSpace(preset.coordinate_space);
     setTuning('balanced');
-    setPromptCaching(true);
+    setPromptCaching(preset.kind !== 'cli');
     setTimeoutSecs(null);
     setTuningOpen(false);
     setHasExistingSecret(false);
     setProbing(false);
     setProbeResult(null);
     setProbeDescriptors(undefined);
-    setAutoWireRoles(Boolean(preset.live_model || preset.stt_model));
+    setAutoWireRoles(preset.kind !== 'cli' && Boolean(preset.live_model || preset.stt_model));
     setError(null);
   };
 
@@ -245,7 +335,7 @@ export function ProviderPanel({
     setModelChoices(prof.models.length > 0 ? prof.models : [prof.default_model]);
     setApiKey('');
     setApiKeyEnv(prof.api_key_env ?? '');
-    setIsLocal(prof.is_local);
+    setIsLocal(prof.kind === 'cli' ? false : prof.is_local);
     setCoordinateSpace(prof.coordinate_space);
     setTuning(prof.tuning);
     setPromptCaching(prof.prompt_caching);
@@ -265,24 +355,27 @@ export function ProviderPanel({
     setProbing(true);
     setProbeResult(null);
     setError(null);
+    const effectiveModel = isCliMode ? model.trim() || 'default' : model.trim() || null;
     try {
       const res = await onProbe({
         provider_id: editingId,
         preset_id: presetId,
         kind,
         base_url: baseUrl.trim() || null,
-        model: model.trim() || null,
-        api_key: apiKey.trim() || null,
-        api_key_env: apiKeyEnv.trim() || null,
+        model: effectiveModel,
+        api_key: isCliMode ? null : apiKey.trim() || null,
+        api_key_env: isCliMode ? null : apiKeyEnv.trim() || null,
       });
       if (probeSeqRef.current !== mySeq) return;
       setProbeResult(res);
       setProbeDescriptors(res.model_descriptors);
       if (res.ok && res.models.length > 0) {
         setModelChoices(res.models);
-        const brainCandidates = filterModelsForBrain(res.models, res.model_descriptors);
-        if (!model.trim()) {
-          setModel(brainCandidates[0]?.id ?? res.models[0] ?? '');
+        if (!isCliMode) {
+          const brainCandidates = filterModelsForBrain(res.models, res.model_descriptors);
+          if (!model.trim()) {
+            setModel(brainCandidates[0]?.id ?? res.models[0] ?? '');
+          }
         }
       }
     } catch (err) {
@@ -306,13 +399,26 @@ export function ProviderPanel({
         base_url: prof.effective_base_url,
         model: prof.default_model,
         api_key: null,
-        api_key_env: prof.api_key_env,
+        api_key_env: prof.kind === 'cli' ? null : prof.api_key_env,
       });
       setCardProbeMsg((prev) => ({ ...prev, [prof.id]: res }));
     } catch (err) {
       setError(String(err));
     } finally {
       setCardProbingIds((prev) => ({ ...prev, [prof.id]: false }));
+    }
+  };
+
+  const handleSwitchBrain = async (providerId: string) => {
+    if (switchingId) return;
+    setSwitchingId(providerId);
+    setError(null);
+    try {
+      await onQuickSwitchBrain(providerId);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSwitchingId(null);
     }
   };
 
@@ -331,7 +437,7 @@ export function ProviderPanel({
 
   const handleSaveEditor = async () => {
     const trimmedName = name.trim();
-    const trimmedModel = model.trim();
+    const trimmedModel = isCliMode ? model.trim() || 'default' : model.trim();
     if (!trimmedName || !trimmedModel) {
       setError(t('models.requiredFields'));
       return;
@@ -345,25 +451,28 @@ export function ProviderPanel({
         providers.map((p) => p.id),
       );
     const shouldActivateBrain = editingId === null && routes.brain.type !== 'profile';
-    const useAtomicAutoWire = editingId === null && autoWireRoles;
+    const useAtomicAutoWire = editingId === null && !isCliMode && autoWireRoles;
+    const cliSpec = isCliMode ? cliToolSpec(selectedCliTool) : null;
     try {
       const routeWarning = await onUpsert(
         {
           id,
           name: trimmedName,
-          preset_id: presetId,
+          preset_id: isCliMode ? cliSpec!.presetId : presetId,
           kind,
-          base_url: baseUrl.trim() || null,
+          base_url: isCliMode ? cliSpec!.baseUrl : baseUrl.trim() || null,
           default_model: trimmedModel,
-          models: modelChoices.includes(trimmedModel)
-            ? modelChoices
-            : [trimmedModel, ...modelChoices],
-          api_key: apiKey.trim() || null,
-          api_key_env: apiKeyEnv.trim() || null,
-          is_local: isLocal,
-          coordinate_space: coordinateSpace,
+          models: isCliMode
+            ? [trimmedModel]
+            : modelChoices.includes(trimmedModel)
+              ? modelChoices
+              : [trimmedModel, ...modelChoices],
+          api_key: isCliMode ? null : apiKey.trim() || null,
+          api_key_env: isCliMode ? null : apiKeyEnv.trim() || null,
+          is_local: isCliMode ? false : isLocal,
+          coordinate_space: isCliMode ? cliSpec!.coordinateSpace : coordinateSpace,
           tuning,
-          prompt_caching: promptCaching,
+          prompt_caching: isCliMode ? false : promptCaching,
           timeout_secs: timeoutSecs,
           auto_wire_roles: useAtomicAutoWire,
         },
@@ -371,7 +480,7 @@ export function ProviderPanel({
       );
       setApiKey('');
       setEditorOpen(false);
-      resetEditor();
+      resetEditor('openai-compat');
       if (routeWarning) {
         setError(routeWarning);
       }
@@ -380,6 +489,43 @@ export function ProviderPanel({
       setError(String(err));
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleQuickEnableCli = async (cli: CliToolDiscovery) => {
+    if (quickBusy) return;
+    setQuickBusy(true);
+    setError(null);
+    const preset = presets.find((p) => p.id === cli.preset_id);
+    const fallbackCoord: CoordinateSpace = cli.tool === 'gemini' ? 'norm1000' : 'pixel';
+    const id = slugifyProfileId(
+      cli.preset_id,
+      providers.map((p) => p.id),
+    );
+    try {
+      const routeWarning = await onUpsert(
+        {
+          id,
+          name: cli.name,
+          preset_id: cli.preset_id,
+          kind: 'cli',
+          base_url: cli.base_url,
+          default_model: 'default',
+          models: ['default'],
+          api_key: null,
+          api_key_env: null,
+          is_local: false,
+          coordinate_space: preset?.coordinate_space ?? fallbackCoord,
+          prompt_caching: false,
+          auto_wire_roles: false,
+        },
+        true,
+      );
+      if (routeWarning) setError(routeWarning);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setQuickBusy(false);
     }
   };
 
@@ -502,10 +648,10 @@ export function ProviderPanel({
   const renderProbeBanner = (res: ProbeResult | LiveProbeResult, isWs = false) => {
     const tone =
       res.status === 'ok'
-        ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200'
+        ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
         : res.status === 'auth_required'
-          ? 'border-amber-500/35 bg-amber-500/10 text-amber-200'
-          : 'border-rose-500/35 bg-rose-500/10 text-rose-200';
+          ? 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+          : 'border-rose-500/30 bg-rose-500/10 text-rose-200';
     const stageChip = res.http_status
       ? `${probeStageLabel(res.stage)} ${res.http_status}`
       : probeStageLabel(res.stage);
@@ -525,7 +671,9 @@ export function ProviderPanel({
             </span>
           ) : res.status === 'auth_required' ? (
             <span>
-              {t('models.probeAuthRequired', { status: res.http_status ?? 401 })}
+              {res.http_status
+                ? t('models.probeAuthRequired', { status: res.http_status })
+                : t('models.cliNeedsLogin')}
             </span>
           ) : (
             <>
@@ -619,6 +767,9 @@ export function ProviderPanel({
   const savedPresetIds = new Set(
     providers.map((p) => p.preset_id?.toLowerCase()).filter(Boolean),
   );
+  const newCliTools = (discovery?.cli_tools ?? []).filter(
+    (c) => c.available && !savedPresetIds.has(c.preset_id.toLowerCase()),
+  );
   const newLocalEngines = (discovery?.local_engines ?? []).filter(
     (e) => e.reachable && !savedPresetIds.has(e.preset_id.toLowerCase()),
   );
@@ -626,6 +777,9 @@ export function ProviderPanel({
     .filter((h) => !savedPresetIds.has(h.preset_id.toLowerCase()))
     .map((h) => ({ hint: h, preset: presets.find((p) => p.id === h.preset_id) }))
     .filter((x): x is { hint: typeof x.hint; preset: ProviderPreset } => Boolean(x.preset));
+
+  const hasDetected =
+    newCliTools.length > 0 || newLocalEngines.length > 0 || newEnvHints.length > 0;
 
   const liveProviders = providers.filter(profileSupportsLive);
   const sttProviders = providers.filter(profileSupportsStt);
@@ -666,7 +820,7 @@ export function ProviderPanel({
     return (
       <div key={role} className="space-y-1">
         <div className="flex items-center gap-1.5">
-          <span className="w-12 shrink-0 text-[10px] font-medium text-slate-300">{label}</span>
+          <span className="w-16 shrink-0 text-[10px] text-slate-400">{label}</span>
           <select
             aria-label={label}
             value={selectVal}
@@ -695,7 +849,7 @@ export function ProviderPanel({
                 });
               }
             }}
-            className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-1.5 py-1 text-[10px] text-slate-100"
+            className="min-w-0 flex-1 rounded-md border border-white/10 bg-white/[0.04] px-1.5 py-1 text-[10px] text-slate-100"
           >
             {includeDisabled && <option value="disabled">{t('models.routeDisabled')}</option>}
             {includeLocal && <option value="local">{t('models.routeLocal')}</option>}
@@ -731,7 +885,7 @@ export function ProviderPanel({
           </select>
         </div>
         {current.type === 'profile' && activeProf && (
-          <div className="flex items-center gap-1.5 pl-[54px]">
+          <div className="flex items-center gap-1.5 pl-[70px]">
             <input
               type="text"
               aria-label={`${label} ${t('provider.model')}`}
@@ -749,7 +903,7 @@ export function ProviderPanel({
                 }
               }}
               placeholder={activeProf.default_model}
-              className="min-w-0 flex-1 rounded border border-slate-800 bg-slate-950 px-1.5 py-0.5 font-mono text-[9px] text-slate-200 placeholder:text-slate-600"
+              className="min-w-0 flex-1 rounded border border-white/10 bg-white/[0.03] px-1.5 py-0.5 font-mono text-[9px] text-slate-200 placeholder:text-slate-600"
             />
             <datalist id={datalistId}>
               {activeProf.models.map((m) => (
@@ -763,7 +917,7 @@ export function ProviderPanel({
                 onClick={() =>
                   void handleProbeLive(current.provider_id, draftVal.trim() || null)
                 }
-                className="shrink-0 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[9px] text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+                className="shrink-0 rounded border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-[9px] text-slate-200 hover:bg-white/[0.08] disabled:opacity-40"
               >
                 {liveProbing ? '…' : t('models.testWs')}
               </button>
@@ -771,17 +925,24 @@ export function ProviderPanel({
           </div>
         )}
         {current.type === 'profile' && activeProf && brainTextOnlyWarn && (
-          <p className="pl-[54px] text-[9px] text-amber-300">{t('models.textOnlyWarning')}</p>
+          <p className="pl-[70px] text-[9px] text-amber-300">{t('models.textOnlyWarning')}</p>
         )}
         {role === 'live' && current.type === 'profile' && liveProbeResult && (
-          <div className="pl-[54px]">{renderProbeBanner(liveProbeResult, true)}</div>
+          <div className="pl-[70px]">{renderProbeBanner(liveProbeResult, true)}</div>
         )}
       </div>
     );
   };
 
+  const activeBrainProfile = providers.find((p) => p.id === activeBrainId) ?? null;
+  const headerModelSummary = status
+    ? status.kind === 'cli' && status.model === 'default'
+      ? (activeBrainProfile?.name ?? cliToolSpec(parseCliToolFromUrl(status.base_url)).label)
+      : status.model
+    : t('provider.notConfigured');
+
   return (
-    <section className="rounded-xl border border-slate-800/80 bg-slate-900/70 p-3 text-[11px]">
+    <section className="rounded-xl border border-white/10 bg-white/[0.03] p-3 text-[11px]">
       <div className="flex items-center justify-between gap-2">
         <button
           type="button"
@@ -795,11 +956,9 @@ export function ProviderPanel({
           ) : (
             <ChevronRight aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-slate-400" />
           )}
-          <h2 className="shrink-0 font-medium text-slate-200">{t('models.hubTitle')}</h2>
-          <span className="truncate font-mono text-[10px] text-sky-300">
-            {status
-              ? t('provider.active', { kind: status.kind, model: status.model })
-              : t('provider.notConfigured')}
+          <h2 className="shrink-0 font-medium text-slate-100">{t('models.hubTitle')}</h2>
+          <span className="truncate font-mono text-[10px] text-slate-400">
+            {headerModelSummary}
           </span>
         </button>
 
@@ -815,7 +974,7 @@ export function ProviderPanel({
                 void onQuickSwitchBrain(pid).catch((err) => setError(String(err)));
               }
             }}
-            className="max-w-[128px] shrink-0 rounded-md border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[9px] text-slate-200"
+            className="max-w-[128px] shrink-0 rounded-md border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-[9px] text-slate-200"
           >
             {!activeBrainId && <option value="">{t('models.quickSwitch')}</option>}
             {quickOptions.map((opt) => (
@@ -827,11 +986,11 @@ export function ProviderPanel({
         )}
       </div>
 
-      {/* Render error outside collapsed body so header quickSwitch failures remain visible. */}
+      {/* Keep error visible even when panel is collapsed. */}
       {error && (
         <p
           role="alert"
-          className="mt-2 rounded-md border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200"
+          className="mt-2 rounded-md border border-rose-500/35 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200"
         >
           {error}
         </p>
@@ -839,19 +998,19 @@ export function ProviderPanel({
 
       {open && (
         <div id={bodyId} className="mt-2.5 space-y-2.5">
-          {/* Auto-detected Local Engines & Env Vars */}
-          {(newLocalEngines.length > 0 || newEnvHints.length > 0) && (
-            <div className="space-y-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-2">
+          {/* Auto-detected local CLIs, engines, and env vars */}
+          {hasDetected && (
+            <div className="space-y-1.5 rounded-lg border border-white/10 bg-white/[0.02] p-2">
               <div className="flex items-center justify-between gap-2">
-                <span className="flex items-center gap-1 text-[10px] font-medium text-emerald-300">
-                  <Zap aria-hidden="true" className="h-3 w-3" />
+                <span className="flex items-center gap-1.5 text-[10px] font-medium text-slate-300">
+                  <Terminal aria-hidden="true" className="h-3 w-3 text-slate-400" />
                   {t('models.detectedBanner')}
                 </span>
                 <button
                   type="button"
                   disabled={scanning}
                   onClick={onScan}
-                  className="flex items-center gap-1 text-[9px] text-emerald-200/80 hover:text-emerald-100"
+                  className="flex items-center gap-1 text-[9px] text-slate-400 hover:text-slate-200"
                 >
                   <RefreshCw
                     aria-hidden="true"
@@ -860,28 +1019,100 @@ export function ProviderPanel({
                   {t('models.scan')}
                 </button>
               </div>
-              <div className="flex flex-wrap gap-1.5">
+              <div className="space-y-1">
+                {newCliTools.map((cli) => {
+                  const blockedByLocal = keepLocal;
+                  return (
+                    <div
+                      key={cli.preset_id}
+                      className="flex items-center justify-between gap-2 rounded-md border border-white/10 bg-white/[0.03] px-2.5 py-1.5"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate text-[10px] font-medium text-slate-100">
+                            {cli.name}
+                          </span>
+                          <span className="shrink-0 rounded border border-white/10 px-1 py-0.5 text-[8px] text-slate-400">
+                            {t('models.badgeCli')}
+                          </span>
+                        </div>
+                        {cli.version && (
+                          <p className="truncate font-mono text-[9px] text-slate-500">
+                            {cli.version}
+                          </p>
+                        )}
+                      </div>
+                      {cli.authenticated ? (
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <span className="text-[9px] text-slate-500">
+                            {t('models.cliSignedIn')}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={quickBusy || blockedByLocal}
+                            title={blockedByLocal ? t('models.blockedKeepLocal') : undefined}
+                            onClick={() => void handleQuickEnableCli(cli)}
+                            className="shrink-0 rounded-md border border-white/20 bg-white/10 px-2.5 py-1 text-[9px] font-medium text-slate-100 hover:bg-white/15 disabled:opacity-40"
+                          >
+                            {t('models.enableCli')}
+                          </button>
+                        </div>
+                      ) : (
+                        <span
+                          title={cliLoginCommandForTool(cli.tool)}
+                          className="shrink-0 rounded border border-white/10 bg-white/[0.03] px-1.5 py-0.5 text-[9px] text-slate-400"
+                        >
+                          {t('models.cliNeedsLogin')}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
                 {newLocalEngines.map((eng) => (
-                  <button
+                  <div
                     key={eng.preset_id}
-                    type="button"
-                    disabled={quickBusy}
-                    onClick={() => void handleQuickEnableLocal(eng)}
-                    className="rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2 py-1 text-[9px] font-medium text-emerald-100 hover:bg-emerald-500/25 disabled:opacity-40"
+                    className="flex items-center justify-between gap-2 rounded-md border border-white/10 bg-white/[0.03] px-2.5 py-1.5"
                   >
-                    {t('models.enableLocal', { name: eng.name, count: eng.models.length })}
-                  </button>
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span className="truncate text-[10px] font-medium text-slate-100">
+                        {eng.name}
+                      </span>
+                      <span className="shrink-0 font-mono text-[9px] text-slate-500">
+                        {eng.models.length}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={quickBusy}
+                      onClick={() => void handleQuickEnableLocal(eng)}
+                      className="shrink-0 rounded-md border border-white/20 bg-white/10 px-2.5 py-1 text-[9px] font-medium text-slate-100 hover:bg-white/15 disabled:opacity-40"
+                    >
+                      {t('models.enableCli')}
+                    </button>
+                  </div>
                 ))}
                 {newEnvHints.map(({ hint, preset }) => (
-                  <button
+                  <div
                     key={hint.preset_id}
-                    type="button"
-                    disabled={quickBusy || (keepLocal && !preset.is_local)}
-                    onClick={() => void handleQuickEnableEnv(preset)}
-                    className="rounded-md border border-sky-500/40 bg-sky-500/15 px-2 py-1 text-[9px] font-medium text-sky-100 hover:bg-sky-500/25 disabled:opacity-40"
+                    className="flex items-center justify-between gap-2 rounded-md border border-white/10 bg-white/[0.03] px-2.5 py-1.5"
                   >
-                    {t('models.enableEnv', { name: preset.name, env: hint.env_var })}
-                  </button>
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span className="truncate text-[10px] font-medium text-slate-100">
+                        {preset.name}
+                      </span>
+                      <span className="truncate font-mono text-[9px] text-slate-500">
+                        {hint.env_var}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={quickBusy || (keepLocal && !preset.is_local)}
+                      onClick={() => void handleQuickEnableEnv(preset)}
+                      className="shrink-0 rounded-md border border-white/20 bg-white/10 px-2.5 py-1 text-[9px] font-medium text-slate-100 hover:bg-white/15 disabled:opacity-40"
+                    >
+                      {t('models.enableCli')}
+                    </button>
+                  </div>
                 ))}
               </div>
             </div>
@@ -889,7 +1120,7 @@ export function ProviderPanel({
 
           {/* Header actions */}
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[10px] font-medium text-slate-300">
+            <span className="text-[10px] text-slate-400">
               {t('models.providersCount', { count: providers.length })}
             </span>
             <div className="flex items-center gap-1.5">
@@ -898,19 +1129,23 @@ export function ProviderPanel({
                 disabled={scanning}
                 aria-label={t('models.scan')}
                 onClick={onScan}
-                className="flex items-center gap-1 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[9px] text-slate-300 hover:bg-slate-800"
+                className="flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.03] px-2 py-0.5 text-[9px] text-slate-300 hover:bg-white/[0.07] disabled:opacity-50"
               >
-                <Radar aria-hidden="true" className={`h-3 w-3 ${scanning ? 'animate-spin' : ''}`} />
+                <RefreshCw
+                  aria-hidden="true"
+                  className={`h-2.5 w-2.5 ${scanning ? 'animate-spin' : ''}`}
+                />
                 {t('models.scan')}
               </button>
               <button
                 type="button"
                 aria-expanded={editorOpen}
                 onClick={() => {
-                  resetEditor();
-                  setEditorOpen((v) => !v);
+                  const wasEditing = editingId !== null;
+                  resetEditor('cli');
+                  setEditorOpen((v) => (wasEditing ? true : !v));
                 }}
-                className="flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[9px] font-medium text-sky-200 hover:bg-sky-500/25"
+                className="flex items-center gap-1 rounded-md border border-white/15 bg-white/[0.07] px-2 py-0.5 text-[9px] font-medium text-slate-100 hover:bg-white/[0.12]"
               >
                 <Plus aria-hidden="true" className="h-3 w-3" />
                 {t('models.addProvider')}
@@ -918,15 +1153,16 @@ export function ProviderPanel({
             </div>
           </div>
 
-          {/* Saved Provider Cards */}
+          {/* Saved models list (single-row minimalist cards) */}
           {providers.length === 0 ? (
-            <p className="rounded-lg border border-dashed border-slate-800 bg-slate-950/50 px-2.5 py-2 text-[10px] text-slate-500">
+            <p className="rounded-lg border border-dashed border-white/10 bg-white/[0.02] px-2.5 py-2 text-[10px] text-slate-500">
               {t('models.emptyProviders')}
             </p>
           ) : (
             <div className="space-y-1.5">
               {providers.map((prof) => {
                 const roles = rolesForProfile(prof.id, routes);
+                const isActiveBrain = activeBrainId === prof.id;
                 const pol = isProfileBlockedByPolicy(
                   prof,
                   keepLocal,
@@ -937,42 +1173,73 @@ export function ProviderPanel({
                 );
                 const probed = cardProbeMsg[prof.id];
                 const isCardProbing = Boolean(cardProbingIds[prof.id]);
+                const subtitle =
+                  prof.kind === 'cli'
+                    ? prof.default_model === 'default'
+                      ? parseCliToolFromUrl(prof.effective_base_url)
+                      : `${parseCliToolFromUrl(prof.effective_base_url)} · ${prof.default_model}`
+                    : prof.default_model;
+
                 return (
                   <div
                     key={prof.id}
-                    className="rounded-lg border border-slate-800 bg-slate-950/60 px-2.5 py-2"
+                    className={`rounded-lg border px-2.5 py-2 transition ${
+                      isActiveBrain && !pol.blocked
+                        ? 'border-white/25 bg-white/[0.06]'
+                        : 'border-white/10 bg-white/[0.02]'
+                    }`}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <div className="flex min-w-0 items-center gap-1.5">
+                      <div className="flex min-w-0 items-center gap-2">
                         <span
                           aria-hidden="true"
                           className={`h-1.5 w-1.5 shrink-0 rounded-full ${
                             pol.blocked
                               ? 'bg-rose-400'
-                              : prof.is_local
+                              : isActiveBrain
                                 ? 'bg-emerald-400'
-                                : 'bg-sky-400'
+                                : 'bg-slate-600'
                           }`}
                         />
-                        <span className="truncate text-[10px] font-medium text-slate-100">
-                          {prof.name}
-                        </span>
-                        <span className="shrink-0 rounded border border-slate-700 bg-slate-900 px-1 py-0.5 text-[8px] text-slate-300">
-                          {t(secretSourceLabelKey(prof.secret_source))}
-                        </span>
-                        {pol.blocked && pol.reasonKey && (
-                          <span className="shrink-0 rounded border border-rose-500/40 bg-rose-500/10 px-1 py-0.5 text-[8px] text-rose-200">
-                            {t(pol.reasonKey)}
-                          </span>
-                        )}
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate text-[10px] font-medium text-slate-100">
+                              {prof.name}
+                            </span>
+                            {pol.blocked && pol.reasonKey && (
+                              <span className="shrink-0 text-[8px] text-rose-300">
+                                {t(pol.reasonKey)}
+                              </span>
+                            )}
+                          </div>
+                          <p className="truncate font-mono text-[9px] text-slate-500">{subtitle}</p>
+                        </div>
                       </div>
+
                       <div className="flex shrink-0 items-center gap-1">
+                        {isActiveBrain && !pol.blocked ? (
+                          <span className="flex items-center gap-0.5 rounded-md border border-white/15 bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-slate-200">
+                            <Check aria-hidden="true" className="h-2.5 w-2.5 text-emerald-400" />
+                            {t('models.activeBadge')}
+                          </span>
+                        ) : (
+                          !pol.blocked && (
+                            <button
+                              type="button"
+                              disabled={switchingId === prof.id}
+                              onClick={() => void handleSwitchBrain(prof.id)}
+                              className="rounded-md border border-white/15 bg-white/[0.04] px-2 py-0.5 text-[9px] text-slate-200 hover:bg-white/[0.1] disabled:opacity-40"
+                            >
+                              {switchingId === prof.id ? '…' : t('models.useModel')}
+                            </button>
+                          )
+                        )}
                         <button
                           type="button"
                           disabled={isCardProbing || pol.blocked}
                           aria-label={`${t('models.probe')} ${prof.name}`}
                           onClick={() => void handleProbeCard(prof)}
-                          className="rounded border border-slate-700 px-1.5 py-0.5 text-[9px] text-slate-300 hover:bg-slate-800 disabled:opacity-40"
+                          className="rounded-md border border-white/10 px-1.5 py-0.5 text-[9px] text-slate-400 hover:bg-white/[0.06] hover:text-slate-200 disabled:opacity-40"
                         >
                           {isCardProbing ? '…' : t('models.probe')}
                         </button>
@@ -980,9 +1247,9 @@ export function ProviderPanel({
                           type="button"
                           aria-label={`${t('models.edit')} ${prof.name}`}
                           onClick={() => startEdit(prof)}
-                          className="rounded border border-slate-700 p-0.5 text-slate-300 hover:bg-slate-800"
+                          className="rounded-md border border-white/10 p-1 text-slate-400 hover:bg-white/[0.06] hover:text-slate-200"
                         >
-                          <Pencil aria-hidden="true" className="h-3 w-3" />
+                          <Pencil aria-hidden="true" className="h-2.5 w-2.5" />
                         </button>
                         <button
                           type="button"
@@ -996,14 +1263,15 @@ export function ProviderPanel({
                               void handleDeleteCard(prof.id);
                             }
                           }}
-                          className="rounded border border-rose-500/30 p-0.5 text-rose-300 hover:bg-rose-500/15 disabled:opacity-40"
+                          className="rounded-md border border-white/10 p-1 text-slate-400 hover:border-rose-500/30 hover:bg-rose-500/10 hover:text-rose-300 disabled:opacity-40"
                         >
-                          <Trash2 aria-hidden="true" className="h-3 w-3" />
+                          <Trash2 aria-hidden="true" className="h-2.5 w-2.5" />
                         </button>
                       </div>
                     </div>
+
                     {confirmDeleteId === prof.id && (
-                      <div className="mt-1.5 flex items-center justify-between gap-2 rounded border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[9px] text-rose-200">
+                      <div className="mt-1.5 flex items-center justify-between gap-2 rounded border border-rose-500/35 bg-rose-500/10 px-2 py-1 text-[9px] text-rose-200">
                         <span>
                           {t('models.deleteActiveWarn', {
                             roles: roles.map(roleBadgeLabel).join(', '),
@@ -1013,7 +1281,7 @@ export function ProviderPanel({
                           <button
                             type="button"
                             onClick={() => setConfirmDeleteId(null)}
-                            className="rounded border border-slate-600 px-1.5 py-0.5 text-[8px] text-slate-200"
+                            className="rounded border border-white/15 px-1.5 py-0.5 text-[8px] text-slate-200"
                           >
                             {t('confirm.cancel')}
                           </button>
@@ -1023,68 +1291,59 @@ export function ProviderPanel({
                               setConfirmDeleteId(null);
                               void handleDeleteCard(prof.id);
                             }}
-                            className="rounded border border-rose-400/50 bg-rose-500/30 px-1.5 py-0.5 text-[8px] text-rose-50"
+                            className="rounded border border-rose-400/40 bg-rose-500/25 px-1.5 py-0.5 text-[8px] text-rose-50"
                           >
                             {t('models.delete')}
                           </button>
                         </div>
                       </div>
                     )}
-                    <div className="mt-1 flex flex-wrap items-center gap-1">
-                      <span className="truncate font-mono text-[9px] text-slate-500">
-                        {prof.default_model}
-                      </span>
-                      {roles.map((r) => (
-                        <span
-                          key={r}
-                          className="rounded bg-sky-500/15 px-1 py-0.5 text-[8px] font-medium text-sky-200"
-                        >
-                          {roleBadgeLabel(r)}
-                        </span>
-                      ))}
-                      {probed && (
-                        <span
-                          role="status"
-                          aria-live="polite"
-                          className={`ml-auto font-mono text-[8px] ${
-                            probed.status === 'ok'
-                              ? 'text-emerald-300'
-                              : probed.status === 'auth_required'
-                                ? 'text-amber-300'
-                                : 'text-rose-300'
-                          }`}
-                        >
-                          {probed.status === 'ok'
-                            ? t('models.probeOk', {
-                                ms: probed.latency_ms,
-                                count: probed.models.length,
-                              })
+
+                    {probed && (
+                      <div
+                        role="status"
+                        aria-live="polite"
+                        className={`mt-1 font-mono text-[8px] ${
+                          probed.status === 'ok'
+                            ? 'text-emerald-300'
                             : probed.status === 'auth_required'
-                              ? t('models.probeAuthRequired', { status: probed.http_status ?? 401 })
-                              : `${probeStageLabel(probed.stage)}: ${t('models.probeFail', {
-                                  error: probed.error ?? 'error',
-                                })}`}
-                        </span>
-                      )}
-                    </div>
+                              ? 'text-amber-300'
+                              : 'text-rose-300'
+                        }`}
+                      >
+                        {probed.status === 'ok'
+                          ? t('models.probeOk', {
+                              ms: probed.latency_ms,
+                              count: probed.models.length,
+                            })
+                          : probed.status === 'auth_required'
+                            ? probed.http_status
+                              ? t('models.probeAuthRequired', { status: probed.http_status })
+                              : t('models.cliNeedsLogin')
+                            : `${probeStageLabel(probed.stage)}: ${t('models.probeFail', {
+                                error: probed.error ?? 'error',
+                              })}`}
+                      </div>
+                    )}
                   </div>
                 );
               })}
             </div>
           )}
 
-          {/* Add / Edit Drawer */}
+          {/* Minimal Add / Edit Drawer */}
           {editorOpen && (
-            <div className="space-y-2 rounded-lg border border-sky-500/30 bg-slate-950/90 p-2.5">
+            <div className="space-y-2 rounded-lg border border-white/15 bg-black/25 p-2.5">
               {!editingId && (
                 <ModelPresetPicker
                   presets={presets}
                   selectedPresetId={presetId}
                   onSelectPreset={applyPreset}
-                  onSelectCustom={resetEditor}
+                  onSelectCustom={() => resetEditor('openai-compat')}
                   t={t}
                 />
               )}
+
               <div className="grid grid-cols-2 gap-1.5">
                 <input
                   type="text"
@@ -1092,145 +1351,92 @@ export function ProviderPanel({
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   placeholder={t('models.profileName')}
-                  className="rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-[10px] text-slate-100 placeholder:text-slate-500"
+                  className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[10px] text-slate-100 placeholder:text-slate-500"
                 />
                 <select
                   aria-label={t('provider.kind')}
                   value={kind}
-                  onChange={(e) => setKind(e.target.value as ProviderKind)}
-                  className="rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-[10px] text-slate-200"
+                  onChange={(e) => {
+                    const nextKind = e.target.value as ProviderKind;
+                    probeSeqRef.current += 1;
+                    setProbing(false);
+                    setProbeResult(null);
+                    setProbeDescriptors(undefined);
+                    if (nextKind === 'cli') {
+                      setModelChoices(['default']);
+                      setModel('default');
+                      selectCliTool(selectedCliTool);
+                    } else {
+                      const wasCli = kind === 'cli';
+                      setKind(nextKind);
+                      if (wasCli) {
+                        setPresetId(null);
+                        setCoordinateSpace(null);
+                        setPromptCaching(true);
+                        setModelChoices([]);
+                        if (baseUrl.startsWith('cli://')) {
+                          setBaseUrl('');
+                        }
+                        if (model === 'default') {
+                          setModel('');
+                        }
+                      }
+                    }
+                  }}
+                  className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[10px] text-slate-200"
                 >
+                  <option value="cli">{t('provider.kindCli')}</option>
                   <option value="openai-compat">{t('provider.kindCompat')}</option>
                   <option value="openai">{t('provider.kindOpenai')}</option>
                   <option value="anthropic">{t('provider.kindAnthropic')}</option>
                   <option value="gemini">{t('provider.kindGemini')}</option>
                 </select>
               </div>
-              <input
-                type="text"
-                aria-label={t('provider.baseUrl')}
-                value={baseUrl}
-                onChange={(e) => setBaseUrl(e.target.value)}
-                placeholder={t('provider.baseUrl')}
-                className="w-full rounded-md border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[10px] text-slate-100 placeholder:text-slate-500"
-              />
-              {baseUrl.trim() && (isUrlLoopback(baseUrl) || extractHost(baseUrl)) && (
-                <p
-                  className={`text-[9px] ${
-                    isUrlLoopback(baseUrl) ? 'text-emerald-300' : 'text-slate-400'
-                  }`}
-                >
-                  {isUrlLoopback(baseUrl)
-                    ? t('models.disclosureLocal')
-                    : t('models.disclosureCloud', { host: extractHost(baseUrl) })}
-                </p>
-              )}
-              <div className="flex gap-1.5">
-                <input
-                  type="text"
-                  aria-label={t('provider.model')}
-                  value={model}
-                  list={`${bodyId}-editor-models`}
-                  onChange={(e) => setModel(e.target.value)}
-                  placeholder={t('provider.model')}
-                  className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[10px] text-slate-100 placeholder:text-slate-500"
-                />
-                <datalist id={`${bodyId}-editor-models`}>
-                  {modelChoices.map((m) => (
-                    <option key={m} value={m} />
-                  ))}
-                </datalist>
-                <button
-                  type="button"
-                  disabled={probing}
-                  onClick={() => void handleProbeEditor()}
-                  className="shrink-0 rounded-md border border-slate-600 bg-slate-800 px-2 py-1 text-[10px] text-slate-200 hover:bg-slate-700 disabled:opacity-50"
-                >
-                  {probing ? t('models.probing') : t('models.probe')}
-                </button>
-              </div>
-              {probeResult && renderProbeBanner(probeResult)}
-              {model.trim() && classifyModelForRole(model).text_only_warning && (
-                <p className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[9px] text-amber-200">
-                  {t('models.textOnlyWarning')}
-                </p>
-              )}
-              {probeResult?.ok && modelChoices.length > 0 && (
-                <div className="flex flex-wrap gap-1">
-                  {filterModelsForBrain(modelChoices, probeDescriptors)
-                    .slice(0, 8)
-                    .map((desc) => (
-                      <button
-                        key={desc.id}
-                        type="button"
-                        onClick={() => setModel(desc.id)}
-                        className={`flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[8px] ${
-                          model === desc.id
-                            ? 'border-sky-400 bg-sky-500/20 text-sky-100'
-                            : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500'
-                        }`}
-                      >
-                        <span>{desc.id}</span>
-                        {desc.vision && (
-                          <span className="rounded bg-emerald-500/20 px-1 text-[7px] text-emerald-200">
-                            {t('models.capVision')}
-                          </span>
-                        )}
-                        {desc.live && (
-                          <span className="rounded bg-sky-500/20 px-1 text-[7px] text-sky-200">
-                            {t('models.capLive')}
-                          </span>
-                        )}
-                      </button>
+
+              {isCliMode ? (
+                <>
+                  <select
+                    aria-label={t('models.cliToolLabel')}
+                    value={selectedCliTool}
+                    onChange={(e) => selectCliTool(e.target.value as CliToolId)}
+                    className="w-full rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[10px] text-slate-100"
+                  >
+                    {CLI_TOOLS.map((tool) => (
+                      <option key={tool.id} value={tool.id}>
+                        {tool.label}
+                      </option>
                     ))}
-                </div>
-              )}
-              <div className="grid grid-cols-2 gap-1.5">
-                <input
-                  type="password"
-                  autoComplete="off"
-                  aria-label={t('provider.apiKey')}
-                  value={apiKey}
-                  onChange={(e) => setApiKey(e.target.value)}
-                  placeholder={hasExistingSecret ? t('provider.keySet') : t('provider.apiKey')}
-                  className="rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-[10px] text-slate-100 placeholder:text-slate-500"
-                />
-                <input
-                  type="text"
-                  autoComplete="off"
-                  aria-label={t('models.envVarOptional')}
-                  value={apiKeyEnv}
-                  onChange={(e) => setApiKeyEnv(e.target.value)}
-                  placeholder={t('models.envVarOptional')}
-                  className="rounded-md border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[10px] text-slate-100 placeholder:text-slate-500"
-                />
-              </div>
-              {editingId === null && (presetId === 'openai' || presetId === 'gemini') && (
-                <label className="flex items-center gap-1.5 text-[9px] text-slate-300">
-                  <input
-                    type="checkbox"
-                    checked={autoWireRoles}
-                    onChange={(e) => setAutoWireRoles(e.target.checked)}
-                    className="h-3 w-3 rounded border-slate-600 bg-slate-900"
-                  />
-                  <span>{t('models.autoWireSuite')}</span>
-                </label>
-              )}
-              <button
-                type="button"
-                aria-expanded={tuningOpen}
-                onClick={() => setTuningOpen((v) => !v)}
-                className="flex items-center gap-1 text-[9px] text-slate-400 hover:text-slate-200"
-              >
-                {tuningOpen ? (
-                  <ChevronDown aria-hidden="true" className="h-3 w-3" />
-                ) : (
-                  <ChevronRight aria-hidden="true" className="h-3 w-3" />
-                )}
-                {t('models.tuningTitle')}
-              </button>
-              {tuningOpen && (
-                <div className="space-y-1.5 rounded-md border border-slate-800 bg-slate-900/60 p-2">
+                  </select>
+
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      aria-label={t('provider.model')}
+                      value={model}
+                      list={`${bodyId}-cli-models`}
+                      onChange={(e) => setModel(e.target.value)}
+                      placeholder="default"
+                      className="min-w-0 flex-1 rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 font-mono text-[10px] text-slate-100 placeholder:text-slate-500"
+                    />
+                    <datalist id={`${bodyId}-cli-models`}>
+                      {modelChoices.map((m) => (
+                        <option key={m} value={m} />
+                      ))}
+                    </datalist>
+                    <button
+                      type="button"
+                      disabled={probing}
+                      onClick={() => void handleProbeEditor()}
+                      className="shrink-0 rounded-md border border-white/15 bg-white/[0.06] px-2.5 py-1 text-[10px] text-slate-200 hover:bg-white/[0.1] disabled:opacity-50"
+                    >
+                      {probing ? t('models.probing') : t('models.probe')}
+                    </button>
+                  </div>
+
+                  <p className="text-[9px] text-slate-400">{t('models.cliAuthNote')}</p>
+
+                  {probeResult && renderProbeBanner(probeResult)}
+
                   <div className="grid grid-cols-3 gap-1">
                     {(['fast', 'balanced', 'detailed'] as const).map((tier) => (
                       <button
@@ -1243,47 +1449,202 @@ export function ProviderPanel({
                             tier === 'fast' ? 45 : tier === 'balanced' ? 90 : 150,
                           );
                         }}
-                        className={`rounded border px-1.5 py-1 text-[9px] ${
+                        className={`rounded-md border px-1.5 py-1 text-[9px] transition ${
                           tuning === tier
-                            ? 'border-sky-400 bg-sky-500/20 text-sky-100'
-                            : 'border-slate-700 bg-slate-950 text-slate-300 hover:border-slate-500'
+                            ? 'border-white/25 bg-white/10 text-slate-100'
+                            : 'border-white/10 bg-white/[0.02] text-slate-400 hover:text-slate-200'
                         }`}
                       >
                         {t(`models.tuning.${tier}`)}
                       </button>
                     ))}
                   </div>
-                  <div className="flex items-center justify-between gap-2 text-[9px] text-slate-300">
-                    <label className="flex items-center gap-1.5">
+                </>
+              ) : (
+                <>
+                  <input
+                    type="text"
+                    aria-label={t('provider.baseUrl')}
+                    value={baseUrl}
+                    onChange={(e) => setBaseUrl(e.target.value)}
+                    placeholder={t('provider.baseUrl')}
+                    className="w-full rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 font-mono text-[10px] text-slate-100 placeholder:text-slate-500"
+                  />
+                  {baseUrl.trim() && (isUrlLoopback(baseUrl) || extractHost(baseUrl)) && (
+                    <p
+                      className={`text-[9px] ${
+                        isUrlLoopback(baseUrl) ? 'text-emerald-300' : 'text-slate-400'
+                      }`}
+                    >
+                      {isUrlLoopback(baseUrl)
+                        ? t('models.disclosureLocal')
+                        : t('models.disclosureCloud', { host: extractHost(baseUrl) })}
+                    </p>
+                  )}
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      aria-label={t('provider.model')}
+                      value={model}
+                      list={`${bodyId}-editor-models`}
+                      onChange={(e) => setModel(e.target.value)}
+                      placeholder={t('provider.model')}
+                      className="min-w-0 flex-1 rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 font-mono text-[10px] text-slate-100 placeholder:text-slate-500"
+                    />
+                    <datalist id={`${bodyId}-editor-models`}>
+                      {modelChoices.map((m) => (
+                        <option key={m} value={m} />
+                      ))}
+                    </datalist>
+                    <button
+                      type="button"
+                      disabled={probing}
+                      onClick={() => void handleProbeEditor()}
+                      className="shrink-0 rounded-md border border-white/15 bg-white/[0.06] px-2.5 py-1 text-[10px] text-slate-200 hover:bg-white/[0.1] disabled:opacity-50"
+                    >
+                      {probing ? t('models.probing') : t('models.probe')}
+                    </button>
+                  </div>
+                  {probeResult && renderProbeBanner(probeResult)}
+                  {model.trim() && classifyModelForRole(model).text_only_warning && (
+                    <p className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[9px] text-amber-200">
+                      {t('models.textOnlyWarning')}
+                    </p>
+                  )}
+                  {probeResult?.ok && modelChoices.length > 0 && (
+                    <div className="flex flex-wrap gap-1">
+                      {filterModelsForBrain(modelChoices, probeDescriptors)
+                        .slice(0, 8)
+                        .map((desc) => (
+                          <button
+                            key={desc.id}
+                            type="button"
+                            onClick={() => setModel(desc.id)}
+                            className={`flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[8px] ${
+                              model === desc.id
+                                ? 'border-white/30 bg-white/10 text-slate-100'
+                                : 'border-white/10 bg-white/[0.02] text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            <span>{desc.id}</span>
+                            {desc.vision && (
+                              <span className="text-[7px] text-slate-300">
+                                {t('models.capVision')}
+                              </span>
+                            )}
+                            {desc.live && (
+                              <span className="text-[7px] text-slate-300">
+                                {t('models.capLive')}
+                              </span>
+                            )}
+                          </button>
+                        ))}
+                    </div>
+                  )}
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <input
+                      type="password"
+                      autoComplete="off"
+                      aria-label={t('provider.apiKey')}
+                      value={apiKey}
+                      onChange={(e) => setApiKey(e.target.value)}
+                      placeholder={hasExistingSecret ? t('provider.keySet') : t('provider.apiKey')}
+                      className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[10px] text-slate-100 placeholder:text-slate-500"
+                    />
+                    <input
+                      type="text"
+                      autoComplete="off"
+                      aria-label={t('models.envVarOptional')}
+                      value={apiKeyEnv}
+                      onChange={(e) => setApiKeyEnv(e.target.value)}
+                      placeholder={t('models.envVarOptional')}
+                      className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 font-mono text-[10px] text-slate-100 placeholder:text-slate-500"
+                    />
+                  </div>
+                  {editingId === null && (presetId === 'openai' || presetId === 'gemini') && (
+                    <label className="flex items-center gap-1.5 text-[9px] text-slate-300">
                       <input
                         type="checkbox"
-                        checked={promptCaching}
-                        onChange={(e) => setPromptCaching(e.target.checked)}
-                        className="h-3 w-3 rounded border-slate-600 bg-slate-900"
+                        checked={autoWireRoles}
+                        onChange={(e) => setAutoWireRoles(e.target.checked)}
+                        className="h-3 w-3 rounded border-white/20 bg-white/[0.04]"
                       />
-                      <span>{t('models.promptCaching')}</span>
+                      <span>{t('models.autoWireSuite')}</span>
                     </label>
-                    <select
-                      aria-label={t('models.timeoutLabel')}
-                      value={timeoutSecs ?? (tuning === 'fast' ? 45 : tuning === 'balanced' ? 90 : 150)}
-                      onChange={(e) => setTimeoutSecs(Number(e.target.value))}
-                      className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[9px] text-slate-200"
-                    >
-                      <option value={45}>45s</option>
-                      <option value={90}>90s</option>
-                      <option value={150}>150s</option>
-                    </select>
-                  </div>
-                </div>
+                  )}
+                  <button
+                    type="button"
+                    aria-expanded={tuningOpen}
+                    onClick={() => setTuningOpen((v) => !v)}
+                    className="flex items-center gap-1 text-[9px] text-slate-400 hover:text-slate-200"
+                  >
+                    {tuningOpen ? (
+                      <ChevronDown aria-hidden="true" className="h-3 w-3" />
+                    ) : (
+                      <ChevronRight aria-hidden="true" className="h-3 w-3" />
+                    )}
+                    {t('models.tuningTitle')}
+                  </button>
+                  {tuningOpen && (
+                    <div className="space-y-1.5 rounded-md border border-white/10 bg-white/[0.02] p-2">
+                      <div className="grid grid-cols-3 gap-1">
+                        {(['fast', 'balanced', 'detailed'] as const).map((tier) => (
+                          <button
+                            key={tier}
+                            type="button"
+                            aria-pressed={tuning === tier}
+                            onClick={() => {
+                              setTuning(tier);
+                              setTimeoutSecs(
+                                tier === 'fast' ? 45 : tier === 'balanced' ? 90 : 150,
+                              );
+                            }}
+                            className={`rounded border px-1.5 py-1 text-[9px] ${
+                              tuning === tier
+                                ? 'border-white/25 bg-white/10 text-slate-100'
+                                : 'border-white/10 bg-white/[0.02] text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            {t(`models.tuning.${tier}`)}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="flex items-center justify-between gap-2 text-[9px] text-slate-300">
+                        <label className="flex items-center gap-1.5">
+                          <input
+                            type="checkbox"
+                            checked={promptCaching}
+                            onChange={(e) => setPromptCaching(e.target.checked)}
+                            className="h-3 w-3 rounded border-white/20 bg-white/[0.04]"
+                          />
+                          <span>{t('models.promptCaching')}</span>
+                        </label>
+                        <select
+                          aria-label={t('models.timeoutLabel')}
+                          value={
+                            timeoutSecs ?? (tuning === 'fast' ? 45 : tuning === 'balanced' ? 90 : 150)
+                          }
+                          onChange={(e) => setTimeoutSecs(Number(e.target.value))}
+                          className="rounded border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-[9px] text-slate-200"
+                        >
+                          <option value={45}>45s</option>
+                          <option value={90}>90s</option>
+                          <option value={150}>150s</option>
+                        </select>
+                      </div>
+                    </div>
+                  )}
+                </>
               )}
-              <div className="flex justify-end gap-1.5">
+
+              <div className="flex justify-end gap-1.5 pt-1">
                 <button
                   type="button"
                   onClick={() => {
-                    resetEditor();
+                    resetEditor('openai-compat');
                     setEditorOpen(false);
                   }}
-                  className="rounded-md border border-slate-700 px-2.5 py-1 text-[10px] text-slate-300 hover:bg-slate-800"
+                  className="rounded-md border border-white/10 px-2.5 py-1 text-[10px] text-slate-300 hover:bg-white/[0.06]"
                 >
                   {t('confirm.cancel')}
                 </button>
@@ -1291,7 +1652,7 @@ export function ProviderPanel({
                   type="button"
                   disabled={saving}
                   onClick={() => void handleSaveEditor()}
-                  className="rounded-md border border-sky-500/40 bg-sky-500/20 px-2.5 py-1 text-[10px] font-medium text-sky-200 hover:bg-sky-500/30 disabled:opacity-50"
+                  className="rounded-md border border-white/25 bg-white/12 px-2.5 py-1 text-[10px] font-medium text-slate-100 hover:bg-white/20 disabled:opacity-50"
                 >
                   {saving ? '…' : t('provider.save')}
                 </button>
@@ -1299,150 +1660,171 @@ export function ProviderPanel({
             </div>
           )}
 
-          {/* Role Routing Section */}
-          {providers.length > 0 && (
-            <div className="space-y-1.5 rounded-lg border border-slate-800 bg-slate-950/50 p-2">
-              <h3 className="text-[10px] font-medium text-slate-200">{t('models.routingTitle')}</h3>
-              {renderRoleRow('brain', t('models.roleBrain'), providers, true, false, false)}
-              {renderRoleRow('live', t('models.roleLive'), liveProviders, true, false, false)}
-              {renderRoleRow(
-                'stt',
-                t('models.roleStt'),
-                sttProviders,
-                true,
-                false,
-                liveActiveRoute || routes.stt.type === 'passthrough',
-              )}
-              <button
-                type="button"
-                aria-expanded={deciderOpen}
-                aria-controls={deciderId}
-                onClick={() => setDeciderOpen((v) => !v)}
-                className="flex items-center gap-1 pt-0.5 text-[9px] text-slate-400 hover:text-slate-200"
-              >
-                {deciderOpen ? (
-                  <ChevronDown aria-hidden="true" className="h-3 w-3" />
-                ) : (
-                  <ChevronRight aria-hidden="true" className="h-3 w-3" />
-                )}
-                {t('models.advancedDecider')}
-              </button>
-              {deciderOpen && (
-                <div id={deciderId}>
-                  {renderRoleRow('decider', t('models.roleDecider'), providers, false, true, false)}
+          {/* Progressive disclosure: Role Routing, Spending Limit, Export/Import */}
+          <details className="group rounded-lg border border-white/10 bg-white/[0.02]">
+            <summary className="flex cursor-pointer list-none items-center gap-1.5 px-2.5 py-2 text-[10px] text-slate-400 hover:text-slate-200 [&::-webkit-details-marker]:hidden">
+              <ChevronRight
+                aria-hidden="true"
+                className="h-3 w-3 transition group-open:rotate-90"
+              />
+              <span>{t('models.advancedSettings')}</span>
+            </summary>
+            <div className="space-y-3 border-t border-white/10 p-2.5">
+              {/* Role Routing */}
+              {providers.length > 0 && (
+                <div className="space-y-1.5">
+                  <h3 className="text-[10px] font-medium text-slate-300">
+                    {t('models.routingTitle')}
+                  </h3>
+                  {renderRoleRow('brain', t('models.roleBrain'), providers, true, false, false)}
+                  {renderRoleRow('live', t('models.roleLive'), liveProviders, true, false, false)}
+                  {renderRoleRow(
+                    'stt',
+                    t('models.roleStt'),
+                    sttProviders,
+                    true,
+                    false,
+                    liveActiveRoute || routes.stt.type === 'passthrough',
+                  )}
+                  <button
+                    type="button"
+                    aria-expanded={deciderOpen}
+                    aria-controls={deciderId}
+                    onClick={() => setDeciderOpen((v) => !v)}
+                    className="flex items-center gap-1 pt-0.5 text-[9px] text-slate-400 hover:text-slate-200"
+                  >
+                    {deciderOpen ? (
+                      <ChevronDown aria-hidden="true" className="h-3 w-3" />
+                    ) : (
+                      <ChevronRight aria-hidden="true" className="h-3 w-3" />
+                    )}
+                    {t('models.advancedDecider')}
+                  </button>
+                  {deciderOpen && (
+                    <div id={deciderId}>
+                      {renderRoleRow(
+                        'decider',
+                        t('models.roleDecider'),
+                        providers,
+                        false,
+                        true,
+                        false,
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
-            </div>
-          )}
 
-          {/* Budget Guardrail */}
-          <div className="space-y-1.5 rounded-lg border border-slate-800 bg-slate-950/50 p-2">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[10px] font-medium text-slate-200">
-                {t('models.budgetTitle')}
-              </span>
-              <span className="font-mono text-[9px] text-slate-400">
-                {formatUsd(budget.spent_micro_usd)} /{' '}
-                {budget.limit_micro_usd !== null
-                  ? formatUsd(budget.limit_micro_usd)
-                  : t('models.budgetUnlimited')}
-              </span>
-            </div>
-            <div className="flex flex-wrap items-center gap-1">
-              {([250_000, 1_000_000, 5_000_000, null] as const).map((val) => {
-                const active = budget.limit_micro_usd === val;
-                return (
-                  <button
-                    key={val === null ? 'none' : String(val)}
-                    type="button"
-                    disabled={budgetBusy}
-                    aria-pressed={active}
-                    onClick={() => void handleSetBudget(val)}
-                    className={`rounded border px-1.5 py-0.5 text-[9px] ${
-                      active
-                        ? 'border-sky-400 bg-sky-500/20 text-sky-100'
-                        : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500'
-                    }`}
-                  >
-                    {val === null ? t('models.budgetUnlimited') : formatUsd(val)}
-                  </button>
-                );
-              })}
-              {budget.spent_micro_usd > 0 && (
-                <button
-                  type="button"
-                  disabled={budgetBusy}
-                  onClick={() => void handleResetBudgetSpend()}
-                  className="ml-auto rounded border border-slate-700 px-1.5 py-0.5 text-[8px] text-slate-300 hover:bg-slate-800"
-                >
-                  {t('models.budgetReset')}
-                </button>
-              )}
-            </div>
-          </div>
-
-          {/* Secret-Free Export / Import */}
-          <div className="space-y-1.5 rounded-lg border border-slate-800 bg-slate-950/50 p-2">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[9px] text-slate-400">{t('models.exportHint')}</span>
-              <div className="flex shrink-0 gap-1">
-                <button
-                  type="button"
-                  onClick={() => void handleExport()}
-                  className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[9px] text-slate-200 hover:bg-slate-800"
-                >
-                  {t('models.exportBtn')}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIoNotice(null);
-                    setIoOpen((v) => !v);
-                  }}
-                  className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[9px] text-slate-200 hover:bg-slate-800"
-                >
-                  {t('models.importBtn')}
-                </button>
-              </div>
-            </div>
-            {ioNotice && (
-              <p role="status" className="text-[9px] text-emerald-300">
-                {ioNotice}
-              </p>
-            )}
-            {ioOpen && (
+              {/* Spending Limit */}
               <div className="space-y-1.5">
-                <textarea
-                  value={ioText}
-                  onChange={(e) => setIoText(e.target.value)}
-                  rows={4}
-                  aria-label={t('models.importBtn')}
-                  placeholder={t('models.importPlaceholder')}
-                  className="w-full rounded border border-slate-700 bg-slate-950 p-1.5 font-mono text-[9px] text-slate-200 placeholder:text-slate-600"
-                />
-                <div className="flex justify-end gap-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIoOpen(false);
-                      setIoText('');
-                    }}
-                    className="rounded border border-slate-700 px-2 py-0.5 text-[9px] text-slate-300"
-                  >
-                    {t('confirm.cancel')}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!ioText.trim()}
-                    onClick={() => void handleImport()}
-                    className="rounded border border-sky-500/40 bg-sky-500/20 px-2 py-0.5 text-[9px] font-medium text-sky-100 disabled:opacity-40"
-                  >
-                    {t('models.importApply')}
-                  </button>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-medium text-slate-300">
+                    {t('models.budgetTitle')}
+                  </span>
+                  <span className="font-mono text-[9px] text-slate-400">
+                    {formatUsd(budget.spent_micro_usd)} /{' '}
+                    {budget.limit_micro_usd !== null
+                      ? formatUsd(budget.limit_micro_usd)
+                      : t('models.budgetUnlimited')}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1">
+                  {([250_000, 1_000_000, 5_000_000, null] as const).map((val) => {
+                    const active = budget.limit_micro_usd === val;
+                    return (
+                      <button
+                        key={val === null ? 'none' : String(val)}
+                        type="button"
+                        disabled={budgetBusy}
+                        aria-pressed={active}
+                        onClick={() => void handleSetBudget(val)}
+                        className={`rounded border px-1.5 py-0.5 text-[9px] ${
+                          active
+                            ? 'border-white/25 bg-white/10 text-slate-100'
+                            : 'border-white/10 bg-white/[0.02] text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {val === null ? t('models.budgetUnlimited') : formatUsd(val)}
+                      </button>
+                    );
+                  })}
+                  {budget.spent_micro_usd > 0 && (
+                    <button
+                      type="button"
+                      disabled={budgetBusy}
+                      onClick={() => void handleResetBudgetSpend()}
+                      className="ml-auto rounded border border-white/10 px-1.5 py-0.5 text-[8px] text-slate-300 hover:bg-white/[0.06]"
+                    >
+                      {t('models.budgetReset')}
+                    </button>
+                  )}
                 </div>
               </div>
-            )}
-          </div>
+
+              {/* Secret-Free Export / Import */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[9px] text-slate-400">{t('models.exportHint')}</span>
+                  <div className="flex shrink-0 gap-1">
+                    <button
+                      type="button"
+                      onClick={() => void handleExport()}
+                      className="rounded border border-white/10 bg-white/[0.03] px-1.5 py-0.5 text-[9px] text-slate-300 hover:bg-white/[0.08]"
+                    >
+                      {t('models.exportBtn')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIoNotice(null);
+                        setIoOpen((v) => !v);
+                      }}
+                      className="rounded border border-white/10 bg-white/[0.03] px-1.5 py-0.5 text-[9px] text-slate-300 hover:bg-white/[0.08]"
+                    >
+                      {t('models.importBtn')}
+                    </button>
+                  </div>
+                </div>
+                {ioNotice && (
+                  <p role="status" className="text-[9px] text-emerald-300">
+                    {ioNotice}
+                  </p>
+                )}
+                {ioOpen && (
+                  <div className="space-y-1.5">
+                    <textarea
+                      value={ioText}
+                      onChange={(e) => setIoText(e.target.value)}
+                      rows={4}
+                      aria-label={t('models.importBtn')}
+                      placeholder={t('models.importPlaceholder')}
+                      className="w-full rounded border border-white/10 bg-black/30 p-1.5 font-mono text-[9px] text-slate-200 placeholder:text-slate-600"
+                    />
+                    <div className="flex justify-end gap-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIoOpen(false);
+                          setIoText('');
+                        }}
+                        className="rounded border border-white/10 px-2 py-0.5 text-[9px] text-slate-300"
+                      >
+                        {t('confirm.cancel')}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!ioText.trim()}
+                        onClick={() => void handleImport()}
+                        className="rounded border border-white/25 bg-white/12 px-2 py-0.5 text-[9px] font-medium text-slate-100 disabled:opacity-40"
+                      >
+                        {t('models.importApply')}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </details>
         </div>
       )}
     </section>

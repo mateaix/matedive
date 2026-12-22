@@ -48,6 +48,7 @@ pub enum ProviderKind {
     OpenaiCompat,
     Anthropic,
     Gemini,
+    Cli,
 }
 
 impl ProviderKind {
@@ -57,6 +58,7 @@ impl ProviderKind {
             Self::OpenaiCompat => "openai-compat",
             Self::Anthropic => "anthropic",
             Self::Gemini => "gemini",
+            Self::Cli => "cli",
         }
     }
 
@@ -66,13 +68,16 @@ impl ProviderKind {
             Self::OpenaiCompat => "http://127.0.0.1:11434/v1",
             Self::Anthropic => "https://api.anthropic.com",
             Self::Gemini => "https://generativelanguage.googleapis.com",
+            Self::Cli => "cli://codex",
         }
     }
 
     pub fn default_coordinate_space(&self) -> CoordinateSpace {
         match self {
             Self::Gemini => CoordinateSpace::Norm1000,
-            Self::Openai | Self::OpenaiCompat | Self::Anthropic => CoordinateSpace::Pixel,
+            Self::Openai | Self::OpenaiCompat | Self::Anthropic | Self::Cli => {
+                CoordinateSpace::Pixel
+            }
         }
     }
 
@@ -84,6 +89,9 @@ impl ProviderKind {
             }
             "anthropic" | "claude" => Some(Self::Anthropic),
             "gemini" | "google" => Some(Self::Gemini),
+            "cli" | "codex" | "codex-cli" | "claude-code" | "claude-cli" | "gemini-cli" => {
+                Some(Self::Cli)
+            }
             _ => None,
         }
     }
@@ -183,6 +191,11 @@ impl ProviderConfig {
     /// non-HTTP(S) schemes, and link-local / cloud metadata addresses (`169.254.0.0/16`).
     pub fn validate_url(&self) -> Result<Url, ProviderError> {
         let raw = self.effective_base_url();
+        if self.kind == ProviderKind::Cli {
+            let tool = crate::cli::CliTool::parse_uri(raw)?;
+            return Url::parse(tool.uri())
+                .map_err(|_| ProviderError::Fatal("invalid CLI provider URI".to_string()));
+        }
         let url = Url::parse(raw)
             .map_err(|_| ProviderError::Fatal("invalid provider base URL".to_string()))?;
         let scheme = url.scheme();
@@ -460,5 +473,6 @@ pub fn build_provider(cfg: ProviderConfig) -> Result<Arc<dyn Provider>, Provider
         }
         ProviderKind::Anthropic => Ok(Arc::new(AnthropicProvider::new(cfg)?)),
         ProviderKind::Gemini => Ok(Arc::new(GeminiProvider::new(cfg)?)),
+        ProviderKind::Cli => Ok(Arc::new(crate::cli::CliProvider::new(cfg)?)),
     }
 }
