@@ -199,11 +199,51 @@ fn event_point(ev: &PlannedEvent) -> Option<Point> {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn macos_open_args(target: &str) -> Result<Vec<String>, String> {
+    let resolved = dive_protocol::resolve_app_alias(target.trim(), Platform::Macos)
+        .map_err(|e| format!("invalid open target: {e}"))?;
+    let lower = resolved.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+    {
+        Ok(vec!["--".to_string(), resolved])
+    } else {
+        // Note: on macOS `/usr/bin/open`, `-a` consumes the very next argument as the app name,
+        // so placing `"--"` after `"-a"` treats `"--"` as the app and the app name as a file path.
+        // `resolve_app_alias` -> `validate_open_target` already rejects leading `-`, `/`, `\`, `~`,
+        // `.`, and control chars (both raw and NFKC-folded).
+        Ok(vec!["-a".to_string(), resolved])
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn post_cg_event(
     ev: &PlannedEvent,
     pid_target: Option<(u32, &[crate::windows::WindowInfo])>,
 ) -> Result<(), String> {
+    match ev {
+        PlannedEvent::WaitMs { ms } => {
+            std::thread::sleep(std::time::Duration::from_millis((*ms).min(30_000)));
+            return Ok(());
+        }
+        PlannedEvent::OpenTarget { target } => {
+            let args = macos_open_args(target)?;
+            let status = std::process::Command::new("/usr/bin/open")
+                .args(&args)
+                .status()
+                .map_err(|e| format!("failed to launch open: {e}"))?;
+            if !status.success() {
+                return Err(format!("open exited with status {status}"));
+            }
+            return Ok(());
+        }
+        PlannedEvent::Noop
+        | PlannedEvent::ElementPress { .. }
+        | PlannedEvent::ElementFocus { .. }
+        | PlannedEvent::ElementType { .. } => return Ok(()),
+        _ => {}
+    }
+
     use crate::{
         CG_EVENT_WINDOW_UNDER_POINTER, CG_EVENT_WINDOW_UNDER_POINTER_HANDLING, virtual_keycode,
     };
@@ -363,31 +403,40 @@ fn post_cg_event(
                 send(&e, None)?;
             }
         }
-        PlannedEvent::WaitMs { ms } => {
-            std::thread::sleep(std::time::Duration::from_millis((*ms).min(30_000)));
-        }
-        PlannedEvent::OpenTarget { target } => {
-            let trimmed = target.trim();
-            dive_protocol::validate_open_target(trimmed)
-                .map_err(|e| format!("invalid open target: {e}"))?;
-            let lower = trimmed.to_ascii_lowercase();
-            let status = if lower.starts_with("http://")
-                || lower.starts_with("https://")
-                || lower.starts_with("mailto:")
-            {
-                std::process::Command::new("open").args(["--", trimmed]).status()
-            } else {
-                std::process::Command::new("open").args(["-a", "--", trimmed]).status()
-            }
-            .map_err(|e| format!("failed to launch open: {e}"))?;
-            if !status.success() {
-                return Err(format!("open exited with status {status}"));
-            }
-        }
-        PlannedEvent::Noop
+        PlannedEvent::WaitMs { .. }
+        | PlannedEvent::OpenTarget { .. }
+        | PlannedEvent::Noop
         | PlannedEvent::ElementPress { .. }
         | PlannedEvent::ElementFocus { .. }
         | PlannedEvent::ElementType { .. } => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::macos_open_args;
+
+    #[test]
+    fn macos_open_args_builds_valid_argv_and_rejects_flags() {
+        assert_eq!(macos_open_args("Calculator").unwrap(), vec!["-a", "Calculator"]);
+        assert_eq!(macos_open_args("Google Chrome").unwrap(), vec!["-a", "Google Chrome"]);
+        assert_eq!(macos_open_args("MateClaw").unwrap(), vec!["-a", "MateClaw"]);
+        assert_eq!(
+            macos_open_args("https://example.com").unwrap(),
+            vec!["--", "https://example.com"]
+        );
+        assert_eq!(
+            macos_open_args("https\u{FF1A}//example.com").unwrap(),
+            vec!["--", "https://example.com"]
+        );
+        assert_eq!(
+            macos_open_args("mailto:a@b.com?subject=Hi").unwrap(),
+            vec!["--", "mailto:a@b.com?subject=Hi"]
+        );
+        assert!(macos_open_args("-a Terminal").is_err());
+        assert!(macos_open_args("--help").is_err());
+        assert!(macos_open_args("file:///etc/passwd").is_err());
+        assert!(macos_open_args("/bin/sh").is_err());
+    }
 }

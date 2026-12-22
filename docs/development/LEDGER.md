@@ -2210,6 +2210,12 @@ Independent reviewer subagent (`R57 Grand Final Adversarial Reviewer`) initially
 - Built the Skydive-style onboarding card in `ReadinessPanel.tsx` with `1200ms` + window `focus` lightweight polling (`pollPermissions` in `FloatingAssistant.tsx` with field-equality guard to avoid redundant re-renders), single-shot auto-advance guarded on `open && guiding` (never loops), `activeStepId` reset on pause, Finder reveal, one-click Relaunch for Screen Recording, and `motion-safe:animate-pulse`. Added 16 `readiness.guide.*` keys across all 5 locales (**309 keys × 5**).
 - Verification: `./scripts/verify.sh` **ALL PASS** (`59s`; Vitest **42/42**, `tsc` + Vite build, `cargo fmt`, `clippy -D warnings`, workspace tests, schemas, CLI `smoke`/`doctor`, cross checks); Independent review (`macOS Permission Onboarding Reviewer`): **GO (0 P0 / 0 P1 / 6 P2)**, P2-1..P2-5 applied and re-verified.
 
+### Fix — macOS `/usr/bin/open -a -- <app>` Launch Bug & Browser Open Recovery
+- Fixed root cause in `crates/dive-macos/src/input.rs`: `/usr/bin/open -a -- <app>` treated `"--"` as the app name and the app name (`Calculator`, `Google Chrome`, `MateClaw`) as a missing file path (`exit status: 1`). Added `macos_open_args` delegating to `dive_protocol::resolve_app_alias(target.trim(), Platform::Macos)` (returning `["-a", resolved]` for desktop apps and `["--", resolved]` for NFKC-normalized `http(s)`/`mailto:` URLs), switched to absolute `/usr/bin/open`, and dispatched non-CG events before `CGEventSource::new`.
+- Clarified desktop-app vs browser-tab/URL `open` usage in `crates/dive-runtime/src/prompt.rs` with platform-aware shortcuts (`cmd+l / cmd+t` vs `ctrl+l / ctrl+t`).
+- Added `is_recoverable_open_not_found` and `CommandOutcome::EndTurn` in `crates/dive-runtime/src/harness.rs` so failed `open` backend launches end the current turn immediately (preventing subsequent `type`/`click` from hitting the wrong window) and deliver a redacted, truncated, `{safe_target:?}`-escaped recovery note to the next turn, while keeping SafetyGate/Governance/permission denials immediate `Denied`. Added `open_backend_failure_feeds_recovery_note_to_next_turn` unit test asserting `other_execs == 0` and Guide-mode Turn 1 `Denied`.
+- Verification: `./scripts/verify.sh` **ALL PASS** (`129s`; Vitest **42/42**, `tsc` + Vite build, `cargo fmt`, `clippy -D warnings`, workspace tests, schemas, CLI `smoke`/`doctor`, cross checks); Independent review (`macOS Open & Browser Recovery Reviewer`): initial **NO-GO** (0 P0 / 1 P1 / 6 P2) -> fixed -> re-review **GO (0 P0 / 0 P1)**.
+
 
 
 

@@ -98,6 +98,7 @@ pub type TaskDelegator =
 
 enum CommandOutcome {
     Continue { executed: bool, mutating: bool, done: bool },
+    EndTurn,
     SteerInterrupt,
     Stop,
     Deny,
@@ -519,6 +520,22 @@ pub(crate) fn resolve_line_with_grounding_scaled(
 
 fn is_pressable_ax_role(role: &str) -> bool {
     matches!(role, "AXButton" | "AXMenuItem" | "AXCheckBox" | "AXRadioButton" | "AXLink" | "AXTab")
+}
+
+fn is_recoverable_open_not_found<'a>(cmd: &'a Command, verdict: &Verdict) -> Option<&'a str> {
+    let Command::Open { target } = cmd else {
+        return None;
+    };
+    let Verdict::Deny { reason } = verdict else {
+        return None;
+    };
+    if reason.starts_with("backend error:")
+        && reason.to_ascii_lowercase().contains("open exited with status")
+    {
+        Some(target.as_str())
+    } else {
+        None
+    }
 }
 
 fn is_stale_backend_error(verdict: &Verdict) -> bool {
@@ -1230,6 +1247,32 @@ impl Brain {
         }
         match &rec.verdict {
             Verdict::Deny { .. } => {
+                if let Some(target) = is_recoverable_open_not_found(&rec.command, &rec.verdict)
+                    && state.turns < self.max_turns
+                {
+                    let redacted = dive_safety::redact(target, &[]);
+                    let safe_target: String = redacted.chars().take(80).collect();
+                    let lower = safe_target.to_ascii_lowercase();
+                    let kind = if lower.starts_with("http://")
+                        || lower.starts_with("https://")
+                        || lower.starts_with("mailto:")
+                    {
+                        "URL"
+                    } else {
+                        "Target"
+                    };
+                    let chord = if self.session.platform == dive_protocol::Platform::Macos {
+                        "cmd+l/cmd+t"
+                    } else {
+                        "ctrl+l/ctrl+t"
+                    };
+                    let note = format!(
+                        "{kind} {safe_target:?} could not be launched. Do NOT repeat `open` with that target; if the user meant a website, bookmark, or browser tab, interact with the browser on screen (click or press {chord}) or ask for the URL with done."
+                    );
+                    state.turn_notes.push(note);
+                    state.records.push(rec);
+                    return Ok(CommandOutcome::EndTurn);
+                }
                 state.records.push(rec);
                 Ok(CommandOutcome::Deny)
             }
@@ -1624,6 +1667,7 @@ impl Brain {
             let mut turn_summaries = Vec::new();
             let mut turn_notes = Vec::new();
             let mut steered_mid_turn = false;
+            let mut end_turn = false;
             let mut cancelled_mid_turn = false;
             let mut early_return: Option<RunReport> = None;
 
@@ -1781,6 +1825,10 @@ impl Brain {
                                         break;
                                     }
                                 }
+                                CommandOutcome::EndTurn => {
+                                    end_turn = true;
+                                    break;
+                                }
                                 CommandOutcome::SteerInterrupt => {
                                     steered_mid_turn = true;
                                     break;
@@ -1834,7 +1882,12 @@ impl Brain {
                             }
                         }
                     }
-                    if done || steered_mid_turn || cancelled_mid_turn || early_return.is_some() {
+                    if done
+                        || end_turn
+                        || steered_mid_turn
+                        || cancelled_mid_turn
+                        || early_return.is_some()
+                    {
                         break;
                     }
                 }
@@ -1878,7 +1931,7 @@ impl Brain {
                 return Err(format!("invalid model command: {err}"));
             }
 
-            if !steered_mid_turn && !done {
+            if !steered_mid_turn && !done && !end_turn {
                 if !guard.diverged {
                     if !guard.truncated && !raw_buf.trim().is_empty() {
                         match resolve_line_with_grounding_scaled(
@@ -1994,6 +2047,9 @@ impl Brain {
                                 done = true;
                                 break;
                             }
+                        }
+                        CommandOutcome::EndTurn => {
+                            break;
                         }
                         CommandOutcome::SteerInterrupt => {
                             steered_mid_turn = true;
@@ -4531,5 +4587,98 @@ mod tests {
         session.emergency_stop_sync("test");
         session.agent_busy.store(false, std::sync::atomic::Ordering::SeqCst);
         assert!(!session.is_interrupted());
+    }
+
+    #[tokio::test]
+    async fn open_backend_failure_feeds_recovery_note_to_next_turn() {
+        struct FailOpenInput(Arc<std::sync::atomic::AtomicUsize>);
+        impl dive_action::InputBackend for FailOpenInput {
+            fn execute(
+                &self,
+                _mode: Mode,
+                events: &[dive_action::PlannedEvent],
+            ) -> Result<dive_protocol::ObservedVia, String> {
+                if events.iter().any(|e| matches!(e, dive_action::PlannedEvent::OpenTarget { .. }))
+                {
+                    return Err("open exited with status exit status: 1".to_string());
+                }
+                if events.iter().any(|e| !matches!(e, dive_action::PlannedEvent::Noop)) {
+                    self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(dive_protocol::ObservedVia::HidEvents)
+            }
+            fn release_all(&self, _held: &mut dive_action::HeldState) {}
+        }
+
+        struct RecordingProvider {
+            turn: Arc<std::sync::atomic::AtomicUsize>,
+            saw_recovery_note: Arc<std::sync::atomic::AtomicBool>,
+        }
+        #[async_trait::async_trait]
+        impl dive_model::Provider for RecordingProvider {
+            fn name(&self) -> &str {
+                "test-open-recovery"
+            }
+            async fn stream(
+                &self,
+                req: dive_model::StreamRequest,
+            ) -> Result<dive_model::ProviderStream, dive_model::ProviderError> {
+                let n = self.turn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let out = if n == 0 {
+                    // Follow-up `type` in the same turn must NOT execute after failed `open`.
+                    "open \"nonexistent-site\"\ntype \"SHOULD_NOT_RUN\"\n"
+                } else {
+                    if req.messages.iter().any(|m| {
+                        m.content.contains("could not be launched")
+                            && m.content.contains("nonexistent-site")
+                    }) {
+                        self.saw_recovery_note.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    "done \"opened in browser\"\n"
+                };
+                Ok(Box::pin(futures_util::stream::iter(vec![
+                    Ok(dive_model::StreamChunk::Plain(out.to_string())),
+                    Ok(dive_model::StreamChunk::Done { truncated: false }),
+                ])))
+            }
+        }
+
+        let other_execs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut backends = fake_backends();
+        backends.input = Box::new(FailOpenInput(other_execs.clone()));
+        let session = Arc::new(Session::new(backends, Arc::new(LocalGovernance::new(None))));
+        session.set_drive_consent(true);
+        session.set_mode(Mode::Drive).await.unwrap();
+        let saw_note = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let turn = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let brain = Brain::new(
+            session.clone(),
+            Arc::new(RecordingProvider { turn: turn.clone(), saw_recovery_note: saw_note.clone() }),
+            3,
+        )
+        .with_settle_delay(Duration::ZERO);
+        let rep = brain.run("please go to nonexistent-site inside the browser").await.unwrap();
+        assert_eq!(rep.status, RunStatus::Completed);
+        assert_eq!(rep.turns, 2);
+        assert!(saw_note.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(other_execs.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // SafetyGate denial (e.g. Guide mode) must still abort immediately on Turn 1.
+        session.set_mode(Mode::Guide).await.unwrap();
+        let guide_turn = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let guide_brain = Brain::new(
+            session,
+            Arc::new(RecordingProvider {
+                turn: guide_turn.clone(),
+                saw_recovery_note: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }),
+            3,
+        )
+        .with_settle_delay(Duration::ZERO);
+        let guide_rep =
+            guide_brain.run("please go to nonexistent-site inside the browser").await.unwrap();
+        assert_eq!(guide_rep.status, RunStatus::Denied);
+        assert_eq!(guide_rep.turns, 1);
+        assert_eq!(guide_turn.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

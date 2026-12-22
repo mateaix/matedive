@@ -84,6 +84,8 @@ pub fn build_system_prompt_with_frame(
     }
     let elements_block =
         if el_lines.is_empty() { "(none)".to_string() } else { el_lines.join("\n") };
+    let browser_chord =
+        if platform == Platform::Macos { "cmd+l / cmd+t" } else { "ctrl+l / ctrl+t" };
 
     format!(
         "You are MateDive, a real-time Computer Use Agent on {platform}.\n\
@@ -104,7 +106,7 @@ Emit ONLY one command per line (no prose, no markdown fences). Supported grammar
 - focus #N | focus @\"label\"\n\
 - click @\"label\" [fallback_x fallback_y]\n\
 - wait <ms>\n\
-- open \"app-or-https-url\"\n\
+- open \"app-or-https-url\" (only launches an installed desktop app or full http(s):// URL; never pass a bare website, tab, or page name when asked to open something inside a browser — click the visible tab/bookmark/link on screen, or press {browser_chord}, type the URL/query, and press return)\n\
 - say \"brief message\"\n\
 - done \"summary\"\n\
 - box x y w h \"label\" | arrow x1 y1 x2 y2 \"label\"\n\
