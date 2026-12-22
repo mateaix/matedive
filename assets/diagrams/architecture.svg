@@ -1,0 +1,270 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="790" viewBox="0 0 1200 790" role="img" aria-label="MateDive System Architecture">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#09111f"/>
+      <stop offset="55%" stop-color="#0c1526"/>
+      <stop offset="100%" stop-color="#0a101d"/>
+    </linearGradient>
+    <linearGradient id="aquaLine" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#43f4ed"/>
+      <stop offset="50%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#3b82f6"/>
+    </linearGradient>
+    <linearGradient id="logoGrad" x1="0" y1="0" x2="0.7" y2="1">
+      <stop offset="0%" stop-color="#b5fff4"/>
+      <stop offset="30%" stop-color="#43f4ed"/>
+      <stop offset="70%" stop-color="#1bcce9"/>
+      <stop offset="100%" stop-color="#3182ff"/>
+    </linearGradient>
+    <marker id="arrowSky" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrowSlate" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrowEmerald" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f59e0b"/>
+    </marker>
+    <style>
+      .sans { font-family: "Helvetica Neue", Arial, sans-serif; }
+      .mono { font-family: "Menlo", monospace; }
+      .title { fill: #f1f5f9; font-size: 26px; font-weight: 700; letter-spacing: -0.3px; }
+      .subtitle { fill: #94a3b8; font-size: 13px; font-weight: 400; }
+      .eyebrow { font-size: 9.5px; font-weight: 700; letter-spacing: 1.2px; }
+      .card-title { fill: #f1f5f9; font-size: 14px; font-weight: 700; }
+      .card-sub { fill: #94a3b8; font-size: 11px; font-weight: 400; }
+      .card-mono { fill: #38bdf8; font-size: 10.5px; font-weight: 600; }
+      .chip-text { fill: #e2e8f0; font-size: 10px; font-weight: 600; }
+      .os-title { fill: #e2e8f0; font-size: 11.5px; font-weight: 700; }
+      .os-sub { fill: #94a3b8; font-size: 9.8px; }
+    </style>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="1200" height="790" fill="url(#bg)"/>
+  <rect x="16" y="16" width="1168" height="758" rx="18" fill="none" stroke="#1e293b" stroke-width="1"/>
+  <rect x="16" y="16" width="1168" height="3" rx="1.5" fill="url(#aquaLine)" opacity="0.85"/>
+
+  <!-- Header -->
+  <g transform="translate(40, 36)">
+    <rect x="0" y="2" width="42" height="42" rx="11" fill="#0b1725" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1.2"/>
+    <path d="M9 14 C7 13.5 6.5 15 8 16.5 L14 22.5 C16.3 25 16.8 28.5 18.2 32 C19 33.8 20 35 21 35.5 C22 35 23 33.8 23.8 32 C25.2 28.5 25.7 25 28 22.5 L34 16.5 C35.5 15 35 13.5 33 14 L24.5 18 C22.2 19 19.8 19 17.5 18 Z" fill="url(#logoGrad)"/>
+    <text x="58" y="23" class="sans title">MateDive System Architecture</text>
+    <text x="58" y="42" class="sans subtitle">Local-First Rust Execution Plane (Zero JVM / DB)  ·  Decoupled Optional Java Governance Control Plane</text>
+  </g>
+
+  <!-- Version pill -->
+  <g transform="translate(970, 44)">
+    <rect width="190" height="28" rx="14" fill="#111c2e" stroke="#1e293b" stroke-width="1"/>
+    <circle cx="16" cy="14" r="4" fill="#34d399"/>
+    <text x="28" y="18" class="mono" fill="#cbd5e1" font-size="10.5" font-weight="600">v0.1.0 · 16 Rust Crates</text>
+  </g>
+
+  <line x1="40" y1="98" x2="1160" y2="98" stroke="#1e293b" stroke-width="1"/>
+
+  <!-- ROW 1: EXPERIENCE & ENTRY LAYER -->
+  <text x="44" y="122" class="sans eyebrow" fill="#64748b">EXPERIENCE &amp; ENTRY LAYER</text>
+
+  <!-- Card 1.1: Desktop Shell -->
+  <g transform="translate(40, 134)">
+    <rect width="356" height="96" rx="12" fill="#111c2e" stroke="#38bdf8" stroke-opacity="0.38" stroke-width="1.2"/>
+    <rect x="0" y="0" width="5" height="96" rx="2.5" fill="#38bdf8"/>
+    <text x="20" y="28" class="sans card-title">Desktop Shell</text>
+    <text x="20" y="47" class="mono card-mono">apps/desktop · Tauri 2 + React 19 + TS</text>
+    <text x="20" y="67" class="sans card-sub">Floating Pill HUD · Minimalist Model Settings</text>
+    <text x="20" y="83" class="sans card-sub">Tailwind CSS 4 · 5-Language UI (333 keys × 5)</text>
+  </g>
+
+  <!-- Card 1.2: Per-Display Overlay -->
+  <g transform="translate(422, 134)">
+    <rect width="356" height="96" rx="12" fill="#111c2e" stroke="#38bdf8" stroke-opacity="0.38" stroke-width="1.2"/>
+    <rect x="0" y="0" width="5" height="96" rx="2.5" fill="#43f4ed"/>
+    <text x="20" y="28" class="sans card-title">Per-Display Overlay</text>
+    <text x="20" y="47" class="mono card-mono">dive-overlay · Click-Through Overlay</text>
+    <text x="20" y="67" class="sans card-sub">Independent AI Cursor · Bézier Flight &amp; Springs</text>
+    <text x="20" y="83" class="sans card-sub">Highlight, Ink Annotations &amp; PermissionDock</text>
+  </g>
+
+  <!-- Card 1.3: MCP & CLI Entry -->
+  <g transform="translate(804, 134)">
+    <rect width="356" height="96" rx="12" fill="#111c2e" stroke="#38bdf8" stroke-opacity="0.38" stroke-width="1.2"/>
+    <rect x="0" y="0" width="5" height="96" rx="2.5" fill="#60a5fa"/>
+    <text x="20" y="28" class="sans card-title">MCP &amp; CLI Entry</text>
+    <text x="20" y="47" class="mono card-mono">dive-mcp · matedive-cli</text>
+    <text x="20" y="67" class="sans card-sub">9 Typed MCP Tools · Loopback HTTP &amp; stdio</text>
+    <text x="20" y="83" class="sans card-sub">Connects 5 Hosts (Cursor, Codex, Claude, ...)</text>
+  </g>
+
+  <!-- Horizontal link Shell -> Overlay -->
+  <line x1="396" y1="182" x2="420" y2="182" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#arrowSky)"/>
+
+  <!-- Orthogonal Connectors Row 1 -> Row 2 (strictly in empty whitespace y=230..274) -->
+  <line x1="218" y1="230" x2="218" y2="272" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arrowSky)"/>
+  <path d="M 600 230 L 600 248 Q 600 254 594 254 L 466 254 Q 460 254 460 260 L 460 272" fill="none" stroke="#64748b" stroke-width="1.3" marker-end="url(#arrowSlate)"/>
+  <path d="M 982 230 L 982 248 Q 982 254 976 254 L 626 254 Q 620 254 620 260 L 620 272" fill="none" stroke="#64748b" stroke-width="1.3" marker-end="url(#arrowSlate)"/>
+
+  <!-- ROW 2 LEFT: AGENT HARNESS & PROTOCOL CORE (eyebrow inside container) -->
+  <g transform="translate(40, 274)">
+    <rect width="644" height="206" rx="14" fill="#101b2e" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1.3"/>
+    <text x="22" y="24" class="sans eyebrow" fill="#38bdf8">AGENT HARNESS &amp; PROTOCOL CORE</text>
+    <text x="22" y="48" class="sans card-title">Real-Time Agent Harness</text>
+    <text x="236" y="48" class="mono card-mono">dive-runtime + dive-protocol</text>
+
+    <!-- 3 Channels -->
+    <text x="22" y="74" class="sans" fill="#64748b" font-size="9.5" font-weight="700" letter-spacing="1">3 EXECUTION CHANNELS</text>
+    <g transform="translate(22, 83)">
+      <rect width="192" height="32" rx="7" fill="#0d2536" stroke="#0ea5e9" stroke-opacity="0.45"/>
+      <text x="12" y="20" class="sans chip-text">Ch 1 · Instant (&lt;= 25ms p50)</text>
+    </g>
+    <g transform="translate(226, 83)">
+      <rect width="192" height="32" rx="7" fill="#0d2536" stroke="#0ea5e9" stroke-opacity="0.45"/>
+      <text x="12" y="20" class="sans chip-text">Ch 2 · Live Multimodal</text>
+    </g>
+    <g transform="translate(430, 83)">
+      <rect width="192" height="32" rx="7" fill="#0d2536" stroke="#0ea5e9" stroke-opacity="0.45"/>
+      <text x="12" y="20" class="sans chip-text">Ch 3 · Vision-Action Loop</text>
+    </g>
+
+    <!-- 4 Modes -->
+    <text x="22" y="136" class="sans" fill="#64748b" font-size="9.5" font-weight="700" letter-spacing="1">4 OPERATING MODES</text>
+    <g transform="translate(22, 144)">
+      <rect width="90" height="24" rx="6" fill="#17253d" stroke="#334155"/>
+      <text x="45" y="16" text-anchor="middle" class="sans chip-text">Dry-run</text>
+    </g>
+    <g transform="translate(120, 144)">
+      <rect width="84" height="24" rx="6" fill="#17253d" stroke="#334155"/>
+      <text x="42" y="16" text-anchor="middle" class="sans chip-text">Guide</text>
+    </g>
+    <g transform="translate(212, 144)">
+      <rect width="108" height="24" rx="6" fill="#17253d" stroke="#334155"/>
+      <text x="54" y="16" text-anchor="middle" class="sans chip-text">Background</text>
+    </g>
+    <g transform="translate(328, 144)">
+      <rect width="86" height="24" rx="6" fill="#0f2f2b" stroke="#34d399" stroke-opacity="0.6"/>
+      <text x="43" y="16" text-anchor="middle" class="sans" fill="#6ee7b7" font-size="10" font-weight="700">Drive</text>
+    </g>
+
+    <!-- Core Controls -->
+    <text x="22" y="190" class="mono" fill="#94a3b8" font-size="10">Command AST · LineParser · StreamGuard · SteeringQueue · BudgetGuard · Verify-After-Mutation</text>
+  </g>
+
+  <!-- Connector Harness <-> Model/Voice -->
+  <line x1="686" y1="377" x2="714" y2="377" stroke="#38bdf8" stroke-width="1.6" marker-start="url(#arrowSky)" marker-end="url(#arrowSky)"/>
+
+  <!-- ROW 2 RIGHT: MODEL, CLI & VOICE ADAPTERS (eyebrow inside container) -->
+  <g transform="translate(716, 274)">
+    <rect width="444" height="206" rx="14" fill="#0d1728" stroke="#1e293b" stroke-width="1.1"/>
+    <text x="18" y="24" class="sans eyebrow" fill="#94a3b8">MODEL, CLI &amp; VOICE ADAPTERS</text>
+
+    <!-- Multimodal CLIs -->
+    <g transform="translate(14, 34)">
+      <rect width="416" height="48" rx="9" fill="#111c2e" stroke="#38bdf8" stroke-opacity="0.35" stroke-width="1.1"/>
+      <rect x="0" y="0" width="4" height="48" rx="2" fill="#43f4ed"/>
+      <text x="16" y="20" class="sans" fill="#f1f5f9" font-size="12" font-weight="700">Multimodal CLIs</text>
+      <text x="128" y="20" class="mono" fill="#38bdf8" font-size="9.8">dive-model::cli</text>
+      <text x="16" y="37" class="sans" fill="#94a3b8" font-size="10.4">Codex · Claude Code · Gemini  —  0o700 Read-Only Sandbox, JSONL</text>
+    </g>
+
+    <!-- Local & Cloud Models -->
+    <g transform="translate(14, 90)">
+      <rect width="416" height="48" rx="9" fill="#111c2e" stroke="#34d399" stroke-opacity="0.35" stroke-width="1.1"/>
+      <rect x="0" y="0" width="4" height="48" rx="2" fill="#34d399"/>
+      <text x="16" y="20" class="sans" fill="#f1f5f9" font-size="12" font-weight="700">Local &amp; Cloud APIs</text>
+      <text x="142" y="20" class="mono" fill="#34d399" font-size="9.8">dive-model</text>
+      <text x="16" y="37" class="sans" fill="#94a3b8" font-size="10.4">Ollama · LM Studio · vLLM + 11 Global/China APIs · Keychain / Private File</text>
+    </g>
+
+    <!-- Live Audio & Voice -->
+    <g transform="translate(14, 146)">
+      <rect width="416" height="48" rx="9" fill="#111c2e" stroke="#818cf8" stroke-opacity="0.4" stroke-width="1.1"/>
+      <rect x="0" y="0" width="4" height="48" rx="2" fill="#818cf8"/>
+      <text x="16" y="20" class="sans" fill="#f1f5f9" font-size="12" font-weight="700">Live Audio &amp; Voice</text>
+      <text x="142" y="20" class="mono" fill="#a5b4fc" font-size="9.8">dive-live · dive-voice</text>
+      <text x="16" y="37" class="sans" fill="#94a3b8" font-size="10.4">OpenAI Realtime · Gemini Live · EnergyVAD · Barge-in · Early STT</text>
+    </g>
+  </g>
+
+  <!-- Orthogonal Connectors Row 2 -> Row 3 (strictly in empty whitespace y=480..524) -->
+  <line x1="218" y1="480" x2="218" y2="522" stroke="#34d399" stroke-width="1.6" marker-end="url(#arrowEmerald)"/>
+  <line x1="510" y1="480" x2="510" y2="522" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#arrowSky)"/>
+  <path d="M 650 480 L 650 496 Q 650 502 656 502 L 932 502 Q 938 502 938 508 L 938 522" fill="none" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#arrowAmber)"/>
+
+  <!-- ROW 3 LEFT: FAIL-CLOSED SAFETY & NATIVE PLATFORM EXECUTION (eyebrow inside container) -->
+  <g transform="translate(40, 524)">
+    <rect width="644" height="218" rx="14" fill="#0d1728" stroke="#1e293b" stroke-width="1.1"/>
+    <text x="18" y="22" class="sans eyebrow" fill="#6ee7b7">FAIL-CLOSED SAFETY &amp; NATIVE PLATFORM EXECUTION</text>
+
+    <!-- Safety Box -->
+    <g transform="translate(14, 32)">
+      <rect width="616" height="54" rx="10" fill="#0d221f" stroke="#34d399" stroke-opacity="0.5" stroke-width="1.2"/>
+      <text x="16" y="22" class="sans" fill="#6ee7b7" font-size="12.5" font-weight="700">dive-safety (Fail-Closed Gate)</text>
+      <text x="16" y="40" class="sans" fill="#cbd5e1" font-size="10.4">SafetyGate · Shell De-obfuscation · Password Masking · keep_local Egress · Esc ×2 Kill Switch</text>
+    </g>
+
+    <!-- Perception & Action Box -->
+    <g transform="translate(14, 94)">
+      <rect width="616" height="48" rx="10" fill="#111c2e" stroke="#334155" stroke-width="1.1"/>
+      <text x="16" y="20" class="sans" fill="#f1f5f9" font-size="12" font-weight="700">Perception &amp; Action</text>
+      <text x="164" y="20" class="mono" fill="#38bdf8" font-size="9.8">dive-capture · dive-vision · dive-grounding · dive-action</text>
+      <text x="16" y="37" class="sans" fill="#94a3b8" font-size="10.3">ChangeGate · FrameRing · AX Table &amp; 3-Tier Resolver · plan_command · HeldState</text>
+    </g>
+
+    <!-- 3 Platform Boxes -->
+    <g transform="translate(14, 150)">
+      <rect width="196" height="54" rx="9" fill="#0f1f30" stroke="#34d399" stroke-opacity="0.55" stroke-width="1.1"/>
+      <circle cx="14" cy="17" r="3.5" fill="#34d399"/>
+      <text x="24" y="21" class="mono os-title">dive-macos</text>
+      <text x="14" y="35" class="sans os-sub">Quartz · SCStream · NSWindow</text>
+      <text x="14" y="47" class="sans" fill="#6ee7b7" font-size="8.8" font-weight="600">Runtime Verified</text>
+    </g>
+    <g transform="translate(224, 150)">
+      <rect width="196" height="54" rx="9" fill="#111c2e" stroke="#38bdf8" stroke-opacity="0.4" stroke-width="1.1"/>
+      <circle cx="14" cy="17" r="3.5" fill="#38bdf8"/>
+      <text x="24" y="21" class="mono os-title">dive-windows</text>
+      <text x="14" y="35" class="sans os-sub">Win32 GDI · SendInput · UIA · UIPI</text>
+      <text x="14" y="47" class="sans" fill="#7dd3fc" font-size="8.8" font-weight="600">Cross-Compiled &amp; CI Wired</text>
+    </g>
+    <g transform="translate(434, 150)">
+      <rect width="196" height="54" rx="9" fill="#111c2e" stroke="#fbbf24" stroke-opacity="0.4" stroke-width="1.1"/>
+      <circle cx="14" cy="17" r="3.5" fill="#fbbf24"/>
+      <text x="24" y="21" class="mono os-title">dive-linux</text>
+      <text x="14" y="35" class="sans os-sub">X11 · AT-SPI2 · Wayland (cap only)</text>
+      <text x="14" y="47" class="sans" fill="#fcd34d" font-size="8.8" font-weight="600">Wayland Input Fail-Closed</text>
+    </g>
+  </g>
+
+  <!-- ROW 3 RIGHT: DECOUPLED GOVERNANCE CONTROL PLANE (eyebrow inside container) -->
+  <g transform="translate(716, 524)">
+    <rect width="444" height="218" rx="14" fill="#16141d" stroke="#f59e0b" stroke-opacity="0.45" stroke-width="1.2" stroke-dasharray="6 4"/>
+    <text x="18" y="22" class="sans eyebrow" fill="#fcd34d">DECOUPLED GOVERNANCE CONTROL PLANE</text>
+
+    <!-- LocalGovernance -->
+    <g transform="translate(16, 32)">
+      <rect width="412" height="62" rx="9" fill="#1d2230" stroke="#34d399" stroke-opacity="0.45" stroke-width="1.1"/>
+      <text x="16" y="23" class="sans" fill="#f1f5f9" font-size="12.5" font-weight="700">dive-governance · LocalGovernance</text>
+      <text x="16" y="40" class="sans" fill="#94a3b8" font-size="10.4">Default Embedded SPI · 0o600 Rotating Audit JSONL</text>
+      <text x="16" y="53" class="mono" fill="#6ee7b7" font-size="9.2">Standalone · Zero JVM / External DB Required</text>
+    </g>
+
+    <!-- Clean SPI Connector with non-overlapping pill -->
+    <line x1="222" y1="142" x2="222" y2="128" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="3 2"/>
+    <rect x="74" y="106" width="296" height="22" rx="11" fill="#1e1b24" stroke="#f59e0b" stroke-opacity="0.45" stroke-width="1"/>
+    <text x="222" y="120" text-anchor="middle" class="mono" fill="#fcd34d" font-size="9" font-weight="600">Async Tighten-Only SPI · HMAC · Schema v1</text>
+    <line x1="222" y1="106" x2="222" y2="96" stroke="#f59e0b" stroke-width="1.5" marker-end="url(#arrowAmber)"/>
+
+    <!-- Optional Java Control Plane -->
+    <g transform="translate(16, 142)">
+      <rect width="412" height="62" rx="9" fill="#231c19" stroke="#f59e0b" stroke-opacity="0.45" stroke-width="1.1" stroke-dasharray="4 3"/>
+      <text x="16" y="23" class="sans" fill="#fde68a" font-size="12.5" font-weight="700">Java / Spring Boot Control Plane (Optional)</text>
+      <text x="16" y="40" class="sans" fill="#cbd5e1" font-size="10.4">MateGovern · MateHive · MateOne</text>
+      <text x="16" y="53" class="sans" fill="#94a3b8" font-size="9.6">Can only tighten rules — never weakens dive-safety</text>
+    </g>
+  </g>
+
+  <!-- Footer -->
+  <text x="40" y="762" class="sans" fill="#64748b" font-size="10">MateDive · MIT License · Reference: protocols/matedive-protocol.v1.json &amp; protocols/governance-spi.v1.json</text>
+  <text x="1160" y="762" text-anchor="end" class="mono" fill="#64748b" font-size="10">Rust Edition 2024 · Cargo Resolver 3</text>
+</svg>

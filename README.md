@@ -1,59 +1,140 @@
-# MateDive
+<p align="center">
+  <img src="assets/brand/matedive-logo.svg" alt="MateDive" width="332" height="80" />
+</p>
 
-<p><img src="assets/brand/matedive-logo.svg" alt="MateDive" width="332" height="80" /></p>
+<p align="center">
+  <strong>English</strong> ·
+  <a href="README.zh-CN.md">简体中文</a> ·
+  <a href="README.zh-TW.md">繁體中文</a> ·
+  <a href="README.ja.md">日本語</a> ·
+  <a href="README.es.md">Español</a> ·
+  <a href="README.ko.md">한국어</a>
+</p>
 
-**English** · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Español](README.es.md) · [한국어](README.ko.md)
+<h2 align="center">Intent. In motion.</h2>
 
-**MateDive** is a Rust-native, cross-platform, model-agnostic real-time Computer Use Agent built with **Rust (Edition 2024, Cargo Resolver 3) + Tauri 2 + React 19 + TypeScript + Vite + Tailwind CSS 4**.
+<p align="center">
+  A Rust-native, local-first desktop agent that sees your screen, acts inside real apps, and leaves you in control.<br />
+  No JVM. No external database. MIT licensed.
+</p>
 
-It delivers a local-first execution plane inspired by OpenAI Skydive and Freefall, while reserving clean, non-blocking SPI/protocol seams for future Java/Spring Boot enterprise governance (**MateGovern**, **MateHive**, **MateOne**).
+<p align="center">
+  <code>v0.1.0</code> ·
+  <code>Rust 2024</code> ·
+  <code>Tauri 2 + React 19</code> ·
+  <code>macOS / Windows / Linux</code> ·
+  <code>MIT</code>
+</p>
 
-## Status
+<p align="center">
+  <img src="assets/screenshots/workspace-hud.png" alt="MateDive Workspace HUD" width="48%" />
+  &nbsp;
+  <img src="assets/screenshots/settings-models.png" alt="MateDive Minimalist Model Settings" width="48%" />
+</p>
 
-**v0.1.0 Release Ready** (hardened through **R57**). Live native macOS backend is runtime-verified locally & in CI; pure-Rust Windows (`windows-sys` GDI capture, `SendInput`, strict UIPI gate, `WH_MOUSE_LL`/`WH_KEYBOARD_LL` hooks, `windows 0.62` STA COM UIA, `bundle.windows`) and Linux (`x11rb` X11/RandR/XTest, `XInput2TakeoverMonitor`, `/proc`+`btime` probe, `grim` Wayland capture-only, `zbus 6.8` AT-SPI2 worker, `tests/x11_xvfb.rs`) backends are cross-target compiled on macOS and wired into the 3-OS GitHub Actions CI/Release matrix (`macos-latest`, `windows-latest`, `ubuntu-24.04`). Wayland pointer/keyboard injection remains fail-closed pending RemoteDesktop/EIS portal consent. Includes the real HTTP/SSE Agent Harness with speculative streaming execution, mid-flight `SteeringQueue`, `TaskManager`/`TaskDelegator`, TOCTOU approval `recheck_frame_drift`, `RepeatGuard`, `ProgressGuard`, saturating `BudgetGuard` (`MATEDIVE_MAX_BUDGET_MICRO_USD` & persisted desktop UI), bounded `AppNotesStore` (`<UNTRUSTED_APP_NOTES>`), redacted `RunHistoryStore`, cross-app alias resolver, 3-tier fail-closed grounding, persistent `SCStream` capture, approval-gated bounded macOS `NSPasteboard` readback, adversarial de-obfuscation, multi-display overlays, full-duplex Live Multimodal (OpenAI Realtime & Gemini Live, **9 safety-gated tools**), `EarlyTranscriber` speculative STT, OS Keychain & atomic `0o600` settings/rotating audit JSONL, loopback MCP (9 tools) & HMAC-signed governance REST API, `matedive-cli connect` for 5 MCP hosts (`claude-code`, `codex`, `opencode`, `cursor`, `antigravity`) with cancel-safe preemptible `mcp --stdio`, floating pill HUD with **Model Hub** (14 Global/China/Local presets, 30s Quick Setup Card, shared-key `Brain`/`Live`/`STT`/`Decider` role routing with atomic 1-click auto-wire, stratified HTTP & zero-media Live WS handshake probes, capability filtering, Speed/Cost `TuningProfile` with `vision_max_edge` downscaling & Prompt Caching, secret-free JSON Export/Import, local Ollama/LM Studio discovery, cross-platform `PrivateCredentialFile` / Keychain), localized `ReadinessPanel` capability badges & **266-key × 5-language i18n** (key + `{placeholder}` parity), 5-test E2E suite incl. real macOS Cocoa `FixtureApp` (`tests/e2e`), and 11 Criterion `0.8.2` benchmarks (`benchmarks/`). See [docs/development/LEDGER.md](docs/development/LEDGER.md) for exact test evidence and benchmark timings.
+<p align="center">
+  <sub>Real screenshots from the built desktop frontend (browser preview mode without a Tauri host attached).</sub>
+</p>
+
+---
+
+## Why MateDive
+
+**Native speed. Zero bloat.**
+The execution plane is written in Rust (`Edition 2024`, Cargo Resolver `3`). Simple commands (`open`, `scroll`, `zoom`, `undo`) take a deterministic local path (target `<= 25ms` p50) without calling a model.
+
+**Use the models you already have.**
+Auto-detects installed `Codex CLI`, `Claude Code CLI`, and `Gemini CLI` — each isolated in an `0o700` read-only / tool-disabled temp sandbox with `0o600` redacted JPEGs cleaned up on drop. Also supports local engines (`Ollama`, `LM Studio`, `vLLM`) and 11 global and China API presets (17 built-in presets total), with macOS Keychain storage (private local file on Windows/Linux) and secret-free JSON export/import.
+
+**Quiet until you need it.**
+A floating pill HUD stays out of your way. Per-display click-through overlay windows draw an independent AI cursor, highlights, and a drag-to-grant `PermissionDock`. The desktop UI ships in 5 languages (`en`, `zh-CN`, `ja`, `es`, `ko` — 333 keys × 5).
+
+**Safety that cannot be talked around.**
+Moving your mouse or typing pauses execution immediately. `Esc ×2` stops everything. Password fields are masked before frames leave the device. `keep_local` blocks all cloud egress, including cloud-backed CLIs. Optional enterprise governance (`MateGovern`, `MateHive`, `MateOne`) communicates over a decoupled SPI that can only tighten rules — never weaken `dive-safety`.
+
+---
+
+## How It Works
+
+<p align="center">
+  <img src="assets/diagrams/execution-flow.png" alt="MateDive Real-Time Execution Pipeline" width="100%" />
+</p>
+
+<p align="center">
+  <sub>Vector source: <a href="assets/diagrams/execution-flow.svg">assets/diagrams/execution-flow.svg</a></sub>
+</p>
+
+### Operating Modes
+
+| Mode | Acts on OS | Behavior |
+| :--- | :--- | :--- |
+| **Dry-run** | No | Plans and audits actions without posting OS events. |
+| **Guide** | Never | Points, highlights, and explains using non-mutating verbs only. |
+| **Background** | Target app | Acts via Accessibility and targeted events without stealing focus. |
+| **Drive** | Real HID | Drives mouse and keyboard under safety gates. Default on desktop startup unless restricted by governance policy. |
+
+---
 
 ## Architecture
 
-- `apps/desktop/`: Tauri 2 (`src-tauri`) + React 19 + TypeScript + Vite + Tailwind CSS 4 desktop shell.
-- `crates/`:
-  - `dive-protocol`: Canonical wire protocol v1, `>BdI` media codec, typed `Command` AST, streaming `LineParser`, `KeyCombo`, URL validator, coordinate `Mapping`.
-  - `dive-safety`: Fail-closed `SafetyGate`, Unix/Windows de-obfuscating deny rules, `TypedLine` cross-command guard, multilingual NFKC/homoglyph risk check, `KillSwitch`, `InputArbiter`, credential redactor, `ActingLock`, `EgressPolicy`.
-  - `dive-governance`: Decoupled enterprise SPI traits, broadcast event bus, and `LocalGovernance` default (zero JVM/DB dependencies; monotonic policy tightening only).
-  - `dive-capture`, `dive-vision`, `dive-grounding`, `dive-action`: Perception, delta gating, Accessibility table/matching, event planning, and safe execution abstractions.
-  - `dive-model`, `dive-voice`, `dive-live`: Model/Decider traits, `StreamGuard`, `EnergyVAD` with noise-escape endpointing, early transcription, and live multimodal abstractions.
-  - `dive-overlay`: Cursor Bézier flight math, damped spring physics, `DrawBoard`/`DrawBudget`, anti-phishing filter, and `ConfirmGuard`.
-  - `dive-runtime`: Agent Harness (`Session`, `Brain`, 4 modes, instant channel, `matedive-cli`).
-  - `dive-macos`, `dive-windows`, `dive-linux`: Platform adapter crates with cross-tested key tables and OS capability hooks.
-  - `dive-mcp`: Typed MCP tool registry (9 tools) and constant-time bearer token validation.
-- `protocols/`: JSON Schema draft 2020-12 contracts (`matedive-protocol.v1.json`, `governance-spi.v1.json`).
-- `integrations/java-governance/`: Integration specification for future Java/Spring Boot control planes.
-- `xtask/`: Build, verification, schema check, and smoke CLI helpers.
+<p align="center">
+  <img src="assets/diagrams/architecture.png" alt="MateDive System Architecture" width="100%" />
+</p>
+
+<p align="center">
+  <sub>Vector source: <a href="assets/diagrams/architecture.svg">assets/diagrams/architecture.svg</a></sub>
+</p>
+
+### Workspace Layout
+
+| Path | Responsibility |
+| :--- | :--- |
+| `apps/desktop/` | Tauri 2 (`src-tauri`) + React 19 + TypeScript + Vite + Tailwind CSS 4 desktop app and 5-language UI. |
+| `crates/dive-protocol`, `dive-safety`, `dive-governance` | Wire v1 protocol, typed `Command` AST, fail-closed `SafetyGate`, `keep_local` egress, `LocalGovernance` SPI, and rotating `0o600` audit JSONL. |
+| `crates/dive-runtime`, `dive-model`, `dive-live`, `dive-voice` | Agent Harness, instant channel, `StreamGuard`, multimodal CLI/local/cloud adapters, live audio (`OpenAI Realtime` / `Gemini Live`), and `EnergyVAD`. |
+| `crates/dive-capture`, `dive-vision`, `dive-grounding`, `dive-action`, `dive-overlay` | Delta-gated capture, Accessibility table & 3-tier resolver, coordinate mapping, action execution, and platform-agnostic overlay math/state. |
+| `crates/dive-macos`, `dive-windows`, `dive-linux`, `dive-mcp` | Native OS adapters and 9-tool typed MCP server (loopback HTTP & cancel-safe, preemptible `stdio`). |
+| `protocols/`, `integrations/java-governance/`, `tests/e2e/`, `benchmarks/`, `xtask/` | JSON Schema v1 contracts, optional Java/Spring Boot SPI spec, 5 E2E tests, 11 Criterion benchmarks, and verification tasks. |
+
+### Platform Support
+
+| Platform | Implementation | Status |
+| :--- | :--- | :--- |
+| **macOS** | Quartz, `SCStream`, Accessibility API, transparent click-through `NSWindow` | Runtime-verified locally & in CI |
+| **Windows** | Pure Rust `windows-sys` GDI, `SendInput`, UIPI gate, low-level hooks, `windows 0.62` UIA | Cross-compiled locally; built & tested on CI (`windows-latest`) |
+| **Linux (X11)** | `x11rb` X11/RandR/XTest, `XInput2` takeover monitor, `zbus 6.8` AT-SPI2 | Cross-compiled locally; built & tested on CI (`ubuntu-24.04`) |
+| **Linux (Wayland)** | `grim` screen capture | Capture-only; input injection fail-closed pending RemoteDesktop/EIS portal consent |
+
+---
 
 ## Quick Start
 
 ```bash
-# 1. Build React frontend
-cd apps/desktop && npm install && npm test && npm run build && cd ../..
+# Run full verification (frontend, fmt, clippy -D warnings, tests, schemas, smoke, doctor, cross-checks)
+./scripts/verify.sh
 
-# 2. Verify formatting, lints, Info.plist parity, schemas, and tests
-cargo run -p xtask -- check
-cargo run -p xtask -- verify-schemas
-cargo test --workspace
+# Run the desktop app in development
+cd apps/desktop && npm install && npx tauri dev
 
-# 3. Connect an MCP host (claude-code | codex | opencode | cursor | antigravity)
-cargo run -p dive-runtime --bin matedive-cli -- connect cursor --dry-run --json
+# Build macOS desktop bundles (.app / .dmg)
+cd apps/desktop && npx tauri build --bundles app,dmg
 
-# 4. Run offline smoke, diagnostics, replay safety audit, E2E suite, MCP stdio, and benchmarks
+# CLI diagnostics, instant safety replay, and MCP host wiring
 cargo run -p dive-runtime --bin matedive-cli -- smoke
 cargo run -p dive-runtime --bin matedive-cli -- doctor
-printf 'scroll 640 400 0 -120\ndone "ok"\n' | cargo run -p dive-runtime --bin matedive-cli -- replay --mode dry-run --json
-cargo run -p xtask -- e2e
-cargo run -p xtask -- bench
+cargo run -p dive-runtime --bin matedive-cli -- connect cursor --dry-run --json
 printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | cargo run -p dive-runtime --bin matedive-cli -- mcp --stdio
-
-# 5. Build macOS desktop .app and .dmg bundles (Windows/Linux bundles via GitHub Actions release.yml)
-cd apps/desktop && cargo tauri build --bundles app,dmg
 ```
+
+---
+
+## Documentation
+
+- [System Architecture](docs/architecture/overview.md)
+- [Freefall Parity Matrix](docs/architecture/freefall-parity-matrix.md)
+- [Engineering Standards](docs/harness/engineering-standards.md)
+- [Development Ledger](docs/development/LEDGER.md)
+- [Java Governance Integration Spec](integrations/java-governance/README.md)
 
 ## License
 

@@ -1,0 +1,153 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="500" viewBox="0 0 1200 500" role="img" aria-label="MateDive Real-Time Execution Pipeline">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#09111f"/>
+      <stop offset="55%" stop-color="#0c1526"/>
+      <stop offset="100%" stop-color="#0a101d"/>
+    </linearGradient>
+    <linearGradient id="aquaLine2" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#43f4ed"/>
+      <stop offset="50%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <marker id="arrowPipe" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrowLoop" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+    <style>
+      .sans { font-family: "Helvetica Neue", Arial, sans-serif; }
+      .mono { font-family: "Menlo", monospace; }
+      .title { fill: #f1f5f9; font-size: 24px; font-weight: 700; letter-spacing: -0.3px; }
+      .subtitle { fill: #94a3b8; font-size: 12.5px; }
+      .step-num { font-size: 10px; font-weight: 700; letter-spacing: 0.8px; }
+      .step-title { fill: #f1f5f9; font-size: 14px; font-weight: 700; }
+      .step-body { fill: #cbd5e1; font-size: 10.5px; }
+      .step-muted { fill: #94a3b8; font-size: 9.8px; }
+      .callout-title { fill: #f1f5f9; font-size: 12.5px; font-weight: 700; }
+      .callout-body { fill: #94a3b8; font-size: 10.5px; }
+    </style>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="1200" height="500" fill="url(#bg2)"/>
+  <rect x="16" y="16" width="1168" height="468" rx="18" fill="none" stroke="#1e293b" stroke-width="1"/>
+  <rect x="16" y="16" width="1168" height="3" rx="1.5" fill="url(#aquaLine2)" opacity="0.85"/>
+
+  <!-- Header -->
+  <text x="44" y="58" class="sans title">Real-Time Observe → Plan → Gate → Act → Verify Pipeline</text>
+  <text x="44" y="80" class="sans subtitle">Three Execution Channels · Multimodal Model &amp; CLI Routing · Fail-Closed Safety Enforcement</text>
+  <line x1="44" y1="98" x2="1156" y2="98" stroke="#1e293b" stroke-width="1"/>
+
+  <!-- 5 Stage Cards -->
+  <!-- Stage 1 -->
+  <g transform="translate(40, 128)">
+    <rect width="204" height="176" rx="13" fill="#111c2e" stroke="#38bdf8" stroke-opacity="0.4" stroke-width="1.2"/>
+    <rect x="16" y="16" width="66" height="20" rx="10" fill="#0d2536" stroke="#38bdf8" stroke-opacity="0.4"/>
+    <text x="49" y="30" text-anchor="middle" class="mono step-num" fill="#7dd3fc">STEP 01</text>
+    <text x="16" y="60" class="sans step-title">Input &amp; Intent</text>
+    <line x1="16" y1="72" x2="188" y2="72" stroke="#1e293b" stroke-width="1"/>
+    <text x="16" y="94" class="sans step-body">• Floating Pill HUD</text>
+    <text x="16" y="114" class="sans step-body">• Voice (EnergyVAD)</text>
+    <text x="16" y="134" class="sans step-body">• MCP / CLI Requests</text>
+    <text x="16" y="156" class="mono step-muted">Instant · Live · Planner</text>
+  </g>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="244" y1="216" x2="269" y2="216" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#arrowPipe)"/>
+
+  <!-- Stage 2 -->
+  <g transform="translate(270, 128)">
+    <rect width="204" height="176" rx="13" fill="#111c2e" stroke="#43f4ed" stroke-opacity="0.38" stroke-width="1.2"/>
+    <rect x="16" y="16" width="66" height="20" rx="10" fill="#0b272a" stroke="#43f4ed" stroke-opacity="0.4"/>
+    <text x="49" y="30" text-anchor="middle" class="mono step-num" fill="#67e8f9">STEP 02</text>
+    <text x="16" y="60" class="sans step-title">Observe &amp; Redact</text>
+    <line x1="16" y1="72" x2="188" y2="72" stroke="#1e293b" stroke-width="1"/>
+    <text x="16" y="94" class="sans step-body">• SCStream / GDI / X11</text>
+    <text x="16" y="114" class="sans step-body">• Accessibility Tree</text>
+    <text x="16" y="134" class="sans step-body">• Password Masking</text>
+    <text x="16" y="156" class="mono step-muted">ChangeGate · FrameRing</text>
+  </g>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="474" y1="216" x2="499" y2="216" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#arrowPipe)"/>
+
+  <!-- Stage 3 -->
+  <g transform="translate(500, 128)">
+    <rect width="204" height="176" rx="13" fill="#111c2e" stroke="#818cf8" stroke-opacity="0.45" stroke-width="1.2"/>
+    <rect x="16" y="16" width="66" height="20" rx="10" fill="#1b1c38" stroke="#818cf8" stroke-opacity="0.45"/>
+    <text x="49" y="30" text-anchor="middle" class="mono step-num" fill="#a5b4fc">STEP 03</text>
+    <text x="16" y="60" class="sans step-title">Route &amp; Plan</text>
+    <line x1="16" y1="72" x2="188" y2="72" stroke="#1e293b" stroke-width="1"/>
+    <text x="16" y="94" class="sans step-body">• Instant (&lt;=25ms p50)</text>
+    <text x="16" y="114" class="sans step-body">• CLI Sandbox (0o700)</text>
+    <text x="16" y="134" class="sans step-body">• Local / Cloud VLM</text>
+    <text x="16" y="156" class="mono step-muted">StreamGuard · LineParser</text>
+  </g>
+
+  <!-- Arrow 3 -> 4 -->
+  <line x1="704" y1="216" x2="729" y2="216" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#arrowPipe)"/>
+
+  <!-- Stage 4 -->
+  <g transform="translate(730, 128)">
+    <rect width="204" height="176" rx="13" fill="#0d221f" stroke="#34d399" stroke-opacity="0.55" stroke-width="1.2"/>
+    <rect x="16" y="16" width="66" height="20" rx="10" fill="#0f2f2b" stroke="#34d399" stroke-opacity="0.5"/>
+    <text x="49" y="30" text-anchor="middle" class="mono step-num" fill="#6ee7b7">STEP 04</text>
+    <text x="16" y="60" class="sans step-title">Safety &amp; Policy</text>
+    <line x1="16" y1="72" x2="188" y2="72" stroke="#1b3a34" stroke-width="1"/>
+    <text x="16" y="94" class="sans step-body">• SafetyGate (Deny/Ask)</text>
+    <text x="16" y="114" class="sans step-body">• Tighten-Only Policy</text>
+    <text x="16" y="134" class="sans step-body">• TOCTOU Drift Check</text>
+    <text x="16" y="156" class="mono" fill="#6ee7b7" font-size="9.8">keep_local · Approval</text>
+  </g>
+
+  <!-- Arrow 4 -> 5 -->
+  <line x1="934" y1="216" x2="959" y2="216" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#arrowPipe)"/>
+
+  <!-- Stage 5 -->
+  <g transform="translate(960, 128)">
+    <rect width="200" height="176" rx="13" fill="#111c2e" stroke="#f59e0b" stroke-opacity="0.45" stroke-width="1.2"/>
+    <rect x="16" y="16" width="66" height="20" rx="10" fill="#2a2112" stroke="#f59e0b" stroke-opacity="0.45"/>
+    <text x="49" y="30" text-anchor="middle" class="mono step-num" fill="#fcd34d">STEP 05</text>
+    <text x="16" y="60" class="sans step-title">Act &amp; Verify</text>
+    <line x1="16" y1="72" x2="184" y2="72" stroke="#1e293b" stroke-width="1"/>
+    <text x="16" y="94" class="sans step-body">• Coordinate Mapping</text>
+    <text x="16" y="114" class="sans step-body">• ActionExecutor / AX</text>
+    <text x="16" y="134" class="sans step-body">• Settle &amp; Re-Verify</text>
+    <text x="16" y="156" class="mono step-muted">Audit JSONL · AI Cursor</text>
+  </g>
+
+  <!-- Feedback Loop Arrow (Step 5 -> Step 2) -->
+  <path d="M 1060 304 L 1060 330 Q 1060 338 1052 338 L 380 338 Q 372 338 372 330 L 372 306" fill="none" stroke="#475569" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#arrowLoop)"/>
+  <rect x="598" y="328" width="236" height="20" rx="10" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+  <text x="716" y="342" text-anchor="middle" class="mono" fill="#94a3b8" font-size="9.5">Multi-turn feedback &amp; verify loop</text>
+
+  <!-- Bottom 3 Callout Cards -->
+  <g transform="translate(40, 372)">
+    <rect width="356" height="86" rx="11" fill="#0f1a2b" stroke="#38bdf8" stroke-opacity="0.3" stroke-width="1"/>
+    <circle cx="22" cy="25" r="5" fill="#38bdf8"/>
+    <text x="36" y="29" class="sans callout-title">Zero-LLM Fast Path</text>
+    <text x="18" y="51" class="sans callout-body">Deterministic instant commands (open, scroll, zoom,</text>
+    <text x="18" y="68" class="sans callout-body">undo, tab switch) bypass the model (&lt;= 25ms p50).</text>
+  </g>
+
+  <g transform="translate(422, 372)">
+    <rect width="356" height="86" rx="11" fill="#0f1a2b" stroke="#43f4ed" stroke-opacity="0.3" stroke-width="1"/>
+    <circle cx="22" cy="25" r="5" fill="#43f4ed"/>
+    <text x="36" y="29" class="sans callout-title">CLI Read-Only Isolation</text>
+    <text x="18" y="51" class="sans callout-body">Codex, Claude &amp; Gemini CLIs run in 0o700 temp dirs</text>
+    <text x="18" y="68" class="sans callout-body">with 0o600 JPEGs, RAII cleanup &amp; keep_local block.</text>
+  </g>
+
+  <g transform="translate(804, 372)">
+    <rect width="356" height="86" rx="11" fill="#0f1a2b" stroke="#34d399" stroke-opacity="0.35" stroke-width="1"/>
+    <circle cx="22" cy="25" r="5" fill="#34d399"/>
+    <text x="36" y="29" class="sans callout-title">Human Always in Control</text>
+    <text x="18" y="51" class="sans callout-body">Physical takeover pauses immediately, Esc ×2 halts</text>
+    <text x="18" y="68" class="sans callout-body">all output, and malformed commands fail closed.</text>
+  </g>
+
+  <!-- Footer -->
+  <text x="40" y="476" class="sans" fill="#64748b" font-size="9.5">MateDive · Fail-closed architecture: ambiguous focus, timeouts, or unverified screens hold frame or ask user.</text>
+</svg>
