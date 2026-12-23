@@ -31,11 +31,11 @@
 ## 제품 미리 보기
 
 <p align="center">
-  <img src="assets/demo/matedive-demo.gif" alt="MateDive 제품 필름: 플로팅 필, 한 문장 요청, Safari에서 메모로 이어지는 크로스 앱 작업과 독립 AI 커서, 즉시 제어권 회수 및 브랜드 엔딩" width="720" />
+  <img src="assets/demo/matedive-demo.gif" alt="MateDive macOS 실기 데모: 단축키 호출, 자연어 요청, 계산기 앱에서 7 × 6 = 42 실행, 클릭 시 즉시 제어권 회수 및 브랜드 엔딩" width="720" />
 </p>
 
 <p align="center">
-  <sub>MateDive 워크플로를 담은 애니메이션 제품 필름(실제 화면 녹화가 아님)입니다. 플로팅 필, 한 문장 요청, 독립 AI 커서의 앱 간 실행, 마우스 이동 시 즉시 제어권 회수를 보여줍니다.</sub>
+  <sub>깔끔한 배경 위에서 촬영한 MateDive macOS 데스크톱 앱 실제 녹화 편집본(모델 대기 시간 편집 및 영문 자막 포함)입니다. 단축키 호출, 자연어 명령, 실제 계산기 조작과 결과 확인, 클릭 시 즉시 일시정지를 보여줍니다.</sub>
 </p>
 
 <details>

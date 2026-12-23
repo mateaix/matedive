@@ -31,11 +31,11 @@
 ## Vista del producto
 
 <p align="center">
-  <img src="assets/demo/matedive-demo.gif" alt="Película de producto de MateDive: píldora flotante, instrucción en una frase, flujo de Safari a Notas con cursor IA independiente, toma de control instantánea y cierre de marca" width="720" />
+  <img src="assets/demo/matedive-demo.gif" alt="Grabación real en macOS de MateDive: activación por atajo, instrucción en lenguaje natural, ejecución en Calculadora (7 × 6 = 42), toma de control instantánea y cierre de marca" width="720" />
 </p>
 
 <p align="center">
-  <sub>Película animada del producto (no es una grabación real de pantalla) que ilustra el flujo de MateDive: píldora flotante, instrucción en una frase, ejecución entre apps con cursor IA independiente y toma de control inmediata.</sub>
+  <sub>Grabación real de la app de escritorio MateDive en macOS sobre un fondo limpio (editada con recortes y subtítulos en inglés; se han omitido las esperas del modelo). Muestra la activación por atajo, el prompt, el control real de Calculadora y la pausa instantánea al hacer clic.</sub>
 </p>
 
 <details>

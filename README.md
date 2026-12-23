@@ -31,11 +31,11 @@
 ## Product Preview
 
 <p align="center">
-  <img src="assets/demo/matedive-demo.gif" alt="MateDive product film: floating pill, single-sentence request, cross-app Safari to Notes workflow with AI cursor, instant human takeover, and brand resolution" width="720" />
+  <img src="assets/demo/matedive-demo.gif" alt="MateDive real macOS recording: global shortcut wake, plain-English command, live Apple Calculator execution (7 × 6 = 42), instant human takeover, and brand card" width="720" />
 </p>
 
 <p align="center">
-  <sub>Animated product film illustrating the MateDive workflow (not a raw screen recording): floating pill, one-sentence request, cross-app execution with an independent AI cursor, and instant human takeover.</sub>
+  <sub>Real macOS recording of the MateDive desktop app on a clean backdrop (edited with framing cuts and English captions; idle model wait times trimmed). Shows global-shortcut wake, plain-English prompt, live Apple Calculator execution, and instant pause when you click.</sub>
 </p>
 
 <details>

@@ -31,11 +31,11 @@
 ## 產品預覽
 
 <p align="center">
-  <img src="assets/demo/matedive-demo.gif" alt="MateDive 產品示範短片：懸浮膠囊、一句話指令、Safari 到備忘錄跨應用協作與獨立 AI 游標、即時接管及品牌收束" width="720" />
+  <img src="assets/demo/matedive-demo.gif" alt="MateDive macOS 實機示範：快捷鍵喚醒、自然語言指令、真實操作計算機完成 7 × 6 = 42、點擊即時接管及品牌收束" width="720" />
 </p>
 
 <p align="center">
-  <sub>產品概念示範短片（非真實桌面錄影），呈現 MateDive 的完整互動節奏：懸浮膠囊喚醒、一句話啟動、獨立 AI 游標跨應用協作，以及移動滑鼠即刻接管控制權。</sub>
+  <sub>基於 MateDive 桌面端於 macOS 純色背景下的真實錄影剪輯（精簡等待耗時並加上極簡英文字幕），完整呈現快捷鍵喚醒、輸入指令、真實操控計算機得出 42，以及點擊畫面即刻暫停並由你接管。</sub>
 </p>
 
 <details>
