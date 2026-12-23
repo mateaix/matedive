@@ -31,11 +31,11 @@
 ## 제품 미리 보기
 
 <p align="center">
-  <img src="assets/demo/matedive-demo.gif" alt="MateDive 애니메이션 데모: 플로팅 필, 격리 CLI 계획, 독립 AI 커서, 즉시 제어권 회수" width="640" />
+  <img src="assets/demo/matedive-demo.gif" alt="MateDive 제품 필름: 플로팅 필, 한 문장 요청, Safari에서 메모로 이어지는 크로스 앱 작업과 독립 AI 커서, 즉시 제어권 회수 및 브랜드 엔딩" width="720" />
 </p>
 
 <p align="center">
-  <sub>핵심 흐름 애니메이션 데모(로컬 Three.js 생성). 플로팅 필, 비밀번호 마스킹, 격리 CLI 계획, 독립 AI 커서 및 즉시 제어권 회수를 보여줍니다.</sub>
+  <sub>MateDive 워크플로를 담은 애니메이션 제품 필름(실제 화면 녹화가 아님)입니다. 플로팅 필, 한 문장 요청, 독립 AI 커서의 앱 간 실행, 마우스 이동 시 즉시 제어권 회수를 보여줍니다.</sub>
 </p>
 
 <details>

@@ -31,11 +31,11 @@
 ## 产品预览
 
 <p align="center">
-  <img src="assets/demo/matedive-demo.gif" alt="MateDive 动态流程演示：悬浮胶囊、沙箱 CLI 规划、独立 AI 光标与即时人工接管" width="640" />
+  <img src="assets/demo/matedive-demo.gif" alt="MateDive 产品演示短片：悬浮胶囊、一句话指令、Safari 到备忘录跨应用协作与独立 AI 光标、即时人工接管及品牌收束" width="720" />
 </p>
 
 <p align="center">
-  <sub>产品核心流程动态演示（本地 Three.js 生成），展示悬浮唤醒、密码遮蔽、沙箱 CLI 规划、独立 AI 光标及即时人工接管。</sub>
+  <sub>产品概念演示短片（非真实桌面录屏），呈现 MateDive 的完整交互节奏：悬浮胶囊唤醒、一句话启动、独立 AI 光标跨应用协作，以及移动鼠标即刻接管控制权。</sub>
 </p>
 
 <details>

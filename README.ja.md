@@ -31,11 +31,11 @@
 ## 製品プレビュー
 
 <p align="center">
-  <img src="assets/demo/matedive-demo.gif" alt="MateDive アニメーションデモ：フローティングピル、隔離 CLI 計画、独立 AI カーソル、即時引き継ぎ" width="640" />
+  <img src="assets/demo/matedive-demo.gif" alt="MateDive プロダクトフィルム：フローティングピル、ひとことの依頼、Safari からメモへのクロスアプリ連携と独立 AI カーソル、即時引き継ぎ、ブランドエンドカード" width="720" />
 </p>
 
 <p align="center">
-  <sub>主要フローのアニメーションデモ（ローカル Three.js 生成）。フローティングピル、パスワードマスク、隔離 CLI 計画、独立 AI カーソル、即時ユーザー引き継ぎを示します。</sub>
+  <sub>MateDive の体験を示すアニメーションフィルム（実画面録画ではありません）。フローティングピル、ひとことの依頼、独立 AI カーソルによるアプリ間連携、マウス操作での即時引き継ぎを描きます。</sub>
 </p>
 
 <details>

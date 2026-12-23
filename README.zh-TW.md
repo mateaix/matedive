@@ -31,11 +31,11 @@
 ## 產品預覽
 
 <p align="center">
-  <img src="assets/demo/matedive-demo.gif" alt="MateDive 動態流程演示：懸浮膠囊、沙箱 CLI 規劃、獨立 AI 游標與即時人工接管" width="640" />
+  <img src="assets/demo/matedive-demo.gif" alt="MateDive 產品示範短片：懸浮膠囊、一句話指令、Safari 到備忘錄跨應用協作與獨立 AI 游標、即時接管及品牌收束" width="720" />
 </p>
 
 <p align="center">
-  <sub>產品核心流程動態演示（本機 Three.js 生成），展示懸浮喚醒、密碼遮蔽、沙箱 CLI 規劃、獨立 AI 游標及即時人工接管。</sub>
+  <sub>產品概念示範短片（非真實桌面錄影），呈現 MateDive 的完整互動節奏：懸浮膠囊喚醒、一句話啟動、獨立 AI 游標跨應用協作，以及移動滑鼠即刻接管控制權。</sub>
 </p>
 
 <details>

@@ -31,11 +31,11 @@
 ## Vista del producto
 
 <p align="center">
-  <img src="assets/demo/matedive-demo.gif" alt="Demostración animada de MateDive: píldora flotante, planificación CLI aislada, cursor IA independiente y toma de control instantánea" width="640" />
+  <img src="assets/demo/matedive-demo.gif" alt="Película de producto de MateDive: píldora flotante, instrucción en una frase, flujo de Safari a Notas con cursor IA independiente, toma de control instantánea y cierre de marca" width="720" />
 </p>
 
 <p align="center">
-  <sub>Recorrido animado del producto (generado localmente con Three.js) que ilustra la píldora flotante, el enmascarado de contraseñas, la planificación CLI aislada, el cursor IA y la toma de control inmediata.</sub>
+  <sub>Película animada del producto (no es una grabación real de pantalla) que ilustra el flujo de MateDive: píldora flotante, instrucción en una frase, ejecución entre apps con cursor IA independiente y toma de control inmediata.</sub>
 </p>
 
 <details>

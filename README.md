@@ -31,11 +31,11 @@
 ## Product Preview
 
 <p align="center">
-  <img src="assets/demo/matedive-demo.gif" alt="MateDive animated walkthrough: floating pill, sandboxed CLI plan, independent AI cursor, and instant human takeover" width="640" />
+  <img src="assets/demo/matedive-demo.gif" alt="MateDive product film: floating pill, single-sentence request, cross-app Safari to Notes workflow with AI cursor, instant human takeover, and brand resolution" width="720" />
 </p>
 
 <p align="center">
-  <sub>Animated product walkthrough (generated locally with Three.js) illustrating the floating pill, password masking, sandboxed CLI planning, AI cursor, and instant human takeover.</sub>
+  <sub>Animated product film illustrating the MateDive workflow (not a raw screen recording): floating pill, one-sentence request, cross-app execution with an independent AI cursor, and instant human takeover.</sub>
 </p>
 
 <details>
