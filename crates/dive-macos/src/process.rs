@@ -108,6 +108,28 @@ pub fn frontmost_app() -> Option<FrontmostApp> {
     None
 }
 
+/// Queries the bundle identifier for a running macOS process by PID.
+/// Returns `None` on non-macOS platforms, invalid PIDs, or processes without a bundle ID.
+pub fn bundle_id_for_pid(pid: u32) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        if pid == 0 || pid > i32::MAX as u32 {
+            return None;
+        }
+        use objc2_app_kit::NSRunningApplication;
+        objc2::rc::autoreleasepool(|_| {
+            let app =
+                NSRunningApplication::runningApplicationWithProcessIdentifier(pid as libc::pid_t)?;
+            app.bundleIdentifier().map(|s| s.to_string())
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// Activates a foreign macOS application by PID via `NSRunningApplication`.
 /// Never activates own PID or invalid PIDs.
 pub fn activate_app_pid(pid: u32) -> bool {

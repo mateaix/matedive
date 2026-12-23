@@ -144,14 +144,21 @@ enum CommandOutcome {
 struct TurnExecState<'a> {
     scope: dive_capture::CaptureScope,
     turns: u32,
+    effective_max_turns: u32,
     frame: Option<&'a dive_capture::Frame>,
     latest_table: Option<&'a ElementTable>,
     records: &'a mut Vec<DispatchRecord>,
     turn_summaries: &'a mut Vec<String>,
     turn_notes: &'a mut Vec<String>,
+    turn_mutating_cmds: &'a mut Vec<Command>,
     pending_inspect: &'a mut Option<dive_capture::Frame>,
     repeat_guard: &'a mut crate::guards::RepeatGuard,
+    send_guard: &'a mut crate::guards::SendGuard,
     any_mutating: bool,
+    run_mutating: bool,
+    any_draw: &'a mut bool,
+    any_say: &'a mut bool,
+    draw_only_refused: &'a mut bool,
     any_open: &'a mut bool,
     can_defer_turn: bool,
 }
@@ -860,6 +867,22 @@ impl Brain {
             return Ok(CommandOutcome::SteerInterrupt);
         }
         let is_done = matches!(cmd, Command::Done { .. });
+        if is_done
+            && matches!(self.session.mode(), Mode::Drive | Mode::Background)
+            && *state.any_draw
+            && !state.any_mutating
+            && !state.run_mutating
+            && !*state.any_say
+            && !*state.draw_only_refused
+            && state.turns < state.effective_max_turns
+        {
+            *state.draw_only_refused = true;
+            state.turn_notes.push(
+                "You wrote done after only drawing on the screen, and a drawing changes nothing in the app. If the task only asked to show it, reply with say \"<what you showed>\" then done. If it asks for an action, perform it with click/type/press/el_press, or explain what blocks you."
+                    .to_string(),
+            );
+            return Ok(CommandOutcome::EndTurn);
+        }
         if is_done && state.can_defer_turn && state.any_mutating {
             state.turn_notes.push(
                 "Deferred premature done after screen-changing action; inspect the refreshed screenshot first, then continue or emit done \"summary\" once verified."
@@ -976,7 +999,13 @@ impl Brain {
             });
             return Ok(CommandOutcome::Stuck);
         }
+        let mut active_elements: Option<Vec<dive_protocol::AxElement>> = None;
         let frame_for_decider = state.frame.cloned();
+        let repeat_send_reason = state.send_guard.should_confirm_repeat_send(
+            state.turns,
+            &cmd,
+            state.latest_table.map(|t| t.elements.as_slice()).unwrap_or(&[]),
+        );
         let mut rec = self
             .session
             .dispatch_with_escalation_in_frame(
@@ -986,7 +1015,13 @@ impl Brain {
                 Some(|c: &Command| {
                     let c = c.clone();
                     let f = frame_for_decider.clone();
-                    async move { self.check_decider(&c, f.as_ref()).await }
+                    let rs = repeat_send_reason.clone();
+                    async move {
+                        if let Some(reason) = rs {
+                            return Some(Verdict::Confirm { reason });
+                        }
+                        self.check_decider(&c, f.as_ref()).await
+                    }
                 }),
             )
             .await;
@@ -1019,6 +1054,12 @@ impl Brain {
                 summary = safe_command_summary(&rcmd);
                 target = rcmd.target_point();
                 let retry_frame = self.session.frames.latest().or_else(|| state.frame.cloned());
+                let retry_send_reason = state.send_guard.should_confirm_repeat_send(
+                    state.turns,
+                    &rcmd,
+                    &refreshed.elements,
+                );
+                active_elements = Some(refreshed.elements.clone());
                 rec = self
                     .session
                     .dispatch_with_escalation(
@@ -1027,7 +1068,13 @@ impl Brain {
                         Some(|c: &Command| {
                             let c = c.clone();
                             let f = retry_frame.clone();
-                            async move { self.check_decider(&c, f.as_ref()).await }
+                            let rs = retry_send_reason.clone();
+                            async move {
+                                if let Some(reason) = rs {
+                                    return Some(Verdict::Confirm { reason });
+                                }
+                                self.check_decider(&c, f.as_ref()).await
+                            }
                         }),
                     )
                     .await;
@@ -1135,11 +1182,21 @@ impl Brain {
         });
         state.turn_summaries.push(summary);
         if rec.executed && matches!(rec.verdict, Verdict::Allow) {
+            let note_els = active_elements
+                .as_deref()
+                .or_else(|| state.latest_table.map(|t| t.elements.as_slice()))
+                .unwrap_or(&[]);
+            state.send_guard.note_executed(state.turns, &rec.command, note_els);
+            if rec.command.is_mutating() {
+                state.turn_mutating_cmds.push(rec.command.clone());
+            }
             match &rec.command {
                 Command::Draw(d) => {
+                    *state.any_draw = true;
                     self.emit(HarnessEvent::DrawRequested { cmd: d.clone() });
                 }
                 Command::Say { text } => {
+                    *state.any_say = true;
                     let safe = dive_safety::redact(text, &[]);
                     self.emit(HarnessEvent::SpeakRequested { text: safe });
                 }
@@ -1542,6 +1599,10 @@ impl Brain {
         let mut last_sig: Option<String> = None;
         let mut pending_inspect: Option<dive_capture::Frame> = None;
         let mut repeat_guard = crate::guards::RepeatGuard::new();
+        let mut batch_repeat_guard = crate::guards::BatchRepeatGuard::new();
+        let mut send_guard = crate::guards::SendGuard::new();
+        let mut draw_only_refused = false;
+        let mut run_mutating = false;
         let mut progress_guard = crate::guards::ProgressGuard::new();
         let mut prev_el_count = if screen_unavailable {
             0
@@ -1758,8 +1819,11 @@ impl Brain {
             let mut preamble_saw_display_ok = false;
             let mut done = false;
             let mut any_mutating = false;
+            let mut any_draw = false;
+            let mut any_say = false;
             let mut any_open = false;
             let mut executed_count = 0usize;
+            let mut turn_mutating_cmds = Vec::new();
             let can_defer_turn = self.verify_after_mutation
                 && matches!(self.session.mode(), Mode::Drive | Mode::Background)
                 && turns < effective_max_turns;
@@ -1953,14 +2017,21 @@ impl Brain {
                             let mut exec_state = TurnExecState {
                                 scope,
                                 turns,
+                                effective_max_turns,
                                 frame: frame_opt.as_ref(),
                                 latest_table: latest_table.as_ref(),
                                 records: &mut records,
                                 turn_summaries: &mut turn_summaries,
                                 turn_notes: &mut turn_notes,
+                                turn_mutating_cmds: &mut turn_mutating_cmds,
                                 pending_inspect: &mut pending_inspect,
                                 repeat_guard: &mut repeat_guard,
+                                send_guard: &mut send_guard,
                                 any_mutating,
+                                run_mutating,
+                                any_draw: &mut any_draw,
+                                any_say: &mut any_say,
+                                draw_only_refused: &mut draw_only_refused,
                                 any_open: &mut any_open,
                                 can_defer_turn,
                             };
@@ -1970,6 +2041,7 @@ impl Brain {
                                         executed_count += 1;
                                         if mutating {
                                             any_mutating = true;
+                                            run_mutating = true;
                                         }
                                     }
                                     if is_done {
@@ -2253,14 +2325,21 @@ impl Brain {
                             let mut exec_state = TurnExecState {
                                 scope,
                                 turns,
+                                effective_max_turns,
                                 frame: frame_opt.as_ref(),
                                 latest_table: latest_table.as_ref(),
                                 records: &mut records,
                                 turn_summaries: &mut turn_summaries,
                                 turn_notes: &mut turn_notes,
+                                turn_mutating_cmds: &mut turn_mutating_cmds,
                                 pending_inspect: &mut pending_inspect,
                                 repeat_guard: &mut repeat_guard,
+                                send_guard: &mut send_guard,
                                 any_mutating,
+                                run_mutating,
+                                any_draw: &mut any_draw,
+                                any_say: &mut any_say,
+                                draw_only_refused: &mut draw_only_refused,
                                 any_open: &mut any_open,
                                 can_defer_turn,
                             };
@@ -2273,6 +2352,7 @@ impl Brain {
                                         executed_count += 1;
                                         if mutating {
                                             any_mutating = true;
+                                            run_mutating = true;
                                         }
                                     }
                                     if is_done {
@@ -2487,6 +2567,10 @@ impl Brain {
                 last_sig = None;
                 prev_el_count = el_count;
                 repeat_guard.reset();
+                batch_repeat_guard.reset();
+                send_guard.reset();
+                draw_only_refused = false;
+                run_mutating = false;
                 progress_guard.reset();
                 let assistant_msg = if turn_summaries.is_empty() {
                     "(interrupted by user steering)".to_string()
@@ -2518,8 +2602,9 @@ impl Brain {
                 prev_el_count = el_count;
                 let progress_blocked =
                     any_mutating && progress_guard.record_and_blocks(changed || el_changed);
+                let batch_blocked = batch_repeat_guard.record_turn_and_blocks(&turn_mutating_cmds);
 
-                if stall_streak >= MAX_STALL_TURNS || progress_blocked {
+                if stall_streak >= MAX_STALL_TURNS || progress_blocked || batch_blocked {
                     self.emit(HarnessEvent::Finished { status: RunStatus::Stuck, turns });
                     return Ok(RunReport {
                         status: RunStatus::Stuck,
@@ -5986,5 +6071,169 @@ mod tests {
         .unwrap_err();
         assert!(err.starts_with("invalid model command:"), "err={err}");
         assert_eq!(runaway_turns.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    struct ChangingCapture {
+        seq: std::sync::atomic::AtomicU64,
+    }
+
+    impl dive_capture::CaptureBackend for ChangingCapture {
+        fn displays(&self) -> Vec<dive_protocol::DisplayGeometry> {
+            vec![dive_protocol::DisplayGeometry {
+                id: 1,
+                width_pt: 1280.0,
+                height_pt: 800.0,
+                scale: 1.0,
+                origin: Point::new(0.0, 0.0),
+            }]
+        }
+
+        fn grab(&self, _scope: dive_capture::CaptureScope) -> Result<dive_capture::Frame, String> {
+            let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            Ok(dive_capture::Frame {
+                seq,
+                width: 1280,
+                height: 800,
+                captured_at: std::time::Instant::now(),
+                display: Some(dive_protocol::DisplayGeometry {
+                    id: 1,
+                    width_pt: 1280.0,
+                    height_pt: 800.0,
+                    scale: 1.0,
+                    origin: Point::new(0.0, 0.0),
+                }),
+                changed: true,
+                changed_rect: Some(Rect::new(0.0, 0.0, 1280.0, 800.0)),
+                jpeg: bytes::Bytes::new(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn oscillating_batch_stops_as_stuck_even_with_changing_frames() {
+        let mut backends = fake_backends();
+        backends.capture = Box::new(ChangingCapture { seq: std::sync::atomic::AtomicU64::new(0) });
+        let gov = Arc::new(LocalGovernance::new(None));
+        let session = Arc::new(Session::new(backends, gov));
+        session.set_mode_with_consent(Mode::Drive, true).await.unwrap();
+
+        struct OscProvider {
+            turn: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl Provider for OscProvider {
+            fn name(&self) -> &str {
+                "osc"
+            }
+            async fn stream(&self, _req: StreamRequest) -> Result<ProviderStream, ProviderError> {
+                let t = self.turn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let line = if t.is_multiple_of(2) { "click 100 100\n" } else { "click 200 200\n" };
+                Ok(Box::pin(futures_util::stream::iter(vec![
+                    Ok(StreamChunk::Plain(line.to_string())),
+                    Ok(StreamChunk::Done { truncated: false }),
+                ])))
+            }
+        }
+
+        let rep = Brain::new(
+            session,
+            Arc::new(OscProvider { turn: std::sync::atomic::AtomicUsize::new(0) }),
+            10,
+        )
+        .with_settle_delay(Duration::ZERO)
+        .run("keep toggling")
+        .await
+        .unwrap();
+        assert_eq!(rep.status, RunStatus::Stuck);
+        assert_eq!(rep.turns, 4);
+    }
+
+    #[tokio::test]
+    async fn repeat_send_in_later_turn_pauses_for_confirmation() {
+        struct MsgAx;
+        impl dive_action::AccessibilityBackend for MsgAx {
+            fn elements(&self, _scope: dive_capture::CaptureScope) -> Vec<AxElement> {
+                vec![AxElement {
+                    n: 1,
+                    role: "AXTextField".into(),
+                    title: Some("Message".into()),
+                    label: None,
+                    placeholder: None,
+                    id: None,
+                    value: None,
+                    help: None,
+                    ancestor: None,
+                    dialog: None,
+                    frame: Rect::new(20.0, 20.0, 240.0, 32.0),
+                    enabled: true,
+                    layer: None,
+                }]
+            }
+            fn perform_press(&self, _n: u32) -> Result<(), String> {
+                Ok(())
+            }
+            fn perform_focus(&self, _n: u32) -> Result<(), String> {
+                Ok(())
+            }
+            fn perform_type(&self, _n: u32, _text: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn secure_rects(&self, _scope: dive_capture::CaptureScope) -> Vec<Rect> {
+                Vec::new()
+            }
+        }
+
+        let mut backends = fake_backends();
+        backends.capture = Box::new(ChangingCapture { seq: std::sync::atomic::AtomicU64::new(0) });
+        backends.ax = Box::new(MsgAx);
+        let gov = Arc::new(LocalGovernance::new(None));
+        let session = Arc::new(Session::new(backends, gov));
+        session.set_mode_with_consent(Mode::Drive, true).await.unwrap();
+
+        let provider = Arc::new(FakeProvider::scripted(vec![
+            "type #1 \"hello\"\npress return\n".to_string(),
+            "type #1 \"hello again\"\npress return\n".to_string(),
+        ]));
+        let rep = Brain::new(session, provider, 4)
+            .with_settle_delay(Duration::ZERO)
+            .run("send a greeting")
+            .await
+            .unwrap();
+        assert_eq!(rep.status, RunStatus::NeedsConfirm);
+        assert_eq!(rep.turns, 2);
+        let (pending_cmd, reason) = rep.pending_confirm.expect("pending confirm");
+        assert!(matches!(pending_cmd, Command::Press { .. }));
+        assert!(reason.contains("send"), "unexpected reason: {reason}");
+    }
+
+    #[tokio::test]
+    async fn draw_only_done_defers_in_drive_but_completes_in_guide() {
+        let gov = Arc::new(LocalGovernance::new(None));
+        let session = Arc::new(Session::new(fake_backends(), gov));
+        session.set_mode_with_consent(Mode::Drive, true).await.unwrap();
+
+        let drive_provider = Arc::new(FakeProvider::scripted(vec![
+            "box 10 10 100 100\ndone \"highlighted\"\n".to_string(),
+            "click 60 60\ndone \"clicked\"\n".to_string(),
+        ]));
+        let rep_drive = Brain::new(session.clone(), drive_provider, 4)
+            .with_settle_delay(Duration::ZERO)
+            .run("click the button")
+            .await
+            .unwrap();
+        assert_eq!(rep_drive.status, RunStatus::Completed);
+        assert_eq!(rep_drive.turns, 2);
+
+        session.set_mode_with_consent(Mode::Guide, false).await.unwrap();
+        let guide_provider = Arc::new(FakeProvider::scripted(vec![
+            "box 10 10 100 100\ndone \"here\"\n".to_string(),
+        ]));
+        let rep_guide = Brain::new(session, guide_provider, 4)
+            .with_settle_delay(Duration::ZERO)
+            .run("show the button")
+            .await
+            .unwrap();
+        assert_eq!(rep_guide.status, RunStatus::Completed);
+        assert_eq!(rep_guide.turns, 1);
     }
 }

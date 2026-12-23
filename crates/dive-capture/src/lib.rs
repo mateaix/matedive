@@ -1,5 +1,9 @@
 //! Capture traits, frame ring buffer, 256x160 BT.601 luma change gate,
-//! password-field BGRA redaction, and JPEG encoding.
+//! password-field & password-manager window BGRA redaction, and JPEG encoding.
+
+pub mod privacy;
+
+pub use privacy::{WindowLayer, is_password_manager_window, visible_parts, visible_vault_rects};
 
 use bytes::Bytes;
 use dive_protocol::{DisplayGeometry, Rect};

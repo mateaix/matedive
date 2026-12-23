@@ -1,7 +1,8 @@
 //! Live Windows monitor/DPI enumeration, RAII GDI DIB screen capture, JPEG encoding,
 //! and `WDA_EXCLUDEFROMCAPTURE` HUD exclusion.
 
-use crate::{capture::plan_capture_budget, display};
+use crate::capture::{WinWindowMeta, plan_capture_budget, visible_password_manager_rects_px};
+use crate::display;
 use dive_capture::{
     CaptureBackend, CaptureScope, ChangeGate, Frame, encode_bgra_jpeg, mask_rects_bgra,
 };
@@ -11,16 +12,22 @@ use std::mem::size_of;
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::time::Instant;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GdiFlush, GetDC, GetMonitorInfoW,
-    HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
-    ReleaseDC, SRCCOPY, SelectObject,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, ClientToScreen, CreateCompatibleDC,
+    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GdiFlush, GetDC,
+    GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW,
+    MonitorFromWindow, ReleaseDC, SRCCOPY, SelectObject,
+};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetWindowDisplayAffinity, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    EnumWindows, GWL_EXSTYLE, GetClientRect, GetWindowDisplayAffinity, GetWindowLongW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_LAYERED,
+    WS_EX_TRANSPARENT,
 };
 
 struct ScreenDc(HDC);
@@ -163,6 +170,110 @@ pub fn enumerate_monitors() -> Result<Vec<DisplayGeometry>, String> {
             Err("EnumDisplayMonitors failed".to_string())
         }
     }
+}
+
+unsafe extern "system" fn collect_window_meta_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
+    if lparam == 0 {
+        return 0;
+    }
+    let list = unsafe { &mut *(lparam as *mut Vec<WinWindowMeta>) };
+    let visible = unsafe { IsWindowVisible(hwnd) } != 0;
+    if !visible {
+        return 1;
+    }
+    let iconic = unsafe { IsIconic(hwnd) } != 0;
+    if iconic {
+        return 1;
+    }
+    let mut rc = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rc) } == 0 {
+        return 1;
+    }
+    let w = rc.right.saturating_sub(rc.left);
+    let h = rc.bottom.saturating_sub(rc.top);
+    if w <= 0 || h <= 0 {
+        return 1;
+    }
+    let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+    let see_through = (ex_style & (WS_EX_LAYERED | WS_EX_TRANSPARENT)) != 0;
+    let mut affinity = WDA_NONE;
+    // Fail closed: if GetWindowDisplayAffinity fails (e.g. elevated window), treat as excluded
+    // so it cannot falsely subtract from a vault window stacked behind it.
+    let affinity_ok = unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) } != 0;
+    let excluded_from_capture = !affinity_ok || affinity != WDA_NONE;
+
+    let mut client_rc = RECT::default();
+    let mut client_origin = POINT::default();
+    let cover_bounds_px = if unsafe { GetClientRect(hwnd, &mut client_rc) } != 0
+        && unsafe { ClientToScreen(hwnd, &mut client_origin) } != 0
+        && client_rc.right > client_rc.left
+        && client_rc.bottom > client_rc.top
+    {
+        Some(Rect::new(
+            client_origin.x as f64,
+            client_origin.y as f64,
+            (client_rc.right - client_rc.left) as f64,
+            (client_rc.bottom - client_rc.top) as f64,
+        ))
+    } else {
+        None
+    };
+
+    let title_len = unsafe { GetWindowTextLengthW(hwnd) };
+    let title = if title_len > 0 {
+        let mut buf = vec![0u16; (title_len as usize).saturating_add(1)];
+        let copied = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        String::from_utf16_lossy(&buf[..copied.max(0) as usize])
+    } else {
+        String::new()
+    };
+
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    let process_name = if pid != 0 {
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            String::new()
+        } else {
+            let mut path_buf = vec![0u16; 1024];
+            let mut path_len = path_buf.len() as u32;
+            let ok = unsafe {
+                QueryFullProcessImageNameW(handle, 0, path_buf.as_mut_ptr(), &mut path_len)
+            };
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            if ok != 0 {
+                let full = String::from_utf16_lossy(&path_buf[..path_len as usize]);
+                full.rsplit(['\\', '/']).next().unwrap_or("").to_string()
+            } else {
+                String::new()
+            }
+        }
+    } else {
+        String::new()
+    };
+
+    list.push(WinWindowMeta {
+        visible,
+        iconic,
+        see_through,
+        excluded_from_capture,
+        process_name,
+        title,
+        bounds_px: Rect::new(rc.left as f64, rc.top as f64, w as f64, h as f64),
+        cover_bounds_px,
+    });
+    1
+}
+
+/// Enumerates visible password-manager windows in physical desktop pixels (front-to-back).
+pub fn enumerate_password_manager_rects_px() -> Vec<Rect> {
+    let mut metas: Vec<WinWindowMeta> = Vec::new();
+    let _ = unsafe { EnumWindows(Some(collect_window_meta_cb), (&raw mut metas) as LPARAM) };
+    visible_password_manager_rects_px(&metas)
 }
 
 /// Captures a physical-pixel virtual desktop rectangle into a tightly packed top-down BGRA buffer.
@@ -320,9 +431,11 @@ impl CaptureBackend for LiveWindowsCapture {
         let px_w = (primary.width_pt * primary.scale).round().max(1.0) as u32;
         let px_h = (primary.height_pt * primary.scale).round().max(1.0) as u32;
 
+        let vaults_before = enumerate_password_manager_rects_px();
         let mut bgra = capture_rect_bgra(px_x, px_y, px_w, px_h)?;
+        let vaults_after = enumerate_password_manager_rects_px();
         let mapping = Mapping::new(primary.clone(), px_w, px_h);
-        let masks: Vec<Rect> = self
+        let mut masks: Vec<Rect> = self
             .secure_rects
             .lock()
             .iter()
@@ -336,6 +449,12 @@ impl CaptureBackend for LiveWindowsCapture {
                 ),
             })
             .collect();
+        masks.extend(
+            vaults_before
+                .into_iter()
+                .chain(vaults_after)
+                .map(|r| Rect::new(r.x - f64::from(px_x), r.y - f64::from(px_y), r.w, r.h)),
+        );
         if !masks.is_empty() {
             mask_rects_bgra(&mut bgra, px_w, px_h, &masks);
         }

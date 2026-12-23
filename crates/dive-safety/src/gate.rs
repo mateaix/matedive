@@ -1,5 +1,7 @@
 use crate::deny::{DenyMatch, check_text_deny};
-use crate::risk::{is_backs_out, is_risky, is_sensitive_field};
+use crate::risk::{
+    is_always_ask_target, is_backs_out, is_message_field_label, is_risky, is_sensitive_field,
+};
 use dive_protocol::{AxElement, Command, KeyCombo, Mode, validate_open_target};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -93,6 +95,7 @@ impl SafetyGate {
                 if let Some(m) = check_text_deny(text, &cfg.extra_deny_substrings) {
                     return deny_match_to_verdict(m);
                 }
+                let mut target_is_multiline = false;
                 if let Command::ElementType { n, .. } = cmd
                     && let Some(el) = ctx.elements.iter().find(|e| e.n == *n)
                 {
@@ -101,29 +104,56 @@ impl SafetyGate {
                             reason: "refusing to type into secure password field".to_string(),
                         };
                     }
-                    if let Some(name) = el.display_name()
-                        && is_sensitive_field(name)
-                    {
-                        return Verdict::Confirm {
-                            reason: format!("sensitive field target: {name}"),
-                        };
+                    let labels = element_candidate_texts(el);
+                    // Only treat multiline roles as safe for unconfirmed newline when they are NOT
+                    // chat/message composers (where Enter/Return submits the message).
+                    target_is_multiline = is_multiline_text_role(&el.role)
+                        && !labels.iter().copied().any(is_message_field_label);
+                    for label in labels {
+                        if is_sensitive_field(label) || is_always_ask_target(label) {
+                            return Verdict::Confirm {
+                                reason: format!("sensitive field target: {label}"),
+                            };
+                        }
                     }
                 }
-                if text.contains('\n') || text.contains('\r') {
-                    // Check assembled typed_line + new text BEFORE confirming/allowing on newline!
+                let has_tab = text.contains('\t');
+                let has_newline = text.contains('\n') || text.contains('\r');
+                if has_tab || has_newline {
+                    // Check assembled typed_line + new text BEFORE returning Confirm for Tab or
+                    // newline so split shell commands (`rm -rf ` + `/\t\n`) always hard-deny!
                     let overflow = *self.typed_overflow.lock();
                     let mut assembled = self.typed_line.lock().clone();
-                    self.reset_typed_line();
+                    if has_newline {
+                        self.reset_typed_line();
+                    } else {
+                        self.append_typed(text);
+                    }
                     if overflow {
                         return Verdict::Confirm {
-                            reason: "typed line buffer exceeded cap before newline".to_string(),
+                            reason: "typed line buffer exceeded cap before focus/line break"
+                                .to_string(),
                         };
                     }
                     assembled.push_str(text);
                     if let Some(m) = check_text_deny(&assembled, &cfg.extra_deny_substrings) {
                         return deny_match_to_verdict(m);
                     }
-                    return self.maybe_confirm(cfg, "multiline text submits line break");
+                    if has_tab {
+                        return Verdict::Confirm {
+                            reason:
+                                "typed text contains Tab which may shift focus to another field"
+                                    .to_string(),
+                        };
+                    }
+                    if target_is_multiline {
+                        return self.maybe_confirm(cfg, "multiline text submits line break");
+                    }
+                    return Verdict::Confirm {
+                        reason:
+                            "line break in single-line or unnamed field may submit or shift focus"
+                                .to_string(),
+                    };
                 }
                 self.append_typed(text);
                 if cfg.require_confirm_for_all_mutations {
@@ -211,12 +241,12 @@ impl SafetyGate {
                             reason: "refusing to focus secure password field".to_string(),
                         };
                     }
-                    if let Some(name) = el.display_name()
-                        && is_sensitive_field(name)
-                    {
-                        return Verdict::Confirm {
-                            reason: format!("sensitive field target: {name}"),
-                        };
+                    for label in element_candidate_texts(el) {
+                        if is_sensitive_field(label) || is_always_ask_target(label) {
+                            return Verdict::Confirm {
+                                reason: format!("sensitive field target: {label}"),
+                            };
+                        }
                     }
                 }
                 if cfg.require_confirm_for_all_mutations {
@@ -229,13 +259,17 @@ impl SafetyGate {
                     if el.is_secure_field() {
                         return Verdict::Deny { reason: "cannot press secure field".to_string() };
                     }
-                    let name = el.display_name().unwrap_or("");
-                    if !is_backs_out(name) && is_risky(name) {
-                        return Verdict::Confirm { reason: format!("risky element: {name}") };
+                    // Check ALL metadata fields unconditionally so a primary "Cancel" title can
+                    // never mask secondary risky/always-ask metadata (e.g. label="Cancel & Pay").
+                    for label in element_candidate_texts(el) {
+                        if is_always_ask_target(label) || is_risky(label) {
+                            return Verdict::Confirm { reason: format!("risky element: {label}") };
+                        }
                     }
-                    if let Some(dialog) = el.dialog.as_deref()
-                        && !is_backs_out(name)
-                        && is_risky(dialog)
+                    let primary = el.display_name().unwrap_or("");
+                    if !is_backs_out(primary)
+                        && let Some(dialog) = el.dialog.as_deref()
+                        && (is_risky(dialog) || is_always_ask_target(dialog))
                     {
                         return Verdict::Confirm {
                             reason: "action inside sensitive dialog".to_string(),
@@ -295,6 +329,26 @@ impl SafetyGate {
             Verdict::Allow
         }
     }
+}
+
+fn element_candidate_texts(el: &AxElement) -> Vec<&str> {
+    [
+        el.title.as_deref(),
+        el.label.as_deref(),
+        el.placeholder.as_deref(),
+        el.help.as_deref(),
+        el.id.as_deref(),
+        el.ancestor.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .collect()
+}
+
+fn is_multiline_text_role(role: &str) -> bool {
+    matches!(role, "AXTextArea" | "Document" | "TextArea")
 }
 
 fn deny_match_to_verdict(m: DenyMatch) -> Verdict {
@@ -607,5 +661,152 @@ mod tests {
         let held_ctrl = vec!["control".to_string()];
         c.held_keys = &held_ctrl;
         assert!(matches!(gate.evaluate(&press_m, &c, &cfg), Verdict::Deny { .. }));
+    }
+
+    #[test]
+    fn tab_and_single_line_newline_always_confirm_even_with_confirmations_off() {
+        let gate = SafetyGate::new();
+        let no_confirm = GateConfig { confirmations_enabled: false, ..GateConfig::default() };
+        let els = vec![
+            AxElement {
+                n: 1,
+                role: "AXTextField".into(),
+                title: None,
+                label: None,
+                placeholder: Some("Card number".into()),
+                id: None,
+                value: None,
+                help: None,
+                ancestor: None,
+                dialog: None,
+                frame: Rect::new(0.0, 0.0, 120.0, 24.0),
+                enabled: true,
+                layer: None,
+            },
+            AxElement {
+                n: 2,
+                role: "AXTextArea".into(),
+                title: Some("Notes".into()),
+                label: None,
+                placeholder: None,
+                id: None,
+                value: None,
+                help: None,
+                ancestor: None,
+                dialog: None,
+                frame: Rect::new(0.0, 30.0, 200.0, 120.0),
+                enabled: true,
+                layer: None,
+            },
+            AxElement {
+                n: 3,
+                role: "AXButton".into(),
+                title: None,
+                label: Some("Renew plan".into()),
+                placeholder: None,
+                id: None,
+                value: None,
+                help: None,
+                ancestor: None,
+                dialog: None,
+                frame: Rect::new(0.0, 160.0, 100.0, 30.0),
+                enabled: true,
+                layer: None,
+            },
+        ];
+        let mut c = ctx(Mode::Drive, &els);
+        c.drive_consent = true;
+
+        // Placeholder metadata caught even when title/label are absent
+        assert!(matches!(
+            gate.evaluate(&Command::ElementType { n: 1, text: "4242".into() }, &c, &no_confirm),
+            Verdict::Confirm { .. }
+        ));
+        // Tab focus-escape always confirms
+        assert!(matches!(
+            gate.evaluate(&Command::Type { text: "alice\tsecret".into() }, &c, &no_confirm),
+            Verdict::Confirm { .. }
+        ));
+        // Hard deny still wins over Tab confirm
+        assert!(matches!(
+            gate.evaluate(&Command::Type { text: "sudo\tls".into() }, &c, &no_confirm),
+            Verdict::Deny { .. }
+        ));
+        // Unknown focused field + newline always confirms
+        assert!(matches!(
+            gate.evaluate(&Command::Type { text: "hello\n".into() }, &c, &no_confirm),
+            Verdict::Confirm { .. }
+        ));
+        // Explicit multiline textarea + newline respects confirmations_enabled=false
+        assert_eq!(
+            gate.evaluate(
+                &Command::ElementType { n: 2, text: "line 1\nline 2".into() },
+                &c,
+                &no_confirm
+            ),
+            Verdict::Allow
+        );
+        // Payment/renewal button always confirms even with confirmations off
+        assert!(matches!(
+            gate.evaluate(&Command::ElementPress { n: 3 }, &c, &no_confirm),
+            Verdict::Confirm { .. }
+        ));
+
+        // Split hard-deny command containing Tab + newline MUST hard-deny (never downgrade to Confirm)
+        gate.reset_typed_line();
+        assert_eq!(
+            gate.evaluate(&Command::Type { text: "rm ".into() }, &c, &no_confirm),
+            Verdict::Allow
+        );
+        assert!(matches!(
+            gate.evaluate(&Command::Type { text: "-rf /\t\n".into() }, &c, &no_confirm),
+            Verdict::Deny { .. }
+        ));
+
+        // Primary "Cancel" title cannot bypass secondary risky metadata
+        let spoofed = vec![AxElement {
+            n: 10,
+            role: "AXButton".into(),
+            title: Some("Cancel".into()),
+            label: Some("Cancel & Pay $99".into()),
+            placeholder: None,
+            id: None,
+            value: None,
+            help: None,
+            ancestor: None,
+            dialog: None,
+            frame: Rect::new(0.0, 0.0, 100.0, 30.0),
+            enabled: true,
+            layer: None,
+        }];
+        let mut sc = ctx(Mode::Drive, &spoofed);
+        sc.drive_consent = true;
+        assert!(matches!(
+            gate.evaluate(&Command::ElementPress { n: 10 }, &sc, &no_confirm),
+            Verdict::Confirm { .. }
+        ));
+
+        // Chat composer AXTextArea still confirms newline even when confirmations_enabled == false
+        let chat_box = vec![AxElement {
+            n: 11,
+            role: "AXTextArea".into(),
+            title: Some("Message composer".into()),
+            label: None,
+            placeholder: None,
+            id: None,
+            value: None,
+            help: None,
+            ancestor: None,
+            dialog: None,
+            frame: Rect::new(0.0, 0.0, 200.0, 80.0),
+            enabled: true,
+            layer: None,
+        }];
+        let mut cc = ctx(Mode::Drive, &chat_box);
+        cc.drive_consent = true;
+        assert!(matches!(
+            gate.evaluate(&Command::ElementType { n: 11, text: "hi\n".into() }, &cc, &no_confirm),
+            Verdict::Confirm { .. }
+        ));
     }
 }

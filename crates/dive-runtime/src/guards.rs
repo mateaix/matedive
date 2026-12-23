@@ -1,12 +1,16 @@
 //! Runtime safety guards preventing runaway repeat clicks, stalled loops, and budget overruns.
 
-use dive_protocol::Command;
+use dive_protocol::{AxElement, Command, KeyCombo};
 use parking_lot::Mutex;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const DEFAULT_REPEAT_ACTION_LIMIT: usize = 4;
+pub const DEFAULT_REPEAT_BATCH_LIMIT: usize = 3;
 pub const DEFAULT_REPEAT_CLICK_TOLERANCE_PX: f64 = 8.0;
 pub const DEFAULT_PROGRESS_STALL_LIMIT: u32 = 3;
+const MAX_BATCH_HISTORY: usize = 8;
+const MAX_SENT_KEYS: usize = 64;
 /// Conservative default tariff (micro-USD per 1,000 tokens) used for remote providers
 /// when the wire stream does not report exact billing metadata.
 pub const DEFAULT_REMOTE_INPUT_MICRO_PER_1K: u64 = 3_000;
@@ -62,6 +66,278 @@ fn commands_equivalent(a: &Command, b: &Command) -> bool {
                 && (ay - by).abs() <= DEFAULT_REPEAT_CLICK_TOLERANCE_PX
         }
         _ => a == b,
+    }
+}
+
+fn fnv1a_64_hex(s: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+fn bucket_px(v: f64) -> i64 {
+    if !v.is_finite() {
+        return i64::MIN;
+    }
+    (v / DEFAULT_REPEAT_CLICK_TOLERANCE_PX).floor() as i64
+}
+
+fn batch_command_fingerprint(cmd: &Command) -> String {
+    match cmd {
+        Command::Move { x, y } => format!("move({},{})", bucket_px(*x), bucket_px(*y)),
+        Command::Click { x, y, button, count } => {
+            format!("click({},{},{button:?},x{count})", bucket_px(*x), bucket_px(*y))
+        }
+        Command::DoubleClick { x, y } => format!("double({},{})", bucket_px(*x), bucket_px(*y)),
+        Command::Drag { x1, y1, x2, y2 } => {
+            format!(
+                "drag({},{},{},{})",
+                bucket_px(*x1),
+                bucket_px(*y1),
+                bucket_px(*x2),
+                bucket_px(*y2)
+            )
+        }
+        Command::Scroll { x, y, dx, dy } => {
+            format!("scroll({},{},{dx:.0},{dy:.0})", bucket_px(*x), bucket_px(*y))
+        }
+        Command::Press { combo } => format!("press({})", combo.canonical()),
+        Command::ElementPress { n } => format!("el_press(#{n})"),
+        Command::ElementFocus { n } => format!("el_focus(#{n})"),
+        // Never retain raw typed text in batch fingerprints.
+        Command::Type { text } => {
+            format!("type(len={},h={})", text.chars().count(), fnv1a_64_hex(text))
+        }
+        Command::ElementType { n, text } => {
+            format!("el_type(#{n},len={},h={})", text.chars().count(), fnv1a_64_hex(text))
+        }
+        Command::Open { target } => format!("open(h={})", fnv1a_64_hex(target)),
+        Command::Hold { target } => format!("hold({target:?})"),
+        Command::Release { target } => format!("release({target:?})"),
+        Command::Copy { rect } => {
+            format!(
+                "copy({},{},{},{})",
+                bucket_px(rect.x),
+                bucket_px(rect.y),
+                bucket_px(rect.w),
+                bucket_px(rect.h)
+            )
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+/// Detects repeated multi-command turn batches (`[A, A, A]`) and 2-turn oscillating loops
+/// (`[A, B, A, B]` where `A != B`) without storing raw typed text.
+#[derive(Debug, Default)]
+pub struct BatchRepeatGuard {
+    history: VecDeque<String>,
+}
+
+impl BatchRepeatGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.history.clear();
+    }
+
+    /// Records a turn's executed commands (filtering to mutating commands only) and returns
+    /// `true` when either 3 consecutive identical batches or an `[A, B, A, B]` oscillation occurs.
+    pub fn record_turn_and_blocks(&mut self, cmds: &[Command]) -> bool {
+        let mut parts = Vec::new();
+        for cmd in cmds {
+            if cmd.is_mutating() {
+                parts.push(batch_command_fingerprint(cmd));
+            }
+        }
+        if parts.is_empty() {
+            return false;
+        }
+        let sig = parts.join(";");
+        if self.history.len() >= MAX_BATCH_HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(sig);
+
+        let len = self.history.len();
+        if len >= DEFAULT_REPEAT_BATCH_LIMIT {
+            let tail = &self.history[len - 1];
+            let all_same =
+                (2..=DEFAULT_REPEAT_BATCH_LIMIT).all(|offset| self.history[len - offset] == *tail);
+            if all_same {
+                return true;
+            }
+        }
+        if len >= 4 {
+            let a1 = &self.history[len - 4];
+            let b1 = &self.history[len - 3];
+            let a2 = &self.history[len - 2];
+            let b2 = &self.history[len - 1];
+            if a1 != b1 && a1 == a2 && b1 == b2 {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn is_send_shortcut(combo: &KeyCombo) -> bool {
+    matches!(
+        combo.canonical().as_str(),
+        "command+return" | "shift+command+d" | "control+return" | "option+s"
+    )
+}
+
+fn is_return_combo(combo: &KeyCombo) -> bool {
+    combo.key == "return" || matches!(combo.canonical().as_str(), "control+m" | "control+j")
+}
+
+fn element_all_labels(el: &AxElement) -> Vec<&str> {
+    [
+        el.title.as_deref(),
+        el.label.as_deref(),
+        el.placeholder.as_deref(),
+        el.help.as_deref(),
+        el.id.as_deref(),
+        el.ancestor.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .collect()
+}
+
+/// Prevents accidental double-sends across turns (e.g. a model retrying `Send` or `cmd+return`
+/// after not noticing the first message already went through). Never stores raw typed text.
+#[derive(Debug, Default)]
+pub struct SendGuard {
+    first_send_turn: Option<u32>,
+    sent_keys: Vec<String>,
+    typed_in_message_field: bool,
+    typed_in_search_field: bool,
+    typed_in_unnamed_field: bool,
+}
+
+impl SendGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn classify_send(&self, cmd: &Command, elements: &[AxElement]) -> Option<String> {
+        match cmd {
+            Command::Press { combo } => {
+                if is_send_shortcut(combo) {
+                    return Some(format!("press({})", combo.canonical()));
+                }
+                if is_return_combo(combo) {
+                    if self.typed_in_search_field && !self.typed_in_message_field {
+                        return None;
+                    }
+                    if self.typed_in_message_field {
+                        return Some("return(message)".to_string());
+                    }
+                    if self.typed_in_unnamed_field {
+                        return Some("return(unnamed)".to_string());
+                    }
+                }
+                None
+            }
+            Command::ElementPress { n } => {
+                let el = elements.iter().find(|e| e.n == *n)?;
+                // Do not short-circuit on primary `is_backs_out` so secondary metadata
+                // like `label="Cancel & Send"` cannot bypass SendGuard.
+                if element_all_labels(el).into_iter().any(dive_safety::is_send_label) {
+                    Some(format!("el_press(#{n})"))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns a confirmation reason when executing `cmd` would repeat a send action after an
+    /// earlier turn already sent or repeat the exact same send key within the current turn.
+    pub fn should_confirm_repeat_send(
+        &self,
+        turn: u32,
+        cmd: &Command,
+        elements: &[AxElement],
+    ) -> Option<String> {
+        let key = self.classify_send(cmd, elements)?;
+        let earlier_turn_sent = self.first_send_turn.is_some_and(|t| t < turn);
+        let same_key_sent = self.sent_keys.iter().any(|k| k == &key);
+        if earlier_turn_sent || same_key_sent {
+            Some(
+                "repeating a send action after an earlier send already executed; confirm before sending again"
+                    .to_string(),
+            )
+        } else {
+            None
+        }
+    }
+
+    /// Updates typing/send state after an executed command.
+    pub fn note_executed(&mut self, turn: u32, cmd: &Command, elements: &[AxElement]) {
+        if let Some(key) = self.classify_send(cmd, elements) {
+            if self.first_send_turn.is_none() {
+                self.first_send_turn = Some(turn);
+            }
+            if !self.sent_keys.iter().any(|k| k == &key) && self.sent_keys.len() < MAX_SENT_KEYS {
+                self.sent_keys.push(key);
+            }
+            self.typed_in_message_field = false;
+            self.typed_in_search_field = false;
+            self.typed_in_unnamed_field = false;
+            return;
+        }
+        match cmd {
+            Command::ElementType { n, .. } => {
+                if let Some(el) = elements.iter().find(|e| e.n == *n) {
+                    let labels = element_all_labels(el);
+                    if labels.iter().copied().any(dive_safety::is_search_label) {
+                        self.typed_in_search_field = true;
+                        self.typed_in_message_field = false;
+                        self.typed_in_unnamed_field = false;
+                    } else if labels.iter().copied().any(dive_safety::is_message_field_label) {
+                        self.typed_in_message_field = true;
+                        self.typed_in_search_field = false;
+                        self.typed_in_unnamed_field = false;
+                    } else {
+                        self.typed_in_unnamed_field = true;
+                    }
+                } else {
+                    self.typed_in_unnamed_field = true;
+                }
+            }
+            Command::Type { .. } => {
+                self.typed_in_unnamed_field = true;
+            }
+            Command::Click { .. }
+            | Command::DoubleClick { .. }
+            | Command::Drag { .. }
+            | Command::ElementFocus { .. } => {
+                self.typed_in_message_field = false;
+                self.typed_in_search_field = false;
+                self.typed_in_unnamed_field = false;
+            }
+            Command::Press { combo } if combo.key == "tab" => {
+                self.typed_in_message_field = false;
+                self.typed_in_search_field = false;
+                self.typed_in_unnamed_field = false;
+            }
+            _ => {}
+        }
     }
 }
 
@@ -218,5 +494,133 @@ mod tests {
         // Unlimited allows freely.
         b.set_limit_micro_usd(None);
         assert!(b.check().is_ok());
+    }
+
+    #[test]
+    fn batch_repeat_guard_catches_identical_and_oscillating_batches_without_leaking_text() {
+        let secret = "super-secret-password-value";
+        let fp = batch_command_fingerprint(&Command::Type { text: secret.into() });
+        assert!(!fp.contains(secret));
+        assert!(fp.starts_with("type(len="));
+
+        // 3 consecutive identical multi-step batches
+        let mut g = BatchRepeatGuard::new();
+        let batch_a = vec![
+            Command::Click { x: 100.0, y: 100.0, button: MouseButton::Left, count: 1 },
+            Command::Press {
+                combo: dive_protocol::parse_combo("return", dive_protocol::Platform::Macos)
+                    .unwrap(),
+            },
+        ];
+        let batch_a_near = vec![
+            Command::Click { x: 102.0, y: 98.0, button: MouseButton::Left, count: 1 },
+            Command::Press {
+                combo: dive_protocol::parse_combo("return", dive_protocol::Platform::Macos)
+                    .unwrap(),
+            },
+        ];
+        assert!(!g.record_turn_and_blocks(&batch_a));
+        assert!(!g.record_turn_and_blocks(&[])); // non-mutating turn ignored
+        assert!(!g.record_turn_and_blocks(&batch_a_near));
+        assert!(g.record_turn_and_blocks(&batch_a));
+
+        // 2-turn oscillation [A, B, A, B]
+        g.reset();
+        let batch_b = vec![click(300.0, 300.0, MouseButton::Left, 1)];
+        assert!(!g.record_turn_and_blocks(&batch_a));
+        assert!(!g.record_turn_and_blocks(&batch_b));
+        assert!(!g.record_turn_and_blocks(&batch_a));
+        assert!(g.record_turn_and_blocks(&batch_b));
+    }
+
+    #[test]
+    fn send_guard_allows_first_send_and_confirms_repeat_but_skips_search_return() {
+        let mut g = SendGuard::new();
+        let els = vec![
+            AxElement {
+                n: 1,
+                role: "AXTextField".into(),
+                title: Some("Message".into()),
+                label: None,
+                placeholder: None,
+                id: None,
+                value: None,
+                help: None,
+                ancestor: None,
+                dialog: None,
+                frame: dive_protocol::Rect::new(0.0, 0.0, 200.0, 30.0),
+                enabled: true,
+                layer: None,
+            },
+            AxElement {
+                n: 2,
+                role: "AXButton".into(),
+                title: Some("Send".into()),
+                label: None,
+                placeholder: None,
+                id: None,
+                value: None,
+                help: None,
+                ancestor: None,
+                dialog: None,
+                frame: dive_protocol::Rect::new(210.0, 0.0, 60.0, 30.0),
+                enabled: true,
+                layer: None,
+            },
+            AxElement {
+                n: 3,
+                role: "AXSearchField".into(),
+                title: Some("Search chats".into()),
+                label: None,
+                placeholder: None,
+                id: None,
+                value: None,
+                help: None,
+                ancestor: None,
+                dialog: None,
+                frame: dive_protocol::Rect::new(0.0, 40.0, 200.0, 30.0),
+                enabled: true,
+                layer: None,
+            },
+        ];
+        let ret = Command::Press {
+            combo: dive_protocol::parse_combo("return", dive_protocol::Platform::Macos).unwrap(),
+        };
+        let type_msg = Command::ElementType { n: 1, text: "hi".into() };
+        let press_send = Command::ElementPress { n: 2 };
+        let type_search = Command::ElementType { n: 3, text: "alice".into() };
+
+        // Turn 1: typing into message + return is allowed once
+        assert!(g.should_confirm_repeat_send(1, &type_msg, &els).is_none());
+        g.note_executed(1, &type_msg, &els);
+        assert!(g.should_confirm_repeat_send(1, &ret, &els).is_none());
+        g.note_executed(1, &ret, &els);
+
+        // Turn 2: pressing Send again MUST confirm
+        assert!(g.should_confirm_repeat_send(2, &press_send, &els).is_some());
+
+        // Turn 2: Return inside search field does NOT trigger repeat-send
+        g.note_executed(2, &type_search, &els);
+        assert!(g.should_confirm_repeat_send(2, &ret, &els).is_none());
+
+        // Reset clears send history (e.g. after user steering)
+        g.reset();
+        assert!(g.should_confirm_repeat_send(3, &press_send, &els).is_none());
+
+        // Unnamed `type` + `return` records send on Turn 1 and confirms on Turn 2.
+        let raw_type = Command::Type { text: "hello".into() };
+        g.note_executed(1, &raw_type, &els);
+        assert!(g.should_confirm_repeat_send(1, &ret, &els).is_none());
+        g.note_executed(1, &ret, &els);
+        g.note_executed(2, &raw_type, &els);
+        assert!(g.should_confirm_repeat_send(2, &ret, &els).is_some());
+
+        // Search -> Tab -> Return does NOT stay stuck in search-exempt state.
+        g.note_executed(2, &type_search, &els);
+        let tab = Command::Press {
+            combo: dive_protocol::parse_combo("tab", dive_protocol::Platform::Macos).unwrap(),
+        };
+        g.note_executed(2, &tab, &els);
+        assert!(g.should_confirm_repeat_send(2, &ret, &els).is_none());
     }
 }

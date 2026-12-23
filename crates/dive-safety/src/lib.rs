@@ -20,5 +20,6 @@ pub use interrupt::{
 };
 pub use redact::{error_text, redact};
 pub use risk::{
-    is_backs_out, is_risky, is_sensitive_field, risk_score, strip_invisible_and_fold_homoglyphs,
+    is_always_ask_target, is_backs_out, is_message_field_label, is_risky, is_search_label,
+    is_send_label, is_sensitive_field, risk_score, strip_invisible_and_fold_homoglyphs,
 };

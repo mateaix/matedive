@@ -65,7 +65,7 @@ const RISK_LATIN_WORDS: &[&str] = &[
     "deploy",
     "reset",
     "format",
-    // es / fr / de / pt / ru
+    // es / fr / de / pt / ru / hi-latn (Hinglish)
     "enviar",
     "eliminar",
     "borrar",
@@ -85,6 +85,14 @@ const RISK_LATIN_WORDS: &[&str] = &[
     "удалить",
     "оплатить",
     "купить",
+    "bhejo",
+    "bhejein",
+    "bhejna",
+    "mitao",
+    "hatao",
+    "bhugtan",
+    "kharido",
+    "kharidna",
 ];
 
 const RISK_CJK_AND_OTHER: &[&str] = &[
@@ -243,8 +251,175 @@ fn is_sensitive_field_normalized(norm: &str) -> bool {
     })
 }
 
+const ALWAYS_ASK_LATIN_TERMS: &[&str] = &[
+    // Credentials / auth
+    "password",
+    "passwd",
+    "passcode",
+    "passphrase",
+    "pwd",
+    "pin",
+    "otp",
+    "2fa",
+    "mfa",
+    "totp",
+    "verification code",
+    "security code",
+    "recovery code",
+    "backup code",
+    "seed phrase",
+    "recovery phrase",
+    "private key",
+    "api key",
+    "secret",
+    "token",
+    "credential",
+    "credentials",
+    "sign in",
+    "signin",
+    "log in",
+    "login",
+    "logon",
+    "contrasena",
+    "iniciar sesion",
+    // Payments / purchases
+    "pay",
+    "purchase",
+    "buy",
+    "checkout",
+    "confirm payment",
+    "place order",
+    "submit order",
+    "renew",
+    "top up",
+    "choose plan",
+    "upgrade plan",
+    "subscribe",
+    "place bid",
+    "transfer",
+    "wire",
+    "charge",
+    "donate",
+    "card number",
+    "credit card",
+    "cvv",
+    "cvc",
+    "iban",
+    "routing",
+    "pagar",
+    "comprar",
+    "bhugtan",
+    "kharido",
+    "kharidna",
+    // Signatures / authorizations
+    "sign",
+    "signature",
+    "authorize",
+    "approve transaction",
+    "firmar",
+    "autorizar",
+];
+
+const ALWAYS_ASK_NON_LATIN_TERMS: &[&str] = &[
+    // zh
+    "密码",
+    "验证码",
+    "登录",
+    "支付",
+    "付款",
+    "购买",
+    "转账",
+    "续费",
+    "充值",
+    "签名",
+    "签字",
+    "授权",
+    // ja
+    "パスワード",
+    "ログイン",
+    "支払",
+    "購入",
+    "振込",
+    "署名",
+    // ko
+    "비밀번호",
+    "로그인",
+    "결제",
+    "구매",
+    "이체",
+    "서명",
+];
+
+const SEND_LATIN_WORDS: &[&str] = &[
+    "send",
+    "submit",
+    "post",
+    "reply",
+    "publish",
+    "enviar",
+    "envoyer",
+    "senden",
+    "отправить",
+    "bhejo",
+    "bhejein",
+];
+
+const SEND_NON_LATIN_TERMS: &[&str] = &["发送", "送信", "보내기", "إرسال", "भेजें"];
+
+const SEARCH_LATIN_WORDS: &[&str] =
+    &["search", "find", "filter", "lookup", "address", "url", "buscar"];
+
+const SEARCH_NON_LATIN_TERMS: &[&str] = &["搜索", "查找", "検索", "검색"];
+
+const MESSAGE_FIELD_LATIN_WORDS: &[&str] =
+    &["message", "reply", "compose", "comment", "chat", "post", "dm", "body", "mensaje"];
+
+const MESSAGE_FIELD_NON_LATIN_TERMS: &[&str] =
+    &["消息", "回复", "评论", "メッセージ", "返信", "메시지", "답장"];
+
 pub fn is_sensitive_field(text: &str) -> bool {
     is_sensitive_field_normalized(&strip_invisible_and_fold_homoglyphs(text))
+}
+
+/// Returns `true` for credential, payment/purchase, or signature/authorization targets that
+/// MUST always ask for explicit confirmation even when `confirmations_enabled == false`.
+pub fn is_always_ask_target(text: &str) -> bool {
+    let norm = strip_invisible_and_fold_homoglyphs(text);
+    if norm.trim().is_empty() || is_backs_out_normalized(&norm) {
+        return false;
+    }
+    ALWAYS_ASK_LATIN_TERMS.iter().any(|term| has_word(&norm, term))
+        || ALWAYS_ASK_NON_LATIN_TERMS.iter().any(|term| norm.contains(term))
+}
+
+/// Returns `true` when an element label describes a send/submit/post/reply action.
+pub fn is_send_label(text: &str) -> bool {
+    let norm = strip_invisible_and_fold_homoglyphs(text);
+    if norm.trim().is_empty() || is_backs_out_normalized(&norm) {
+        return false;
+    }
+    SEND_LATIN_WORDS.iter().any(|term| has_word(&norm, term))
+        || SEND_NON_LATIN_TERMS.iter().any(|term| norm.contains(term))
+}
+
+/// Returns `true` when an element label describes a search/filter/address input field.
+pub fn is_search_label(text: &str) -> bool {
+    let norm = strip_invisible_and_fold_homoglyphs(text);
+    if norm.trim().is_empty() {
+        return false;
+    }
+    SEARCH_LATIN_WORDS.iter().any(|term| has_word(&norm, term))
+        || SEARCH_NON_LATIN_TERMS.iter().any(|term| norm.contains(term))
+}
+
+/// Returns `true` when an element label describes a message/compose/comment/reply field.
+pub fn is_message_field_label(text: &str) -> bool {
+    let norm = strip_invisible_and_fold_homoglyphs(text);
+    if norm.trim().is_empty() {
+        return false;
+    }
+    MESSAGE_FIELD_LATIN_WORDS.iter().any(|term| has_word(&norm, term))
+        || MESSAGE_FIELD_NON_LATIN_TERMS.iter().any(|term| norm.contains(term))
 }
 
 #[cfg(test)]
@@ -266,5 +441,27 @@ mod tests {
         assert!(is_backs_out("Cancel"));
         assert!(!is_risky("Cancel"));
         assert!(!is_risky("Search documentation"));
+        // Hinglish Latin-script risk words
+        assert!(is_risky("bhejo message"));
+        assert!(is_risky("mitao file"));
+        assert!(is_risky("bhugtan karein"));
+        assert!(is_risky("kharido abhi"));
+        // Always-ask credential / payment / signature floor
+        assert!(is_always_ask_target("Sign in"));
+        assert!(is_always_ask_target("Renew subscription"));
+        assert!(is_always_ask_target("Top up balance"));
+        assert!(is_always_ask_target("Choose plan"));
+        assert!(is_always_ask_target("Place bid"));
+        assert!(is_always_ask_target("Authorize transfer"));
+        assert!(is_always_ask_target("Digital Signature"));
+        assert!(is_always_ask_target("立即续费"));
+        assert!(!is_always_ask_target("Cancel"));
+        assert!(!is_always_ask_target("Open Settings"));
+        // Send / search / message field helpers
+        assert!(is_send_label("Send message"));
+        assert!(is_send_label("bhejo"));
+        assert!(!is_send_label("Cancel"));
+        assert!(is_search_label("Search chats"));
+        assert!(is_message_field_label("Compose reply"));
     }
 }

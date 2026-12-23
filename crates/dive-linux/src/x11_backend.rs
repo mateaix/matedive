@@ -4,6 +4,7 @@
 //! process probe, and XInput2 takeover / double-Escape monitor with XTEST-device filtering.
 
 use crate::keys;
+use crate::session::{X11WindowMeta, visible_x11_password_manager_rects_px};
 use dive_action::{
     AccessibilityBackend, Backends, HeldState, InputBackend, PlannedEvent, PlatformCapabilities,
     ProcessProbe,
@@ -29,7 +30,7 @@ use x11rb::protocol::Event;
 use x11rb::protocol::randr::ConnectionExt as RandrExt;
 use x11rb::protocol::xinput::{self, ConnectionExt as XInputExt, KeyEventFlags, XIEventMask};
 use x11rb::protocol::xproto::{
-    ConnectionExt as XProtoExt, ImageFormat, ImageOrder, Screen, Window,
+    AtomEnum, ConnectionExt as XProtoExt, ImageFormat, ImageOrder, MapState, Screen, Window,
 };
 use x11rb::protocol::xtest::ConnectionExt as XTestExt;
 use x11rb::rust_connection::RustConnection;
@@ -126,6 +127,173 @@ fn normalize_ximage_to_bgra(
     }
 }
 
+fn intern_atom(conn: &RustConnection, name: &str) -> Option<u32> {
+    conn.intern_atom(false, name.as_bytes()).ok()?.reply().ok().map(|r| r.atom)
+}
+
+fn read_x11_string_prop(conn: &RustConnection, win: Window, atom: u32) -> Option<String> {
+    let reply = conn.get_property(false, win, atom, AtomEnum::ANY, 0, 1024).ok()?.reply().ok()?;
+    if reply.value.is_empty() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&reply.value).trim_end_matches('\0').to_string())
+}
+
+fn enumerate_x11_password_manager_rects_px(conn: &RustConnection, root: Window) -> Vec<Rect> {
+    let own_pid = std::process::id();
+    let stacking_atom = intern_atom(conn, "_NET_CLIENT_LIST_STACKING");
+    let stacking_wins: Vec<Window> = stacking_atom
+        .and_then(|atom| {
+            conn.get_property(false, root, atom, AtomEnum::WINDOW, 0, 4096)
+                .ok()?
+                .reply()
+                .ok()
+                .and_then(|r| {
+                    r.value32().map(|it| it.collect::<Vec<Window>>()).filter(|v| !v.is_empty())
+                })
+        })
+        .unwrap_or_default();
+    let tree_wins: Vec<Window> = conn
+        .query_tree(root)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|t| t.children)
+        .unwrap_or_default();
+    let mut windows: Vec<Window> =
+        if stacking_wins.is_empty() { tree_wins.clone() } else { stacking_wins };
+    let seen: HashSet<Window> = windows.iter().copied().collect();
+    // Include viewable override_redirect popups (pinentry, gcr-prompter, quick-fill overlays)
+    // which EWMH `_NET_CLIENT_LIST_STACKING` omits.
+    for w in tree_wins {
+        if seen.contains(&w) {
+            continue;
+        }
+        if let Some(a) = conn.get_window_attributes(w).ok().and_then(|c| c.reply().ok())
+            && a.override_redirect
+            && a.map_state == MapState::VIEWABLE
+        {
+            windows.push(w);
+        }
+    }
+
+    let state_atom = intern_atom(conn, "_NET_WM_STATE");
+    let hidden_atom = intern_atom(conn, "_NET_WM_STATE_HIDDEN");
+    let net_name_atom = intern_atom(conn, "_NET_WM_NAME");
+    let pid_atom = intern_atom(conn, "_NET_WM_PID");
+    let wm_class_atom: u32 = AtomEnum::WM_CLASS.into();
+    let wm_name_atom: u32 = AtomEnum::WM_NAME.into();
+    let opacity_atom = intern_atom(conn, "_NET_WM_WINDOW_OPACITY");
+
+    let mut metas = Vec::with_capacity(windows.len());
+    for win in windows {
+        let Some(attrs) = conn.get_window_attributes(win).ok().and_then(|c| c.reply().ok()) else {
+            continue;
+        };
+        if attrs.map_state != MapState::VIEWABLE {
+            continue;
+        }
+        let hidden = match (state_atom, hidden_atom) {
+            (Some(sa), Some(ha)) => conn
+                .get_property(false, win, sa, AtomEnum::ATOM, 0, 64)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .and_then(|r| r.value32().map(|mut it| it.any(|a| a == ha)))
+                .unwrap_or(false),
+            _ => false,
+        };
+        if hidden {
+            continue;
+        }
+        let Some(geom) = conn.get_geometry(win).ok().and_then(|c| c.reply().ok()) else {
+            continue;
+        };
+        if geom.width == 0 || geom.height == 0 {
+            continue;
+        }
+        let Some(origin) =
+            conn.translate_coordinates(win, root, 0, 0).ok().and_then(|c| c.reply().ok())
+        else {
+            continue;
+        };
+        let mut names = Vec::new();
+        let mut pid_opt: Option<u32> = None;
+        let read_win_meta =
+            |target: Window, names_out: &mut Vec<String>, pid_out: &mut Option<u32>| {
+                if let Some(cls) = read_x11_string_prop(conn, target, wm_class_atom) {
+                    for part in cls.split('\0').filter(|s| !s.is_empty()) {
+                        names_out.push(part.to_string());
+                    }
+                }
+                if let Some(pa) = pid_atom
+                    && let Some(pid) = conn
+                        .get_property(false, target, pa, AtomEnum::CARDINAL, 0, 1)
+                        .ok()
+                        .and_then(|c| c.reply().ok())
+                        .and_then(|r| r.value32().and_then(|mut it| it.next()))
+                {
+                    *pid_out = Some(pid);
+                    if let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+                        let comm = comm.trim();
+                        if !comm.is_empty() {
+                            names_out.push(comm.to_string());
+                        }
+                    }
+                }
+            };
+        read_win_meta(win, &mut names, &mut pid_opt);
+        let mut title = net_name_atom
+            .and_then(|a| read_x11_string_prop(conn, win, a))
+            .or_else(|| read_x11_string_prop(conn, win, wm_name_atom))
+            .unwrap_or_default();
+        // When falling back to `query_tree(root)`, top-level entries are often WM reparenting
+        // frames with empty properties; inspect direct children (depth 1) for client identity.
+        if names.is_empty()
+            && title.is_empty()
+            && let Some(sub) = conn.query_tree(win).ok().and_then(|c| c.reply().ok())
+        {
+            for child in sub.children {
+                read_win_meta(child, &mut names, &mut pid_opt);
+                if title.is_empty() {
+                    title = net_name_atom
+                        .and_then(|a| read_x11_string_prop(conn, child, a))
+                        .or_else(|| read_x11_string_prop(conn, child, wm_name_atom))
+                        .unwrap_or_default();
+                }
+            }
+        }
+        // Fail closed on cover eligibility for own windows, override-redirect popups,
+        // 32-bit ARGB windows, and non-opaque `_NET_WM_WINDOW_OPACITY`.
+        let opaque = pid_opt != Some(own_pid)
+            && !attrs.override_redirect
+            && geom.depth != 32
+            && opacity_atom
+                .and_then(|oa| {
+                    conn.get_property(false, win, oa, AtomEnum::CARDINAL, 0, 1)
+                        .ok()?
+                        .reply()
+                        .ok()?
+                        .value32()
+                        .and_then(|mut it| it.next())
+                })
+                .is_none_or(|v| v == u32::MAX);
+
+        metas.push(X11WindowMeta {
+            viewable: true,
+            hidden: false,
+            opaque,
+            names,
+            title,
+            bounds_px: Rect::new(
+                f64::from(origin.dst_x),
+                f64::from(origin.dst_y),
+                f64::from(geom.width),
+                f64::from(geom.height),
+            ),
+        });
+    }
+    visible_x11_password_manager_rects_px(&metas)
+}
+
 struct CaptureInner {
     seq: u64,
     gate: ChangeGate,
@@ -171,11 +339,13 @@ impl CaptureBackend for LiveX11Capture {
         let width = primary.width_pt.round().clamp(1.0, f64::from(u16::MAX)) as u16;
         let height = primary.height_pt.round().clamp(1.0, f64::from(u16::MAX)) as u16;
 
+        let vaults_before = enumerate_x11_password_manager_rects_px(&conn, root);
         let img = conn
             .get_image(ImageFormat::Z_PIXMAP, root, gx, gy, width, height, !0u32)
             .map_err(|e| format!("X11 GetImage send failed: {e}"))?
             .reply()
             .map_err(|e| format!("X11 GetImage reply failed: {e}"))?;
+        let vaults_after = enumerate_x11_password_manager_rects_px(&conn, root);
 
         if img.depth != 24 && img.depth != 32 {
             return Err(format!("unsupported X11 color depth: {} (expected 24 or 32)", img.depth));
@@ -184,7 +354,7 @@ impl CaptureBackend for LiveX11Capture {
         let h = usize::from(height);
         let mut bgra = normalize_ximage_to_bgra(&img.data, w, h, conn.setup().image_byte_order)?;
         let mapping = Mapping::new(primary.clone(), u32::from(width), u32::from(height));
-        let masks: Vec<Rect> = self
+        let mut masks: Vec<Rect> = self
             .secure_rects
             .lock()
             .iter()
@@ -193,6 +363,12 @@ impl CaptureBackend for LiveX11Capture {
                 None => *r,
             })
             .collect();
+        masks.extend(
+            vaults_before
+                .into_iter()
+                .chain(vaults_after)
+                .map(|r| Rect::new(r.x - f64::from(gx), r.y - f64::from(gy), r.w, r.h)),
+        );
         if !masks.is_empty() {
             mask_rects_bgra(&mut bgra, u32::from(width), u32::from(height), &masks);
         }

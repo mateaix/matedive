@@ -1,8 +1,40 @@
 //! Linux display-server detection, session capability policy, and X11 compositor grab guards.
 
 use dive_action::PlatformCapabilities;
-use dive_protocol::Platform;
+use dive_capture::{WindowLayer, is_password_manager_window, visible_vault_rects};
+use dive_protocol::{Platform, Rect};
 use serde::{Deserialize, Serialize};
+
+/// Pure metadata for a mapped X11 window (stacking order: bottom-to-top).
+#[derive(Debug, Clone, PartialEq)]
+pub struct X11WindowMeta {
+    pub viewable: bool,
+    pub hidden: bool,
+    pub opaque: bool,
+    pub names: Vec<String>,
+    pub title: String,
+    pub bounds_px: Rect,
+}
+
+/// Computes visible root-pixel rectangles of password-manager windows from a
+/// bottom-to-top X11 stacking list (`_NET_CLIENT_LIST_STACKING`).
+pub fn visible_x11_password_manager_rects_px(bottom_to_top: &[X11WindowMeta]) -> Vec<Rect> {
+    let layers: Vec<WindowLayer> = bottom_to_top
+        .iter()
+        .rev()
+        .filter(|w| w.viewable && !w.hidden)
+        .map(|w| WindowLayer {
+            bounds: w.bounds_px,
+            is_vault: w
+                .names
+                .iter()
+                .any(|n| is_password_manager_window(None, Some(n), Some(&w.title)))
+                || (w.names.is_empty() && is_password_manager_window(None, None, Some(&w.title))),
+            opaque_cover: w.opaque,
+        })
+        .collect();
+    visible_vault_rects(&layers)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -220,5 +252,32 @@ mod tests {
 
         assert!(validate_x11_fullscreen_grab(false).is_ok());
         assert!(validate_x11_fullscreen_grab(true).is_err());
+    }
+
+    #[test]
+    fn visible_x11_password_manager_rects_reverses_bottom_to_top_stacking() {
+        let bottom_to_top = vec![
+            X11WindowMeta {
+                viewable: true,
+                hidden: false,
+                opaque: true,
+                names: vec!["keepassxc".into()],
+                title: "Passwords.kdbx".into(),
+                bounds_px: Rect::new(100.0, 100.0, 500.0, 400.0),
+            },
+            // Opaque window above covering the left 200px of KeePassXC.
+            X11WindowMeta {
+                viewable: true,
+                hidden: false,
+                opaque: true,
+                names: vec!["firefox".into()],
+                title: "Docs".into(),
+                bounds_px: Rect::new(100.0, 100.0, 200.0, 400.0),
+            },
+        ];
+        assert_eq!(
+            visible_x11_password_manager_rects_px(&bottom_to_top),
+            vec![Rect::new(300.0, 100.0, 300.0, 400.0)]
+        );
     }
 }

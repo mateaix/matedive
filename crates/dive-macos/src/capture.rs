@@ -61,6 +61,34 @@ pub fn select_excluded_window_indices(owner_pids: &[i32], own_pid: u32) -> Vec<u
         .collect()
 }
 
+/// Minimal window identity metadata used to decide `SCContentFilter` exclusions.
+pub struct WindowExclusionEntry<'a> {
+    pub pid: i32,
+    pub bundle_id: Option<&'a str>,
+    pub app_name: Option<&'a str>,
+    pub title: Option<&'a str>,
+}
+
+/// Returns indices of windows to exclude from full-display `SCContentFilter` captures:
+/// MateDive's own windows (when `exclude_own` is true) AND every password-manager or
+/// system credential window (always excluded regardless of `exclude_own`).
+pub fn select_fullscreen_excluded_window_indices(
+    windows: &[WindowExclusionEntry<'_>],
+    own_pid: u32,
+    exclude_own: bool,
+) -> Vec<usize> {
+    windows
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, w)| {
+            let is_own = exclude_own && w.pid > 0 && w.pid as u32 == own_pid;
+            let is_vault =
+                dive_capture::is_password_manager_window(w.bundle_id, w.app_name, w.title);
+            (is_own || is_vault).then_some(idx)
+        })
+        .collect()
+}
+
 /// Computes a display-clipped, padded union bounding box of a target app's layer-0 windows
 /// (matching Freefall's `CaptureSource.cropRegion`). Returns `None` if no valid window
 /// intersects `display` or the resulting region is smaller than 64×64 pt.
@@ -264,6 +292,8 @@ pub struct MacCapture {
     stream_retry_after: Mutex<Option<Instant>>,
     #[cfg(target_os = "macos")]
     last_consumed_stream_id: AtomicU64,
+    #[cfg(target_os = "macos")]
+    last_vault_window_ids: Mutex<Vec<u32>>,
 }
 
 impl MacCapture {
@@ -285,6 +315,8 @@ impl MacCapture {
             stream_retry_after: Mutex::new(None),
             #[cfg(target_os = "macos")]
             last_consumed_stream_id: AtomicU64::new(0),
+            #[cfg(target_os = "macos")]
+            last_vault_window_ids: Mutex::new(Vec::new()),
         }
     }
 
@@ -325,6 +357,8 @@ impl MacCapture {
     fn grab_via_stream_or_watchdog(
         &self,
         scope: CaptureScope,
+        vault_ids_before: &[u32],
+        grab_started: Instant,
     ) -> Result<(Vec<u8>, u32, u32, Option<DisplayGeometry>), String> {
         let displays = self.displays();
         let exclude_own = self.exclude_own_windows.load(Ordering::SeqCst);
@@ -343,6 +377,16 @@ impl MacCapture {
         };
         let area_tol = if matches!(scope, CaptureScope::Private(_)) { 8.0 } else { 0.5 };
 
+        let vault_changed = {
+            let mut prev = self.last_vault_window_ids.lock();
+            if *prev != vault_ids_before {
+                *prev = vault_ids_before.to_vec();
+                true
+            } else {
+                false
+            }
+        };
+
         let mut reuse_shared: Option<Arc<stream::StreamShared>> = None;
         let mut stale_to_drop: Option<stream::ActiveStream> = None;
         {
@@ -351,7 +395,7 @@ impl MacCapture {
                 let geom_ok = desired_area
                     .as_ref()
                     .is_none_or(|d| same_geom_tol(&active.display_geom, d, area_tol));
-                let matches = same_scope(active.scope, scope) && geom_ok;
+                let matches = same_scope(active.scope, scope) && geom_ok && !vault_changed;
                 if matches && !active.shared.stopped.load(Ordering::SeqCst) {
                     reuse_shared = Some(active.shared.clone());
                 } else {
@@ -439,7 +483,9 @@ impl MacCapture {
             let last_cb = *shared.last_callback.lock();
             let latest_frame = shared.latest.lock().clone();
             let latest_at = latest_frame.as_ref().map(|f| f.received_at);
-            let is_new_frame = latest_frame.as_ref().is_some_and(|f| f.frame_id > last_seen);
+            let is_new_frame = latest_frame
+                .as_ref()
+                .is_some_and(|f| f.frame_id > last_seen && f.received_at >= grab_started);
             if is_new_frame
                 && !should_use_watchdog(last_cb, latest_at, errored, now, QUIET_STREAM_THRESHOLD)
                 && let Some(frame) = latest_frame
@@ -492,26 +538,41 @@ impl CaptureBackend for MacCapture {
                 self.stop_stream();
                 return Err("target process exited or PID was reused".to_string());
             }
+            let bundle_id = crate::process::bundle_id_for_pid(binding.pid);
+            if dive_capture::is_password_manager_window(bundle_id.as_deref(), None, None) {
+                self.stop_stream();
+                return Err("refusing to capture password manager window in Private scope".into());
+            }
         }
 
         #[cfg(target_os = "macos")]
         {
-            let (raw_bgra, raw_w, raw_h, display) = self.grab_via_stream_or_watchdog(scope)?;
+            let own_pid = std::process::id();
+            let grab_started = Instant::now();
+            let (vault_ids_before, vault_before) =
+                crate::windows::list_password_manager_snapshot(own_pid);
+            let (raw_bgra, raw_w, raw_h, display) =
+                self.grab_via_stream_or_watchdog(scope, &vault_ids_before, grab_started)?;
+            let vault_after = crate::windows::list_password_manager_mask_rects(own_pid);
             let (mut bgra, w, h) = downscale_bgra(&raw_bgra, raw_w, raw_h, self.max_edge);
             if w == 0 || h == 0 || w > u16::MAX as u32 || h > u16::MAX as u32 {
                 return Err("captured frame dimensions invalid".to_string());
             }
 
-            let global_secure = self.secure_rects.lock().clone();
-            if !global_secure.is_empty() {
+            let mut all_masks = self.secure_rects.lock().clone();
+            all_masks.extend(vault_before);
+            all_masks.extend(vault_after);
+            if !all_masks.is_empty() {
                 let Some(disp) = &display else {
-                    return Err("cannot mask secure fields without display geometry".to_string());
+                    return Err(
+                        "cannot mask sensitive regions without display geometry".to_string()
+                    );
                 };
                 let Some(mapping) = dive_protocol::Mapping::new(disp.clone(), w, h) else {
-                    return Err("cannot mask secure fields without valid mapping".to_string());
+                    return Err("cannot mask sensitive regions without valid mapping".to_string());
                 };
                 let shot_rects: Vec<Rect> =
-                    global_secure.into_iter().map(|r| mapping.rect_to_shot(r)).collect();
+                    all_masks.into_iter().map(|r| mapping.rect_to_shot(r)).collect();
                 mask_rects_bgra(&mut bgra, w, h, &shot_rects);
             }
 
@@ -858,28 +919,48 @@ mod stream {
         let mut source_rect_rel: Option<objc2_core_foundation::CGRect> = None;
         let filter = match scope {
             CaptureScope::FullScreen => {
-                let empty_or_own = if exclude_own {
-                    let own_pid = std::process::id();
-                    let wins = unsafe { content.windows() };
-                    let mut owner_pids = Vec::with_capacity(wins.count());
-                    for i in 0..wins.count() {
-                        let w = wins.objectAtIndex(i);
-                        let pid: i32 =
-                            unsafe { w.owningApplication().map(|a| a.processID()).unwrap_or(0) };
-                        owner_pids.push(pid);
-                    }
-                    let excluded_idxs = select_excluded_window_indices(&owner_pids, own_pid);
-                    let excluded_wins: Vec<_> =
-                        excluded_idxs.into_iter().map(|i| wins.objectAtIndex(i)).collect();
-                    NSArray::from_retained_slice(&excluded_wins)
-                } else {
+                let own_pid = std::process::id();
+                let wins = unsafe { content.windows() };
+                struct OwnedEntry {
+                    pid: i32,
+                    bundle_id: Option<String>,
+                    app_name: Option<String>,
+                    title: Option<String>,
+                }
+                let mut entries: Vec<OwnedEntry> = Vec::with_capacity(wins.count());
+                for i in 0..wins.count() {
+                    let w = wins.objectAtIndex(i);
+                    let app = unsafe { w.owningApplication() };
+                    let pid: i32 = app.as_ref().map(|a| unsafe { a.processID() }).unwrap_or(0);
+                    let bundle_id =
+                        app.as_ref().map(|a| unsafe { a.bundleIdentifier() }.to_string());
+                    let app_name = app.as_ref().map(|a| unsafe { a.applicationName() }.to_string());
+                    let title = unsafe { w.title() }.map(|s| s.to_string());
+                    entries.push(OwnedEntry { pid, bundle_id, app_name, title });
+                }
+                let refs: Vec<WindowExclusionEntry<'_>> = entries
+                    .iter()
+                    .map(|e| WindowExclusionEntry {
+                        pid: e.pid,
+                        bundle_id: e.bundle_id.as_deref(),
+                        app_name: e.app_name.as_deref(),
+                        title: e.title.as_deref(),
+                    })
+                    .collect();
+                let excluded_idxs =
+                    select_fullscreen_excluded_window_indices(&refs, own_pid, exclude_own);
+                let excluded_wins: Vec<_> =
+                    excluded_idxs.into_iter().map(|i| wins.objectAtIndex(i)).collect();
+                let excluded_arr = if excluded_wins.is_empty() {
                     NSArray::new()
+                } else {
+                    NSArray::from_retained_slice(&excluded_wins)
                 };
                 unsafe {
                     SCContentFilter::initWithDisplay_excludingWindows(
                         SCContentFilter::alloc(),
                         &display,
-                        &empty_or_own,
+                        &excluded_arr,
                     )
                 }
             }
@@ -1098,28 +1179,47 @@ fn capture_sck_bgra(
     let mut source_rect_rel: Option<objc2_core_foundation::CGRect> = None;
     let filter = match scope {
         CaptureScope::FullScreen => {
-            let empty_or_own = if exclude_own {
-                let own_pid = std::process::id();
-                let wins = unsafe { content.windows() };
-                let mut owner_pids = Vec::with_capacity(wins.count());
-                for i in 0..wins.count() {
-                    let w = wins.objectAtIndex(i);
-                    let pid: i32 =
-                        unsafe { w.owningApplication().map(|a| a.processID()).unwrap_or(0) };
-                    owner_pids.push(pid);
-                }
-                let excluded_idxs = select_excluded_window_indices(&owner_pids, own_pid);
-                let excluded_wins: Vec<_> =
-                    excluded_idxs.into_iter().map(|i| wins.objectAtIndex(i)).collect();
-                NSArray::from_retained_slice(&excluded_wins)
-            } else {
+            let own_pid = std::process::id();
+            let wins = unsafe { content.windows() };
+            struct OwnedEntry {
+                pid: i32,
+                bundle_id: Option<String>,
+                app_name: Option<String>,
+                title: Option<String>,
+            }
+            let mut entries: Vec<OwnedEntry> = Vec::with_capacity(wins.count());
+            for i in 0..wins.count() {
+                let w = wins.objectAtIndex(i);
+                let app = unsafe { w.owningApplication() };
+                let pid: i32 = app.as_ref().map(|a| unsafe { a.processID() }).unwrap_or(0);
+                let bundle_id = app.as_ref().map(|a| unsafe { a.bundleIdentifier() }.to_string());
+                let app_name = app.as_ref().map(|a| unsafe { a.applicationName() }.to_string());
+                let title = unsafe { w.title() }.map(|s| s.to_string());
+                entries.push(OwnedEntry { pid, bundle_id, app_name, title });
+            }
+            let refs: Vec<WindowExclusionEntry<'_>> = entries
+                .iter()
+                .map(|e| WindowExclusionEntry {
+                    pid: e.pid,
+                    bundle_id: e.bundle_id.as_deref(),
+                    app_name: e.app_name.as_deref(),
+                    title: e.title.as_deref(),
+                })
+                .collect();
+            let excluded_idxs =
+                select_fullscreen_excluded_window_indices(&refs, own_pid, exclude_own);
+            let excluded_wins: Vec<_> =
+                excluded_idxs.into_iter().map(|i| wins.objectAtIndex(i)).collect();
+            let excluded_arr = if excluded_wins.is_empty() {
                 NSArray::new()
+            } else {
+                NSArray::from_retained_slice(&excluded_wins)
             };
             unsafe {
                 SCContentFilter::initWithDisplay_excludingWindows(
                     SCContentFilter::alloc(),
                     &display,
-                    &empty_or_own,
+                    &excluded_arr,
                 )
             }
         }
@@ -1301,6 +1401,44 @@ mod tests {
     fn excludes_only_own_process_window_indices() {
         assert_eq!(select_excluded_window_indices(&[100, 42, -1, 0, 42, 99], 42), vec![1, 4]);
         assert!(select_excluded_window_indices(&[100, 200], 42).is_empty());
+    }
+
+    #[test]
+    fn excludes_password_managers_even_when_exclude_own_is_false() {
+        let windows = vec![
+            WindowExclusionEntry {
+                pid: 42,
+                bundle_id: Some("dev.matedive.app"),
+                app_name: Some("MateDive"),
+                title: Some("HUD"),
+            },
+            WindowExclusionEntry {
+                pid: 100,
+                bundle_id: Some("com.1password.1password"),
+                app_name: Some("1Password"),
+                title: Some("Vault"),
+            },
+            WindowExclusionEntry {
+                pid: 101,
+                bundle_id: Some("com.google.Chrome"),
+                app_name: Some("Google Chrome"),
+                title: Some("Docs"),
+            },
+            WindowExclusionEntry {
+                pid: 102,
+                bundle_id: Some("com.apple.systempreferences"),
+                app_name: Some("System Settings"),
+                title: Some("Passwords"),
+            },
+            WindowExclusionEntry {
+                pid: 103,
+                bundle_id: Some("com.apple.SecurityAgent"),
+                app_name: Some("SecurityAgent"),
+                title: Some("Unlock"),
+            },
+        ];
+        assert_eq!(select_fullscreen_excluded_window_indices(&windows, 42, true), vec![0, 1, 3, 4]);
+        assert_eq!(select_fullscreen_excluded_window_indices(&windows, 42, false), vec![1, 3, 4]);
     }
 
     #[test]

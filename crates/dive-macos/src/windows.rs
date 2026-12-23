@@ -11,6 +11,46 @@ pub struct WindowInfo {
     pub layer: i32,
 }
 
+/// Extended front-to-back window metadata used to compute password-manager blackout masks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CaptureWindowMeta {
+    pub pid: u32,
+    pub owner_name: String,
+    pub bundle_id: Option<String>,
+    pub title: String,
+    pub bounds: Rect,
+    pub layer: i32,
+    pub alpha: f64,
+    pub sharing_state: i32,
+}
+
+/// Computes visible rectangles of password-manager and system credential windows from
+/// front-to-back `CaptureWindowMeta` entries.
+///
+/// Any `layer >= 0` window matching a password manager or credential prompt is masked so
+/// overlays such as SecurityAgent or 1Password Quick Access cannot leak secrets. Only
+/// opaque, capture-shared, layer-0 foreign windows count as covering windows behind them.
+pub fn password_manager_mask_rects_from_meta(
+    windows: &[CaptureWindowMeta],
+    own_pid: u32,
+) -> Vec<Rect> {
+    let layers: Vec<dive_capture::WindowLayer> = windows
+        .iter()
+        .map(|w| {
+            let is_vault = w.layer >= 0
+                && dive_capture::is_password_manager_window(
+                    w.bundle_id.as_deref(),
+                    Some(&w.owner_name),
+                    Some(&w.title),
+                );
+            let opaque_cover =
+                w.layer == 0 && w.alpha >= 1.0 && w.sharing_state != 0 && w.pid != own_pid;
+            dive_capture::WindowLayer { bounds: w.bounds, is_vault, opaque_cover }
+        })
+        .collect();
+    dive_capture::visible_vault_rects(&layers)
+}
+
 /// Returns the topmost layer-0 System Settings window bounds if currently on-screen.
 pub fn system_settings_window_bounds(windows: &[WindowInfo]) -> Option<Rect> {
     windows
@@ -295,6 +335,172 @@ pub fn list_onscreen_windows() -> Vec<WindowInfo> {
     Vec::new()
 }
 
+/// Lists visible rectangles and owning window IDs of on-screen password-manager and system
+/// credential windows in Quartz top-left global points (front-to-back occlusion applied).
+#[cfg(target_os = "macos")]
+pub fn list_password_manager_snapshot(own_pid: u32) -> (Vec<u32>, Vec<Rect>) {
+    use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFString};
+    use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFGetTypeID(cf: *const c_void) -> usize;
+        fn CFBooleanGetTypeID() -> usize;
+        fn CFBooleanGetValue(b: *const c_void) -> bool;
+        fn CFDictionaryGetTypeID() -> usize;
+        fn CFNumberGetTypeID() -> usize;
+        fn CFStringGetTypeID() -> usize;
+    }
+
+    unsafe fn dict_get_raw(dict: &CFDictionary, key: &str) -> Option<*const c_void> {
+        let cf_key = CFString::from_str(key);
+        let key_ptr: *const c_void = cf_key.as_ref() as *const CFString as *const c_void;
+        let ptr = unsafe { dict.value(key_ptr) };
+        if ptr.is_null() { None } else { Some(ptr) }
+    }
+
+    unsafe fn dict_get_i64(dict: &CFDictionary, key: &str) -> Option<i64> {
+        let raw = unsafe { dict_get_raw(dict, key)? };
+        if unsafe { CFGetTypeID(raw) != CFNumberGetTypeID() } {
+            return None;
+        }
+        unsafe { &*(raw as *const CFNumber) }.as_i64()
+    }
+
+    unsafe fn dict_get_f64(dict: &CFDictionary, key: &str) -> Option<f64> {
+        let raw = unsafe { dict_get_raw(dict, key)? };
+        if unsafe { CFGetTypeID(raw) != CFNumberGetTypeID() } {
+            return None;
+        }
+        unsafe { &*(raw as *const CFNumber) }.as_f64()
+    }
+
+    unsafe fn dict_get_bool(dict: &CFDictionary, key: &str) -> Option<bool> {
+        let raw = unsafe { dict_get_raw(dict, key)? };
+        if unsafe { CFGetTypeID(raw) != CFBooleanGetTypeID() } {
+            return None;
+        }
+        let _ = std::mem::size_of::<CFBoolean>();
+        Some(unsafe { CFBooleanGetValue(raw) })
+    }
+
+    unsafe fn dict_get_string(dict: &CFDictionary, key: &str) -> Option<String> {
+        let raw = unsafe { dict_get_raw(dict, key)? };
+        if unsafe { CFGetTypeID(raw) != CFStringGetTypeID() } {
+            return None;
+        }
+        Some(unsafe { &*(raw as *const CFString) }.to_string())
+    }
+
+    let opts = CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+    let Some(arr) = CGWindowListCopyWindowInfo(opts, 0) else {
+        return (Vec::new(), Vec::new());
+    };
+    let count = arr.count().max(0);
+    let dict_tid = unsafe { CFDictionaryGetTypeID() };
+    let mut bundle_cache: HashMap<u32, Option<String>> = HashMap::new();
+    let mut metas = Vec::with_capacity(count as usize);
+    let mut vault_window_ids = Vec::new();
+
+    for i in 0..count {
+        let raw = unsafe { arr.value_at_index(i) };
+        if raw.is_null() || unsafe { CFGetTypeID(raw) } != dict_tid {
+            continue;
+        }
+        let dict = unsafe { &*(raw as *const CFDictionary) };
+        if unsafe { dict_get_bool(dict, "kCGWindowIsOnscreen") } == Some(false) {
+            continue;
+        }
+        let Some(pid_i64) = (unsafe { dict_get_i64(dict, "kCGWindowOwnerPID") }) else {
+            continue;
+        };
+        let Ok(pid) = u32::try_from(pid_i64) else {
+            continue;
+        };
+        if pid == 0 {
+            continue;
+        }
+        let Some(bounds_raw) = (unsafe { dict_get_raw(dict, "kCGWindowBounds") }) else {
+            continue;
+        };
+        if unsafe { CFGetTypeID(bounds_raw) } != dict_tid {
+            continue;
+        }
+        let bd = unsafe { &*(bounds_raw as *const CFDictionary) };
+        let bounds = Rect::new(
+            unsafe { dict_get_f64(bd, "X") }.unwrap_or(0.0),
+            unsafe { dict_get_f64(bd, "Y") }.unwrap_or(0.0),
+            unsafe { dict_get_f64(bd, "Width") }.unwrap_or(0.0),
+            unsafe { dict_get_f64(bd, "Height") }.unwrap_or(0.0),
+        );
+        if !bounds.x.is_finite()
+            || !bounds.y.is_finite()
+            || !bounds.w.is_finite()
+            || !bounds.h.is_finite()
+            || bounds.w <= 0.0
+            || bounds.h <= 0.0
+        {
+            continue;
+        }
+        // Default missing kCGWindowLayer to 0 (fail-closed: never silently drop an unknown window).
+        let layer = match unsafe { dict_get_i64(dict, "kCGWindowLayer") } {
+            Some(v) => v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            None => 0,
+        };
+        if layer < 0 {
+            continue;
+        }
+        let wid = unsafe { dict_get_i64(dict, "kCGWindowNumber") }
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        let alpha = unsafe { dict_get_f64(dict, "kCGWindowAlpha") }.unwrap_or(0.0);
+        let sharing_state =
+            unsafe { dict_get_i64(dict, "kCGWindowSharingState") }.unwrap_or(0) as i32;
+        let owner_name = unsafe { dict_get_string(dict, "kCGWindowOwnerName") }.unwrap_or_default();
+        let title = unsafe { dict_get_string(dict, "kCGWindowName") }.unwrap_or_default();
+        let bundle_id = bundle_cache
+            .entry(pid)
+            .or_insert_with(|| crate::process::bundle_id_for_pid(pid))
+            .clone();
+        if dive_capture::is_password_manager_window(
+            bundle_id.as_deref(),
+            Some(&owner_name),
+            Some(&title),
+        ) {
+            vault_window_ids.push(wid);
+        }
+        metas.push(CaptureWindowMeta {
+            pid,
+            owner_name,
+            bundle_id,
+            title,
+            bounds,
+            layer,
+            alpha,
+            sharing_state,
+        });
+    }
+    vault_window_ids.sort_unstable();
+    (vault_window_ids, password_manager_mask_rects_from_meta(&metas, own_pid))
+}
+
+#[cfg(target_os = "macos")]
+pub fn list_password_manager_mask_rects(own_pid: u32) -> Vec<Rect> {
+    list_password_manager_snapshot(own_pid).1
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn list_password_manager_snapshot(_own_pid: u32) -> (Vec<u32>, Vec<Rect>) {
+    (Vec::new(), Vec::new())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn list_password_manager_mask_rects(_own_pid: u32) -> Vec<Rect> {
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,6 +688,100 @@ mod tests {
         assert_eq!(
             dock_origin_around_rect(Rect::new(f64::NAN, 0.0, 500.0, 500.0), screen, 480.0, 212.0),
             None
+        );
+    }
+
+    #[test]
+    fn password_manager_mask_rects_handles_layers_alpha_sharing_and_own_pid() {
+        let own = 999u32;
+        let metas = vec![
+            // Own floating HUD window must NOT count as covering a vault behind it.
+            CaptureWindowMeta {
+                pid: own,
+                owner_name: "MateDive".into(),
+                bundle_id: Some("dev.matedive.app".into()),
+                title: "HUD".into(),
+                bounds: Rect::new(0.0, 0.0, 800.0, 600.0),
+                layer: 0,
+                alpha: 1.0,
+                sharing_state: 1,
+            },
+            // Translucent foreign window must NOT count as opaque cover.
+            CaptureWindowMeta {
+                pid: 201,
+                owner_name: "Preview".into(),
+                bundle_id: Some("com.apple.Preview".into()),
+                title: "Overlay".into(),
+                bounds: Rect::new(0.0, 0.0, 800.0, 600.0),
+                layer: 0,
+                alpha: 0.9,
+                sharing_state: 1,
+            },
+            // Unshared foreign window must NOT count as opaque cover.
+            CaptureWindowMeta {
+                pid: 202,
+                owner_name: "PrivateWin".into(),
+                bundle_id: Some("com.example.private".into()),
+                title: "".into(),
+                bounds: Rect::new(0.0, 0.0, 800.0, 600.0),
+                layer: 0,
+                alpha: 1.0,
+                sharing_state: 0,
+            },
+            // Opaque shared foreign window covering the left 200pt.
+            CaptureWindowMeta {
+                pid: 203,
+                owner_name: "Safari".into(),
+                bundle_id: Some("com.apple.Safari".into()),
+                title: "Docs".into(),
+                bounds: Rect::new(0.0, 0.0, 200.0, 600.0),
+                layer: 0,
+                alpha: 1.0,
+                sharing_state: 1,
+            },
+            // Elevated SecurityAgent prompt MUST still be masked even on layer 25.
+            CaptureWindowMeta {
+                pid: 300,
+                owner_name: "SecurityAgent".into(),
+                bundle_id: Some("com.apple.SecurityAgent".into()),
+                title: "Authenticate".into(),
+                bounds: Rect::new(300.0, 200.0, 300.0, 150.0),
+                layer: 25,
+                alpha: 1.0,
+                sharing_state: 1,
+            },
+            // 1Password main vault partially covered on the left by Safari.
+            CaptureWindowMeta {
+                pid: 400,
+                owner_name: "1Password".into(),
+                bundle_id: Some("com.1password.1password".into()),
+                title: "Personal".into(),
+                bounds: Rect::new(100.0, 100.0, 400.0, 300.0),
+                layer: 0,
+                alpha: 1.0,
+                sharing_state: 1,
+            },
+            // System Settings Passwords pane.
+            CaptureWindowMeta {
+                pid: 500,
+                owner_name: "System Settings".into(),
+                bundle_id: Some("com.apple.systempreferences".into()),
+                title: "Passwords".into(),
+                bounds: Rect::new(600.0, 100.0, 300.0, 300.0),
+                layer: 0,
+                alpha: 1.0,
+                sharing_state: 1,
+            },
+        ];
+
+        let masks = password_manager_mask_rects_from_meta(&metas, own);
+        assert_eq!(
+            masks,
+            vec![
+                Rect::new(300.0, 200.0, 300.0, 150.0),
+                Rect::new(200.0, 100.0, 300.0, 300.0),
+                Rect::new(600.0, 100.0, 300.0, 300.0),
+            ]
         );
     }
 }
