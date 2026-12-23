@@ -956,6 +956,11 @@ impl Session {
         *self.mode.lock()
     }
 
+    /// Returns a snapshot of currently held keyboard modifier/key names.
+    pub fn held_keys_snapshot(&self) -> Vec<String> {
+        self.held.lock().snapshot_keys()
+    }
+
     /// Returns truthful capabilities for the active platform input backend.
     pub fn platform_capabilities(&self) -> dive_action::PlatformCapabilities {
         self.backends.input.capabilities()

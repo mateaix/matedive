@@ -31,7 +31,7 @@ pub enum DrawShape {
     Erase,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct DrawCommand {
     pub shape: DrawShape,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -51,8 +51,27 @@ pub struct DrawCommand {
     pub keep: bool,
 }
 
+impl std::fmt::Debug for DrawCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DrawCommand")
+            .field("shape", &self.shape)
+            .field("target_rect", &self.target_rect)
+            .field("from", &self.from)
+            .field("to", &self.to)
+            .field("element", &self.element)
+            .field("step_number", &self.step_number)
+            .field("text_len", &self.text.as_ref().map(|s| s.chars().count()))
+            .field("color", &self.color)
+            .field("keep", &self.keep)
+            .finish()
+    }
+}
+
 /// Strongly-typed command AST shared across parser, safety gate, wire, and executor.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Implements a custom privacy-safe `fmt::Debug` that never prints raw typed text,
+/// note payloads, URL userinfo credentials, or query/fragment tokens.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub enum Command {
     Move { x: f64, y: f64 },
     Click { x: f64, y: f64, button: MouseButton, count: u8 },
@@ -76,6 +95,120 @@ pub enum Command {
     Task { op: TaskOp, text: String },
     Point { x: f64, y: f64, element: Option<u32> },
     Draw(DrawCommand),
+}
+
+/// Strips URL query strings, fragments, userinfo (`user:pass@`, including nested `://`),
+/// and opaque non-`://` scheme payloads (`mailto:`, `data:`) for privacy-safe debug logs.
+fn sanitize_open_target_for_debug(raw: &str) -> String {
+    let without_qf = raw.split(['?', '#']).next().unwrap_or("");
+    if !without_qf.contains("://") {
+        if let Some((scheme, rest)) = without_qf.split_once(':') {
+            let lower = scheme.to_ascii_lowercase();
+            if matches!(lower.as_str(), "mailto" | "data" | "javascript" | "file") {
+                return format!("{scheme}:<redacted len={}>", rest.chars().count());
+            }
+        }
+        return without_qf.to_string();
+    }
+    let mut out = String::with_capacity(without_qf.len());
+    let mut cursor = without_qf;
+    while let Some(scheme_pos) = cursor.find("://") {
+        let rest_start = scheme_pos + 3;
+        out.push_str(&cursor[..rest_start]);
+        let rest = &cursor[rest_start..];
+        let next_nested = rest.find("://");
+        let auth_end = match (rest.find('/'), next_nested) {
+            (Some(slash), Some(nested)) => slash.min(nested),
+            (Some(slash), None) => slash,
+            (None, Some(nested)) => nested,
+            (None, None) => rest.len(),
+        };
+        let authority = &rest[..auth_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            out.push_str("***@");
+            out.push_str(&authority[at_pos + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        cursor = &rest[auth_end..];
+    }
+    out.push_str(cursor);
+    out
+}
+
+impl std::fmt::Debug for Command {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Command::Move { x, y } => f.debug_struct("Move").field("x", x).field("y", y).finish(),
+            Command::Click { x, y, button, count } => f
+                .debug_struct("Click")
+                .field("x", x)
+                .field("y", y)
+                .field("button", button)
+                .field("count", count)
+                .finish(),
+            Command::DoubleClick { x, y } => {
+                f.debug_struct("DoubleClick").field("x", x).field("y", y).finish()
+            }
+            Command::Drag { x1, y1, x2, y2 } => f
+                .debug_struct("Drag")
+                .field("x1", x1)
+                .field("y1", y1)
+                .field("x2", x2)
+                .field("y2", y2)
+                .finish(),
+            Command::Scroll { x, y, dx, dy } => f
+                .debug_struct("Scroll")
+                .field("x", x)
+                .field("y", y)
+                .field("dx", dx)
+                .field("dy", dy)
+                .finish(),
+            Command::Type { text } => {
+                f.debug_struct("Type").field("text_len", &text.chars().count()).finish()
+            }
+            Command::Press { combo } => f.debug_struct("Press").field("combo", combo).finish(),
+            Command::Hold { target } => f.debug_struct("Hold").field("target", target).finish(),
+            Command::Release { target } => {
+                f.debug_struct("Release").field("target", target).finish()
+            }
+            Command::Wait { ms } => f.debug_struct("Wait").field("ms", ms).finish(),
+            Command::Open { target } => f
+                .debug_struct("Open")
+                .field("target", &sanitize_open_target_for_debug(target))
+                .finish(),
+            Command::Copy { rect } => f.debug_struct("Copy").field("rect", rect).finish(),
+            Command::ElementPress { n } => f.debug_struct("ElementPress").field("n", n).finish(),
+            Command::ElementType { n, text } => f
+                .debug_struct("ElementType")
+                .field("n", n)
+                .field("text_len", &text.chars().count())
+                .finish(),
+            Command::ElementFocus { n } => f.debug_struct("ElementFocus").field("n", n).finish(),
+            Command::Inspect { rect } => f.debug_struct("Inspect").field("rect", rect).finish(),
+            Command::Say { text } => {
+                f.debug_struct("Say").field("text_len", &text.chars().count()).finish()
+            }
+            Command::Done { summary } => {
+                f.debug_struct("Done").field("summary_len", &summary.chars().count()).finish()
+            }
+            Command::Note { text } => {
+                f.debug_struct("Note").field("text_len", &text.chars().count()).finish()
+            }
+            Command::Task { op, text } => f
+                .debug_struct("Task")
+                .field("op", op)
+                .field("text_len", &text.chars().count())
+                .finish(),
+            Command::Point { x, y, element } => f
+                .debug_struct("Point")
+                .field("x", x)
+                .field("y", y)
+                .field("element", element)
+                .finish(),
+            Command::Draw(d) => f.debug_tuple("Draw").field(d).finish(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1465,5 +1598,66 @@ mod tests {
         big_call.push_str("open(\"https://evil.example\")\n");
         assert_eq!(p_call_cap.feed(&big_call, &ctx), vec![Err(LineError::UnterminatedQuote)]);
         assert!(p_call_cap.feed("click 500 500\n", &ctx).is_empty());
+    }
+
+    #[test]
+    fn command_debug_redacts_typed_text_notes_and_url_secrets() {
+        let type_dbg = format!("{:?}", Command::Type { text: "s3cr3t-password".into() });
+        assert!(!type_dbg.contains("s3cr3t-password"));
+        assert!(type_dbg.contains("text_len: 15"));
+
+        let el_type_dbg =
+            format!("{:?}", Command::ElementType { n: 4, text: "card-4242-secret".into() });
+        assert!(!el_type_dbg.contains("card-4242-secret"));
+        assert!(el_type_dbg.contains("n: 4"));
+        assert!(el_type_dbg.contains("text_len: 16"));
+
+        let open_dbg = format!(
+            "{:?}",
+            Command::Open {
+                target: "https://alice:hunter2@api.example.com/v1?token=tok_xyz#frag".into()
+            }
+        );
+        assert!(!open_dbg.contains("hunter2"));
+        assert!(!open_dbg.contains("tok_xyz"));
+        assert!(!open_dbg.contains("frag"));
+        assert!(open_dbg.contains("https://***@api.example.com/v1"));
+
+        let note_dbg = format!("{:?}", Command::Note { text: "private-key-abc".into() });
+        assert!(!note_dbg.contains("private-key-abc"));
+        assert!(note_dbg.contains("text_len: 15"));
+
+        // Nested URL userinfo and opaque scheme payloads
+        let nested_dbg = format!(
+            "{:?}",
+            Command::Open {
+                target: "myapp://open/https://alice:hunter2@api.example.com/v1".into()
+            }
+        );
+        assert!(!nested_dbg.contains("hunter2"));
+        assert!(nested_dbg.contains("https://***@api.example.com/v1"));
+
+        let data_dbg =
+            format!("{:?}", Command::Open { target: "data:text/plain,top-secret".into() });
+        assert!(!data_dbg.contains("top-secret"));
+        assert!(data_dbg.contains("data:<redacted"));
+
+        // DrawCommand redacts `text` to `text_len`
+        let draw_dbg = format!(
+            "{:?}",
+            Command::Draw(DrawCommand {
+                shape: DrawShape::Answer,
+                target_rect: None,
+                from: None,
+                to: None,
+                element: None,
+                step_number: None,
+                text: Some("secret-screen-value".into()),
+                color: None,
+                keep: false,
+            })
+        );
+        assert!(!draw_dbg.contains("secret-screen-value"));
+        assert!(draw_dbg.contains("text_len: Some(19)"));
     }
 }

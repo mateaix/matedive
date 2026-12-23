@@ -1355,7 +1355,9 @@ export function FloatingAssistant() {
 
       {(status?.pending_approval || status?.user_interrupted) && (
         <div
-          className={`min-h-0 flex-1 overflow-y-auto rounded-2xl border bg-slate-950/94 p-2 shadow-2xl backdrop-blur-xl [&>div]:mt-0 ${
+          className={`${
+            expanded ? 'shrink-0 max-h-[min(260px,35vh)]' : 'min-h-0 flex-1'
+          } overflow-y-auto rounded-2xl border bg-slate-950/94 p-2 shadow-2xl backdrop-blur-xl [&>div]:mt-0 ${
             status?.pending_approval ? 'border-amber-400/50' : 'border-sky-400/50'
           }`}
         >

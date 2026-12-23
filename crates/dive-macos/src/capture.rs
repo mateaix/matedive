@@ -69,6 +69,28 @@ pub struct WindowExclusionEntry<'a> {
     pub title: Option<&'a str>,
 }
 
+/// Returns `true` when a `Private`-scope target process belongs to a password manager
+/// or system credential UI, matching by bundle ID, process/owner name, OR window title
+/// (e.g. System Settings → Passwords).
+pub fn is_private_target_password_manager(
+    bundle_id: Option<&str>,
+    pid: u32,
+    windows: &[crate::windows::WindowInfo],
+) -> bool {
+    if dive_capture::is_password_manager_window(bundle_id, None, None) {
+        return true;
+    }
+    windows.iter().any(|w| {
+        w.pid == pid
+            && w.layer >= 0
+            && dive_capture::is_password_manager_window(
+                bundle_id,
+                Some(&w.owner_name),
+                Some(&w.title),
+            )
+    })
+}
+
 /// Returns indices of windows to exclude from full-display `SCContentFilter` captures:
 /// MateDive's own windows (when `exclude_own` is true) AND every password-manager or
 /// system credential window (always excluded regardless of `exclude_own`).
@@ -539,7 +561,8 @@ impl CaptureBackend for MacCapture {
                 return Err("target process exited or PID was reused".to_string());
             }
             let bundle_id = crate::process::bundle_id_for_pid(binding.pid);
-            if dive_capture::is_password_manager_window(bundle_id.as_deref(), None, None) {
+            let wins = crate::windows::list_onscreen_windows();
+            if is_private_target_password_manager(bundle_id.as_deref(), binding.pid, &wins) {
                 self.stop_stream();
                 return Err("refusing to capture password manager window in Private scope".into());
             }
@@ -1439,6 +1462,61 @@ mod tests {
         ];
         assert_eq!(select_fullscreen_excluded_window_indices(&windows, 42, true), vec![0, 1, 3, 4]);
         assert_eq!(select_fullscreen_excluded_window_indices(&windows, 42, false), vec![1, 3, 4]);
+    }
+
+    #[test]
+    fn private_target_password_manager_checks_owner_name_and_title() {
+        use crate::windows::WindowInfo;
+        let settings_pw = vec![WindowInfo {
+            window_id: 1,
+            pid: 500,
+            owner_name: "System Settings".into(),
+            title: "Passwords".into(),
+            bounds: Rect::new(0.0, 0.0, 700.0, 600.0),
+            layer: 0,
+        }];
+        let settings_zh_pw = vec![WindowInfo {
+            window_id: 2,
+            pid: 500,
+            owner_name: "系统设置".into(),
+            title: "密码".into(),
+            bounds: Rect::new(0.0, 0.0, 700.0, 600.0),
+            layer: 0,
+        }];
+        let settings_displays = vec![WindowInfo {
+            window_id: 3,
+            pid: 500,
+            owner_name: "System Settings".into(),
+            title: "Displays".into(),
+            bounds: Rect::new(0.0, 0.0, 700.0, 600.0),
+            layer: 0,
+        }];
+        let keepass_no_bundle = vec![WindowInfo {
+            window_id: 4,
+            pid: 600,
+            owner_name: "KeePassXC".into(),
+            title: "Vault".into(),
+            bounds: Rect::new(0.0, 0.0, 700.0, 600.0),
+            layer: 0,
+        }];
+
+        assert!(is_private_target_password_manager(
+            Some("com.apple.systempreferences"),
+            500,
+            &settings_pw
+        ));
+        assert!(is_private_target_password_manager(
+            Some("com.apple.systempreferences"),
+            500,
+            &settings_zh_pw
+        ));
+        assert!(!is_private_target_password_manager(
+            Some("com.apple.systempreferences"),
+            500,
+            &settings_displays
+        ));
+        assert!(is_private_target_password_manager(None, 600, &keepass_no_bundle));
+        assert!(is_private_target_password_manager(Some("com.1password.1password"), 700, &[]));
     }
 
     #[test]

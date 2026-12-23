@@ -154,11 +154,13 @@ struct TurnExecState<'a> {
     pending_inspect: &'a mut Option<dive_capture::Frame>,
     repeat_guard: &'a mut crate::guards::RepeatGuard,
     send_guard: &'a mut crate::guards::SendGuard,
+    retype_guard: &'a mut crate::guards::RetypeGuard,
     any_mutating: bool,
     run_mutating: bool,
     any_draw: &'a mut bool,
     any_say: &'a mut bool,
     draw_only_refused: &'a mut bool,
+    retype_refused: &'a mut bool,
     any_open: &'a mut bool,
     can_defer_turn: bool,
 }
@@ -883,6 +885,19 @@ impl Brain {
             );
             return Ok(CommandOutcome::EndTurn);
         }
+        if is_done
+            && matches!(self.session.mode(), Mode::Drive | Mode::Background)
+            && state.retype_guard.repeats_previous_turn_typing()
+            && !*state.retype_refused
+            && state.turns < state.effective_max_turns
+        {
+            *state.retype_refused = true;
+            state.turn_notes.push(
+                "You wrote done after typing the exact same text as last turn. Typing it again is not progress: the field may now hold it twice. Check the field and fix it, or explain what blocks you."
+                    .to_string(),
+            );
+            return Ok(CommandOutcome::EndTurn);
+        }
         if is_done && state.can_defer_turn && state.any_mutating {
             state.turn_notes.push(
                 "Deferred premature done after screen-changing action; inspect the refreshed screenshot first, then continue or emit done \"summary\" once verified."
@@ -1000,11 +1015,14 @@ impl Brain {
             return Ok(CommandOutcome::Stuck);
         }
         let mut active_elements: Option<Vec<dive_protocol::AxElement>> = None;
+        let mut fallback_type_target_n: Option<u32> = None;
+        let held_keys_before = self.session.held_keys_snapshot();
         let frame_for_decider = state.frame.cloned();
         let repeat_send_reason = state.send_guard.should_confirm_repeat_send(
             state.turns,
             &cmd,
             state.latest_table.map(|t| t.elements.as_slice()).unwrap_or(&[]),
+            &held_keys_before,
         );
         let mut rec = self
             .session
@@ -1058,6 +1076,7 @@ impl Brain {
                     state.turns,
                     &rcmd,
                     &refreshed.elements,
+                    &held_keys_before,
                 );
                 active_elements = Some(refreshed.elements.clone());
                 rec = self
@@ -1158,11 +1177,21 @@ impl Brain {
                         .await;
                     summary = safe_command_summary(&type_rec.command);
                     target = type_rec.command.target_point();
+                    active_elements = Some(refreshed.elements.clone());
+                    fallback_type_target_n = Some(target_n);
                     rec = type_rec;
                     if rec.executed {
                         state.turn_notes.push(
                             "AXSetValue readback reported 0 chars; retried once via focus + keystroke fallback."
                                 .to_string(),
+                        );
+                    } else {
+                        // Focus already moved even though fallback typing failed/was denied.
+                        state.send_guard.note_executed(
+                            state.turns,
+                            &focus_rec.command,
+                            &refreshed.elements,
+                            &held_keys_before,
                         );
                     }
                 }
@@ -1186,7 +1215,16 @@ impl Brain {
                 .as_deref()
                 .or_else(|| state.latest_table.map(|t| t.elements.as_slice()))
                 .unwrap_or(&[]);
-            state.send_guard.note_executed(state.turns, &rec.command, note_els);
+            state.send_guard.note_executed_with_target(
+                state.turns,
+                &rec.command,
+                note_els,
+                &held_keys_before,
+                fallback_type_target_n,
+            );
+            if let Command::Type { text } | Command::ElementType { text, .. } = &rec.command {
+                state.retype_guard.note_typed(text);
+            }
             if rec.command.is_mutating() {
                 state.turn_mutating_cmds.push(rec.command.clone());
             }
@@ -1601,7 +1639,9 @@ impl Brain {
         let mut repeat_guard = crate::guards::RepeatGuard::new();
         let mut batch_repeat_guard = crate::guards::BatchRepeatGuard::new();
         let mut send_guard = crate::guards::SendGuard::new();
+        let mut retype_guard = crate::guards::RetypeGuard::new();
         let mut draw_only_refused = false;
+        let mut retype_refused = false;
         let mut run_mutating = false;
         let mut progress_guard = crate::guards::ProgressGuard::new();
         let mut prev_el_count = if screen_unavailable {
@@ -2027,11 +2067,13 @@ impl Brain {
                                 pending_inspect: &mut pending_inspect,
                                 repeat_guard: &mut repeat_guard,
                                 send_guard: &mut send_guard,
+                                retype_guard: &mut retype_guard,
                                 any_mutating,
                                 run_mutating,
                                 any_draw: &mut any_draw,
                                 any_say: &mut any_say,
                                 draw_only_refused: &mut draw_only_refused,
+                                retype_refused: &mut retype_refused,
                                 any_open: &mut any_open,
                                 can_defer_turn,
                             };
@@ -2053,6 +2095,7 @@ impl Brain {
                                     if !prev_open && any_open {
                                         executed_count += 1;
                                         any_mutating = true;
+                                        run_mutating = true;
                                     }
                                     end_turn = true;
                                     break;
@@ -2335,11 +2378,13 @@ impl Brain {
                                 pending_inspect: &mut pending_inspect,
                                 repeat_guard: &mut repeat_guard,
                                 send_guard: &mut send_guard,
+                                retype_guard: &mut retype_guard,
                                 any_mutating,
                                 run_mutating,
                                 any_draw: &mut any_draw,
                                 any_say: &mut any_say,
                                 draw_only_refused: &mut draw_only_refused,
+                                retype_refused: &mut retype_refused,
                                 any_open: &mut any_open,
                                 can_defer_turn,
                             };
@@ -2364,6 +2409,7 @@ impl Brain {
                                     if !prev_open && any_open {
                                         executed_count += 1;
                                         any_mutating = true;
+                                        run_mutating = true;
                                     }
                                     end_turn = true;
                                     break;
@@ -2569,7 +2615,9 @@ impl Brain {
                 repeat_guard.reset();
                 batch_repeat_guard.reset();
                 send_guard.reset();
+                retype_guard.reset();
                 draw_only_refused = false;
+                retype_refused = false;
                 run_mutating = false;
                 progress_guard.reset();
                 let assistant_msg = if turn_summaries.is_empty() {
@@ -2603,6 +2651,7 @@ impl Brain {
                 let progress_blocked =
                     any_mutating && progress_guard.record_and_blocks(changed || el_changed);
                 let batch_blocked = batch_repeat_guard.record_turn_and_blocks(&turn_mutating_cmds);
+                retype_guard.finish_turn();
 
                 if stall_streak >= MAX_STALL_TURNS || progress_blocked || batch_blocked {
                     self.emit(HarnessEvent::Finished { status: RunStatus::Stuck, turns });
@@ -6235,5 +6284,43 @@ mod tests {
             .unwrap();
         assert_eq!(rep_guide.status, RunStatus::Completed);
         assert_eq!(rep_guide.turns, 1);
+    }
+
+    #[tokio::test]
+    async fn open_sets_run_mutating_and_retype_before_done_defers_once() {
+        let mut backends = fake_backends();
+        backends.capture = Box::new(ChangingCapture { seq: std::sync::atomic::AtomicU64::new(0) });
+        let gov = Arc::new(LocalGovernance::new(None));
+        let session = Arc::new(Session::new(backends, gov));
+        session.set_mode_with_consent(Mode::Drive, true).await.unwrap();
+
+        // Turn 1 opens app (hits EndTurn with verify_after_mutation), Turn 2 draws + done ->
+        // completes on Turn 2 without false draw_only_refused.
+        let open_provider = Arc::new(FakeProvider::scripted(vec![
+            "open \"Calculator\"\n".to_string(),
+            "box 10 10 100 100\ndone \"opened\"\n".to_string(),
+        ]));
+        let rep_open = Brain::new(session.clone(), open_provider, 4)
+            .with_verify_after_mutation(true)
+            .with_settle_delay(Duration::ZERO)
+            .run("launch app then annotate it")
+            .await
+            .unwrap();
+        assert_eq!(rep_open.status, RunStatus::Completed);
+        assert_eq!(rep_open.turns, 2);
+
+        // Turn 1 types "hello", Turn 2 types "hello" again + done -> deferred once, finishes Turn 3.
+        let retype_provider = Arc::new(FakeProvider::scripted(vec![
+            "type \"hello\"\n".to_string(),
+            "type \"hello\"\ndone \"sent\"\n".to_string(),
+            "done \"verified\"\n".to_string(),
+        ]));
+        let rep_retype = Brain::new(session, retype_provider, 4)
+            .with_settle_delay(Duration::ZERO)
+            .run("enter hello")
+            .await
+            .unwrap();
+        assert_eq!(rep_retype.status, RunStatus::Completed);
+        assert_eq!(rep_retype.turns, 3);
     }
 }

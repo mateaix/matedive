@@ -186,6 +186,19 @@ impl BatchRepeatGuard {
     }
 }
 
+fn merge_held_modifiers(combo: &KeyCombo, held_keys: &[String]) -> KeyCombo {
+    let mut modifiers = combo.modifiers.clone();
+    for m in dive_protocol::keys::MODIFIER_ORDER {
+        if held_keys.iter().any(|k| k == m) && !modifiers.iter().any(|x| x == m) {
+            modifiers.push((*m).to_string());
+        }
+    }
+    modifiers.sort_by_key(|m| {
+        dive_protocol::keys::MODIFIER_ORDER.iter().position(|x| x == m).unwrap_or(usize::MAX)
+    });
+    KeyCombo { modifiers, key: combo.key.clone() }
+}
+
 fn is_send_shortcut(combo: &KeyCombo) -> bool {
     matches!(
         combo.canonical().as_str(),
@@ -233,13 +246,19 @@ impl SendGuard {
         *self = Self::default();
     }
 
-    fn classify_send(&self, cmd: &Command, elements: &[AxElement]) -> Option<String> {
+    fn classify_send(
+        &self,
+        cmd: &Command,
+        elements: &[AxElement],
+        held_keys: &[String],
+    ) -> Option<String> {
         match cmd {
             Command::Press { combo } => {
-                if is_send_shortcut(combo) {
-                    return Some(format!("press({})", combo.canonical()));
+                let effective = merge_held_modifiers(combo, held_keys);
+                if is_send_shortcut(&effective) {
+                    return Some(format!("press({})", effective.canonical()));
                 }
-                if is_return_combo(combo) {
+                if is_return_combo(&effective) {
                     if self.typed_in_search_field && !self.typed_in_message_field {
                         return None;
                     }
@@ -273,8 +292,9 @@ impl SendGuard {
         turn: u32,
         cmd: &Command,
         elements: &[AxElement],
+        held_keys: &[String],
     ) -> Option<String> {
-        let key = self.classify_send(cmd, elements)?;
+        let key = self.classify_send(cmd, elements, held_keys)?;
         let earlier_turn_sent = self.first_send_turn.is_some_and(|t| t < turn);
         let same_key_sent = self.sent_keys.iter().any(|k| k == &key);
         if earlier_turn_sent || same_key_sent {
@@ -288,8 +308,28 @@ impl SendGuard {
     }
 
     /// Updates typing/send state after an executed command.
-    pub fn note_executed(&mut self, turn: u32, cmd: &Command, elements: &[AxElement]) {
-        if let Some(key) = self.classify_send(cmd, elements) {
+    pub fn note_executed(
+        &mut self,
+        turn: u32,
+        cmd: &Command,
+        elements: &[AxElement],
+        held_keys: &[String],
+    ) {
+        self.note_executed_with_target(turn, cmd, elements, held_keys, None);
+    }
+
+    /// Updates typing/send state after an executed command, allowing callers such as
+    /// Branch B (`AXSetValue` -> `ElementFocus + Type` fallback) to preserve target element
+    /// search/message semantics.
+    pub fn note_executed_with_target(
+        &mut self,
+        turn: u32,
+        cmd: &Command,
+        elements: &[AxElement],
+        held_keys: &[String],
+        fallback_target_n: Option<u32>,
+    ) {
+        if let Some(key) = self.classify_send(cmd, elements, held_keys) {
             if self.first_send_turn.is_none() {
                 self.first_send_turn = Some(turn);
             }
@@ -301,27 +341,38 @@ impl SendGuard {
             self.typed_in_unnamed_field = false;
             return;
         }
-        match cmd {
-            Command::ElementType { n, .. } => {
-                if let Some(el) = elements.iter().find(|e| e.n == *n) {
-                    let labels = element_all_labels(el);
-                    if labels.iter().copied().any(dive_safety::is_search_label) {
-                        self.typed_in_search_field = true;
-                        self.typed_in_message_field = false;
-                        self.typed_in_unnamed_field = false;
-                    } else if labels.iter().copied().any(dive_safety::is_message_field_label) {
-                        self.typed_in_message_field = true;
-                        self.typed_in_search_field = false;
-                        self.typed_in_unnamed_field = false;
-                    } else {
-                        self.typed_in_unnamed_field = true;
-                    }
+        let classify_target_el = |this: &mut Self, target_n: u32| {
+            if let Some(el) = elements.iter().find(|e| e.n == target_n) {
+                let labels = element_all_labels(el);
+                if labels.iter().copied().any(dive_safety::is_search_label) {
+                    this.typed_in_search_field = true;
+                    this.typed_in_message_field = false;
+                    this.typed_in_unnamed_field = false;
+                } else if labels.iter().copied().any(dive_safety::is_message_field_label) {
+                    this.typed_in_message_field = true;
+                    this.typed_in_search_field = false;
+                    this.typed_in_unnamed_field = false;
                 } else {
+                    this.typed_in_search_field = false;
+                    this.typed_in_message_field = false;
+                    this.typed_in_unnamed_field = true;
+                }
+            } else {
+                this.typed_in_search_field = false;
+                this.typed_in_message_field = false;
+                this.typed_in_unnamed_field = true;
+            }
+        };
+        match cmd {
+            Command::ElementType { n, .. } => classify_target_el(self, *n),
+            Command::Type { .. } => {
+                if let Some(target_n) = fallback_target_n {
+                    classify_target_el(self, target_n);
+                } else {
+                    self.typed_in_search_field = false;
+                    self.typed_in_message_field = false;
                     self.typed_in_unnamed_field = true;
                 }
-            }
-            Command::Type { .. } => {
-                self.typed_in_unnamed_field = true;
             }
             Command::Click { .. }
             | Command::DoubleClick { .. }
@@ -338,6 +389,49 @@ impl SendGuard {
             }
             _ => {}
         }
+    }
+}
+
+const MAX_RETYPE_FPS_PER_TURN: usize = 32;
+
+/// Detects when the model types the exact same non-empty text as the immediately preceding turn
+/// and tries to finish with `done` (a common sign the field now holds duplicate text).
+/// Stores only length + 64-bit FNV-1a fingerprints, never raw typed text.
+#[derive(Debug, Default)]
+pub struct RetypeGuard {
+    prev_turn_fps: Vec<String>,
+    cur_turn_fps: Vec<String>,
+}
+
+impl RetypeGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn note_typed(&mut self, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || self.cur_turn_fps.len() >= MAX_RETYPE_FPS_PER_TURN {
+            return;
+        }
+        let fp = format!("len={},h={}", trimmed.chars().count(), fnv1a_64_hex(trimmed));
+        if !self.cur_turn_fps.iter().any(|existing| existing == &fp) {
+            self.cur_turn_fps.push(fp);
+        }
+    }
+
+    pub fn repeats_previous_turn_typing(&self) -> bool {
+        !self.cur_turn_fps.is_empty()
+            && !self.prev_turn_fps.is_empty()
+            && self.cur_turn_fps.iter().any(|fp| self.prev_turn_fps.contains(fp))
+    }
+
+    pub fn finish_turn(&mut self) {
+        self.prev_turn_fps = std::mem::take(&mut self.cur_turn_fps);
+    }
+
+    pub fn reset(&mut self) {
+        self.prev_turn_fps.clear();
+        self.cur_turn_fps.clear();
     }
 }
 
@@ -591,36 +685,86 @@ mod tests {
         let type_search = Command::ElementType { n: 3, text: "alice".into() };
 
         // Turn 1: typing into message + return is allowed once
-        assert!(g.should_confirm_repeat_send(1, &type_msg, &els).is_none());
-        g.note_executed(1, &type_msg, &els);
-        assert!(g.should_confirm_repeat_send(1, &ret, &els).is_none());
-        g.note_executed(1, &ret, &els);
+        assert!(g.should_confirm_repeat_send(1, &type_msg, &els, &[]).is_none());
+        g.note_executed(1, &type_msg, &els, &[]);
+        assert!(g.should_confirm_repeat_send(1, &ret, &els, &[]).is_none());
+        g.note_executed(1, &ret, &els, &[]);
 
         // Turn 2: pressing Send again MUST confirm
-        assert!(g.should_confirm_repeat_send(2, &press_send, &els).is_some());
+        assert!(g.should_confirm_repeat_send(2, &press_send, &els, &[]).is_some());
 
         // Turn 2: Return inside search field does NOT trigger repeat-send
-        g.note_executed(2, &type_search, &els);
-        assert!(g.should_confirm_repeat_send(2, &ret, &els).is_none());
+        g.note_executed(2, &type_search, &els, &[]);
+        assert!(g.should_confirm_repeat_send(2, &ret, &els, &[]).is_none());
 
         // Reset clears send history (e.g. after user steering)
         g.reset();
-        assert!(g.should_confirm_repeat_send(3, &press_send, &els).is_none());
+        assert!(g.should_confirm_repeat_send(3, &press_send, &els, &[]).is_none());
 
         // Unnamed `type` + `return` records send on Turn 1 and confirms on Turn 2.
         let raw_type = Command::Type { text: "hello".into() };
-        g.note_executed(1, &raw_type, &els);
-        assert!(g.should_confirm_repeat_send(1, &ret, &els).is_none());
-        g.note_executed(1, &ret, &els);
-        g.note_executed(2, &raw_type, &els);
-        assert!(g.should_confirm_repeat_send(2, &ret, &els).is_some());
+        g.note_executed(1, &raw_type, &els, &[]);
+        assert!(g.should_confirm_repeat_send(1, &ret, &els, &[]).is_none());
+        g.note_executed(1, &ret, &els, &[]);
+        g.note_executed(2, &raw_type, &els, &[]);
+        assert!(g.should_confirm_repeat_send(2, &ret, &els, &[]).is_some());
 
         // Search -> Tab -> Return does NOT stay stuck in search-exempt state.
-        g.note_executed(2, &type_search, &els);
+        g.note_executed(2, &type_search, &els, &[]);
         let tab = Command::Press {
             combo: dive_protocol::parse_combo("tab", dive_protocol::Platform::Macos).unwrap(),
         };
-        g.note_executed(2, &tab, &els);
-        assert!(g.should_confirm_repeat_send(2, &ret, &els).is_none());
+        g.note_executed(2, &tab, &els, &[]);
+        assert!(g.should_confirm_repeat_send(2, &ret, &els, &[]).is_none());
+
+        // Held modifier `command` + `return` merges to `command+return` send shortcut.
+        g.reset();
+        let held_cmd = vec!["command".to_string()];
+        assert!(g.should_confirm_repeat_send(1, &ret, &els, &held_cmd).is_none());
+        g.note_executed(1, &ret, &els, &held_cmd);
+        assert!(g.should_confirm_repeat_send(2, &ret, &els, &held_cmd).is_some());
+
+        // Branch B fallback preserves search-field semantics via `fallback_target_n`.
+        g.reset();
+        g.note_executed_with_target(1, &raw_type, &els, &[], Some(3));
+        assert!(g.should_confirm_repeat_send(1, &ret, &els, &[]).is_none());
+        g.note_executed(1, &ret, &els, &[]);
+        g.note_executed_with_target(2, &raw_type, &els, &[], Some(3));
+        assert!(g.should_confirm_repeat_send(2, &ret, &els, &[]).is_none());
+
+        // Search -> unnamed ElementType / raw Type MUST clear search exemption.
+        g.reset();
+        g.note_executed(1, &type_search, &els, &[]);
+        g.note_executed(1, &raw_type, &els, &[]);
+        assert!(g.should_confirm_repeat_send(1, &ret, &els, &[]).is_none());
+        g.note_executed(1, &ret, &els, &[]);
+        g.note_executed(2, &raw_type, &els, &[]);
+        assert!(g.should_confirm_repeat_send(2, &ret, &els, &[]).is_some());
+    }
+
+    #[test]
+    fn retype_guard_detects_consecutive_identical_typing_without_storing_plaintext() {
+        let mut g = RetypeGuard::new();
+        let secret = "top-secret-phrase-xyz";
+        g.note_typed(secret);
+        assert!(g.cur_turn_fps.iter().all(|fp| !fp.contains(secret)));
+        assert!(!g.repeats_previous_turn_typing());
+        g.finish_turn();
+
+        // Consecutive turn typing same text triggers.
+        g.note_typed(secret);
+        assert!(g.repeats_previous_turn_typing());
+        g.finish_turn();
+
+        // Non-typing turn clears previous typing history.
+        g.finish_turn();
+        g.note_typed(secret);
+        assert!(!g.repeats_previous_turn_typing());
+
+        // Reset clears all history.
+        g.finish_turn();
+        g.reset();
+        g.note_typed(secret);
+        assert!(!g.repeats_previous_turn_typing());
     }
 }
