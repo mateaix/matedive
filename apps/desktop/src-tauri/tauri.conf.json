@@ -58,6 +58,7 @@
       "icons/icon.png"
     ],
     "macOS": {
+      "hardenedRuntime": true,
       "minimumSystemVersion": "14.0",
       "entitlements": "../../../packaging/macos/MateDive.entitlements"
     },
