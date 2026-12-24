@@ -17,12 +17,16 @@ main.is-home {
   gap: 8px;
   padding: 6px 14px;
   border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--line));
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--line));
   background: var(--tint);
   color: var(--accent);
   font-size: 12.5px;
   font-weight: 600;
   margin-bottom: 18px;
+}
+:root[data-theme='light'] .hero-pill {
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
 }
 .hero h1 {
   font-size: clamp(38px, 6vw, 62px);
@@ -47,29 +51,46 @@ main.is-home {
 .btn-secondary {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 8px;
   height: 44px;
-  padding: 0 20px;
+  padding: 0 22px;
   border-radius: 11px;
   font-size: 14px;
   font-weight: 600;
-  transition: transform 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+  letter-spacing: -0.01em;
+  transition: transform 0.15s ease, border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease, color 0.15s ease;
 }
 .btn-primary {
-  background: linear-gradient(135deg, var(--accent), var(--accent-2));
-  color: #06131a;
+  background: var(--btn-primary-bg);
+  color: var(--btn-primary-text);
+  border: 1px solid var(--btn-primary-border);
+  box-shadow: var(--btn-primary-shadow);
 }
 .btn-primary:hover {
+  background: var(--btn-primary-bg-hover);
+  color: var(--btn-primary-text);
+  box-shadow: var(--btn-primary-shadow-hover);
   transform: translateY(-1px);
-  opacity: 0.94;
+}
+.btn-primary:active {
+  transform: translateY(0);
 }
 .btn-secondary {
-  border: 1px solid var(--line);
-  background: var(--panel);
+  border: 1px solid var(--btn-secondary-border);
+  background: var(--btn-secondary-bg);
   color: var(--text);
+  box-shadow: var(--btn-secondary-shadow);
 }
 .btn-secondary:hover {
-  border-color: var(--accent);
+  background: var(--btn-secondary-hover);
+  border-color: var(--btn-secondary-border-hover);
+  color: var(--text);
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.08);
+  transform: translateY(-1px);
+}
+.btn-secondary:active {
+  transform: translateY(0);
 }
 .demo-frame {
   margin: 18px auto 64px;
@@ -79,6 +100,9 @@ main.is-home {
   border: 1px solid var(--line);
   background: #070a0f;
   box-shadow: 0 24px 64px #0005;
+}
+:root[data-theme='light'] .demo-frame {
+  box-shadow: 0 20px 52px rgba(15, 23, 42, 0.12), 0 4px 12px rgba(15, 23, 42, 0.06);
 }
 .demo-frame img {
   display: block;
@@ -151,10 +175,16 @@ main.is-home {
   font-weight: 560;
   color: var(--muted);
   border-radius: 9px;
+  transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+.tab-bar button:hover {
+  color: var(--text);
+  background: color-mix(in srgb, var(--hover) 75%, transparent);
 }
 .tab-bar button[aria-selected='true'] {
-  background: var(--tint);
-  color: var(--accent);
+  background: var(--tab-active-bg);
+  color: var(--tab-active-text);
+  box-shadow: var(--tab-active-shadow);
 }
 .tab-panel {
   padding: 22px;
@@ -201,13 +231,18 @@ main.is-home {
 .home-code button {
   flex: none;
   font-size: 12.5px;
-  color: var(--muted);
-  padding: 6px 10px;
-  border: 1px solid var(--line);
+  font-weight: 500;
+  background: var(--btn-secondary-bg);
+  color: var(--body);
+  padding: 6px 11px;
+  border: 1px solid var(--btn-secondary-border);
   border-radius: 8px;
+  box-shadow: var(--btn-secondary-shadow);
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 .home-code button:hover {
-  border-color: var(--accent);
+  background: var(--btn-secondary-hover);
+  border-color: var(--btn-secondary-border-hover);
   color: var(--text);
 }
 .arch-card {
@@ -236,10 +271,11 @@ main.is-home {
   border-radius: 14px;
   background: var(--panel);
   padding: 18px;
-  transition: border-color 0.15s ease, transform 0.15s ease;
+  transition: border-color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease;
 }
 .topic-card:hover {
-  border-color: var(--accent);
+  border-color: var(--btn-secondary-border-hover);
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.06);
   transform: translateY(-1px);
 }
 .topic-card strong {

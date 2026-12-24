@@ -3,6 +3,16 @@ import { ArrowRight, Copy, Download } from 'lucide-react';
 import { homeCopy } from './home-content.js';
 import { guideURL } from './routes.js';
 
+function summarizeLead(lead) {
+  const clean = lead
+    .replace(/!\[[^\]]*\]\([^)]+\)/g, '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/[`*]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return clean.length > 96 ? clean.slice(0, 95).trimEnd() + '…' : clean;
+}
+
 export function Home({ lang, pages }) {
   const copy = homeCopy[lang] || homeCopy.en;
   const [modeIdx, setModeIdx] = useState(3);
@@ -162,7 +172,7 @@ export function Home({ lang, pages }) {
             .map((p) => (
               <a className="topic-card" key={p.id} href={guideURL(lang, p.id)}>
                 <strong>{p.title}</strong>
-                <span>{p.lead.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/[`*]/g, '').slice(0, 96)}</span>
+                <span>{summarizeLead(p.lead)}</span>
               </a>
             ))}
         </div>
