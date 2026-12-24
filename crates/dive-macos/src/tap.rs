@@ -137,6 +137,13 @@ impl DoubleModifierDetector {
         }
     }
 
+    /// Returns `true` when an untagged human `UserInputEvent` should cancel a pending
+    /// bare-modifier double-tap sequence. Pointer motion is excluded so trackpad micro-jitter
+    /// between two Option/Cmd/Ctrl taps never swallows a summon gesture.
+    pub fn should_cancel_for_event(ev: &UserInputEvent) -> bool {
+        !matches!(ev, UserInputEvent::MouseMove { .. })
+    }
+
     /// Processes a modifier `FlagsChanged` event; returns `true` when the double-tap fires.
     pub fn on_flags_changed(
         &mut self,
@@ -375,10 +382,6 @@ fn tap_thread(
                 return;
             }
 
-            if tag != EVENT_TAG {
-                ctx.detector.lock().cancel_pending();
-            }
-
             let parsed = match ev_type {
                 CGEventType::KeyDown => {
                     let kc =
@@ -386,14 +389,27 @@ fn tap_thread(
                             as u16;
                     Some(UserInputEvent::KeyDown { keycode: kc, tag, at })
                 }
-                CGEventType::LeftMouseDown | CGEventType::RightMouseDown => {
-                    Some(UserInputEvent::MouseDown { tag, at })
-                }
+                CGEventType::LeftMouseDown
+                | CGEventType::RightMouseDown
+                | CGEventType::OtherMouseDown => Some(UserInputEvent::MouseDown { tag, at }),
                 CGEventType::ScrollWheel => Some(UserInputEvent::Scroll { tag, at }),
+                CGEventType::MouseMoved => {
+                    let busy = ctx.agent_busy.load(Ordering::Relaxed);
+                    if busy {
+                        let pt = CGEvent::location(Some(ev));
+                        Some(UserInputEvent::MouseMove { x: pt.x, y: pt.y, tag, at })
+                    } else {
+                        ctx.arbiter.reset_moves();
+                        None
+                    }
+                }
                 _ => None,
             };
 
             if let Some(input_ev) = parsed {
+                if tag != EVENT_TAG && DoubleModifierDetector::should_cancel_for_event(&input_ev) {
+                    ctx.detector.lock().cancel_pending();
+                }
                 let busy = ctx.agent_busy.load(Ordering::Relaxed);
                 let action = ctx.arbiter.handle(input_ev, busy);
                 if action != InterruptAction::Ignore {
@@ -409,6 +425,8 @@ fn tap_thread(
         | (1u64 << CGEventType::FlagsChanged.0)
         | (1u64 << CGEventType::LeftMouseDown.0)
         | (1u64 << CGEventType::RightMouseDown.0)
+        | (1u64 << CGEventType::OtherMouseDown.0)
+        | (1u64 << CGEventType::MouseMoved.0)
         | (1u64 << CGEventType::ScrollWheel.0);
 
     let ctx_box = Box::new(TapCtx {
@@ -575,5 +593,18 @@ mod tests {
         assert!(!det.on_flags_changed(trig, none(), 0, t6 + Duration::from_millis(60)));
         assert!(!det.on_flags_changed(trig, opt(), 0, t6 + Duration::from_millis(140)));
         assert!(det.on_flags_changed(trig, none(), 0, t6 + Duration::from_millis(190)));
+    }
+
+    #[test]
+    fn mouse_motion_never_cancels_double_modifier_summon() {
+        let t0 = Instant::now();
+        let mv = UserInputEvent::MouseMove { x: 12.0, y: 34.0, tag: 0, at: t0 };
+        let kd = UserInputEvent::KeyDown { keycode: 0, tag: 0, at: t0 };
+        let md = UserInputEvent::MouseDown { tag: 0, at: t0 };
+        let sc = UserInputEvent::Scroll { tag: 0, at: t0 };
+        assert!(!DoubleModifierDetector::should_cancel_for_event(&mv));
+        assert!(DoubleModifierDetector::should_cancel_for_event(&kd));
+        assert!(DoubleModifierDetector::should_cancel_for_event(&md));
+        assert!(DoubleModifierDetector::should_cancel_for_event(&sc));
     }
 }

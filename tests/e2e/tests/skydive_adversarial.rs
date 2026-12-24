@@ -1509,3 +1509,46 @@ fn adversarial_10_extended_invisible_chars_and_angle_lookalikes() {
     assert!(clean.starts_with("Save"));
     assert!(clean.ends_with("Now"));
 }
+
+#[test]
+fn adversarial_11_cross_run_pointer_takeover_and_nan_isolation() {
+    use dive_safety::{EVENT_TAG, InputArbiter, InterruptAction, PointerTolerance, UserInputEvent};
+    use std::time::{Duration, Instant};
+
+    let arbiter = InputArbiter::new(PointerTolerance::Standard);
+    let t0 = Instant::now();
+    let mv = |x: f64, y: f64, tag: i64, ms: u64| UserInputEvent::MouseMove {
+        x,
+        y,
+        tag,
+        at: t0 + Duration::from_millis(ms),
+    };
+
+    // Synthetic MateDive pointer moves and NaN/+Inf/-Inf events never trigger or buffer.
+    assert_eq!(arbiter.handle(mv(100.0, 100.0, EVENT_TAG, 0), true), InterruptAction::Ignore);
+    assert_eq!(arbiter.handle(mv(f64::NAN, 100.0, 0, 10), true), InterruptAction::Ignore);
+    assert_eq!(arbiter.handle(mv(f64::INFINITY, 100.0, 0, 12), true), InterruptAction::Ignore);
+    assert_eq!(arbiter.handle(mv(f64::NEG_INFINITY, 100.0, 0, 14), true), InterruptAction::Ignore);
+    assert_eq!(arbiter.handle(mv(10.0, 10.0, 0, 20), true), InterruptAction::Ignore);
+    // Mid-buffer NaN must not poison or trigger.
+    assert_eq!(arbiter.handle(mv(f64::NAN, 10.0, 0, 25), true), InterruptAction::Ignore);
+    assert_eq!(arbiter.handle(mv(20.0, 10.0, 0, 30), true), InterruptAction::Ignore);
+    // Run finishes -> idle clears the 2 buffered moves.
+    assert_eq!(arbiter.handle(mv(30.0, 10.0, 0, 40), false), InterruptAction::Ignore);
+    // New run starts immediately: 1st & 2nd human moves must NOT falsely interrupt.
+    assert_eq!(arbiter.handle(mv(40.0, 10.0, 0, 50), true), InterruptAction::Ignore);
+    assert_eq!(arbiter.handle(mv(50.0, 10.0, 0, 60), true), InterruptAction::Ignore);
+    // Explicit lock-free reset_moves() (e.g. stationary cursor between runs) also clears buffer.
+    arbiter.reset_moves();
+    assert_eq!(arbiter.handle(mv(55.0, 10.0, 0, 65), true), InterruptAction::Ignore);
+    assert_eq!(arbiter.handle(mv(58.0, 10.0, 0, 68), true), InterruptAction::Ignore);
+    // 3rd real move triggers human takeover.
+    assert_eq!(arbiter.handle(mv(60.0, 10.0, 0, 70), true), InterruptAction::Interrupt);
+
+    // Switching live to Assistive ignores small jitter even under rapid movement.
+    arbiter.set_tolerance(PointerTolerance::Assistive);
+    assert_eq!(arbiter.handle(mv(10.0, 10.0, 0, 200), true), InterruptAction::Ignore);
+    assert_eq!(arbiter.handle(mv(20.0, 10.0, 0, 240), true), InterruptAction::Ignore);
+    assert_eq!(arbiter.handle(mv(30.0, 10.0, 0, 280), true), InterruptAction::Ignore);
+    assert_eq!(arbiter.handle(mv(80.0, 10.0, 0, 320), true), InterruptAction::Interrupt);
+}

@@ -1,6 +1,6 @@
 use dive_protocol::Platform;
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 /// Returns the native Escape keycode/keysym for each supported OS platform.
@@ -123,6 +123,7 @@ impl KillSwitch {
 /// Arbitrates raw OS events to ignore MateDive's own `EVENT_TAG` and detect human takeover.
 pub struct InputArbiter {
     tolerance: AtomicU8,
+    was_busy: AtomicBool,
     pub platform: Platform,
     pub kill_switch: KillSwitch,
     moves: Mutex<Vec<(f64, f64, Instant)>>,
@@ -142,6 +143,7 @@ impl InputArbiter {
     pub fn for_platform(tolerance: PointerTolerance, platform: Platform) -> Self {
         Self {
             tolerance: AtomicU8::new(tolerance.to_u8()),
+            was_busy: AtomicBool::new(false),
             platform,
             kill_switch: KillSwitch::default(),
             moves: Mutex::new(Vec::new()),
@@ -158,7 +160,24 @@ impl InputArbiter {
         moves.clear();
     }
 
+    /// Clears any buffered pointer movement samples and marks the arbiter idle.
+    /// Uses a lock-free fast-path when already idle so high-frequency pointer events
+    /// do not contend on `self.moves` while no agent run is active.
+    pub fn reset_moves(&self) {
+        if self.was_busy.load(Ordering::Relaxed) {
+            let mut moves = self.moves.lock();
+            self.was_busy.store(false, Ordering::Release);
+            moves.clear();
+        }
+    }
+
     pub fn handle(&self, ev: UserInputEvent, agent_busy: bool) -> InterruptAction {
+        if self.was_busy.load(Ordering::Relaxed) != agent_busy {
+            let mut moves = self.moves.lock();
+            if self.was_busy.swap(agent_busy, Ordering::AcqRel) != agent_busy {
+                moves.clear();
+            }
+        }
         match ev {
             UserInputEvent::KeyDown { tag, .. }
             | UserInputEvent::MouseDown { tag, .. }
@@ -192,7 +211,7 @@ impl InputArbiter {
                 }
             }
             UserInputEvent::MouseMove { x, y, at, .. } => {
-                if !agent_busy {
+                if !agent_busy || !x.is_finite() || !y.is_finite() {
                     return InterruptAction::Ignore;
                 }
                 let mut moves = self.moves.lock();
@@ -274,6 +293,86 @@ mod tests {
         assert_eq!(arbiter.handle(mv(25.0, 260), true), InterruptAction::Ignore);
         assert_eq!(arbiter.handle(mv(40.0, 320), true), InterruptAction::Ignore);
         assert_eq!(arbiter.handle(mv(90.0, 400), true), InterruptAction::Interrupt);
+    }
+
+    #[test]
+    fn busy_transition_clears_stale_moves_across_runs() {
+        let arbiter = InputArbiter::new(PointerTolerance::Standard);
+        let t0 = Instant::now();
+        let mv = |x: f64, ms: u64| UserInputEvent::MouseMove {
+            x,
+            y: 50.0,
+            tag: 0,
+            at: t0 + Duration::from_millis(ms),
+        };
+        assert_eq!(arbiter.handle(mv(10.0, 0), true), InterruptAction::Ignore);
+        assert_eq!(arbiter.handle(mv(20.0, 20), true), InterruptAction::Ignore);
+        // Run ends -> transitions to idle, clearing buffered moves.
+        assert_eq!(arbiter.handle(mv(30.0, 40), false), InterruptAction::Ignore);
+        // Next run starts within 250ms: first 2 moves must NOT trip Standard (needs 3).
+        assert_eq!(arbiter.handle(mv(40.0, 60), true), InterruptAction::Ignore);
+        assert_eq!(arbiter.handle(mv(50.0, 80), true), InterruptAction::Ignore);
+        assert_eq!(arbiter.handle(mv(60.0, 100), true), InterruptAction::Interrupt);
+    }
+
+    #[test]
+    fn non_finite_mouse_move_is_ignored_without_poisoning_assistive() {
+        let arbiter = InputArbiter::new(PointerTolerance::Assistive);
+        let t0 = Instant::now();
+        assert_eq!(
+            arbiter
+                .handle(UserInputEvent::MouseMove { x: f64::NAN, y: 10.0, tag: 0, at: t0 }, true),
+            InterruptAction::Ignore
+        );
+        assert_eq!(
+            arbiter.handle(
+                UserInputEvent::MouseMove {
+                    x: f64::INFINITY,
+                    y: 10.0,
+                    tag: 0,
+                    at: t0 + Duration::from_millis(20),
+                },
+                true
+            ),
+            InterruptAction::Ignore
+        );
+        // Valid sequence still evaluates cleanly after non-finite samples.
+        assert_eq!(
+            arbiter.handle(
+                UserInputEvent::MouseMove {
+                    x: 10.0,
+                    y: 10.0,
+                    tag: 0,
+                    at: t0 + Duration::from_millis(40),
+                },
+                true
+            ),
+            InterruptAction::Ignore
+        );
+        assert_eq!(
+            arbiter.handle(
+                UserInputEvent::MouseMove {
+                    x: 20.0,
+                    y: 10.0,
+                    tag: 0,
+                    at: t0 + Duration::from_millis(80),
+                },
+                true
+            ),
+            InterruptAction::Ignore
+        );
+        assert_eq!(
+            arbiter.handle(
+                UserInputEvent::MouseMove {
+                    x: 70.0,
+                    y: 10.0,
+                    tag: 0,
+                    at: t0 + Duration::from_millis(120),
+                },
+                true
+            ),
+            InterruptAction::Interrupt
+        );
     }
 
     #[test]

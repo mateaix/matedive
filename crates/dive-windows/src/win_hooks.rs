@@ -2,7 +2,8 @@
 //! (`WH_MOUSE_LL` + `WH_KEYBOARD_LL`) running on a dedicated message-loop thread.
 
 use crate::win_input::WINDOWS_EVENT_TAG;
-use dive_safety::InterruptAction;
+use dive_protocol::Platform;
+use dive_safety::{EVENT_TAG, InputArbiter, InterruptAction, UserInputEvent, escape_keycode_for};
 use parking_lot::Mutex;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -21,16 +22,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_XBUTTONDOWN,
 };
 
-const MOVE_DEADBAND_PX: u32 = 12;
-const DOUBLE_ESC_WINDOW: Duration = Duration::from_millis(1_000);
-
 pub type WindowsHookCallback = Arc<dyn Fn(InterruptAction) + Send + Sync>;
 
 struct HookShared {
+    arbiter: Arc<InputArbiter>,
     agent_busy: Arc<AtomicBool>,
     callback: WindowsHookCallback,
-    last_esc: Mutex<Option<Instant>>,
-    last_pt: Mutex<Option<(i32, i32)>>,
 }
 
 static HOOK_STATE: OnceLock<Mutex<Option<Arc<HookShared>>>> = OnceLock::new();
@@ -43,39 +40,32 @@ unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if code >= 0 && lparam != 0 {
             let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
-            // Clone & drop the MutexGuard IMMEDIATELY before invoking callbacks or locking state
+            // Clone & drop the MutexGuard IMMEDIATELY before invoking callbacks
             // to eliminate deadlock / re-entrancy hazards.
             let state = hook_slot().lock().clone();
             if let Some(state) = state {
-                let is_own_synthetic = info.dwExtraInfo == WINDOWS_EVENT_TAG;
+                let tag = if info.dwExtraInfo == WINDOWS_EVENT_TAG { EVENT_TAG } else { 0 };
+                let at = Instant::now();
                 let msg = wparam as u32;
-                if is_own_synthetic {
-                    if msg == WM_MOUSEMOVE {
-                        *state.last_pt.lock() = Some((info.pt.x, info.pt.y));
+                let ev = match msg {
+                    WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+                        Some(UserInputEvent::MouseDown { tag, at })
                     }
-                    return;
-                }
-                let triggered = match msg {
-                    WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
-                    | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => true,
-                    WM_MOUSEMOVE => {
-                        let mut last = state.last_pt.lock();
-                        let moved = match *last {
-                            Some((lx, ly)) => {
-                                info.pt.x.abs_diff(lx) > MOVE_DEADBAND_PX
-                                    || info.pt.y.abs_diff(ly) > MOVE_DEADBAND_PX
-                            }
-                            None => false,
-                        };
-                        if moved || last.is_none() {
-                            *last = Some((info.pt.x, info.pt.y));
-                        }
-                        moved
-                    }
-                    _ => false,
+                    WM_MOUSEWHEEL | WM_MOUSEHWHEEL => Some(UserInputEvent::Scroll { tag, at }),
+                    WM_MOUSEMOVE => Some(UserInputEvent::MouseMove {
+                        x: f64::from(info.pt.x),
+                        y: f64::from(info.pt.y),
+                        tag,
+                        at,
+                    }),
+                    _ => None,
                 };
-                if triggered && state.agent_busy.load(Ordering::SeqCst) {
-                    (state.callback)(InterruptAction::Interrupt);
+                if let Some(ev) = ev {
+                    let busy = state.agent_busy.load(Ordering::SeqCst);
+                    let action = state.arbiter.handle(ev, busy);
+                    if action != InterruptAction::Ignore {
+                        (state.callback)(action);
+                    }
                 }
             }
         }
@@ -87,11 +77,6 @@ unsafe extern "system" fn keyboard_ll_proc(code: i32, wparam: WPARAM, lparam: LP
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if code >= 0 && lparam != 0 {
             let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-            // Only filter MateDive's own injected events (`WINDOWS_EVENT_TAG`). Remote/assistive
-            // input (RDP, On-Screen Keyboard, Voice Access) remains able to trigger Esc ×2 stop.
-            if info.dwExtraInfo == WINDOWS_EVENT_TAG {
-                return;
-            }
             let msg = wparam as u32;
             if msg != WM_KEYDOWN && msg != WM_SYSKEYDOWN {
                 return;
@@ -99,24 +84,20 @@ unsafe extern "system" fn keyboard_ll_proc(code: i32, wparam: WPARAM, lparam: LP
             // Drop MutexGuard IMMEDIATELY before invoking callback.
             let state = hook_slot().lock().clone();
             if let Some(state) = state {
-                if info.vkCode == u32::from(VK_ESCAPE) {
-                    let now = Instant::now();
-                    let mut last = state.last_esc.lock();
-                    let is_double =
-                        last.is_some_and(|t| now.duration_since(t) <= DOUBLE_ESC_WINDOW);
-                    if is_double {
-                        *last = None;
-                        drop(last);
-                        (state.callback)(InterruptAction::KillAll);
-                    } else {
-                        *last = Some(now);
-                        drop(last);
-                        if state.agent_busy.load(Ordering::SeqCst) {
-                            (state.callback)(InterruptAction::Interrupt);
-                        }
-                    }
-                } else if state.agent_busy.load(Ordering::SeqCst) {
-                    (state.callback)(InterruptAction::Interrupt);
+                // Only filter MateDive's own injected events (`WINDOWS_EVENT_TAG`). Remote/assistive
+                // input (RDP, On-Screen Keyboard, Voice Access) remains able to trigger Esc ×2 stop.
+                let tag = if info.dwExtraInfo == WINDOWS_EVENT_TAG { EVENT_TAG } else { 0 };
+                let keycode = if info.vkCode == u32::from(VK_ESCAPE) {
+                    escape_keycode_for(Platform::Windows)
+                } else {
+                    0
+                };
+                let busy = state.agent_busy.load(Ordering::SeqCst);
+                let action = state
+                    .arbiter
+                    .handle(UserInputEvent::KeyDown { keycode, tag, at: Instant::now() }, busy);
+                if action != InterruptAction::Ignore {
+                    (state.callback)(action);
                 }
             }
         }
@@ -146,16 +127,12 @@ pub struct WindowsInputHookHandle {
 
 impl WindowsInputHookHandle {
     pub fn start(
+        arbiter: Arc<InputArbiter>,
         agent_busy: Arc<AtomicBool>,
         active_flag: Arc<AtomicBool>,
         callback: WindowsHookCallback,
     ) -> Result<Self, String> {
-        let shared = Arc::new(HookShared {
-            agent_busy,
-            callback,
-            last_esc: Mutex::new(None),
-            last_pt: Mutex::new(None),
-        });
+        let shared = Arc::new(HookShared { arbiter, agent_busy, callback });
         {
             let mut slot = hook_slot().lock();
             if slot.is_some() {

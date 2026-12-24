@@ -20,6 +20,7 @@ pub use gate::{
 };
 pub use interrupt::{
     EVENT_TAG, InputArbiter, InterruptAction, KillSwitch, PointerTolerance, UserInputEvent,
+    escape_keycode_for,
 };
 pub use redact::{error_text, redact};
 pub use risk::{

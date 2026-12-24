@@ -16,7 +16,7 @@ use dive_protocol::{
     DisplayGeometry, Mapping, Mode, MouseButton, ObservedVia, Platform, Point, Rect,
     links::validate_open_target,
 };
-use dive_safety::InterruptAction;
+use dive_safety::{EVENT_TAG, InputArbiter, InterruptAction, UserInputEvent, escape_keycode_for};
 use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::process::{Command as ProcCommand, Stdio};
@@ -35,8 +35,6 @@ use x11rb::protocol::xproto::{
 use x11rb::protocol::xtest::ConnectionExt as XTestExt;
 use x11rb::rust_connection::RustConnection;
 
-const MOVE_DEADBAND_PX: i32 = 12;
-const DOUBLE_ESC_WINDOW: Duration = Duration::from_millis(1_000);
 const X11_ESCAPE_KEYSYM: u32 = 0xFF1B;
 
 fn connect_x11() -> Result<(RustConnection, usize), String> {
@@ -796,6 +794,7 @@ pub struct XInput2TakeoverMonitor {
 
 impl XInput2TakeoverMonitor {
     pub fn start(
+        arbiter: Arc<InputArbiter>,
         agent_busy: Arc<AtomicBool>,
         active: Arc<AtomicBool>,
         callback: LinuxTakeoverCallback,
@@ -828,68 +827,62 @@ impl XInput2TakeoverMonitor {
         let join = thread::Builder::new()
             .name("matedive-x11-xi2".to_string())
             .spawn(move || {
-                let mut last_esc: Option<Instant> = None;
-                let mut last_pt: Option<(i32, i32)> = None;
                 while !stop_clone.load(Ordering::SeqCst) {
                     match conn.poll_for_event() {
                         Ok(Some(Event::XinputRawKeyPress(ev))) => {
-                            if xtest_ids.contains(&ev.sourceid) {
-                                continue;
-                            }
                             if ev.flags.contains(KeyEventFlags::KEY_REPEAT) {
                                 continue;
                             }
-                            if ev.detail == u32::from(esc_kc) {
-                                let now = Instant::now();
-                                if last_esc
-                                    .is_some_and(|t| now.duration_since(t) <= DOUBLE_ESC_WINDOW)
-                                {
-                                    last_esc = None;
-                                    callback(InterruptAction::KillAll);
-                                } else {
-                                    last_esc = Some(now);
-                                    if agent_busy.load(Ordering::SeqCst) {
-                                        callback(InterruptAction::Interrupt);
-                                    }
-                                }
-                            } else if agent_busy.load(Ordering::SeqCst) {
-                                callback(InterruptAction::Interrupt);
+                            let tag = if xtest_ids.contains(&ev.sourceid) { EVENT_TAG } else { 0 };
+                            let keycode = if ev.detail == u32::from(esc_kc) {
+                                escape_keycode_for(Platform::Linux)
+                            } else {
+                                0
+                            };
+                            let busy = agent_busy.load(Ordering::SeqCst);
+                            let action = arbiter.handle(
+                                UserInputEvent::KeyDown { keycode, tag, at: Instant::now() },
+                                busy,
+                            );
+                            if action != InterruptAction::Ignore {
+                                callback(action);
                             }
                         }
                         Ok(Some(Event::XinputRawButtonPress(ev))) => {
-                            if !xtest_ids.contains(&ev.sourceid)
-                                && agent_busy.load(Ordering::SeqCst)
-                            {
-                                callback(InterruptAction::Interrupt);
+                            let tag = if xtest_ids.contains(&ev.sourceid) { EVENT_TAG } else { 0 };
+                            let busy = agent_busy.load(Ordering::SeqCst);
+                            let action = arbiter.handle(
+                                UserInputEvent::MouseDown { tag, at: Instant::now() },
+                                busy,
+                            );
+                            if action != InterruptAction::Ignore {
+                                callback(action);
                             }
                         }
                         Ok(Some(Event::XinputRawMotion(ev))) => {
                             if xtest_ids.contains(&ev.sourceid) {
-                                if agent_busy.load(Ordering::SeqCst)
-                                    && let Ok(cookie) = conn.query_pointer(root)
-                                    && let Ok(ptr) = cookie.reply()
-                                {
-                                    last_pt = Some((i32::from(ptr.root_x), i32::from(ptr.root_y)));
-                                }
                                 continue;
                             }
-                            if !agent_busy.load(Ordering::SeqCst) {
-                                last_pt = None;
+                            let busy = agent_busy.load(Ordering::SeqCst);
+                            if !busy {
+                                arbiter.reset_moves();
                                 continue;
                             }
                             if let Ok(cookie) = conn.query_pointer(root)
                                 && let Ok(ptr) = cookie.reply()
                             {
-                                let cur = (i32::from(ptr.root_x), i32::from(ptr.root_y));
-                                let moved = last_pt.is_some_and(|(lx, ly)| {
-                                    cur.0.abs_diff(lx) > MOVE_DEADBAND_PX as u32
-                                        || cur.1.abs_diff(ly) > MOVE_DEADBAND_PX as u32
-                                });
-                                if moved || last_pt.is_none() {
-                                    last_pt = Some(cur);
-                                }
-                                if moved {
-                                    callback(InterruptAction::Interrupt);
+                                let busy = agent_busy.load(Ordering::SeqCst);
+                                let action = arbiter.handle(
+                                    UserInputEvent::MouseMove {
+                                        x: f64::from(ptr.root_x),
+                                        y: f64::from(ptr.root_y),
+                                        tag: 0,
+                                        at: Instant::now(),
+                                    },
+                                    busy,
+                                );
+                                if action != InterruptAction::Ignore {
+                                    callback(action);
                                 }
                             }
                         }

@@ -124,65 +124,65 @@ export function AssistantPreferencesPanel({
         </div>
       </div>
 
-      {/* Bare-Modifier Double-Tap Summon & Human Takeover Sensitivity (macOS) */}
+      {/* Human Takeover Sensitivity (cross-platform InputArbiter) */}
+      <div className="mb-2.5">
+        <div className="mb-1 text-[10px] font-medium text-slate-400">
+          {t('prefs.takeoverSensitivity')}
+        </div>
+        <div className="grid grid-cols-3 gap-1 rounded-lg bg-slate-950/70 p-0.5">
+          {TOLERANCE_OPTIONS.map((opt) => {
+            const active = current.pointer_tolerance === opt;
+            return (
+              <button
+                key={opt}
+                type="button"
+                disabled={disabled || saving}
+                aria-pressed={active}
+                onClick={() => void commit({ ...current, pointer_tolerance: opt })}
+                className={`rounded-md px-2 py-1 text-[10px] font-medium transition-colors disabled:opacity-50 ${
+                  active
+                    ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/40'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {t(`prefs.takeoverSensitivity.${opt}`)}
+              </button>
+            );
+          })}
+        </div>
+        <p className="mt-1 text-[9px] text-slate-500">
+          {t(`prefs.takeoverSensitivity.hint.${current.pointer_tolerance}`)}
+        </p>
+      </div>
+
+      {/* Bare-Modifier Double-Tap Summon (macOS) */}
       {isMacos && (
-        <>
-          <div className="mb-2.5">
-            <div className="mb-1 text-[10px] font-medium text-slate-400">
-              {t('prefs.takeoverSensitivity')}
-            </div>
-            <div className="grid grid-cols-3 gap-1 rounded-lg bg-slate-950/70 p-0.5">
-              {TOLERANCE_OPTIONS.map((opt) => {
-                const active = current.pointer_tolerance === opt;
-                return (
-                  <button
-                    key={opt}
-                    type="button"
-                    disabled={disabled || saving}
-                    aria-pressed={active}
-                    onClick={() => void commit({ ...current, pointer_tolerance: opt })}
-                    className={`rounded-md px-2 py-1 text-[10px] font-medium transition-colors disabled:opacity-50 ${
-                      active
-                        ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/40'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    {t(`prefs.takeoverSensitivity.${opt}`)}
-                  </button>
-                );
-              })}
-            </div>
-            <p className="mt-1 text-[9px] text-slate-500">
-              {t(`prefs.takeoverSensitivity.hint.${current.pointer_tolerance}`)}
-            </p>
+        <div className="mb-2.5">
+          <div className="mb-1 text-[10px] font-medium text-slate-400">
+            {t('prefs.doubleTapSummon')}
           </div>
-          <div className="mb-2.5">
-            <div className="mb-1 text-[10px] font-medium text-slate-400">
-              {t('prefs.doubleTapSummon')}
-            </div>
-            <div className="grid grid-cols-2 gap-1 rounded-lg bg-slate-950/70 p-0.5">
-              {SUMMON_OPTIONS.map((opt) => {
-                const active = current.bare_modifier_summon === opt;
-                return (
-                  <button
-                    key={opt}
-                    type="button"
-                    disabled={disabled || saving}
-                    aria-pressed={active}
-                    onClick={() => void commit({ ...current, bare_modifier_summon: opt })}
-                    className={`rounded-md px-2 py-1 text-[10px] font-medium transition-colors disabled:opacity-50 ${
-                      active
-                        ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/40'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    {t(`prefs.summon.${opt}`)}
-                  </button>
-                );
-              })}
-            </div>
+          <div className="grid grid-cols-2 gap-1 rounded-lg bg-slate-950/70 p-0.5">
+            {SUMMON_OPTIONS.map((opt) => {
+              const active = current.bare_modifier_summon === opt;
+              return (
+                <button
+                  key={opt}
+                  type="button"
+                  disabled={disabled || saving}
+                  aria-pressed={active}
+                  onClick={() => void commit({ ...current, bare_modifier_summon: opt })}
+                  className={`rounded-md px-2 py-1 text-[10px] font-medium transition-colors disabled:opacity-50 ${
+                    active
+                      ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/40'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {t(`prefs.summon.${opt}`)}
+                </button>
+              );
+            })}
           </div>
-        </>
+        </div>
       )}
 
       {/* Sound Cues Toggle */}

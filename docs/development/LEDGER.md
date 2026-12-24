@@ -2484,3 +2484,17 @@ Independent reviewer subagent (`R57 Grand Final Adversarial Reviewer`) initially
   - `crates/dive-safety/src/gate.rs`: Added explicit `click_and_double_click_deny_disabled_secure_field` test.
 - **Verification**: `./scripts/verify.sh` **`ALL PASS (112s)`** — Vitest `50/50` + `tsc` + Vite build (`2s`), `fmt` + `clippy -D warnings` + `Info.plist` (`20s`), `cargo test --workspace` (`72s`), schemas (`6s`), `smoke` (`2s`), `doctor` (`1s`), Windows/Linux cross checks (`4s`/`5s`). Zero new dependencies.
 - **Independent Adversarial Review (`HUD Glass & Batch 2 Parity Reviewer`)**: Initial `NO-GO` (1 P1 mid-drag dead-PID fallback to unrelated live target `B` + 3 P2s: shadow clipping, `set_tolerance` lock-order race, `Esc`/`Ctrl+K` IME/form guards) -> all fixed -> re-audit **`GO` (0 P0 / 0 P1 / 0 P2)**. `/Users/mate/Codes/Open-Source/ai/freefall` confirmed clean.
+
+### Adversarial Round 4 (1/3) — Cross-Platform `InputArbiter` Unification & Human-Takeover Hardening
+- **`dive-safety` `InputArbiter` (`crates/dive-safety/src/{interrupt,lib}.rs`)**:
+  - Added `was_busy: AtomicBool` + lock-free idle fast-path `reset_moves()` (zero mutex contention on high-frequency idle pointer events), busy-transition buffer clearing, non-finite (`NaN`/`±Inf`) `MouseMove` guard, and re-exported `escape_keycode_for`.
+  - Unit tests: `busy_transition_clears_stale_moves_across_runs`, `non_finite_mouse_move_is_ignored_without_poisoning_assistive`.
+- **macOS `CGEventTap` (`crates/dive-macos/src/tap.rs`)**:
+  - Subscribed to `MouseMoved` & `OtherMouseDown`. Added `DoubleModifierDetector::should_cancel_for_event` so pointer motion never cancels double-modifier summon (+ unit test `mouse_motion_never_cancels_double_modifier_summon`).
+- **Windows & Linux Unification (`crates/dive-windows/src/win_hooks.rs`, `crates/dive-linux/src/x11_backend.rs`, `apps/desktop/src-tauri/src/lib.rs`, `AssistantPreferencesPanel.tsx`)**:
+  - Unified Windows `WH_MOUSE_LL`/`WH_KEYBOARD_LL` (non-Escape mapped to `0`) and Linux `XInput2TakeoverMonitor` (re-reading `agent_busy` after blocking `query_pointer` IPC) onto `Arc<dive_safety::InputArbiter>`.
+  - Added RAII `ArbiterResetGuard` around `brain.run_with_guard` in `apps/desktop/src-tauri/src/lib.rs`.
+  - Exposed Takeover Sensitivity selector outside `{isMacos && ...}` (macOS, Windows, Linux X11 active; Linux Wayland caveat noted — no Wayland compositor pointer hook yet).
+- **Adversarial Test (`tests/e2e/tests/skydive_adversarial.rs`)**: `adversarial_11_cross_run_pointer_takeover_and_nan_isolation` (**17/17 PASS**).
+- **Verification**: `cargo fmt --all`, `xtask check`, `skydive_adversarial` **`17/17`**, `cargo test --workspace --lib`, `verify-schemas`, `smoke`, `doctor`, `./scripts/verify.sh --cross` (`dive-windows` + `dive-linux`) **`ALL PASS`**. Note: `r92_macos_live_process_probe_and_displays` reported `active_displays=0, online_displays=1` because the physical Mac display entered power-save sleep (non-code OS state).
+- **Independent Adversarial Review (`Round 4 Takeover & Arbiter Reviewer`)**: Initial `NO-GO` (1 P1 Linux post-IPC hardcoded `true` + P2 idle mutex traffic, stationary-cursor `ArbiterResetGuard`, `adversarial_11` coverage, Windows `vkCode` nit) -> all fixed -> re-audit **`GO` (0 P0 / 0 P1 / 0 P2)**. Backlog note: `live.rs:1372` `BusyGuard` path can wrap `ArbiterResetGuard` in a later round; Wayland has no global pointer hook. `/Users/mate/Codes/Open-Source/ai/freefall` clean.

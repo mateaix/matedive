@@ -1121,6 +1121,14 @@ async fn run_agent_prompt(
         .with_verify_after_mutation(true)
         .with_decider(Arc::new(dive_model::LocalDecider))
         .with_observer(observer);
+    struct ArbiterResetGuard<'a>(&'a dive_safety::InputArbiter);
+    impl Drop for ArbiterResetGuard<'_> {
+        fn drop(&mut self) {
+            self.0.reset_moves();
+        }
+    }
+    state.input_arbiter.reset_moves();
+    let _arbiter_reset = ArbiterResetGuard(&state.input_arbiter);
     let rep = match brain.run_with_guard(trimmed, busy).await {
         Ok(r) => r,
         Err(e) => {
@@ -2801,8 +2809,9 @@ pub fn run() {
                     }
                     dive_safety::InterruptAction::Ignore => {}
                 });
+                let arbiter = app.state::<AppState>().input_arbiter.clone();
                 let flag = app.state::<AppState>().win_hook_active.clone();
-                match dive_windows::WindowsInputHookHandle::start(agent_busy, flag, cb) {
+                match dive_windows::WindowsInputHookHandle::start(arbiter, agent_busy, flag, cb) {
                     Ok(h) => *app.state::<AppState>()._win_hook.lock() = Some(h),
                     Err(e) => eprintln!("warning: windows input hook failed to start: {e}"),
                 }
@@ -2860,8 +2869,9 @@ pub fn run() {
                             }
                             dive_safety::InterruptAction::Ignore => {}
                         });
+                    let arbiter = app.state::<AppState>().input_arbiter.clone();
                     let flag = app.state::<AppState>().linux_hook_active.clone();
-                    match dive_linux::XInput2TakeoverMonitor::start(agent_busy, flag, cb) {
+                    match dive_linux::XInput2TakeoverMonitor::start(arbiter, agent_busy, flag, cb) {
                         Ok(m) => *app.state::<AppState>()._linux_xi2.lock() = Some(m),
                         Err(e) => eprintln!("warning: XInput2 takeover monitor unavailable: {e}"),
                     }
