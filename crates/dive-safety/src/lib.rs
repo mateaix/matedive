@@ -12,9 +12,12 @@ pub mod redact;
 pub mod risk;
 
 pub use acting::{ActingLock, ActingLockError};
-pub use deny::{DenyMatch, check_text_deny, normalize_unix, normalize_windows};
+pub use deny::{DenyMatch, check_text_deny, is_invisible_char, normalize_unix, normalize_windows};
 pub use egress::{EgressError, EgressPolicy};
-pub use gate::{GateConfig, GateContext, SafetyGate, Verdict};
+pub use gate::{
+    GateConfig, GateContext, SafetyGate, Verdict, is_interactive_click_role, is_text_input_role,
+    resolve_click_candidates, should_walk_enclosing_interactive,
+};
 pub use interrupt::{
     EVENT_TAG, InputArbiter, InterruptAction, KillSwitch, PointerTolerance, UserInputEvent,
 };

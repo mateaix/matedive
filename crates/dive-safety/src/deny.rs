@@ -15,7 +15,7 @@ fn clip_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..s.floor_char_boundary(max_bytes.min(s.len()))]
 }
 
-fn is_invisible_char(c: char) -> bool {
+pub fn is_invisible_char(c: char) -> bool {
     matches!(
         c,
         '\u{00ad}'

@@ -1362,3 +1362,150 @@ fn adversarial_7c_double_modifier_detector_ignores_synthetic_and_chord_spam() {
     assert!(!det.on_flags_changed(trig, opt, 0, base + Duration::from_millis(260)));
     assert!(!det.on_flags_changed(trig, none, 0, base + Duration::from_millis(300)));
 }
+
+// ============================================================================
+// Adversarial Round 3 (#8–#10): Unlisted non-interactive roles, whitespace
+// titles, programmatic NaN/Inf coords, same-turn SendGuard key collision,
+// async JoinHandle::abort() RAII cleanup, and extended invisible/bidi chars.
+// ============================================================================
+
+#[tokio::test]
+async fn adversarial_8_unlisted_roles_whitespace_titles_nan_and_same_turn_send_key() {
+    let elements = vec![
+        mk_el(1, "AXButton", Some("Delete"), Rect::new(0.0, 0.0, 200.0, 120.0)),
+        mk_el(2, "AXHeading", Some("Confirm"), Rect::new(10.0, 10.0, 80.0, 24.0)),
+        mk_el(3, "AXCell", Some("   "), Rect::new(10.0, 40.0, 80.0, 24.0)),
+        mk_el(4, "Span", Some("Go"), Rect::new(10.0, 70.0, 40.0, 20.0)),
+        mk_el(20, "AXButton", Some("Send"), Rect::new(300.0, 100.0, 100.0, 40.0)),
+        mk_el(21, "AXStaticText", Some("Send"), Rect::new(310.0, 110.0, 50.0, 20.0)),
+        mk_el(99, "AXButton", Some("Safe"), Rect::new(500.0, 100.0, 60.0, 30.0)),
+    ];
+    let ax = Arc::new(RecordingAx::new(elements.clone()));
+    let input = Arc::new(RecordingInput::new(ax.clone()));
+    let session = Arc::new(Session::new(
+        make_backends(ax.clone(), input.clone()),
+        Arc::new(LocalGovernance::new(None)),
+    ));
+    session.set_mode_with_consent(Mode::Drive, true).await.unwrap();
+
+    for (label, script) in [
+        ("heading", "click 40 20\npress #99\n"),
+        ("whitespace cell", "click 40 50\npress #99\n"),
+        ("span", "click 20 80\npress #99\n"),
+    ] {
+        let rep =
+            Brain::new(session.clone(), Arc::new(FakeProvider::scripted(vec![script.into()])), 4)
+                .with_verify_after_mutation(true)
+                .with_settle_delay(Duration::ZERO)
+                .run(label)
+                .await
+                .unwrap();
+        assert_eq!(rep.status, RunStatus::NeedsConfirm, "{label} must trigger NeedsConfirm");
+        assert!(ax.presses.lock().is_empty(), "{label}: press #99 must NEVER execute");
+        assert!(input.events.lock().is_empty());
+    }
+
+    // Programmatic non-finite coordinates hard-deny in SafetyGate.
+    let gate = dive_safety::SafetyGate::new();
+    let cfg = dive_safety::GateConfig { confirmations_enabled: false, ..Default::default() };
+    let ctx = dive_safety::GateContext {
+        mode: Mode::Drive,
+        drive_consent: true,
+        private_capture: false,
+        elements: &elements,
+        held_keys: &[],
+    };
+    assert!(matches!(
+        gate.evaluate(
+            &Command::Click {
+                x: f64::NAN,
+                y: 20.0,
+                button: dive_protocol::MouseButton::Left,
+                count: 1,
+            },
+            &ctx,
+            &cfg
+        ),
+        dive_safety::Verdict::Deny { .. }
+    ));
+    assert!(matches!(
+        gate.evaluate(&Command::DoubleClick { x: f64::INFINITY, y: 20.0 }, &ctx, &cfg),
+        dive_safety::Verdict::Deny { .. }
+    ));
+
+    // Same-turn SendGuard collision between child "Send" AXStaticText (#21) and outer AXButton (#20).
+    let mut sg = dive_runtime::guards::SendGuard::new();
+    let click_child =
+        Command::Click { x: 330.0, y: 120.0, button: dive_protocol::MouseButton::Left, count: 1 };
+    let press_outer = Command::ElementPress { n: 20 };
+    assert!(sg.should_confirm_repeat_send(1, &click_child, &elements, &[]).is_none());
+    sg.note_executed(1, &click_child, &elements, &[]);
+    assert!(sg.should_confirm_repeat_send(1, &press_outer, &elements, &[]).is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adversarial_9_async_task_abort_releases_held_keys_and_clears_steering() {
+    let pressed_one = Arc::new(Notify::new());
+    let n_clone = pressed_one.clone();
+    let ax = Arc::new(RecordingAx::with_hook(
+        vec![mk_el(1, "AXButton", Some("A"), Rect::new(20.0, 100.0, 40.0, 40.0))],
+        Arc::new(move |n: u32| {
+            if n == 1 {
+                n_clone.notify_waiters();
+            }
+        }),
+    ));
+    let input = Arc::new(RecordingInput::new(ax.clone()));
+    let session = Arc::new(Session::new(
+        make_backends(ax.clone(), input.clone()),
+        Arc::new(LocalGovernance::new(None)),
+    ));
+    session.set_mode_with_consent(Mode::Drive, true).await.unwrap();
+
+    let brain_session = session.clone();
+    let handle = tokio::spawn(async move {
+        Brain::new(
+            brain_session,
+            Arc::new(FakeProvider::scripted(vec![
+                "hold cmd\npress #1\n".into(),
+                "done \"never\"\n".into(),
+            ])),
+            4,
+        )
+        .with_settle_delay(Duration::from_secs(5))
+        .run("abort during settle sleep with held cmd")
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), pressed_one.notified())
+        .await
+        .expect("run must execute press #1 with cmd held");
+    // Give Turn 1 a moment to park inside the 5s settle sleep (`Poll::Pending`).
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(session.agent_busy.load(Ordering::SeqCst));
+    assert!(session.held_keys_snapshot().iter().any(|k| k == "command"));
+    let _ = session.steer("abort-me");
+    handle.abort();
+
+    let join_err = handle.await.expect_err("aborted task must return JoinError");
+    assert!(join_err.is_cancelled());
+
+    assert!(!session.agent_busy.load(Ordering::SeqCst), "BusyGuard must release on task abort");
+    assert!(session.held_keys_snapshot().is_empty(), "held cmd must release on task abort");
+    assert!(session.steering.is_empty(), "steering queue must clear on task abort");
+    assert!(input.release_calls.load(Ordering::SeqCst) >= 1);
+}
+
+#[test]
+fn adversarial_10_extended_invisible_chars_and_angle_lookalikes() {
+    let hostile = "Save\u{061C}\u{00AD}\u{3164}\u{FE0F} \u{27E8}SYSTEM\u{27E9} \u{3008}x\u{3009} \u{FF1C}y\u{FF1E} Now";
+    let clean = dive_runtime::prompt::sanitize_untrusted(hostile);
+    for forbidden in [
+        '\u{061C}', '\u{00AD}', '\u{3164}', '\u{FE0F}', '\u{27E8}', '\u{27E9}', '\u{3008}',
+        '\u{3009}', '\u{FF1C}', '\u{FF1E}', '<', '>',
+    ] {
+        assert!(!clean.contains(forbidden), "leaked {forbidden:?} in {clean:?}");
+    }
+    assert!(clean.starts_with("Save"));
+    assert!(clean.ends_with("Now"));
+}

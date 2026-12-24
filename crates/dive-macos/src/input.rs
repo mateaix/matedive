@@ -19,11 +19,16 @@ use std::sync::Arc;
 pub struct MacInput {
     ax: Arc<MacAccessibility>,
     target: Mutex<CaptureScope>,
+    last_mouse_down_mode: Mutex<Option<Mode>>,
 }
 
 impl MacInput {
     pub fn new(ax: Arc<MacAccessibility>) -> Self {
-        Self { ax, target: Mutex::new(CaptureScope::FullScreen) }
+        Self {
+            ax,
+            target: Mutex::new(CaptureScope::FullScreen),
+            last_mouse_down_mode: Mutex::new(None),
+        }
     }
 }
 
@@ -105,7 +110,17 @@ impl InputBackend for MacInput {
                                     click_states[idx],
                                     next_is_mouse_down,
                                     false,
+                                    false,
                                 )?;
+                                match other {
+                                    PlannedEvent::MouseDown { .. } => {
+                                        *self.last_mouse_down_mode.lock() = Some(Mode::Background);
+                                    }
+                                    PlannedEvent::MouseUp { .. } => {
+                                        *self.last_mouse_down_mode.lock() = None;
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
                     }
@@ -147,13 +162,25 @@ impl InputBackend for MacInput {
                             PlannedEvent::ElementType { n, text, .. } => {
                                 self.ax.perform_type(*n, text.as_str())?
                             }
-                            other => post_cg_event(
-                                other,
-                                None,
-                                click_states[idx],
-                                next_is_mouse_down,
-                                matches!(scope, CaptureScope::FullScreen),
-                            )?,
+                            other => {
+                                post_cg_event(
+                                    other,
+                                    None,
+                                    click_states[idx],
+                                    next_is_mouse_down,
+                                    matches!(scope, CaptureScope::FullScreen),
+                                    false,
+                                )?;
+                                match other {
+                                    PlannedEvent::MouseDown { .. } => {
+                                        *self.last_mouse_down_mode.lock() = Some(Mode::Drive);
+                                    }
+                                    PlannedEvent::MouseUp { .. } => {
+                                        *self.last_mouse_down_mode.lock() = None;
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                     }
                     Ok(ObservedVia::HidEvents)
@@ -177,19 +204,33 @@ impl InputBackend for MacInput {
 
     fn release_all(&self, held: &mut HeldState) {
         let evs = held.let_go_events();
+        let mouse_down_mode = self.last_mouse_down_mode.lock().take();
         #[cfg(target_os = "macos")]
         {
-            // Never warp the user's real HID cursor when cleaning up a Private/Background target.
-            if matches!(*self.target.lock(), CaptureScope::Private(_)) {
-                return;
-            }
-            for ev in &evs {
-                let _ = post_cg_event(ev, None, 0, false, false);
+            let scope = *self.target.lock();
+            let pid_alive = match scope {
+                CaptureScope::FullScreen => false,
+                CaptureScope::Private(binding) => {
+                    binding.pid > 0
+                        && binding.pid <= i32::MAX as u32
+                        && MacProcessProbe.start_time_us(binding.pid) == Some(binding.start_time_us)
+                }
+            };
+            let mouse_down_was_hid = matches!(mouse_down_mode, Some(Mode::Drive));
+            let plan = release_plan_for_scope(scope, &evs, pid_alive, mouse_down_was_hid);
+            let wins = if plan.iter().any(|(_, pid)| pid.is_some()) {
+                list_onscreen_windows()
+            } else {
+                Vec::new()
+            };
+            for (ev, pid_opt) in &plan {
+                let _ =
+                    post_cg_event(ev, pid_opt.map(|p| (p, wins.as_slice())), 0, false, false, true);
             }
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = evs;
+            let _ = (evs, mouse_down_mode);
         }
     }
 
@@ -202,6 +243,49 @@ impl InputBackend for MacInput {
             return Err("refusing clipboard readback while secure field is focused".to_string());
         }
         crate::clipboard::read_pasteboard_text_macos(max_bytes)
+    }
+}
+
+/// Builds a safe release plan for `scope`:
+/// - `FullScreen`: release everything on global HID (`None`).
+/// - `Private(binding)`:
+///   - `KeyUp`: emit on target PID only when `pid_alive`, and ALWAYS emit on global HID (`None`)
+///     so both `Background` and `Private Drive` modifiers release cleanly.
+///   - `MouseUp`: emit on global HID (`None`) when `mouse_down_was_hid` (i.e. `Private Drive`,
+///     using current cursor location during cleanup to avoid warping), and on target PID when
+///     `pid_alive && !mouse_down_was_hid` (i.e. `Background`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn release_plan_for_scope(
+    scope: CaptureScope,
+    evs: &[PlannedEvent],
+    pid_alive: bool,
+    mouse_down_was_hid: bool,
+) -> Vec<(PlannedEvent, Option<u32>)> {
+    match scope {
+        CaptureScope::FullScreen => evs.iter().map(|ev| (ev.clone(), None)).collect(),
+        CaptureScope::Private(binding) => {
+            let safe_pid = pid_alive && binding.pid > 0 && binding.pid <= i32::MAX as u32;
+            let mut out = Vec::new();
+            for ev in evs {
+                match ev {
+                    PlannedEvent::KeyUp { .. } => {
+                        if safe_pid {
+                            out.push((ev.clone(), Some(binding.pid)));
+                        }
+                        out.push((ev.clone(), None));
+                    }
+                    PlannedEvent::MouseUp { .. } => {
+                        if mouse_down_was_hid {
+                            out.push((ev.clone(), None));
+                        } else if safe_pid {
+                            out.push((ev.clone(), Some(binding.pid)));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out
+        }
     }
 }
 
@@ -296,6 +380,7 @@ fn post_cg_event(
     click_state: i64,
     next_is_mouse_down: bool,
     activate_foreground: bool,
+    is_cleanup: bool,
 ) -> Result<(), String> {
     match ev {
         PlannedEvent::WaitMs { ms } => {
@@ -344,19 +429,20 @@ fn post_cg_event(
         CGEvent::set_integer_value_field(Some(cg_ev), CGEventField::EventSourceUserData, EVENT_TAG);
         if let Some((pid, wins)) = pid_target {
             if let Some(p) = pt {
-                let Some(wid) = window_id_at_point(wins, pid, p) else {
+                if let Some(wid) = window_id_at_point(wins, pid, p) {
+                    CGEvent::set_integer_value_field(
+                        Some(cg_ev),
+                        CGEventField(CG_EVENT_WINDOW_UNDER_POINTER),
+                        wid as i64,
+                    );
+                    CGEvent::set_integer_value_field(
+                        Some(cg_ev),
+                        CGEventField(CG_EVENT_WINDOW_UNDER_POINTER_HANDLING),
+                        wid as i64,
+                    );
+                } else if !is_cleanup {
                     return Err("off_target_window".to_string());
-                };
-                CGEvent::set_integer_value_field(
-                    Some(cg_ev),
-                    CGEventField(CG_EVENT_WINDOW_UNDER_POINTER),
-                    wid as i64,
-                );
-                CGEvent::set_integer_value_field(
-                    Some(cg_ev),
-                    CGEventField(CG_EVENT_WINDOW_UNDER_POINTER_HANDLING),
-                    wid as i64,
-                );
+                }
             }
             #[link(name = "CoreGraphics", kind = "framework")]
             unsafe extern "C" {
@@ -428,7 +514,14 @@ fn post_cg_event(
         }
         PlannedEvent::MouseUp { x, y, button } => {
             let (mb, _, _, up) = map_btn(*button);
-            if let Some(e) = CGEvent::new_mouse_event(Some(&src), up, CGPoint::new(*x, *y), mb) {
+            let target_pt = if is_cleanup && pid_target.is_none() {
+                CGEvent::new(None)
+                    .map(|cur| CGEvent::location(Some(&cur)))
+                    .unwrap_or_else(|| CGPoint::new(*x, *y))
+            } else {
+                CGPoint::new(*x, *y)
+            };
+            if let Some(e) = CGEvent::new_mouse_event(Some(&src), up, target_pt, mb) {
                 if click_state >= 1 {
                     CGEvent::set_integer_value_field(
                         Some(&e),
@@ -436,8 +529,10 @@ fn post_cg_event(
                         click_state,
                     );
                 }
-                send(&e, Some(Point::new(*x, *y)))?;
-                std::thread::sleep(std::time::Duration::from_millis(18));
+                send(&e, Some(Point::new(target_pt.x, target_pt.y)))?;
+                if !is_cleanup {
+                    std::thread::sleep(std::time::Duration::from_millis(18));
+                }
             }
         }
         PlannedEvent::Scroll { x, y, dx_lines, dy_lines } => {
@@ -606,5 +701,46 @@ mod tests {
             PlannedEvent::MouseUp { x: 30.0, y: 40.0, button: MouseButton::Right },
         ];
         assert_eq!(compute_click_states(&drag), vec![0, 1, 0, 1, 1, 1]);
+    }
+
+    #[test]
+    fn release_plan_for_private_scope_releases_keys_without_global_mouse_warp() {
+        use super::{CaptureScope, release_plan_for_scope};
+        let evs = vec![
+            PlannedEvent::KeyUp { key: "command".into() },
+            PlannedEvent::MouseUp { x: 120.0, y: 240.0, button: MouseButton::Left },
+            PlannedEvent::Move { x: 50.0, y: 60.0 },
+        ];
+        let full = release_plan_for_scope(CaptureScope::FullScreen, &evs, false, true);
+        assert_eq!(full.len(), 3);
+        assert!(full.iter().all(|(_, pid)| pid.is_none()));
+
+        let binding = dive_capture::TargetBinding { pid: 4242, start_time_us: 0 };
+        // Background mouse hold with live PID: releases keys on PID+HID, mouse on PID only.
+        let bg_plan = release_plan_for_scope(CaptureScope::Private(binding), &evs, true, false);
+        assert_eq!(
+            bg_plan,
+            vec![
+                (PlannedEvent::KeyUp { key: "command".into() }, Some(4242)),
+                (PlannedEvent::KeyUp { key: "command".into() }, None),
+                (
+                    PlannedEvent::MouseUp { x: 120.0, y: 240.0, button: MouseButton::Left },
+                    Some(4242),
+                ),
+            ]
+        );
+        // Private Drive mouse hold: releases mouse on global HID (using current cursor loc on macOS).
+        let drive_plan = release_plan_for_scope(CaptureScope::Private(binding), &evs, true, true);
+        assert_eq!(
+            drive_plan,
+            vec![
+                (PlannedEvent::KeyUp { key: "command".into() }, Some(4242)),
+                (PlannedEvent::KeyUp { key: "command".into() }, None),
+                (PlannedEvent::MouseUp { x: 120.0, y: 240.0, button: MouseButton::Left }, None),
+            ]
+        );
+        // Dead/reused PID: skips PID-targeted posts completely, still releases global HID key.
+        let dead_plan = release_plan_for_scope(CaptureScope::Private(binding), &evs, false, false);
+        assert_eq!(dead_plan, vec![(PlannedEvent::KeyUp { key: "command".into() }, None)]);
     }
 }

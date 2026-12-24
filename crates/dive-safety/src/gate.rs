@@ -347,23 +347,7 @@ fn evaluate_element_target(el: &AxElement) -> Option<Verdict> {
     None
 }
 
-fn is_passive_child_role(role: &str) -> bool {
-    matches!(
-        role,
-        "AXImage"
-            | "AXStaticText"
-            | "AXGroup"
-            | "AXUnknown"
-            | "AXScrollArea"
-            | "Image"
-            | "Text"
-            | "StaticText"
-            | "Group"
-            | "Generic"
-    )
-}
-
-fn is_interactive_click_role(role: &str) -> bool {
+pub fn is_interactive_click_role(role: &str) -> bool {
     matches!(
         role,
         "AXButton"
@@ -384,23 +368,58 @@ fn is_interactive_click_role(role: &str) -> bool {
     )
 }
 
-fn evaluate_click_point(pt: Point, elements: &[AxElement]) -> Option<Verdict> {
+pub fn is_text_input_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXTextField"
+            | "AXTextArea"
+            | "AXSearchField"
+            | "AXComboBox"
+            | "TextField"
+            | "TextArea"
+            | "SearchField"
+            | "ComboBox"
+            | "Document"
+    )
+}
+
+/// Resolves enabled non-secure elements containing `pt` sorted smallest-area first.
+/// Fails closed on non-finite coordinates or any containing secure field (enabled or disabled).
+pub fn resolve_click_candidates(
+    pt: Point,
+    elements: &[AxElement],
+) -> Result<Vec<&AxElement>, &'static str> {
     if !pt.x.is_finite() || !pt.y.is_finite() {
-        return None;
+        return Err("non-finite click coordinate");
     }
     if elements.iter().any(|el| el.is_secure_field() && el.frame.contains(pt)) {
-        return Some(Verdict::Deny { reason: "cannot click secure field".to_string() });
+        return Err("cannot click secure field");
     }
     let mut hits: Vec<&AxElement> = elements
         .iter()
         .filter(|el| el.enabled && !el.is_secure_field() && el.frame.contains(pt))
         .collect();
-    if hits.is_empty() {
-        return None;
-    }
     hits.sort_by(|a, b| {
         a.frame.area().partial_cmp(&b.frame.area()).unwrap_or(std::cmp::Ordering::Equal)
     });
+    Ok(hits)
+}
+
+/// Returns `true` when clicking `el` should walk enclosing interactive ancestors
+/// (non-interactive child roles such as icons/headings/cells/spans, or blank/whitespace labels).
+pub fn should_walk_enclosing_interactive(el: &AxElement) -> bool {
+    (!is_interactive_click_role(&el.role) && !is_text_input_role(&el.role))
+        || el.display_name().is_none_or(|s| s.trim().is_empty())
+}
+
+fn evaluate_click_point(pt: Point, elements: &[AxElement]) -> Option<Verdict> {
+    let hits = match resolve_click_candidates(pt, elements) {
+        Ok(h) => h,
+        Err(reason) => return Some(Verdict::Deny { reason: reason.to_string() }),
+    };
+    if hits.is_empty() {
+        return None;
+    }
     let smallest = hits[0];
     if let Some(v) = evaluate_element_target(smallest) {
         return Some(v);
@@ -410,7 +429,7 @@ fn evaluate_click_point(pt: Point, elements: &[AxElement]) -> Option<Verdict> {
     {
         return None;
     }
-    if is_passive_child_role(&smallest.role) || smallest.display_name().is_none() {
+    if should_walk_enclosing_interactive(smallest) {
         for anc in &hits[1..] {
             if is_interactive_click_role(&anc.role)
                 && let Some(v) = evaluate_element_target(anc)
@@ -1074,5 +1093,61 @@ mod tests {
             Verdict::Confirm { .. }
         ));
         assert_eq!(gate.evaluate(&click(60.0, 355.0), &drive_ctx, &no_confirm), Verdict::Allow);
+    }
+
+    #[test]
+    fn unlisted_non_interactive_roles_whitespace_titles_and_nonfinite_coords_fail_closed() {
+        let gate = SafetyGate::new();
+        let no_confirm = GateConfig { confirmations_enabled: false, ..GateConfig::default() };
+        let mk = |n, role: &str, title: Option<&str>, frame| AxElement {
+            n,
+            role: role.into(),
+            title: title.map(str::to_string),
+            label: None,
+            placeholder: None,
+            id: None,
+            value: None,
+            help: None,
+            ancestor: None,
+            dialog: None,
+            frame,
+            enabled: true,
+            layer: None,
+        };
+        let elements = vec![
+            mk(1, "AXButton", Some("Delete account"), Rect::new(0.0, 0.0, 200.0, 120.0)),
+            mk(2, "AXHeading", Some("Confirm"), Rect::new(10.0, 10.0, 80.0, 24.0)),
+            mk(3, "AXCell", Some("   "), Rect::new(10.0, 40.0, 80.0, 24.0)),
+            mk(4, "Span", Some("Go"), Rect::new(10.0, 70.0, 40.0, 20.0)),
+        ];
+        let mut drive_ctx = ctx(Mode::Drive, &elements);
+        drive_ctx.drive_consent = true;
+        let click =
+            |x, y| Command::Click { x, y, button: dive_protocol::MouseButton::Left, count: 1 };
+
+        assert!(matches!(
+            gate.evaluate(&click(40.0, 20.0), &drive_ctx, &no_confirm),
+            Verdict::Confirm { .. }
+        ));
+        assert!(matches!(
+            gate.evaluate(&click(40.0, 50.0), &drive_ctx, &no_confirm),
+            Verdict::Confirm { .. }
+        ));
+        assert!(matches!(
+            gate.evaluate(&click(20.0, 80.0), &drive_ctx, &no_confirm),
+            Verdict::Confirm { .. }
+        ));
+        assert!(matches!(
+            gate.evaluate(&click(f64::NAN, 20.0), &drive_ctx, &no_confirm),
+            Verdict::Deny { .. }
+        ));
+        assert!(matches!(
+            gate.evaluate(
+                &Command::DoubleClick { x: f64::INFINITY, y: 20.0 },
+                &drive_ctx,
+                &no_confirm
+            ),
+            Verdict::Deny { .. }
+        ));
     }
 }

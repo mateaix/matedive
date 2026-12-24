@@ -283,62 +283,24 @@ impl SendGuard {
             }
             Command::Click { x, y, .. } | Command::DoubleClick { x, y } => {
                 let pt = dive_protocol::Point::new(*x, *y);
-                if !pt.x.is_finite() || !pt.y.is_finite() {
+                let Ok(hits) = dive_safety::resolve_click_candidates(pt, elements) else {
                     return None;
-                }
-                let mut hits: Vec<&AxElement> = elements
-                    .iter()
-                    .filter(|e| e.enabled && !e.is_secure_field() && e.frame.contains(pt))
-                    .collect();
+                };
                 if hits.is_empty() {
                     return None;
                 }
-                hits.sort_by(|a, b| {
-                    a.frame.area().partial_cmp(&b.frame.area()).unwrap_or(std::cmp::Ordering::Equal)
-                });
                 let smallest = hits[0];
-                if element_all_labels(smallest).into_iter().any(dive_safety::is_send_label) {
-                    return Some(format!("el_press(#{})", smallest.n));
-                }
-                let is_passive = matches!(
-                    smallest.role.as_str(),
-                    "AXImage"
-                        | "AXStaticText"
-                        | "AXGroup"
-                        | "AXUnknown"
-                        | "AXScrollArea"
-                        | "Image"
-                        | "Text"
-                        | "StaticText"
-                        | "Group"
-                        | "Generic"
-                );
-                if is_passive || smallest.display_name().is_none() {
+                if dive_safety::should_walk_enclosing_interactive(smallest) {
                     for anc in &hits[1..] {
-                        let is_interactive = matches!(
-                            anc.role.as_str(),
-                            "AXButton"
-                                | "AXMenuItem"
-                                | "AXLink"
-                                | "AXCheckBox"
-                                | "AXRadioButton"
-                                | "AXSwitch"
-                                | "AXPopUpButton"
-                                | "AXTab"
-                                | "Button"
-                                | "MenuItem"
-                                | "Link"
-                                | "CheckBox"
-                                | "RadioButton"
-                                | "Switch"
-                                | "Tab"
-                        );
-                        if is_interactive
+                        if dive_safety::is_interactive_click_role(&anc.role)
                             && element_all_labels(anc).into_iter().any(dive_safety::is_send_label)
                         {
                             return Some(format!("el_press(#{})", anc.n));
                         }
                     }
+                }
+                if element_all_labels(smallest).into_iter().any(dive_safety::is_send_label) {
+                    return Some(format!("el_press(#{})", smallest.n));
                 }
                 None
             }
@@ -846,6 +808,35 @@ mod tests {
         assert!(g.should_confirm_repeat_send(1, &click_icon, &nested, &[]).is_none());
         g.note_executed(1, &click_icon, &nested, &[]);
         assert!(g.should_confirm_repeat_send(1, &press_outer, &nested, &[]).is_some());
+
+        // Same-turn collision: clicking a "Send" child AXStaticText (#22) inside "Send" AXButton (#20)
+        // prefers outer interactive key `el_press(#20)`.
+        g.reset();
+        let mut nested_labeled = nested;
+        nested_labeled.push(AxElement {
+            n: 22,
+            role: "AXStaticText".into(),
+            title: Some("Send".into()),
+            label: None,
+            placeholder: None,
+            id: None,
+            value: None,
+            help: None,
+            ancestor: None,
+            dialog: None,
+            frame: dive_protocol::Rect::new(110.0, 110.0, 30.0, 20.0),
+            enabled: true,
+            layer: None,
+        });
+        let click_label = Command::Click {
+            x: 120.0,
+            y: 120.0,
+            button: dive_protocol::MouseButton::Left,
+            count: 1,
+        };
+        assert!(g.should_confirm_repeat_send(1, &click_label, &nested_labeled, &[]).is_none());
+        g.note_executed(1, &click_label, &nested_labeled, &[]);
+        assert!(g.should_confirm_repeat_send(1, &press_outer, &nested_labeled, &[]).is_some());
     }
 
     #[test]
