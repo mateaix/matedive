@@ -2617,13 +2617,13 @@ Independent reviewer subagent (`R57 Grand Final Adversarial Reviewer`) initially
 
 ### 1-Minute Real Codex CLI Showcase Video & README Highlight GIF
 - **Capture Pipeline (gitignored `video-studio/`)**: Recorded 4 real 4K (`3840×2160 @ 30fps`) macOS desktop scenes of `/Applications/MateDive.app` driven by **`codex-cli`** on a pure `#0B0F17` studio backdrop using isolated Chrome app windows (zero Menu Bar, Dock, or unrelated windows):
-  1. **Scene 1 (`research`)**: Anthropic *Building effective agents* article + TextEdit side by side; AI cursor scrolled twice and triggered real amber `NeedsConfirm` SafetyGate approval (`type(637 chars)`).
+  1. **Scene 1 (`research`)**: Anthropic *Building effective agents* article (single centered Chrome window, zero TextEdit / zero approvals); AI cursor scrolled down to *What are agents?* and drew 3 real sky-blue overlay boxes directly on the webpage (`Workflows | 工作流`, `Agents | 智能体`, and comparison callout `谁决定下一步？`, `status=Completed`).
   2. **Scene 2 (`bird`)**: 7-turn autonomous multi-color drawing of a bicycle-riding bird (`status=Completed`) — black wheels, teal frame/seat/handlebars/pedal, golden bird body/wing/tail/beak, bold black eye dot.
   3. **Scene 3 (`2048`)**: 8-turn strategic 2048 gameplay (`status=Completed`) — board focus + 6 Arrow-key merges (`Score 0 → 52`, `Max tile 8 → 16`).
   4. **Scene 4 (`takeover`)**: Instant human takeover on a single untagged click (`当前由你接管`, `status=Stopped`).
 - **Exports & Integration**:
-  - Local 1080p master: `video-studio/out/matedive-showcase-1080p.mp4` (`60.6s`, `2.17 MB`).
-  - Docs web video: `docs/public/media/matedive-demo.mp4` (`1280×720`, `30fps`, `faststart`, `770 KB`) + `docs/public/media/matedive-demo-poster.jpg` (`48 KB`).
-  - README highlight GIF: `assets/demo/matedive-demo.gif` (`720×405`, `12fps`, `27.25s`, 4-scene loop, `993 KB` — replaced older 3.1 MB Calculator-only GIF).
+  - Local 1080p master: `video-studio/out/matedive-showcase-1080p.mp4` (`61.4s`, `2.02 MB`).
+  - Docs web video: `docs/public/media/matedive-demo.mp4` (`1280×720`, `30fps`, `faststart`, `781 KB`) + `docs/public/media/matedive-demo-poster.jpg` (`48 KB`).
+  - README highlight GIF: `assets/demo/matedive-demo.gif` (`720×405`, `12fps`, 4-scene loop, `879 KB` — replaced older 3.1 MB Calculator-only GIF).
   - Updated `docs/src/Home.jsx` (`<video>` player with poster, controls, loop, muted autoplay), `docs/src/home.css`, 5-language `home-content.js` captions, and `docs/check-build.mjs` (`poster` validation); removed obsolete `docs/public/media/matedive-demo.gif`.
 - **Verification**: Visual frame audit passed (unclipped top pill, zero Menu Bar/Dock bleed), `python3 docs/check.py` (55 articles / 11 topics), `search.test.js` (4/4), `npm --prefix docs run build` (56 static HTML pages), live browser playback verified (`206 Partial Content`, `0:21 / 1:00` active playback, zero console/network errors).
