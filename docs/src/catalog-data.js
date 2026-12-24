@@ -55,39 +55,72 @@ const bundles = import.meta.glob('./guides/guide-*.js', { import: 'default' });
 
 export function slug(heading) {
   return heading
+    .normalize('NFC')
     .toLowerCase()
     .replace(/[^\p{L}\p{M}\p{N}_ -]/gu, '')
     .replaceAll(' ', '-');
+}
+
+function fenceState(line, current) {
+  const m = line.match(/^\s*(`{3,}|~{3,})/);
+  if (!m) return current;
+  const marker = m[1];
+  if (!current) return { ch: marker[0], len: marker.length };
+  if (marker[0] === current.ch && marker.length >= current.len && /^\s*(?:`{3,}|~{3,})\s*$/.test(line)) {
+    return null;
+  }
+  return current;
 }
 
 function parsePage(files, lang, [id, folder]) {
   const path = folder + '/' + id + '.md';
   const source = files['../../content/' + lang + '/' + path];
   if (!source?.startsWith('# ')) throw Error('Missing article or title: ' + lang + '/' + path);
-  const [header, ...blocks] = source.trim().split(/^## /m);
-  const [title, ...lead] = header.slice(2).trim().split('\n');
-  const sections = blocks.map((block) => {
-    const [heading, ...lines] = block.trim().split('\n');
-    return { heading, body: lines.join('\n').trim() };
-  });
+
+  const lines = source.trim().split('\n');
+  const title = lines[0].slice(2).trim();
+  const leadLines = [];
+  const sections = [];
+  let active = null;
+  let fence = null;
+
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i];
+    fence = fenceState(line, fence);
+    if (!fence && line.startsWith('## ')) {
+      if (active) sections.push({ heading: active.heading, body: active.lines.join('\n').trim() });
+      active = { heading: line.slice(3).trim(), lines: [] };
+      continue;
+    }
+    if (active) active.lines.push(line);
+    else leadLines.push(line);
+  }
+  if (active) sections.push({ heading: active.heading, body: active.lines.join('\n').trim() });
+
   return {
     id,
     path,
     group: groups[folder],
-    title: title.trim(),
-    menu: id === 'home' ? homeMenus[lang] : title.trim(),
-    lead: lead.join('\n').trim(),
+    title,
+    menu: id === 'home' ? homeMenus[lang] : title,
+    lead: leadLines.join('\n').trim(),
     sections,
   };
 }
 
-async function buildGuideData(lang) {
-  const files = await bundles['./guides/guide-' + lang + '.js']();
-  const pages = topicsMeta.map((topic) => parsePage(files, lang, topic));
-  for (const page of pages) {
-    const base = new URL(page.path, 'https://docs.invalid/');
-    const resolve = (markdown) =>
-      markdown
+function resolveMarkdown(markdown, page, pages, lang, base) {
+  const out = [];
+  let fence = null;
+  for (const line of markdown.split('\n')) {
+    const nextFence = fenceState(line, fence);
+    const toggled = nextFence !== fence;
+    fence = nextFence;
+    if (fence || toggled) {
+      out.push(line);
+      continue;
+    }
+    out.push(
+      line
         .replaceAll('../../../public/', './')
         .replace(/\]\(((?!https?:\/\/)[^)\s]+\.md(?:#[^)]+)?|#[^)]+)\)/g, (_, href) => {
           const url = new URL(href, base);
@@ -95,13 +128,30 @@ async function buildGuideData(lang) {
           if (!target) throw Error('Broken article link in ' + page.path + ': ' + href);
           const route = guideURL(lang, target.id);
           if (!url.hash) return '](' + route + ')';
-          const key = decodeURIComponent(url.hash.slice(1));
+          let key;
+          try {
+            key = decodeURIComponent(url.hash.slice(1)).normalize('NFC');
+          } catch {
+            throw Error('Invalid percent-encoding in ' + page.path + ': ' + href);
+          }
           const i = target.sections.findIndex((s) => slug(s.heading) === key);
           if (i < 0) throw Error('Unknown heading in ' + target.path + ': ' + key);
           return '](' + guideURL(lang, target.id, i) + ')';
-        });
-    page.lead = resolve(page.lead);
-    page.sections.forEach((section) => (section.body = resolve(section.body)));
+        }),
+    );
+  }
+  return out.join('\n');
+}
+
+async function buildGuideData(lang) {
+  const files = await bundles['./guides/guide-' + lang + '.js']();
+  const pages = topicsMeta.map((topic) => parsePage(files, lang, topic));
+  for (const page of pages) {
+    const base = new URL(page.path, 'https://docs.invalid/');
+    page.lead = resolveMarkdown(page.lead, page, pages, lang, base);
+    page.sections.forEach((section) => {
+      section.body = resolveMarkdown(section.body, page, pages, lang, base);
+    });
   }
   return pages;
 }

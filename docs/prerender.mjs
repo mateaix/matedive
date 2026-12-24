@@ -1,5 +1,5 @@
 // Prerender all 5-language MateDive docs pages to standalone static HTML files.
-import { readFile, rm, writeFile } from 'node:fs/promises';
+import { readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'vite';
 import { createElement } from 'react';
 import { renderToStaticMarkup, renderToString } from 'react-dom/server';
@@ -170,7 +170,7 @@ try {
 
       const links = pages.map((p) => `<a href="./${lang}-${p.id}.html">${escape(p.menu)}</a>`).join('');
       const translations = Object.entries(languages)
-        .map(([code, name]) => `<a lang="${code}" href="./${code}-${page.id}.html">${name}</a>`)
+        .map(([code, name]) => `<a lang="${escape(code)}" href="./${escape(code)}-${page.id}.html">${escape(name)}</a>`)
         .join('');
       const fallback = `<details class="static-nav"><summary>MateDive · ${escape(labels[lang].split('|')[0])}</summary><nav>${translations}${links}</nav></details>`;
       const uiAttr = escape(labels[lang]);
@@ -201,9 +201,25 @@ try {
   }
 } finally {
   await server.close();
-  for (const key of ['src/base.css', 'src/article.css', 'src/home.css']) {
-    const stub = manifest[key]?.file;
-    if (stub?.endsWith('.js')) await rm('dist/' + stub, { force: true });
+  // Prune unreferenced SPA-only bundles and already-inlined CSS files from dist/assets/.
+  const byFile = new Map(
+    Object.values(manifest)
+      .filter((entry) => entry?.file)
+      .map((entry) => [entry.file, entry]),
+  );
+  const keep = new Set();
+  const visit = (keyOrFile) => {
+    const entry = manifest[keyOrFile] || byFile.get(keyOrFile);
+    if (!entry?.file || keep.has(entry.file)) return;
+    keep.add(entry.file);
+    for (const css of entry.css || []) keep.add(css);
+    for (const dep of [...(entry.imports || []), ...(entry.dynamicImports || [])]) visit(dep);
+  };
+  visit('src/article-runtime.js');
+  visit('src/home-runtime.js');
+  const assetFiles = await readdir('dist/assets').catch(() => []);
+  for (const name of assetFiles) {
+    if (!keep.has('assets/' + name)) await rm('dist/assets/' + name, { force: true });
   }
   await rm('dist/.vite', { recursive: true, force: true });
 }

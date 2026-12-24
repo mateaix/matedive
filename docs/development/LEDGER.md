@@ -2588,3 +2588,14 @@ Independent reviewer subagent (`R57 Grand Final Adversarial Reviewer`) initially
   - Restored 8 missing literal identifiers/details in `ja` (`dive-macos`/`windows`/`linux`, Unicode folding, `RepeatGuard`/`ProgressGuard`/`BudgetGuard`, `WH_MOUSE_LL`/`WH_KEYBOARD_LL`, `Standard`/`Sensitive`/`Assistive`, `dive-governance`, `check_desktop_update`/`install_desktop_update`, `TalkGuard`).
   - Standardized `matedive_*` Live tool names, `vLLM / llama.cpp`, `Node.js 20.19+ / 22+`, `Assistant Experience` / `Local Control Plane`, `Assistive: 3 moves & 48px / 500ms`, `toml_edit` (TOML configs), and `replay`/`mcp` subcommand mentions across all 5 languages.
 - **Verification**: `python3 docs/check.py` (50 articles / 10 topics), `search.test.js` (3/3), `npm --prefix docs run build` (51 static HTML pages), all 5 home `<title>` tags clean.
+
+### Docs Adversarial Review Round 2 — Security, Build Pipeline, Validators & Runtime Robustness
+- **Scope**: Independent read-only audit of all JS/JSX in `docs/src/`, `prerender.mjs`, `vite.config.js`, `check.py`, `check-build.mjs`, and `.github/workflows/docs.yml`.
+- **Fixes Applied (2 P1 / 10+ P2 & P3)**:
+  - Added same-origin `http(s)` `safeImageURL()` gate in `shell-runtime.js` and enforced it in `viewer-modal.js` (blocks `javascript:`/`data:text/html`/untrusted origins).
+  - Eliminated the last `innerHTML` sink in `docs/src/` by rewriting `iconSvg()` with `document.createElementNS` structured shape descriptors across `shell-runtime.js`, `drawer-nav.js`, `article-runtime.js`, `home-runtime.js`, `search-modal.js`, and `viewer-modal.js`.
+  - Replaced regex `split`/`replace` in `catalog-data.js` and `check.py` with fence-aware line scanners (backtick/tilde + length tracking, NFC normalization, H1 & duplicate anchor checks, `topicsMeta` parity).
+  - Pruned dead unreferenced SPA/inlined CSS chunks in `prerender.mjs` (**`docs/dist/assets`: `624 KB` → `180 KB`, `-71%`**) and hardened `check-build.mjs` (dead chunks, redundant `logo.svg` preload, `data-src`, duplicate IDs, `<title>` uniqueness, `target="_blank"` `rel`, strict `sitemap.xml` / `canonical` / `hreflang`).
+  - Fixed `search.js` `plain()` image/tilde/hyphenated-fence stripping and expanded `search.test.js` (image noise, CJK+ASCII multi-word, duplicate terms, regex metacharacters).
+  - Fixed clipboard failure feedback (`t[21]`) + `aria-live="polite"` in `home-runtime.js`/`Home.jsx`, `useRef` timer cleanup in `main.jsx`/`Home.jsx`, focus restoration & concurrency guards & `Cmd/Ctrl+K` toggle safety across modals, modifier guard in `viewer-modal.js`, regex length-desc dedupe & load-error state in `search-modal.js`, and `vars.DOCS_SITE_URL` + deploy concurrency + `timeout-minutes: 10` in `.github/workflows/docs.yml`.
+- **Verification**: `python3 docs/check.py` (50 articles / 10 topics), `search.test.js` (3/3), canonical + `sitemap.xml` build & portable build both passed `check-build.mjs` (51 HTML pages, `180K` assets, zero `innerHTML`).

@@ -4,9 +4,26 @@ import { indexPages, findPages } from './search.js';
 import { guideURL } from './routes.js';
 import { iconSvg } from './shell-runtime.js';
 
-const SEARCH_ICON = '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>';
-const CLOSE_ICON = '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>';
-const DOC_ICON = '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/>';
+const SEARCH_ICON = [
+  ['circle', { cx: 11, cy: 11, r: 8 }],
+  ['path', { d: 'm21 21-4.3-4.3' }],
+];
+const CLOSE_ICON = [
+  ['path', { d: 'M18 6 6 18' }],
+  ['path', { d: 'm6 6 12 12' }],
+];
+const DOC_ICON = [
+  ['path', { d: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z' }],
+  ['path', { d: 'M14 2v6h6' }],
+];
+
+const loadErrorLabels = {
+  en: 'Failed to load search index. Please retry.',
+  'zh-CN': '搜索索引加载失败，请重试。',
+  ja: '検索インデックスを読み込めませんでした。再試行してください。',
+  es: 'No se pudo cargar el índice de búsqueda. Inténtalo de nuevo.',
+  ko: '검색 인덱스를 불러오지 못했습니다. 다시 시도하세요.',
+};
 
 function highlightNodes(text, regex) {
   const frag = document.createDocumentFragment();
@@ -28,6 +45,7 @@ function highlightNodes(text, regex) {
 }
 
 export function openSearchModal({ lang, t, onClose }) {
+  const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const dialog = document.createElement('dialog');
   dialog.className = 'search';
   dialog.setAttribute('aria-label', t[1]);
@@ -57,20 +75,22 @@ export function openSearchModal({ lang, t, onClose }) {
 
   let entries = [];
   let loaded = false;
+  let loadError = false;
   let currentResults = [];
   let closed = false;
 
-  const close = () => {
+  const close = (restoreFocus = true) => {
     if (closed) return;
     closed = true;
     dialog.close();
     dialog.remove();
     onClose?.();
+    if (restoreFocus && prevFocus?.isConnected) prevFocus.focus();
   };
 
   const openResult = ({ p, i }) => {
     const target = guideURL(lang, p.id, i);
-    close();
+    close(false);
     const resolved = new URL(target, location.href).href;
     if (location.href !== resolved) location.assign(target);
     else if (i === '') window.scrollTo(0, 0);
@@ -80,22 +100,25 @@ export function openSearchModal({ lang, t, onClose }) {
   const render = () => {
     const query = input.value;
     const trimmed = query.trim();
-    const regex = trimmed
-      ? new RegExp(
-          '(' +
-            trimmed
-              .split(/\s+/)
-              .map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-              .join('|') +
-            ')',
-          'gi',
-        )
+    const terms = trimmed
+      ? [...new Set(trimmed.split(/\s+/))].sort((a, b) => b.length - a.length)
+      : [];
+    const regex = terms.length
+      ? new RegExp('(' + terms.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') + ')', 'gi')
       : null;
 
     currentResults = findPages(entries, query);
     output.setAttribute('aria-busy', String(!loaded));
     output.textContent = loaded ? String(currentResults.length) : '…';
     list.replaceChildren();
+
+    if (loadError) {
+      const p = document.createElement('p');
+      p.setAttribute('role', 'alert');
+      p.textContent = loadErrorLabels[lang] || loadErrorLabels.en;
+      list.append(p);
+      return;
+    }
 
     if (!currentResults.length) {
       const p = document.createElement('p');
@@ -148,16 +171,17 @@ export function openSearchModal({ lang, t, onClose }) {
       e.preventDefault();
       list.querySelector('a')?.focus();
     } else if (e.key === 'Enter' && currentResults.length) {
+      e.preventDefault();
       openResult(currentResults[0]);
     }
   });
-  closeBtn.addEventListener('click', close);
+  closeBtn.addEventListener('click', () => close(true));
   dialog.addEventListener('cancel', (e) => {
     e.preventDefault();
-    close();
+    close(true);
   });
   dialog.addEventListener('click', (e) => {
-    if (e.target === dialog) close();
+    if (e.target === dialog) close(true);
   });
 
   document.body.append(dialog);
@@ -174,8 +198,9 @@ export function openSearchModal({ lang, t, onClose }) {
     .catch(() => {
       if (closed) return;
       loaded = true;
+      loadError = true;
       render();
     });
 
-  return close;
+  return () => close(true);
 }

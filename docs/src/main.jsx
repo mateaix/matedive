@@ -53,7 +53,9 @@ function preference(key, value) {
 
 function Code({ children, t }) {
   const [state, set] = useState(12);
+  const timerRef = useRef(null);
   const raw = typeof children?.props?.children === 'string' ? children.props.children : '';
+  useEffect(() => () => clearTimeout(timerRef.current), []);
   async function copy() {
     try {
       await navigator.clipboard.writeText(raw.trimEnd());
@@ -61,7 +63,8 @@ function Code({ children, t }) {
     } catch {
       set(21);
     }
-    setTimeout(() => set(12), 1800);
+    clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => set(12), 1800);
   }
   return (
     <div className="code">

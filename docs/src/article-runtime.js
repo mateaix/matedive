@@ -1,8 +1,10 @@
 import { iconSvg, initShell } from './shell-runtime.js';
 
-const COPY_ICON =
-  '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>';
-const CHECK_ICON = '<path d="M20 6 9 17l-5-5"/>';
+const COPY_ICON = [
+  ['rect', { width: 14, height: 14, x: 8, y: 8, rx: 2, ry: 2 }],
+  ['path', { d: 'M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2' }],
+];
+const CHECK_ICON = [['path', { d: 'M20 6 9 17l-5-5' }]];
 
 try {
   const session = initShell();
@@ -51,6 +53,7 @@ try {
       });
     }
 
+    let viewerLoading = false;
     document.addEventListener('click', async (e) => {
       const copyBtn = e.target.closest('.code button');
       if (copyBtn) {
@@ -73,14 +76,22 @@ try {
 
       const shot = e.target.closest('.shot');
       if (shot) {
-        const { openViewerModal } = await import('./viewer-modal.js');
-        openViewerModal({
-          src: shot.dataset.src || shot.querySelector('img')?.getAttribute('src'),
-          alt: shot.dataset.alt || '',
-          ratio: Number(shot.dataset.ratio) || 16 / 9,
-          lang,
-          dismiss: t[15],
-        });
+        if (viewerLoading || document.querySelector('dialog.zoom')) return;
+        viewerLoading = true;
+        try {
+          const { openViewerModal } = await import('./viewer-modal.js');
+          openViewerModal({
+            src: shot.dataset.src || shot.querySelector('img')?.getAttribute('src'),
+            alt: shot.dataset.alt || '',
+            ratio: Number(shot.dataset.ratio) || 16 / 9,
+            lang,
+            dismiss: t[15],
+          });
+        } catch {
+          // Ignore transient chunk load failure without unhandled rejection.
+        } finally {
+          viewerLoading = false;
+        }
       }
     });
   }

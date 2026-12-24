@@ -31,24 +31,36 @@ const sample = [
       },
     ],
   },
+  {
+    id: 'models',
+    menu: '模型',
+    title: '模型、CLI 与实时语音',
+    lead: '![MateDive 设置截图](../../../public/screens/settings-models.png)\n内置 17 个预设，开启 `keep_local` 拦截云端 CLI。',
+    sections: [],
+  },
 ];
 
-test('plain strips markdown formatting, link URLs, and code fences', () => {
+test('plain strips markdown formatting, images, link URLs, and backtick/tilde code fences', () => {
   assert.equal(plain('See [Guide](./install.md) and **bold** `code`.'), 'See Guide and bold code.');
-  assert.equal(plain('```bash\ncargo test\n```'), 'cargo test');
+  assert.equal(plain('Before ![alt text](../../../public/screens/foo.png) after'), 'Before after');
+  assert.equal(plain('```objective-c\ncargo test\n```'), 'cargo test');
+  assert.equal(plain('~~~bash\necho hi\n~~~'), 'echo hi');
 });
 
-test('indexPages emits one page-level entry plus each section', () => {
+test('indexPages emits one page-level entry plus each section without image alt noise', () => {
   const entries = indexPages(sample);
-  assert.equal(entries.length, 5);
+  assert.equal(entries.length, 6);
   assert.equal(entries[0].i, '');
   assert.equal(entries[1].i, 0);
   assert.equal(entries[1].title, 'macOS Apple Silicon');
+  const zh = entries.find((e) => e.p.id === 'models');
+  assert.ok(!zh.body.includes('设置截图'));
+  assert.ok(zh.body.includes('keep_local'));
 });
 
-test('findPages returns page entries on empty query and ranks title matches first', () => {
+test('findPages handles empty queries, CJK+ASCII multi-word AND matching, and regex metacharacters', () => {
   const entries = indexPages(sample);
-  assert.equal(findPages(entries, '   ').length, 2);
+  assert.equal(findPages(entries, '   ').length, 3);
   const hits = findPages(entries, 'install');
   assert.equal(hits[0].p.id, 'install');
   assert.equal(hits[0].i, '');
@@ -56,5 +68,9 @@ test('findPages returns page entries on empty query and ranks title matches firs
   assert.equal(exactSec.length, 1);
   assert.equal(exactSec[0].p.id, 'safety');
   assert.equal(exactSec[0].i, 0);
+  const cjk = findPages(entries, '预设 keep_local keep_local');
+  assert.equal(cjk.length, 1);
+  assert.equal(cjk[0].p.id, 'models');
   assert.equal(findPages(entries, 'nonexistent-token').length, 0);
+  assert.equal(findPages(entries, '[.*+?').length, 0);
 });

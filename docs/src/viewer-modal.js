@@ -1,7 +1,10 @@
 import './modals.css';
-import { iconSvg } from './shell-runtime.js';
+import { iconSvg, safeImageURL } from './shell-runtime.js';
 
-const CLOSE_ICON = '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>';
+const CLOSE_ICON = [
+  ['path', { d: 'M18 6 6 18' }],
+  ['path', { d: 'm6 6 12 12' }],
+];
 
 const viewerLabels = {
   en: ['Zoom out', 'Fit to window', 'Zoom in', 'Open original'],
@@ -12,6 +15,10 @@ const viewerLabels = {
 };
 
 export function openViewerModal({ src, alt, ratio, lang, dismiss }) {
+  const safeSrc = safeImageURL(src);
+  if (!safeSrc) return false;
+
+  const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const [out, fit, enlarge, original] = viewerLabels[lang] || viewerLabels.en;
   let scale = 1;
 
@@ -43,7 +50,7 @@ export function openViewerModal({ src, alt, ratio, lang, dismiss }) {
   inBtn.textContent = '+';
 
   const origLink = document.createElement('a');
-  origLink.href = src;
+  origLink.href = safeSrc;
   origLink.target = '_blank';
   origLink.rel = 'noopener noreferrer';
   origLink.title = original;
@@ -62,7 +69,7 @@ export function openViewerModal({ src, alt, ratio, lang, dismiss }) {
   pan.tabIndex = 0;
 
   const img = document.createElement('img');
-  img.src = src;
+  img.src = safeSrc;
   img.alt = alt;
   img.style.setProperty('--ratio', String(ratio || 16 / 9));
   pan.append(img);
@@ -87,6 +94,7 @@ export function openViewerModal({ src, alt, ratio, lang, dismiss }) {
   const close = () => {
     dialog.close();
     dialog.remove();
+    if (prevFocus?.isConnected) prevFocus.focus();
   };
 
   outBtn.addEventListener('click', () => change(-1));
@@ -97,6 +105,7 @@ export function openViewerModal({ src, alt, ratio, lang, dismiss }) {
   inBtn.addEventListener('click', () => change(1));
   closeBtn.addEventListener('click', close);
   viewer.addEventListener('keydown', (e) => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === '0') {
       scale = 1;
       update();
@@ -114,4 +123,6 @@ export function openViewerModal({ src, alt, ratio, lang, dismiss }) {
   update();
   document.body.append(dialog);
   dialog.showModal();
+  closeBtn.focus();
+  return true;
 }

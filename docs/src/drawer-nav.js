@@ -2,8 +2,11 @@ import { loadGuideData, sectionOrder } from './catalog-data.js';
 import { guideURL } from './routes.js';
 import { iconSvg } from './shell-runtime.js';
 
-const CHEVRON_DOWN = '<path d="m6 9 6 6 6-6"/>';
-const DOC_ICON = '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/>';
+const CHEVRON_DOWN = [['path', { d: 'm6 9 6 6 6-6' }]];
+const DOC_ICON = [
+  ['path', { d: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z' }],
+  ['path', { d: 'M14 2v6h6' }],
+];
 
 export async function buildDrawerNav(lang, pageId, t) {
   const pages = await loadGuideData(lang);

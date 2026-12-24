@@ -1,8 +1,10 @@
-// Index readable prose rather than link destinations, image paths, or code fences.
+// Index readable prose rather than image alt text, link destinations, or code fences.
 export function plain(text) {
   return text
-    .replace(/!?\[([^\]]*)\]\([^)]+\)/g, '$1')
-    .replace(/^```\w*|^#{1,6} |\*\*|`/gm, '')
+    .replace(/!\[[^\]]*\]\([^)]+\)/g, '')
+    .replace(/\[([^\]]*)\]\([^)]+\)/g, '$1')
+    .replace(/^(?:```|~~~)[^\n]*$/gm, '')
+    .replace(/^#{1,6} |\*\*|~~|`/gm, '')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -31,7 +33,8 @@ export function findPages(entries, query) {
         words.reduce((sum, word) => sum + (title.includes(word) ? 10 : body.includes(word) ? 3 : 0), 0);
       const match = words.find((word) => body.includes(word));
       const start = match ? Math.max(0, body.indexOf(match) - 24) : 0;
-      return [{ ...entry, score, body: (start ? '…' : '') + entry.body.slice(start, start + 160) }];
+      const snippet = entry.body.slice(start, start + 160);
+      return [{ ...entry, score, body: (start ? '…' : '') + snippet }];
     })
     .sort((a, b) => b.score - a.score);
 }

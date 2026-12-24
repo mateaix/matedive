@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ArrowRight, Copy, Download } from 'lucide-react';
+import { labels } from './catalog-data.js';
 import { homeCopy } from './home-content.js';
 import { guideURL } from './routes.js';
 
@@ -15,18 +16,23 @@ function summarizeLead(lead) {
 
 export function Home({ lang, pages }) {
   const copy = homeCopy[lang] || homeCopy.en;
+  const copyFailLabel = (labels[lang] || labels.en).split('|')[21];
   const [modeIdx, setModeIdx] = useState(3);
   const [installIdx, setInstallIdx] = useState(0);
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState('idle');
+  const timerRef = useRef(null);
+
+  useEffect(() => () => clearTimeout(timerRef.current), []);
 
   const handleCopy = async (text) => {
     try {
       await navigator.clipboard.writeText(text);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
+      setCopyState('ok');
     } catch {
-      setCopied(false);
+      setCopyState('fail');
     }
+    clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => setCopyState('idle'), 1600);
   };
 
   return (
@@ -120,7 +126,8 @@ export function Home({ lang, pages }) {
                 aria-selected={installIdx === i}
                 onClick={() => {
                   setInstallIdx(i);
-                  setCopied(false);
+                  clearTimeout(timerRef.current);
+                  setCopyState('idle');
                 }}
               >
                 {label}
@@ -137,10 +144,15 @@ export function Home({ lang, pages }) {
                   data-copy={cmd}
                   data-copy-label={copy.copyLabel}
                   data-copied-label={copy.copiedLabel}
+                  aria-live="polite"
                   onClick={() => handleCopy(cmd)}
                 >
                   <Copy />
-                  {copied && installIdx === i ? copy.copiedLabel : copy.copyLabel}
+                  {installIdx === i && copyState === 'ok'
+                    ? copy.copiedLabel
+                    : installIdx === i && copyState === 'fail'
+                      ? copyFailLabel
+                      : copy.copyLabel}
                 </button>
               </div>
             </div>

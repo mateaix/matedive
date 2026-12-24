@@ -27,22 +27,60 @@ export function fallbackLang() {
   return Object.keys(languages).find((l) => navigator.language.startsWith(l.split('-')[0])) || 'en';
 }
 
-export function iconSvg(paths, className = '') {
+export function iconSvg(shapes, className = '') {
   const ns = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(ns, 'svg');
   svg.setAttribute('viewBox', '0 0 24 24');
   svg.setAttribute('aria-hidden', 'true');
   if (className) svg.setAttribute('class', className);
-  svg.innerHTML = paths;
+  for (const [tag, attrs] of shapes) {
+    const el = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+    svg.append(el);
+  }
   return svg;
 }
 
+export function safeImageURL(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  try {
+    const url = new URL(raw, location.href);
+    if ((url.protocol === 'https:' || url.protocol === 'http:') && url.origin === location.origin) {
+      return url.href;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 const ICONS = {
-  check: '<path d="M20 6 9 17l-5-5"/>',
-  x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
-  moon: '<path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"/>',
-  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>',
-  monitor: '<rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8m-4-4v4"/>',
+  check: [['path', { d: 'M20 6 9 17l-5-5' }]],
+  x: [
+    ['path', { d: 'M18 6 6 18' }],
+    ['path', { d: 'm6 6 12 12' }],
+  ],
+  moon: [
+    [
+      'path',
+      {
+        d: 'M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401',
+      },
+    ],
+  ],
+  sun: [
+    ['circle', { cx: 12, cy: 12, r: 4 }],
+    [
+      'path',
+      {
+        d: 'M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41',
+      },
+    ],
+  ],
+  monitor: [
+    ['rect', { width: 20, height: 14, x: 2, y: 3, rx: 2 }],
+    ['path', { d: 'M8 21h8m-4-4v4' }],
+  ],
 };
 const THEME_ICONS = [ICONS.moon, ICONS.sun, ICONS.monitor];
 
@@ -111,7 +149,8 @@ export function initShell({ onRedirect } = {}) {
 
   const findBtn = controls?.querySelector('.find');
   if (findBtn) {
-    const isMac = /Mac/.test(navigator.platform);
+    const plat = navigator.userAgentData?.platform || navigator.platform || '';
+    const isMac = /Mac/i.test(plat);
     const kbd = findBtn.querySelector('kbd');
     if (kbd) kbd.textContent = isMac ? '⌘K' : 'Ctrl K';
     findBtn.setAttribute('aria-label', t[1] + (isMac ? ' ⌘K' : ' Ctrl+K'));
@@ -130,7 +169,9 @@ export function initShell({ onRedirect } = {}) {
     langBtn?.setAttribute('aria-expanded', 'false');
     themeBtn?.setAttribute('aria-expanded', 'false');
     openMenu = '';
-    if (restoreFocus && menuTrigger) menuTrigger.focus();
+    const trigger = menuTrigger;
+    menuTrigger = null;
+    if (restoreFocus && trigger?.isConnected) trigger.focus();
   };
 
   const renderLangMenu = () => {
@@ -194,14 +235,19 @@ export function initShell({ onRedirect } = {}) {
 
   let drawer = null;
   let drawerLoading = false;
+  let drawerPrevFocus = null;
   const closeDrawer = () => {
     if (!drawer) return;
     drawer.close();
     drawer.remove();
     drawer = null;
+    const prev = drawerPrevFocus;
+    drawerPrevFocus = null;
+    if (prev?.isConnected) prev.focus();
   };
   const openDrawer = async () => {
     if (drawer || drawerLoading) return;
+    drawerPrevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     let sourceNav = document.querySelector('aside nav');
     if (sourceNav) {
       sourceNav = sourceNav.cloneNode(true);
@@ -210,6 +256,9 @@ export function initShell({ onRedirect } = {}) {
       try {
         const { buildDrawerNav } = await import('./drawer-nav.js');
         sourceNav = await buildDrawerNav(lang, pageId, t);
+      } catch {
+        drawerPrevFocus = null;
+        return;
       } finally {
         drawerLoading = false;
       }
@@ -260,10 +309,17 @@ export function initShell({ onRedirect } = {}) {
     if (searchLoading || document.querySelector('dialog.search')) return;
     closeMenu();
     closeDrawer();
+    const zoom = document.querySelector('dialog.zoom');
+    if (zoom) {
+      zoom.close();
+      zoom.remove();
+    }
     searchLoading = true;
     try {
       const { openSearchModal } = await import('./search-modal.js');
       closeActiveSearch = openSearchModal({ lang, t, onClose: () => (closeActiveSearch = null) });
+    } catch {
+      closeActiveSearch = null;
     } finally {
       searchLoading = false;
     }
@@ -275,7 +331,7 @@ export function initShell({ onRedirect } = {}) {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       if (closeActiveSearch) closeActiveSearch();
-      openSearch();
+      else openSearch();
     }
   });
 
