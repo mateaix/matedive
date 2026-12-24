@@ -511,7 +511,17 @@ impl Session {
             && tbl.elements.iter().any(|el| {
                 copy_rects_overlap(rect, to_shot(el.frame))
                     && (el.is_secure_field()
-                        || el.display_name().is_some_and(dive_safety::is_sensitive_field))
+                        || [
+                            el.title.as_deref(),
+                            el.label.as_deref(),
+                            el.placeholder.as_deref(),
+                            el.help.as_deref(),
+                            el.id.as_deref(),
+                            el.ancestor.as_deref(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .any(dive_safety::is_sensitive_field))
             })
         {
             return Err("copy region overlaps a secure or sensitive field".to_string());
@@ -542,6 +552,23 @@ impl Session {
 
     pub fn release_all_inputs(&self) {
         let mut held = self.held.lock();
+        self.backends.input.release_all(&mut held);
+        if let Some(journal) = self.held_journal.lock().clone() {
+            journal.clear();
+        }
+    }
+
+    /// Returns `true` when a mouse button is currently held down by the agent.
+    pub fn has_held_mouse(&self) -> bool {
+        self.held.lock().mouse_pressed_at.is_some()
+    }
+
+    /// Releases any currently held keys or mouse buttons (no-op when nothing is held).
+    pub fn release_all_inputs_if_held(&self) {
+        let mut held = self.held.lock();
+        if held.held_keys.is_empty() && held.mouse_pressed_at.is_none() {
+            return;
+        }
         self.backends.input.release_all(&mut held);
         if let Some(journal) = self.held_journal.lock().clone() {
             journal.clear();

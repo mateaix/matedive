@@ -266,16 +266,8 @@ impl SafetyGate {
                 Verdict::Allow
             }
             Command::Click { x, y, .. } | Command::DoubleClick { x, y } => {
-                match resolve_click_target(Point::new(*x, *y), ctx.elements) {
-                    Err(()) => {
-                        return Verdict::Deny { reason: "cannot click secure field".to_string() };
-                    }
-                    Ok(Some(el)) => {
-                        if let Some(verdict) = evaluate_element_target(el) {
-                            return verdict;
-                        }
-                    }
-                    Ok(None) => {}
+                if let Some(verdict) = evaluate_click_point(Point::new(*x, *y), ctx.elements) {
+                    return verdict;
                 }
                 if cfg.require_confirm_for_all_mutations {
                     return Verdict::Confirm {
@@ -355,20 +347,79 @@ fn evaluate_element_target(el: &AxElement) -> Option<Verdict> {
     None
 }
 
-fn resolve_click_target(pt: Point, elements: &[AxElement]) -> Result<Option<&AxElement>, ()> {
+fn is_passive_child_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXImage"
+            | "AXStaticText"
+            | "AXGroup"
+            | "AXUnknown"
+            | "AXScrollArea"
+            | "Image"
+            | "Text"
+            | "StaticText"
+            | "Group"
+            | "Generic"
+    )
+}
+
+fn is_interactive_click_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXButton"
+            | "AXMenuItem"
+            | "AXLink"
+            | "AXCheckBox"
+            | "AXRadioButton"
+            | "AXSwitch"
+            | "AXPopUpButton"
+            | "AXTab"
+            | "Button"
+            | "MenuItem"
+            | "Link"
+            | "CheckBox"
+            | "RadioButton"
+            | "Switch"
+            | "Tab"
+    )
+}
+
+fn evaluate_click_point(pt: Point, elements: &[AxElement]) -> Option<Verdict> {
     if !pt.x.is_finite() || !pt.y.is_finite() {
-        return Ok(None);
+        return None;
     }
     if elements.iter().any(|el| el.is_secure_field() && el.frame.contains(pt)) {
-        return Err(());
+        return Some(Verdict::Deny { reason: "cannot click secure field".to_string() });
     }
-    let hit = elements
+    let mut hits: Vec<&AxElement> = elements
         .iter()
         .filter(|el| el.enabled && !el.is_secure_field() && el.frame.contains(pt))
-        .min_by(|a, b| {
-            a.frame.area().partial_cmp(&b.frame.area()).unwrap_or(std::cmp::Ordering::Equal)
-        });
-    Ok(hit)
+        .collect();
+    if hits.is_empty() {
+        return None;
+    }
+    hits.sort_by(|a, b| {
+        a.frame.area().partial_cmp(&b.frame.area()).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let smallest = hits[0];
+    if let Some(v) = evaluate_element_target(smallest) {
+        return Some(v);
+    }
+    if is_interactive_click_role(&smallest.role)
+        && is_backs_out(smallest.display_name().unwrap_or(""))
+    {
+        return None;
+    }
+    if is_passive_child_role(&smallest.role) || smallest.display_name().is_none() {
+        for anc in &hits[1..] {
+            if is_interactive_click_role(&anc.role)
+                && let Some(v) = evaluate_element_target(anc)
+            {
+                return Some(v);
+            }
+        }
+    }
+    None
 }
 
 fn element_candidate_texts(el: &AxElement) -> Vec<&str> {
@@ -962,5 +1013,66 @@ mod tests {
             ),
             Verdict::Deny { .. }
         ));
+    }
+
+    #[test]
+    fn nested_passive_child_inside_risky_button_triggers_confirm_but_safe_cancel_allows() {
+        let gate = SafetyGate::new();
+        let no_confirm = GateConfig { confirmations_enabled: false, ..GateConfig::default() };
+        let mk = |n, role: &str, title: Option<&str>, dialog: Option<&str>, frame| AxElement {
+            n,
+            role: role.into(),
+            title: title.map(str::to_string),
+            label: None,
+            placeholder: None,
+            id: None,
+            value: None,
+            help: None,
+            ancestor: None,
+            dialog: dialog.map(str::to_string),
+            frame,
+            enabled: true,
+            layer: None,
+        };
+        let elements = vec![
+            mk(1, "AXButton", Some("Send"), None, Rect::new(460.0, 480.0, 80.0, 40.0)),
+            mk(2, "AXImage", None, None, Rect::new(490.0, 490.0, 20.0, 20.0)),
+            mk(3, "AXButton", Some("Pay now"), None, Rect::new(300.0, 200.0, 120.0, 40.0)),
+            mk(4, "AXStaticText", Some("$99"), None, Rect::new(320.0, 210.0, 40.0, 20.0)),
+            mk(5, "AXButton", Some("Cancel & Pay"), None, Rect::new(100.0, 200.0, 120.0, 40.0)),
+            mk(6, "AXStaticText", Some("Cancel"), None, Rect::new(110.0, 210.0, 50.0, 20.0)),
+            mk(
+                7,
+                "AXSheet",
+                Some("Delete account"),
+                Some("Delete account"),
+                Rect::new(0.0, 0.0, 600.0, 400.0),
+            ),
+            mk(
+                8,
+                "AXButton",
+                Some("Cancel"),
+                Some("Delete account"),
+                Rect::new(30.0, 340.0, 80.0, 32.0),
+            ),
+        ];
+        let mut drive_ctx = ctx(Mode::Drive, &elements);
+        drive_ctx.drive_consent = true;
+        let click =
+            |x, y| Command::Click { x, y, button: dive_protocol::MouseButton::Left, count: 1 };
+
+        assert!(matches!(
+            gate.evaluate(&click(500.0, 500.0), &drive_ctx, &no_confirm),
+            Verdict::Confirm { .. }
+        ));
+        assert!(matches!(
+            gate.evaluate(&click(335.0, 220.0), &drive_ctx, &no_confirm),
+            Verdict::Confirm { .. }
+        ));
+        assert!(matches!(
+            gate.evaluate(&click(130.0, 220.0), &drive_ctx, &no_confirm),
+            Verdict::Confirm { .. }
+        ));
+        assert_eq!(gate.evaluate(&click(60.0, 355.0), &drive_ctx, &no_confirm), Verdict::Allow);
     }
 }

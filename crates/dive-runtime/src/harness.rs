@@ -1525,9 +1525,10 @@ impl Brain {
         prompt: &str,
         _busy: BusyGuard,
     ) -> Result<RunReport, String> {
-        struct SteerClearGuard<'a>(&'a Session);
-        impl Drop for SteerClearGuard<'_> {
+        struct RunCleanupGuard<'a>(&'a Session);
+        impl Drop for RunCleanupGuard<'_> {
             fn drop(&mut self) {
+                self.0.release_all_inputs_if_held();
                 self.0.steering.clear();
                 self.0.clear_run_cancel();
             }
@@ -1535,7 +1536,7 @@ impl Brain {
         if !self.session.kill_switch.is_killed() && self.session.is_user_interrupted() {
             self.session.clear_interrupt();
         }
-        let _steer_clear = SteerClearGuard(&self.session);
+        let _run_cleanup = RunCleanupGuard(&self.session);
         if self.session.kill_switch.is_killed() || self.session.is_interrupted() {
             self.session.release_all_inputs();
             self.emit(HarnessEvent::Finished { status: RunStatus::Stopped, turns: 0 });
