@@ -8,6 +8,7 @@ import {
   ShieldCheck,
   ShieldHalf,
   SlidersHorizontal,
+  Tag,
   Terminal,
 } from 'lucide-react';
 import {
@@ -42,7 +43,12 @@ export function loadGuide(lang) {
     guides.set(
       lang,
       loadGuideData(lang)
-        .then((pages) => pages.map((p) => ({ ...p, Icon: ICONS[p.id] ?? House })))
+        .then((pages) =>
+          pages.map((p) => ({
+            ...p,
+            Icon: p.id.startsWith('changelog-') ? Tag : (ICONS[p.id] ?? House),
+          })),
+        )
         .catch((error) => {
           guides.delete(lang);
           throw error;

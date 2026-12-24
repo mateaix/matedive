@@ -12,4 +12,4 @@ Un agente de escritorio nativo en Rust y local-first que comprende tu pantalla, 
 - [Arquitectura](../engineering/architecture.md) — Resumen de cuatro capas, tres canales de ejecución y DAG acíclico de 16 crates.
 - [Seguridad y privacidad](../engineering/safety.md) — Compuertas fail-closed, enmascaramiento de contraseñas, `keep_local` y gobernanza monotónica.
 - [Actualizaciones automáticas firmadas](../engineering/updates.md) — Verificación Ed25519 fijada, `requireSignedVersion` y notarización de Apple.
-- [Notas de la versión v0.1.0](../support/changelog.md) — Sumas SHA-256 verificadas, IDs de notarización, preguntas frecuentes y hoja de ruta.
+- [Historial de cambios](../changelog/index.md) — Notas por versión, sumas SHA-256 verificadas, IDs de notarización, preguntas frecuentes y hoja de ruta.

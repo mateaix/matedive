@@ -202,7 +202,7 @@ export function Home({ lang, pages }) {
         <p className="section-sub">{copy.exploreSub}</p>
         <div className="topic-grid">
           {pages
-            .filter((p) => p.id !== 'home')
+            .filter((p) => p.id !== 'home' && !p.id.startsWith('changelog-'))
             .map((p) => (
               <a className="topic-card" key={p.id} href={guideURL(lang, p.id)}>
                 <strong>{p.title}</strong>

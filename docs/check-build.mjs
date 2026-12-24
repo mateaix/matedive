@@ -66,7 +66,7 @@ for (const [file, html] of pages) {
     assert.equal(alt, expectedAlt, file + ' -> ' + code);
   }
 
-  for (const [, target, anchor] of html.matchAll(/href="\.\/([\w-]+\.html)(?:#([^"]+))?"/g)) {
+  for (const [, target, anchor] of html.matchAll(/href="\.\/([\w.-]+\.html)(?:#([^"]+))?"/g)) {
     assert.ok(pages.has(target), file + ' -> missing ' + target);
     if (anchor) assert.ok(pages.get(target).includes(`id="${anchor}"`), file + ' -> missing anchor ' + target + '#' + anchor);
   }

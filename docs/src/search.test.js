@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { compareSemverDesc, isReleaseTopicId } from './routes.js';
 import { findPages, indexPages, plain } from './search.js';
 
 const sample = [
@@ -73,4 +74,13 @@ test('findPages handles empty queries, CJK+ASCII multi-word AND matching, and re
   assert.equal(cjk[0].p.id, 'models');
   assert.equal(findPages(entries, 'nonexistent-token').length, 0);
   assert.equal(findPages(entries, '[.*+?').length, 0);
+});
+
+test('compareSemverDesc sorts newest stable releases first and isReleaseTopicId validates tags', () => {
+  const sorted = ['v0.1.0-rc.1', 'v0.1.0', 'v1.0.0', 'v0.1.1', 'v0.2.0', 'v0.1.0-beta.2'].sort(compareSemverDesc);
+  assert.deepEqual(sorted, ['v1.0.0', 'v0.2.0', 'v0.1.1', 'v0.1.0', 'v0.1.0-rc.1', 'v0.1.0-beta.2']);
+  assert.equal(isReleaseTopicId('changelog-v0.1.0'), true);
+  assert.equal(isReleaseTopicId('changelog-v0.2.0-rc.1'), true);
+  assert.equal(isReleaseTopicId('changelog'), false);
+  assert.equal(isReleaseTopicId('changelog-latest'), false);
 });

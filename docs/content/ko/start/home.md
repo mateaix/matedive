@@ -12,4 +12,4 @@
 - [아키텍처](../engineering/architecture.md) — 4계층 구조, 3가지 실행 채널, 16개 크레이트 비순환 DAG를 확인하세요.
 - [안전성 및 개인정보 보호](../engineering/safety.md) — Fail-closed 게이트, 비밀번호 마스킹, `keep_local`, 단조 강화 거버넌스를 알아보세요.
 - [서명된 자동 업데이트](../engineering/updates.md) — 고정 Ed25519 검증, `requireSignedVersion`, Apple 공증 흐름을 설명합니다.
-- [v0.1.0 릴리스 노트](../support/changelog.md) — 검증된 SHA-256 체크섬, 공증 ID, FAQ, 로드맵을 확인하세요.
+- [변경 로그](../changelog/index.md) — 버전별 릴리스 노트, 검증된 SHA-256 체크섬, 공증 ID, FAQ, 로드맵을 확인하세요.

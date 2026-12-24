@@ -10,7 +10,7 @@ export const languages = {
 };
 
 const fallbackUI =
-  'Docs|Search docs|Get started|Using MateDive|Engineering|On this page|Previous|Next|Appearance|Dark|Light|System|Copy|Copied|No results|Close|Open navigation|Language|Enlarge image|Back to top|Real UI capture|Select and copy manually|Support|Source repository|Skip to content';
+  'Docs|Search docs|Get started|Using MateDive|Engineering|On this page|Previous|Next|Appearance|Dark|Light|System|Copy|Copied|No results|Close|Open navigation|Language|Enlarge image|Back to top|Real UI capture|Select and copy manually|Changelog|Source repository|Skip to content';
 
 export const themes = ['dark', 'light', 'system'];
 
@@ -107,7 +107,7 @@ export function initShell({ onRedirect } = {}) {
   if (location.hash.includes('/')) {
     const [rLang, rId, rSec] = location.hash.slice(1).split('/');
     if (Object.hasOwn(languages, rLang)) {
-      const targetId = VALID_IDS.has(rId) ? rId : 'home';
+      const targetId = VALID_IDS.has(rId) || /^changelog-v\d+\.\d+\.\d+(?:-[\w.]+)?$/.test(rId) ? rId : 'home';
       location.replace(guideURL(rLang, targetId, /^\d+$/.test(rSec) ? rSec : ''));
       if (onRedirect) onRedirect();
       return null;

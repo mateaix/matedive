@@ -222,6 +222,7 @@ footer a:last-child span {
   border-top: 1px solid var(--line);
 }
 .table-wrap td code,
+.table-wrap td a,
 .table-wrap td[style*='right'] {
   white-space: nowrap;
 }

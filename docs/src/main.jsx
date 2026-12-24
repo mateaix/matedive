@@ -277,14 +277,14 @@ export function App({ start, guide, sizes, MarkdownComp }) {
                   <a
                     key={group}
                     href={guideURL(lang, targetId)}
-                    aria-current={page.id !== 'changelog' && page.group === group ? 'true' : undefined}
+                    aria-current={page.group !== 22 && page.group === group ? 'true' : undefined}
                   >
                     {label}
                   </a>
                 ))}
                 <a
                   href={guideURL(lang, 'changelog')}
-                  aria-current={page.id === 'changelog' ? 'page' : undefined}
+                  aria-current={page.group === 22 ? 'page' : undefined}
                 >
                   {topNav.changelogLabel}
                 </a>

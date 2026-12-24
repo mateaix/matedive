@@ -12,4 +12,4 @@ A Rust-native, local-first desktop agent that understands your screen, operates 
 - [Architecture](../engineering/architecture.md) — Four-layer overview, three execution channels, and 16-crate acyclic DAG.
 - [Safety & Privacy](../engineering/safety.md) — Fail-closed gates, password masking, `keep_local`, and monotonic governance.
 - [Signed Auto-Updates](../engineering/updates.md) — Pinned Ed25519 verification, `requireSignedVersion`, and Apple notarization.
-- [v0.1.0 Release Notes](../support/changelog.md) — Verified SHA-256 checksums, notarization IDs, FAQ, and roadmap.
+- [Changelog](../changelog/index.md) — Per-version release history, verified SHA-256 checksums, notarization IDs, FAQ, and roadmap.

@@ -12,4 +12,4 @@
 - [系统架构](../engineering/architecture.md) — 四层架构、三条执行通道与 16 个 crate 无环依赖图。
 - [安全与隐私](../engineering/safety.md) — fail-closed 安全门禁、密码遮蔽、`keep_local` 与单调收紧治理 SPI。
 - [签名自动升级](../engineering/updates.md) — 固定 Ed25519 校验、`requireSignedVersion` 与 Apple 公证机制。
-- [v0.1.0 发布记录](../support/changelog.md) — 完整 SHA-256 校验值、公证 ID、常见问题与路线图。
+- [更新日志](../changelog/index.md) — 按版本拆分的发布记录、SHA-256 校验值、公证 ID、常见问题与路线图。

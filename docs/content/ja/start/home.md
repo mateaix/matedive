@@ -12,4 +12,4 @@
 - [アーキテクチャ](../engineering/architecture.md) — 4 層構成、3 つの実行チャネル、16 crate の非循環 DAG。
 - [安全性とプライバシー](../engineering/safety.md) — fail-closed ゲート、パスワードマスク、`keep_local`、単調強化ガバナンス。
 - [署名付き自動更新](../engineering/updates.md) — Ed25519 公開鍵固定、`requireSignedVersion`、Apple 公証。
-- [v0.1.0 リリースノート](../support/changelog.md) — SHA-256、公証 ID、FAQ、ロードマップ。
+- [変更履歴](../changelog/index.md) — バージョン別のリリースノート、SHA-256、公証 ID、FAQ、ロードマップ。

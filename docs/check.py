@@ -70,7 +70,19 @@ def parse_structure(path):
 
 def topics_from_catalog():
     catalog = (DOCS / "src" / "catalog-data.js").read_text(encoding="utf-8")
-    return {Path(folder) / f"{tid}.md" for tid, folder in re.findall(r"\['([\w-]+)',\s*'([\w-]+)'\]", catalog)}
+    pattern = r"\['([\w-]+)',\s*'([\w-]+)'(?:,\s*'([\w.-]+)')?\]"
+    return {
+        Path(folder) / (fname if fname else f"{tid}.md")
+        for tid, folder, fname in re.findall(pattern, catalog)
+    }
+
+
+def is_release_file(rel_path):
+    return (
+        len(rel_path.parts) == 2
+        and rel_path.parts[0] == "changelog"
+        and re.match(r"^v\d+\.\d+\.\d+(?:-[\w.]+)?\.md$", rel_path.parts[1]) is not None
+    )
 
 
 def check():
@@ -80,9 +92,10 @@ def check():
         raise SystemExit("No English docs found under docs/content/en/")
 
     catalog_topics = topics_from_catalog()
-    for extra in sorted(set(reference.keys()) - catalog_topics):
+    non_release = {k for k in reference if not is_release_file(k)}
+    for extra in sorted(non_release - catalog_topics):
         errors.append(f"en: {extra} is missing from topicsMeta in docs/src/catalog-data.js")
-    for missing in sorted(catalog_topics - set(reference.keys())):
+    for missing in sorted(catalog_topics - non_release):
         errors.append(f"catalog-data.js: topicsMeta references missing file en/{missing}")
 
     pages = []
