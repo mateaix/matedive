@@ -6,9 +6,11 @@ use dive_action::{
     AccessibilityBackend, HeldState, InputBackend, PlannedEvent, PlatformCapabilities, ProcessProbe,
 };
 use dive_capture::{CaptureScope, TargetBinding};
-use dive_protocol::{Mode, ObservedVia, Platform};
+#[cfg(any(target_os = "macos", test))]
+use dive_protocol::MouseButton;
 #[cfg(target_os = "macos")]
-use dive_protocol::{MouseButton, Point};
+use dive_protocol::Point;
+use dive_protocol::{Mode, ObservedVia, Platform};
 use dive_safety::EVENT_TAG;
 use parking_lot::Mutex;
 use std::sync::Arc;
