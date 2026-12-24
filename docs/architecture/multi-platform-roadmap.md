@@ -47,11 +47,17 @@ MateDive preserves its strict acyclic DAG across all platforms:
 - **R49 (`d28ed44`)**: Done & pushed.
 - **R50 (`93b18e7`)**: Done & pushed.
 - **R51 (`18f2db5`)**: Done & pushed.
-- **R52**: Completing verification, independent Grand Final review, commit, and push.
+- **R52 (`f653b2b` / `v0.1.0`)**: Done & verified across 3-OS CI (`macos-latest`, `windows-latest`, `ubuntu-24.04` incl. Xvfb live X11 E2E).
 
-## 4. Verification Discipline
+## 4. Post-R52 (`v0.1.0` Release & Auto-Updater)
 
-- **macOS (`aarch64-apple-darwin`)**: live native runtime-verified locally and in CI (`cargo test --workspace`, E2E incl. Cocoa `FixtureApp`, `matedive-cli smoke`/`doctor`).
-- **Windows (`x86_64-pc-windows-msvc`) & Linux (`x86_64-unknown-linux-gnu`)**: pure-Rust OS backends are implemented and cross-target compiled cleanly on macOS (`cargo check --target ... --all-targets`), with pure state-machine unit tests executed on macOS and native runtime execution wired into GitHub Actions 3-OS CI (`windows-latest`, `ubuntu-24.04` + `xvfb-run -a cargo test -p dive-linux --test x11_xvfb`). *(Windows/Linux native runtime tests are NOT claimed as passed locally on macOS.)*
+- **Official `v0.1.0` Release (`f653b2b`)**: Native installers built and published via GitHub Actions Release run `51545281434` for macOS (`aarch64` — replaced with locally Developer ID signed, Apple notarized & stapled `.dmg` and `.app.tar.gz`), Windows (`x64` NSIS + MSI), and Linux (`x86_64` AppImage + `.deb`).
+- **Signed In-App Auto-Updater**: Integrated `tauri-plugin-updater` `2.14.1` with pinned Ed25519 pubkey, `requireSignedVersion: true`, download-before-teardown safety, and published `latest.json` across `darwin-aarch64`, `windows-x86_64`, and `linux-x86_64`. See [Signing & Auto-Updates](../release/signing-and-auto-updates.md) and [v0.1.0 Release Notes](../releases/v0.1.0.md).
+- **CI Fixes**: Resolved Rust `1.100.0` Clippy lints (`as_chunks`, platform-gated imports/fields, `win_input` visibility), Windows LF checkouts (`.gitattributes` + `core.autocrlf false`), platform escape keycode test in `dive-safety`, and Ubuntu 24.04 Xvfb `-noreset` (`xvfb-run -a -s "-screen 0 1280x800x24 -noreset"`).
+
+## 5. Verification Discipline
+
+- **macOS (`aarch64-apple-darwin`)**: live native runtime-verified locally and in CI (`cargo test --workspace`, E2E incl. Cocoa `FixtureApp`, `matedive-cli smoke`/`doctor`, formal Developer ID signing, Apple notarization & Gatekeeper `accepted`).
+- **Windows (`x86_64-pc-windows-msvc`) & Linux (`x86_64-unknown-linux-gnu`)**: pure-Rust OS backends are built, linted (`clippy -D warnings`), and tested natively in GitHub Actions 3-OS CI run `51542727627` (`windows-latest`, `ubuntu-24.04` incl. `xvfb-run -a -s "-screen 0 1280x800x24 -noreset" cargo test -p dive-linux --test x11_xvfb`).
 - Wayland pointer/keyboard injection remains fail-closed until RemoteDesktop/EIS Portal consent is implemented.
 - Every round runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `matedive-cli smoke`, independent adversarial review, `LEDGER.md` update, and immediate `git commit` + `git push origin main`.

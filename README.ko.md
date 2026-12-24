@@ -19,6 +19,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/mateaix/matedive/releases/tag/v0.1.0"><strong>v0.1.0 다운로드</strong></a> ·
   <a href="#빠른-시작">빠른 시작</a> ·
   <a href="#아키텍처">아키텍처</a> ·
   <a href="#안전과-제어">안전</a> ·
@@ -92,9 +93,10 @@ MateDive는 안전 게이트가 감싸는 간결한 루프로 동작합니다. �
 ## 핵심 기능
 
 - **플로팅 필과 오버레이** — 간결한 워크스페이스, 독립 AI 커서, 강조 표시, 단계별 macOS 권한 안내용 `PermissionDock`.
-- **3가지 실행 채널** — 결정론적 로컬 즉시 명령(목표 `<= 25ms` p50), 양방향 실시간 음성·시각(`OpenAI Realtime` / `Gemini Live`), 중간 수정이 가능한 멀티턴 스트리밍 플래너.
-- **모델 및 CLI 자유 전환** — 로컬 CLI와 로컬 엔진 자동 감지, 17개 내장 프리셋, 속도/해상도 조절, 세션 예산 한도, 키 없는 JSON 내보내기/가져오기.
-- **5개 언어 데스크톱 UI** — `en`, `zh-CN`, `ja`, `es`, `ko` 지원(333키 완전 일치).
+- **3가지 실행 채널** — 5개 언어 결정론적 로컬 즉시 명령(목표 `<= 25ms` p50), 양방향 실시간 음성·시각(`OpenAI Realtime` / `Gemini Live`), 작업 중 HUD 입력으로 방향을 수정하는 멀티턴 스트리밍 플래너(`자동` / `일시 중지`; `Esc`는 항상 중지).
+- **모델 및 CLI 자유 전환** — 로컬 CLI와 로컬 엔진 자동 감지, 17개 내장 프리셋, 전역 모델 속도·커서 정착 프리셋, 원클릭 작업 기억 삭제, 세션 예산 한도, 키 없는 JSON 내보내기/가져오기.
+- **5개 언어 데스크톱 UI** — `en`, `zh-CN`, `ja`, `es`, `ko` 지원(385키 완전 일치).
+- **서명된 자동 업데이트** — `tauri-plugin-updater` 내장으로 시작 후 자동 확인 또는 **설정 → 소프트웨어 업데이트** / 트레이에서 `latest.json`을 확인하며 설치 전 Ed25519 서명과 `requireSignedVersion`을 검증합니다.
 - **MCP 기본 지원** — 9개 도구 MCP 서버(루프백 HTTP 및 취소 안전·선점형 `stdio`)와 `claude-code`, `codex`, `opencode`, `cursor`, `antigravity` 원커맨드 연동.
 
 ---
@@ -117,23 +119,38 @@ MateDive는 안전 게이트가 감싸는 간결한 루프로 동작합니다. �
 
 음성, 로컬 명령, 클라우드 모델, CLI, MCP 등 어떤 경로의 동작도 동일한 fail-closed 안전 게이트를 통과합니다.
 
-- **즉시 제어권 회수** — 실제 마우스 이동이나 키 입력이 감지되면 즉시 일시 중지됩니다.
+- **즉시 제어권 회수** — 통합 크로스플랫폼 `InputArbiter`로 민감도(`표준` / `민감` / `보조`)와 작업 중 입력(`Esc`는 절대 예외 없음)을 제어합니다.
 - **비상 정지** — `Esc ×2`로 모든 동작을 멈추고 누르고 있던 키와 마우스 버튼을 해제합니다.
 - **기본 프라이버시** — 비밀번호 입력란은 캡처가 기기를 떠나기 전에 마스킹됩니다. `keep_local`은 클라우드 기반 CLI를 포함한 모든 외부 전송을 차단합니다.
 - **CLI 샌드박스 격리** — `Codex`, `Claude Code`, `Gemini` CLI는 `0o700` 읽기 전용 / 도구 비활성 임시 디렉터리에서 실행되며, `0o600` JPEG는 종료 즉시 삭제됩니다.
+- **서명된 소프트웨어 업데이트** — 고정 Ed25519 공개 키와 `requireSignedVersion: true`. 다운로드·검증 후에만 작업을 잠그고 서비스를 중지합니다. 공식 macOS 빌드는 Developer ID 서명·Apple 공증·staple 완료.
 - **기본 로컬 감사** — 감사 로그는 `0o600` 순환 로컬 JSONL 파일로 저장됩니다. 선택형 Java/Spring Boot 제어 평면(`MateGovern`, `MateHive`, `MateOne`)은 규칙을 강화할 수만 있으며 로컬 안전을 약화시킬 수 없습니다.
 
 ---
 
 ## 빠른 시작
 
-### 사전 요구 사항
+### v0.1.0 설치
+
+[v0.1.0 GitHub Release](https://github.com/mateaix/matedive/releases/tag/v0.1.0)에서 설치 패키지를 다운로드하고 `SHA256SUMS`로 검증하세요.
+
+| 플랫폼 | 설치 패키지 | 비고 |
+| :--- | :--- | :--- |
+| **macOS (Apple Silicon)** | `MateDive_0.1.0_aarch64.dmg` | Developer ID 서명·Apple 공증·staple 완료. `.app.tar.gz`로 앱 내 자동 업데이트. |
+| **Windows (x64)** | `MateDive_0.1.0_x64-setup.exe` / `MateDive_0.1.0_x64_en-US.msi` | NSIS는 서명된 자동 업데이트 지원, MSI는 엔터프라이즈 배포용. |
+| **Linux (x86_64)** | `MateDive_0.1.0_amd64.AppImage` / `MateDive_0.1.0_amd64.deb` | AppImage는 서명된 자동 업데이트 지원, `.deb`는 Debian/Ubuntu용. |
+
+설치 후 [`latest.json`](https://github.com/mateaix/matedive/releases/latest/download/latest.json)을 자동 확인하거나 **설정 → 소프트웨어 업데이트** 및 트레이 메뉴에서 수동으로 확인할 수 있습니다.
+
+### 소스에서 빌드
+
+#### 사전 요구 사항
 
 - **Rust** `1.95+` stable 툴체인(Edition `2024`, Cargo Resolver `3`)
 - **Node.js** `20+` 및 `npm`
 - **macOS 14+** (런타임 검증 완료 데스크톱 앱; Windows/Linux 현황은 [플랫폼 지원](#플랫폼-지원) 참고)
 
-### 실행 및 빌드
+#### 실행 및 빌드
 
 ```bash
 # 전체 검증 (프런트엔드, fmt, clippy -D warnings, 테스트, 스키마, smoke, doctor, 크로스 체크)
@@ -150,7 +167,7 @@ cd apps/desktop && npx tauri build --bundles app,dmg
 
 **워크스페이스 → 준비 상태 및 개인정보**에서 미허용 항목을 클릭해 드래그 권한 부여용 `PermissionDock`을 여세요.
 
-1. **화면 기록** — 화면을 읽는 데 필요(*허용 후 MateDive 재시작 필요*).
+1. **화면 기록** — 화면을 읽는 데 필요(*허용 후 MateDive 재시작 필요; 정식 서명 빌드는 업데이트 후 권한 유지*).
 2. **손쉬운 사용** — UI 요소를 읽고 동작을 수행하는 데 필요.
 3. **입력 모니터링** — `Esc ×2` 및 사용자 개입 감지에 필요.
 4. **마이크**(*선택*) — 음성 입력 시에만 필요.
@@ -188,9 +205,9 @@ cargo run -p dive-runtime --bin matedive-cli -- connect cursor --dry-run --json
 
 | 플랫폼 | 상태 | 비고 |
 | :--- | :--- | :--- |
-| **macOS** | **사용 가능** | 로컬 및 CI 런타임 검증 완료(`Quartz`, `SCStream`, Accessibility, 투명 클릭 통과 `NSWindow`). |
-| **Windows** | **실험적** | 순수 Rust 백엔드(`windows-sys` GDI, `SendInput`, UIPI 게이트, UIA). 로컬 크로스 컴파일, CI 빌드·테스트(`windows-latest`). |
-| **Linux (X11)** | **실험적** | 순수 Rust 백엔드(`x11rb` X11/XTest, `XInput2`, AT-SPI2). 로컬 크로스 컴파일, CI 빌드·테스트(`ubuntu-24.04`). |
+| **macOS** | **사용 가능** | 로컬 및 CI 런타임 검증 완료(`Quartz`, `SCStream`, Accessibility, 투명 클릭 통과 `NSWindow`). `v0.1.0` 공증 `.dmg` 및 서명된 자동 업데이트 제공. |
+| **Windows** | **실험적** | 순수 Rust 백엔드(`windows-sys` GDI, `SendInput`, UIPI 게이트, UIA). CI 빌드·테스트(`windows-latest`), `v0.1.0` `.exe`/`.msi` 및 서명된 자동 업데이트 제공. |
+| **Linux (X11)** | **실험적** | 순수 Rust 백엔드(`x11rb` X11/XTest, `XInput2`, AT-SPI2). CI 빌드·테스트(`ubuntu-24.04`, Xvfb X11 E2E 포함), `v0.1.0` `.AppImage`/`.deb` 및 서명된 자동 업데이트 제공. |
 | **Linux (Wayland)** | **캡처 전용 / 계획 중** | `grim` 화면 캡처 지원. 입력 주입은 RemoteDesktop/EIS 포털 동의 전까지 fail-closed. |
 
 ---
@@ -217,6 +234,9 @@ cargo run -p dive-runtime --bin matedive-cli -- connect cursor --dry-run --json
 ---
 
 ## 자주 묻는 질문, 알려진 제한 및 로드맵
+
+**자동 업데이트는 어떻게 동작하나요?**
+시작 6초 후 GitHub Releases의 Ed25519 서명된 [`latest.json`](https://github.com/mateaix/matedive/releases/latest/download/latest.json)을 조용히 확인하며, **설정 → 소프트웨어 업데이트** 또는 트레이 메뉴에서도 수동 확인할 수 있습니다. `requireSignedVersion: true`가 적용되어 서명 검증 완료 전에는 실행 중인 작업이나 서비스를 중지하지 않습니다.
 
 **`keep_local`은 `Codex`, `Claude Code`, `Gemini` CLI를 차단하나요?**
 네. 해당 CLI들은 클라우드 서비스로 스크린샷을 처리하므로 `keep_local`에서 fail-closed로 차단됩니다. 완전 오프라인 환경에서는 `Ollama`, `LM Studio`, `vLLM`을 사용하세요.
@@ -248,6 +268,8 @@ Wayland는 동의 없는 합성 입력을 기본적으로 차단합니다. Remot
 ## 문서
 
 - [시스템 아키텍처 및 Crate 의존성](docs/architecture/overview.md)
+- [서명 및 자동 업데이트 가이드](docs/release/signing-and-auto-updates.md)
+- [v0.1.0 릴리스 노트 및 체크섬](docs/releases/v0.1.0.md)
 - [멀티 플랫폼 로드맵](docs/architecture/multi-platform-roadmap.md)
 - [Freefall 비교 매트릭스](docs/architecture/freefall-parity-matrix.md)
 - [엔지니어링 및 안전 표준](docs/harness/engineering-standards.md)

@@ -19,6 +19,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/mateaix/matedive/releases/tag/v0.1.0"><strong>下载 v0.1.0</strong></a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#架构">架构</a> ·
   <a href="#安全与控制">安全</a> ·
@@ -92,9 +93,10 @@ MateDive 运行一个受安全门禁约束的极简闭环：观察屏幕与控�
 ## 核心特性
 
 - **极简悬浮窗与覆盖层** — 轻量工作台、独立 AI 光标、目标高亮，以及分步引导授权的 macOS `PermissionDock`。
-- **三条执行通道** — 确定性本地即时指令（目标 `<= 25ms` p50）、全双工实时语音与视觉（`OpenAI Realtime` / `Gemini Live`），以及支持中途纠偏的多轮流式规划。
-- **模型与 CLI 自由切换** — 自动探测本机 CLI 与本地引擎，内置 17 个预设，支持清晰度/速度档位、会话预算上限及无密钥 JSON 导入导出。
-- **五语言桌面界面** — 支持 `en`、`zh-CN`、`ja`、`es`、`ko`（333 个 key 全量对齐）。
+- **三条执行通道** — 5 语言确定性本地即时指令（目标 `<= 25ms` p50）、全双工实时语音与视觉（`OpenAI Realtime` / `Gemini Live`），以及支持运行中打字纠偏（`自动` / `暂停`，`Esc` 始终急停）的多轮流式规划。
+- **模型与 CLI 自由切换** — 自动探测本机 CLI 与本地引擎，内置 17 个预设，支持全局模型速度与光标节拍档位、一键清空任务记忆、会话预算上限及无密钥 JSON 导入导出。
+- **五语言桌面界面** — 支持 `en`、`zh-CN`、`ja`、`es`、`ko`（385 个 key 全量对齐）。
+- **签名自动升级** — 内置 `tauri-plugin-updater`，启动后静默检查或通过 **设置 → 软件更新** / 系统托盘手动检查 `latest.json`，安装前校验 Ed25519 签名与 `requireSignedVersion`。
 - **原生 MCP 接入** — 内置 9 工具 MCP 服务（环回 HTTP 与可取消、可抢占 `stdio`），一行命令对接 `claude-code`、`codex`、`opencode`、`cursor` 与 `antigravity`。
 
 ---
@@ -117,23 +119,38 @@ MateDive 运行一个受安全门禁约束的极简闭环：观察屏幕与控�
 
 所有指令——无论来自语音、本地快捷词、云端模型、CLI 还是 MCP——都必须通过同一道默认失败阻断（fail-closed）的安全门禁。
 
-- **随时接管** — 检测到真实鼠标移动或键盘输入，立刻暂停执行。
+- **随时接管** — 跨平台统一 `InputArbiter`，支持接管灵敏度（标准 / 灵敏 / 防误触）与运行中打字纠偏（`Esc` 永不豁免）。
 - **紧急停止** — 双击 `Esc` 停止全部动作，并自动释放按下的按键与鼠标按钮。
 - **隐私优先** — 密码框在截图离开设备前完成遮蔽；开启 `keep_local` 后会拦截一切云端外发（包括云端驱动的 CLI）。
 - **CLI 沙箱隔离** — `Codex`、`Claude Code`、`Gemini` CLI 在独立的 `0o700` 只读 / 禁工具临时目录运行，临时 `0o600` JPEG 结束即删。
+- **签名软件更新** — 固定 Ed25519 公钥并启用 `requireSignedVersion: true`，先下载校验签名再原子锁定任务并停止本地服务；macOS 官方包已完成 Developer ID 正式签名、Apple 公证与 staple。
 - **默认纯本地治理** — 审计日志落盘为 `0o600` 滚动本地 JSONL。可选的 Java/Spring Boot 控制平面（`MateGovern`、`MateHive`、`MateOne`）通过解耦 SPI 接入，只能收紧策略，绝不能削弱本地安全。
 
 ---
 
 ## 快速开始
 
-### 安装前提
+### 安装 v0.1.0
+
+从 [v0.1.0 GitHub Release](https://github.com/mateaix/matedive/releases/tag/v0.1.0) 下载预编译安装包，并使用 `SHA256SUMS` 校验完整性：
+
+| 平台 | 安装包 | 说明 |
+| :--- | :--- | :--- |
+| **macOS（Apple Silicon）** | `MateDive_0.1.0_aarch64.dmg` | Developer ID 正式签名、Apple 公证与 staple；通过 `.app.tar.gz` 支持应用内自动更新。 |
+| **Windows（x64）** | `MateDive_0.1.0_x64-setup.exe` / `MateDive_0.1.0_x64_en-US.msi` | NSIS 支持被动式签名自动更新；MSI 适合企业部署。 |
+| **Linux（x86_64）** | `MateDive_0.1.0_amd64.AppImage` / `MateDive_0.1.0_amd64.deb` | AppImage 支持签名自动更新；`.deb` 适合 Debian/Ubuntu。 |
+
+已安装版本会自动检查 [`latest.json`](https://github.com/mateaix/matedive/releases/latest/download/latest.json)，也可在 **设置 → 软件更新** 或系统托盘菜单中手动检查。
+
+### 从源码构建
+
+#### 安装前提
 
 - **Rust** `1.95+` stable 工具链（Edition `2024`，Cargo Resolver `3`）
 - **Node.js** `20+` 与 `npm`
 - **macOS 14+**（用于运行已实测的 macOS 桌面应用；Windows/Linux 状态见[平台支持](#平台支持)）
 
-### 运行与构建
+#### 运行与构建
 
 ```bash
 # 运行完整校验（前端、fmt、clippy -D warnings、全部测试、schema、smoke、doctor、跨端编译）
@@ -150,7 +167,7 @@ cd apps/desktop && npx tauri build --bundles app,dmg
 
 打开 **工作台 → 就绪检查与隐私**，点击未授权项即可唤起可拖入授权的 `PermissionDock`：
 
-1. **屏幕录制** — 用于读取屏幕画面（*授权后需重启 MateDive 生效*）。
+1. **屏幕录制** — 用于读取屏幕画面（*授权后需重启 MateDive 生效；正式签名版升级后无需重复授权*）。
 2. **辅助功能** — 用于读取界面控件并执行操作。
 3. **输入监控** — 用于监听双击 `Esc` 与真实键鼠接管。
 4. **麦克风**（*可选*）— 仅语音输入时需要。
@@ -188,9 +205,9 @@ cargo run -p dive-runtime --bin matedive-cli -- connect cursor --dry-run --json
 
 | 平台 | 状态 | 说明 |
 | :--- | :--- | :--- |
-| **macOS** | **已可用** | 已在本地与 CI 完成运行时实测（`Quartz`、`SCStream`、Accessibility、透明穿透 `NSWindow`）。 |
-| **Windows** | **实验性** | 纯 Rust 后端（`windows-sys` GDI、`SendInput`、UIPI 门禁、UIA）。本地已跨目标编译；CI 原生构建与测试（`windows-latest`）。 |
-| **Linux (X11)** | **实验性** | 纯 Rust 后端（`x11rb` X11/XTest、`XInput2`、AT-SPI2）。本地已跨目标编译；CI 原生构建与测试（`ubuntu-24.04`）。 |
+| **macOS** | **已可用** | 已在本地与 CI 完成运行时实测（`Quartz`、`SCStream`、Accessibility、透明穿透 `NSWindow`）；已发布 `v0.1.0` 正式公证 `.dmg` 与签名自动更新。 |
+| **Windows** | **实验性** | 纯 Rust 后端（`windows-sys` GDI、`SendInput`、UIPI 门禁、UIA）。CI 原生构建与测试（`windows-latest`）；已发布 `v0.1.0` `.exe`/`.msi` 与签名自动更新。 |
+| **Linux (X11)** | **实验性** | 纯 Rust 后端（`x11rb` X11/XTest、`XInput2`、AT-SPI2）。CI 原生构建与测试（`ubuntu-24.04`，含 Xvfb 实时 X11 E2E）；已发布 `v0.1.0` `.AppImage`/`.deb` 与签名自动更新。 |
 | **Linux (Wayland)** | **仅采集 / 规划中** | 可通过 `grim` 采集画面；键鼠注入在获得 RemoteDesktop/EIS Portal 授权前保持 fail-closed。 |
 
 ---
@@ -217,6 +234,9 @@ cargo run -p dive-runtime --bin matedive-cli -- connect cursor --dry-run --json
 ---
 
 ## 常见问题、已知限制与 Roadmap
+
+**自动升级如何工作？**
+MateDive 启动 6 秒后会静默检查 GitHub Releases 的 Ed25519 签名清单 [`latest.json`](https://github.com/mateaix/matedive/releases/latest/download/latest.json)，也可在 **设置 → 软件更新** 或系统托盘中手动检查。开启 `requireSignedVersion: true`，仅在下载并校验签名通过后才原子锁定任务并安装，绝不会打断运行中的任务。
 
 **开启 `keep_local` 后，`Codex`、`Claude Code`、`Gemini` CLI 会被拦截吗？**
 会。这些 CLI 会通过各自云端服务处理截图，因此 `keep_local` 会 fail-closed 拦截。如需严格离线，请使用 `Ollama`、`LM Studio` 或 `vLLM`。
@@ -248,6 +268,8 @@ Wayland 默认禁止未经授权的合成输入。在 RemoteDesktop/EIS Portal �
 ## 文档
 
 - [系统架构与 Crate 依赖图](docs/architecture/overview.md)
+- [签名与自动升级指南](docs/release/signing-and-auto-updates.md)
+- [v0.1.0 发布说明与校验值](docs/releases/v0.1.0.md)
 - [多平台演进路线图](docs/architecture/multi-platform-roadmap.md)
 - [Freefall 对标矩阵](docs/architecture/freefall-parity-matrix.md)
 - [工程与安全规范](docs/harness/engineering-standards.md)

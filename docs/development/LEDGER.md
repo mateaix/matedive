@@ -2556,3 +2556,14 @@ Independent reviewer subagent (`R57 Grand Final Adversarial Reviewer`) initially
 - **Independent Adversarial Reviews**:
   - `v0.1.0 Release Prep Reviewer`: **`GO`** (0 P0 / 0 P1 / 4 P2).
   - `Tauri v2 Auto-Updater Reviewer`: Initial **`NO-GO`** (3 P1: remove `updater:default`, enable `requireSignedVersion: true`, download-before-teardown + atomic `agent_busy` lock + P2s) -> all fixed -> re-audit **`GO`** (0 P0 / 0 P1).
+
+### Official `v0.1.0` Multi-Platform Release & Auto-Update Publication
+- **Cross-Platform CI Fixes (`c1b9680`, `64afb01`, `d9d9a8f`, `40c8373`, `f653b2b`)**:
+  - Fixed 12 platform-gated Rust `1.100.0` Clippy lints in `dive-linux` and `dive-windows`, gated macOS-only imports/fields in `dive-macos` and `apps/desktop/src-tauri/src/lib.rs` (keeping `MouseButton` under `cfg(any(target_os = "macos", test))`), updated `dive-safety/src/interrupt.rs` test to use `escape_keycode_for(Platform::current())`, fixed Windows Clippy in `dive-model/src/cli.rs`, `dive-governance/src/local.rs`, `storage.rs`, and `lib.rs`, and added `-noreset` to `xvfb-run` in `.github/workflows/ci.yml`.
+  - GitHub Actions CI run `51542727627` passed **3/3 green** (`macos-latest` 3m5s, `ubuntu-24.04` 8m58s incl. Xvfb X11 E2E, `windows-latest` 15m16s).
+- **Release Build & Signed Publication**:
+  - Locally built, Developer ID signed, Apple notarized (App `cf2710ba-67d3-4945-978b-35ec96a39483`; DMG `d9fa4045-aec4-4a15-bcee-80a8e121a7bd`), stapled, Gatekeeper-verified, Ed25519-signed `MateDive_0.1.0_aarch64.app.tar.gz`, and installed `/Applications/MateDive.app` (`35b77da39962f058b193d9e5e6bf55104e9cf1269f271f02dfc7ca3b7295306c`).
+  - Tagged `v0.1.0` (`f653b2b`); Release run `51545281434` succeeded across Linux, macOS, Windows, and `Generate SHA256SUMS`.
+  - Removed 2 stray `linuxdeploy*.AppImage` assets, swapped in notarized macOS DMG + `.app.tar.gz`/`.sig`, locally Ed25519-signed Windows NSIS `.exe` and Linux `.AppImage` with `version:0.1.0`, published `latest.json` (HTTP 200 live-verified) + recomputed `SHA256SUMS`, and updated bilingual Release Notes at `https://github.com/mateaix/matedive/releases/tag/v0.1.0`.
+- **Cleanup & Health Check**: Reclaimed `20G` disk (`30.6 GiB` logical, `211,035` files) via `cargo clean`, removed `apps/desktop/dist/`, Vite/Vitest caches, and temp release staging (`154M`). Preserved `apps/desktop/.env`, `~/.tauri/matedive.key{,.pub}`, and `/Applications/MateDive.app` (`spctl: accepted`, PID `68217`, zero crash reports).
+- **Docs Sync**: Updated all 6 root READMEs (`en`, `zh-CN`, `zh-TW`, `ja`, `es`, `ko`), `docs/architecture/{overview,freefall-parity-matrix,multi-platform-roadmap}.md`, `docs/harness/engineering-standards.md`, and added `docs/release/signing-and-auto-updates.md` and `docs/releases/v0.1.0.md`.

@@ -19,6 +19,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/mateaix/matedive/releases/tag/v0.1.0"><strong>Descargar v0.1.0</strong></a> ·
   <a href="#inicio-rápido">Inicio rápido</a> ·
   <a href="#arquitectura">Arquitectura</a> ·
   <a href="#seguridad-y-control">Seguridad</a> ·
@@ -92,9 +93,10 @@ MateDive ejecuta un bucle simple protegido por compuertas de seguridad: observa 
 ## Funciones clave
 
 - **Píldora flotante y superposición** — Espacio de trabajo minimalista, cursor IA independiente, resaltados y `PermissionDock` paso a paso para permisos de macOS.
-- **Tres canales de ejecución** — Comandos locales deterministas (objetivo `<= 25ms` p50), voz y visión en vivo (`OpenAI Realtime` / `Gemini Live`) y planificador en streaming con ajuste sobre la marcha.
-- **Cualquier modelo o CLI** — Detección automática de CLI y motores locales, 17 preajustes integrados, ajuste de velocidad/resolución, límite de gasto y exportación/importación JSON sin secretos.
-- **Interfaz en 5 idiomas** — Disponible en `en`, `zh-CN`, `ja`, `es` y `ko` (333 claves alineadas).
+- **Tres canales de ejecución** — Comandos locales deterministas en 5 idiomas (objetivo `<= 25ms` p50), voz y visión en vivo (`OpenAI Realtime` / `Gemini Live`) y planificador en streaming con redirección `Escribir mientras trabaja` (`Automático` / `Pausar`; `Esc` siempre detiene).
+- **Cualquier modelo o CLI** — Detección automática de CLI y motores locales, 17 preajustes integrados, velocidad global y ritmo del cursor, limpieza de memoria en 1 clic, límite de gasto y exportación/importación JSON sin secretos.
+- **Interfaz en 5 idiomas** — Disponible en `en`, `zh-CN`, `ja`, `es` y `ko` (385 claves alineadas).
+- **Actualizaciones firmadas** — `tauri-plugin-updater` integrado consulta `latest.json` tras iniciar o desde **Ajustes → Actualizaciones** y la bandeja, verificando firmas Ed25519 y `requireSignedVersion` antes de instalar.
 - **Listo para MCP** — Servidor MCP tipado de 9 herramientas (HTTP loopback y `stdio` cancelable y apropiativo) con configuración rápida para `claude-code`, `codex`, `opencode`, `cursor` y `antigravity`.
 
 ---
@@ -117,23 +119,38 @@ Cuatro capas claras mantienen el control del escritorio rápido e independiente.
 
 Toda acción — ya provenga de voz, comando local, modelo en la nube, CLI o MCP — pasa por la misma compuerta de seguridad fail-closed.
 
-- **Toma de control inmediata** — El movimiento físico del ratón o el teclado pausa la ejecución al instante.
+- **Toma de control inmediata** — `InputArbiter` multiplataforma unificado con sensibilidad configurable (`Estándar` / `Sensible` / `Asistiva`) y escritura en HUD sin pausar (`Esc` nunca se exime).
 - **Parada de emergencia** — Pulsa `Esc ×2` para detener todo y liberar teclas o botones retenidos.
 - **Privacidad por defecto** — Las contraseñas se enmascaran antes de salir del equipo. `keep_local` bloquea todo tráfico a la nube, incluidas las CLI respaldadas en la nube.
 - **Aislamiento de CLI** — `Codex`, `Claude Code` y `Gemini` CLI se ejecutan en directorios temporales `0o700` de solo lectura / sin herramientas con JPEG `0o600` eliminados al salir.
+- **Actualizaciones firmadas** — Clave pública Ed25519 fijada con `requireSignedVersion: true`. Descarga y verifica antes de bloquear tareas o detener servicios. Las compilaciones oficiales de macOS están firmadas con Developer ID, notarizadas por Apple y con staple.
 - **Gobernanza local por defecto** — La auditoría se guarda en JSONL rotativo local `0o600`. Los planos opcionales en Java/Spring Boot (`MateGovern`, `MateHive`, `MateOne`) solo pueden endurecer reglas, nunca debilitar la seguridad local.
 
 ---
 
 ## Inicio rápido
 
-### Requisitos previos
+### Instalar v0.1.0
+
+Descarga los instaladores oficiales desde [GitHub Release v0.1.0](https://github.com/mateaix/matedive/releases/tag/v0.1.0) y verifica `SHA256SUMS`:
+
+| Plataforma | Instalador | Notas |
+| :--- | :--- | :--- |
+| **macOS (Apple Silicon)** | `MateDive_0.1.0_aarch64.dmg` | Firmado con Developer ID, notarizado por Apple y staple; autoactualización vía `.app.tar.gz`. |
+| **Windows (x64)** | `MateDive_0.1.0_x64-setup.exe` / `MateDive_0.1.0_x64_en-US.msi` | NSIS admite actualizaciones firmadas en modo pasivo; MSI para despliegue empresarial. |
+| **Linux (x86_64)** | `MateDive_0.1.0_amd64.AppImage` / `MateDive_0.1.0_amd64.deb` | AppImage admite autoactualización firmada; `.deb` para Debian/Ubuntu. |
+
+Las apps instaladas comprueban [`latest.json`](https://github.com/mateaix/matedive/releases/latest/download/latest.json) automáticamente o desde **Ajustes → Actualizaciones** y el menú de la bandeja.
+
+### Compilar desde el código fuente
+
+#### Requisitos previos
 
 - **Rust** `1.95+` estable (Edition `2024`, Cargo Resolver `3`)
 - **Node.js** `20+` y `npm`
 - **macOS 14+** para la app de escritorio verificada en ejecución (ver [Soporte de plataformas](#soporte-de-plataformas))
 
-### Ejecutar y compilar
+#### Ejecutar y compilar
 
 ```bash
 # Verificación completa (frontend, fmt, clippy -D warnings, tests, schemas, smoke, doctor, cross-checks)
@@ -150,7 +167,7 @@ cd apps/desktop && npx tauri build --bundles app,dmg
 
 Abre **Espacio de trabajo → Preparación y privacidad** y pulsa cualquier permiso pendiente para abrir el `PermissionDock`:
 
-1. **Grabación de pantalla** — Necesario para leer la pantalla (*requiere reiniciar MateDive tras activarlo*).
+1. **Grabación de pantalla** — Necesario para leer la pantalla (*requiere reiniciar MateDive tras activarlo; las compilaciones firmadas conservan el permiso al actualizar*).
 2. **Accesibilidad** — Necesario para inspeccionar controles y enviar acciones.
 3. **Monitorización de entrada** — Necesario para detectar `Esc ×2` y la toma de control manual.
 4. **Micrófono** (*opcional*) — Solo para entrada de voz.
@@ -188,9 +205,9 @@ cargo run -p dive-runtime --bin matedive-cli -- connect cursor --dry-run --json
 
 | Plataforma | Estado | Notas |
 | :--- | :--- | :--- |
-| **macOS** | **Disponible** | Verificado en ejecución local y en CI (`Quartz`, `SCStream`, Accessibility, `NSWindow` transparente click-through). |
-| **Windows** | **Experimental** | Backend en Rust puro (`windows-sys` GDI, `SendInput`, puerta UIPI, UIA). Compilación cruzada local; compilado y probado en CI (`windows-latest`). |
-| **Linux (X11)** | **Experimental** | Backend en Rust puro (`x11rb` X11/XTest, `XInput2`, AT-SPI2). Compilación cruzada local; compilado y probado en CI (`ubuntu-24.04`). |
+| **macOS** | **Disponible** | Verificado en ejecución local y en CI (`Quartz`, `SCStream`, Accessibility, `NSWindow` transparente click-through). `.dmg` oficial `v0.1.0` notarizado y autoactualización firmada. |
+| **Windows** | **Experimental** | Backend en Rust puro (`windows-sys` GDI, `SendInput`, puerta UIPI, UIA). Compilado y probado en CI (`windows-latest`); `.exe`/`.msi` oficial `v0.1.0` y autoactualización firmada. |
+| **Linux (X11)** | **Experimental** | Backend en Rust puro (`x11rb` X11/XTest, `XInput2`, AT-SPI2). Compilado y probado en CI (`ubuntu-24.04`, incl. Xvfb X11 E2E); `.AppImage`/`.deb` oficial `v0.1.0` y autoactualización firmada. |
 | **Linux (Wayland)** | **Solo captura / Planificado** | La captura funciona con `grim`. La inyección de entrada sigue fail-closed hasta el consentimiento del portal RemoteDesktop/EIS. |
 
 ---
@@ -217,6 +234,9 @@ MateDive incluye **17 preajustes integrados**. Las credenciales se guardan en **
 ---
 
 ## Preguntas frecuentes, limitaciones y hoja de ruta
+
+**¿Cómo funcionan las actualizaciones automáticas?**
+MateDive comprueba el manifiesto [`latest.json`](https://github.com/mateaix/matedive/releases/latest/download/latest.json) firmado con Ed25519 en GitHub Releases 6 segundos tras iniciar o manualmente desde **Ajustes → Actualizaciones** / bandeja. Con `requireSignedVersion: true`, las firmas se validan antes de bloquear tareas o detener servicios.
 
 **¿`keep_local` bloquea las CLI `Codex`, `Claude Code` y `Gemini`?**
 Sí. Estas CLI procesan capturas en sus servicios en la nube, así que `keep_local` las bloquea en modo fail-closed. Para uso estrictamente offline, emplea `Ollama`, `LM Studio` o `vLLM`.
@@ -248,6 +268,8 @@ Wayland bloquea por diseño la entrada sintética sin consentimiento explícito.
 ## Documentación
 
 - [Arquitectura del sistema y grafo de crates](docs/architecture/overview.md)
+- [Guía de firma y actualizaciones automáticas](docs/release/signing-and-auto-updates.md)
+- [Notas de lanzamiento y checksums v0.1.0](docs/releases/v0.1.0.md)
 - [Hoja de ruta multiplataforma](docs/architecture/multi-platform-roadmap.md)
 - [Matriz de paridad con Freefall](docs/architecture/freefall-parity-matrix.md)
 - [Estándares de ingeniería y seguridad](docs/harness/engineering-standards.md)

@@ -47,7 +47,7 @@ flowchart TD
 ## 2. Three Execution Channels
 
 1. **Channel 1 — Local Instant Commands (`dive-runtime::instant`)**:
-   Deterministic zero-LLM grammar (`open`, `scroll`, `again`, `next/prev tab`, `zoom`, `undo`, `press`, `click`, `type`). Routes through `SafetyGate`, `Governance` audit hooks, and `ActionExecutor`. Target overhead: <= 25 ms.
+   Deterministic zero-LLM grammar across 5 languages (`en`, `zh-CN`, `ja`, `es`, `ko`: `open`, `scroll`, `again`, `next/prev tab`, `zoom`, `undo`, `press`, `click`, `type`) with Unicode folding. Routes through `SafetyGate`, `Governance` audit hooks, and `ActionExecutor`. Target overhead: <= 25 ms.
 2. **Channel 2 — Live Multimodal Session (`dive-live`)**:
    Always-on full-duplex audio (24 kHz wire / 16 kHz Gemini & Qwen) + adaptive change-gated frames. Forces semantic `@target` / `@tN` resolution via `dive-grounding`, never raw ungrounded coordinates. Supports instant barge-in and spoken stop.
 3. **Channel 3 — Complex Task Planner (`dive-runtime::harness`)**:
@@ -57,10 +57,10 @@ flowchart TD
 
 | Mode | Acts on OS? | Acting Lock | Safety Gate | Semantics |
 | :--- | :--- | :--- | :--- | :--- |
-| `DryRun` | No | No | `live = false` (records would-ask) | Default safe mode; plans and logs commands without posting OS events. |
+| `DryRun` | No | No | `live = false` (records would-ask) | Default safe mode in CLI/core; plans and logs commands without posting OS events. |
 | `Guide` | Never | No | Enforced (`live = true`) | Only non-mutating verbs (`say`, `done`, `note`, `task`, `wait`, `inspect`, `point`, `draw`). |
 | `Background` | Yes (target PID) | Yes | Always enforced | AX-first + `CGEventPostToPid` (with window fields 91/92) without stealing focus or moving real cursor. Blocks global combos. |
-| `Drive` | Yes (real HID) | Yes | Always enforced | Requires explicit `drive_consent`. Any client refusal halts immediately. Private Drive blocks screenshot combos. |
+| `Drive` | Yes (real HID) | Yes | Always enforced | Default on desktop startup unless restricted by policy (`allow_drive_mode`). Requires explicit consent where gated. Any client refusal halts immediately. Private Drive blocks screenshot combos. |
 
 ## 4. Tauri 2 + React + macOS `NSPanel` Overlay Design (R2/R3)
 
@@ -80,10 +80,17 @@ flowchart TD
 MateDive supports the exact 5 locales standardized in `mateone`: `en` (`English`, primary), `zh-CN` (`简体中文`), `ja` (`日本語`), `es` (`Español`), and `ko` (`한국어`).
 
 - Protocol layer: `dive_protocol::Locale` with prefix normalization (`zh`/`ja`/`ko`/`es`/`en`).
-- Desktop UI layer: `apps/desktop/src/i18n/` (`translate.ts`, `index.tsx`, `locales/*.json`), synced to Rust via `set_locale` and tested for 100% key parity in Vitest.
-- Docs: Root `README.md`, `README.zh-CN.md`, `README.ja.md`, `README.es.md`, `README.ko.md`.
+- Desktop UI layer: `apps/desktop/src/i18n/` (`translate.ts`, `index.tsx`, `locales/*.json`), `385` keys synced to Rust via `set_locale` and tested for 100% key and `{placeholder}` parity in Vitest.
+- Docs: 6 root READMEs (`README.md`, `README.zh-CN.md`, `README.zh-TW.md`, `README.ja.md`, `README.es.md`, `README.ko.md`).
 
-## 6. Desktop identity and intent controls
+## 6. Signed In-App Auto-Updates (`updater.rs` + `tauri-plugin-updater`)
+
+- **Pinned Ed25519 verification**: `apps/desktop/src-tauri/tauri.conf.json` pins `plugins.updater.pubkey` (matching `~/.tauri/matedive.key.pub`), enables `"requireSignedVersion": true`, queries `https://github.com/mateaix/matedive/releases/latest/download/latest.json`, and configures `"windows": { "installMode": "passive" }`.
+- **No direct webview bypass**: `capabilities/default.json` intentionally omits `"updater:default"` so scripts in the webview cannot invoke `plugin:updater|*` directly and bypass Rust guards.
+- **Window-restricted, fail-closed install flow**: Both `check_desktop_update` and `install_desktop_update` enforce `require_window(&window, "main")?`. Installs download and cryptographically verify the signed payload **before** acquiring `dive_runtime::BusyGuard` on `agent_busy`, clearing `TalkGuard`, stopping voice/live/overlay confirmations and local MCP/governance servers, and calling `update.install(bytes)`. `run_agent_prompt` fast-fails while `updater_busy` is active.
+- **Sanitized output**: Release notes and updater errors are stripped of control, bidi, and invisible Unicode characters (`sanitize_release_notes`, `sanitize_error_text`).
+
+## 7. Desktop identity and intent controls
 
 Approved Dive Core concept 03, native Dock visibility state, sharp SVG/Retina assets,
 componentized intent controls, safety precedence, and reproduction instructions:

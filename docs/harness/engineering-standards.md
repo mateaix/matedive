@@ -9,6 +9,7 @@
 5. **Process Identity Binding**: Private capture and Background execution bind to `(pid, start_time)`, never PID alone, and permanently latch `FrameGuard` if PID reuse or foreign frame pixels appear.
 6. **Monotonic Governance Policy**: Remote policies from `dive-governance` can only tighten constraints (extra deny patterns, narrower allowed modes/providers, mandatory approvals). They can **never** weaken `dive-safety` or bypass local user confirmation/kill-switch.
 7. **Safe Release Guarantee**: On interrupt, cancel, error, or `Drop`, `HeldState` releases mouse buttons back at the drag origin before posting `mouse_up`, then releases held keys in reverse order.
+8. **Signed & Fail-Closed Software Updates**: `tauri-plugin-updater` pins the Ed25519 public key and enables `requireSignedVersion: true`. `capabilities/default.json` must omit `updater:default` so webview scripts cannot bypass Rust checks. Updates download and verify signatures **before** atomically locking `agent_busy`, clearing `TalkGuard`, stopping active voice/live/overlay/local-server sessions, and installing. Release notes and updater errors must strip control, bidi, and invisible Unicode characters.
 
 ## 2. Testing & Verification Standards
 

@@ -19,6 +19,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/mateaix/matedive/releases/tag/v0.1.0"><strong>Download v0.1.0</strong></a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#safety--control">Safety</a> ·
@@ -92,9 +93,10 @@ MateDive runs a continuous, safety-gated loop: observe the screen and UI tree, c
 ## Key Features
 
 - **Floating Pill & Overlay** — Minimal workspace deck, independent AI cursor, screen highlights, and a step-by-step `PermissionDock` for macOS privacy permissions.
-- **Three Execution Channels** — Deterministic local commands (`<= 25ms` p50 target), live voice and vision sessions (`OpenAI Realtime` / `Gemini Live`), and a multi-turn streaming planner with mid-flight steering.
-- **Bring Any Model or CLI** — Auto-detects local CLIs and local model engines, supports 17 built-in presets, speed/resolution tuning, session spend limits, and secret-free JSON export/import.
-- **Five-Language Desktop UI** — Ships in `en`, `zh-CN`, `ja`, `es`, and `ko` (333 keys kept in parity).
+- **Three Execution Channels** — Deterministic local commands in 5 languages (`<= 25ms` p50 target), live voice and vision sessions (`OpenAI Realtime` / `Gemini Live`), and a multi-turn streaming planner with live `Type while working` HUD steering (`Automatic` / `Pause`; `Esc` always stops).
+- **Bring Any Model or CLI** — Auto-detects local CLIs and local model engines, supports 17 built-in presets, global model speed & cursor settle presets, 1-click task memory reset, session spend limits, and secret-free JSON export/import.
+- **Five-Language Desktop UI** — Ships in `en`, `zh-CN`, `ja`, `es`, and `ko` (385 keys kept in parity).
+- **Signed Auto-Updates** — Built-in `tauri-plugin-updater` checks `latest.json` silently after startup or from **Settings → Software updates** and the tray menu, verifying Ed25519 signatures and `requireSignedVersion` before installing.
 - **MCP Ready** — Built-in 9-tool MCP server (loopback HTTP and cancel-safe, preemptible `stdio`) with one-command setup for `claude-code`, `codex`, `opencode`, `cursor`, and `antigravity`.
 
 ---
@@ -117,23 +119,38 @@ Four clean layers keep real-time desktop control fast and standalone. Models, CL
 
 Every action — whether from voice, a local command, a cloud model, a CLI, or MCP — passes through the same fail-closed safety gate.
 
-- **Instant takeover** — Physical mouse movement or typing pauses execution immediately.
+- **Instant takeover** — Unified cross-platform `InputArbiter` with configurable sensitivity (`Standard` / `Sensitive` / `Assistive`) and `Type while working` HUD steering (`Esc` is never exempted).
 - **Emergency stop** — Double-tap `Esc` to halt all actions and release held keys or mouse buttons.
 - **Privacy by default** — Password fields are masked before screenshots leave the device. Turning on `keep_local` blocks all cloud egress, including cloud-backed CLIs.
 - **Isolated CLI execution** — `Codex`, `Claude Code`, and `Gemini` CLIs run in fresh `0o700` read-only / tool-disabled temp directories with `0o600` JPEGs removed on exit.
+- **Signed software updates** — Pinned Ed25519 public key with `requireSignedVersion: true`. Downloads and verifies updates before locking active tasks or stopping local services. Official macOS builds are Developer ID signed, Apple notarized, and stapled.
 - **Local-only governance by default** — Audit logs write to rotating `0o600` local JSONL files. Optional Java/Spring Boot control planes (`MateGovern`, `MateHive`, `MateOne`) communicate over a decoupled SPI that can only tighten rules — never weaken local safety.
 
 ---
 
 ## Quick Start
 
-### Prerequisites
+### Install v0.1.0
+
+Download prebuilt installers from the [v0.1.0 GitHub Release](https://github.com/mateaix/matedive/releases/tag/v0.1.0) and verify checksums against `SHA256SUMS`:
+
+| Platform | Installer | Notes |
+| :--- | :--- | :--- |
+| **macOS (Apple Silicon)** | `MateDive_0.1.0_aarch64.dmg` | Developer ID signed, Apple notarized & stapled; in-app updates via `.app.tar.gz`. |
+| **Windows (x64)** | `MateDive_0.1.0_x64-setup.exe` / `MateDive_0.1.0_x64_en-US.msi` | NSIS supports passive signed auto-updates; MSI for enterprise rollout. |
+| **Linux (x86_64)** | `MateDive_0.1.0_amd64.AppImage` / `MateDive_0.1.0_amd64.deb` | AppImage supports signed auto-updates; `.deb` for Debian/Ubuntu. |
+
+Installed builds check [`latest.json`](https://github.com/mateaix/matedive/releases/latest/download/latest.json) automatically, or manually from **Settings → Software updates** and the tray menu.
+
+### Build from Source
+
+#### Prerequisites
 
 - **Rust** `1.95+` stable toolchain (Edition `2024`, Cargo Resolver `3`)
 - **Node.js** `20+` and `npm`
 - **macOS 14+** for the runtime-verified desktop app (see [Platform Support](#platform-support) for Windows & Linux)
 
-### Run & Build
+#### Run & Build
 
 ```bash
 # Verify frontend, formatting, lints, tests, schemas, CLI smoke/doctor, and cross-checks
@@ -150,7 +167,7 @@ cd apps/desktop && npx tauri build --bundles app,dmg
 
 On macOS, open **Workspace → Readiness & Privacy** and click any missing permission to open the drag-to-grant `PermissionDock`:
 
-1. **Screen Recording** — Required to read the screen *(macOS requires relaunching MateDive after granting)*.
+1. **Screen Recording** — Required to read the screen *(macOS requires relaunching MateDive after granting; formally signed builds preserve permissions across updates)*.
 2. **Accessibility** — Required to inspect UI controls and send actions.
 3. **Input Monitoring** — Required to detect `Esc ×2` and physical takeover.
 4. **Microphone** *(optional)* — Only needed for voice input.
@@ -188,9 +205,9 @@ cargo run -p dive-runtime --bin matedive-cli -- connect cursor --dry-run --json
 
 | Platform | Status | Notes |
 | :--- | :--- | :--- |
-| **macOS** | **Available** | Runtime-verified locally and in CI (`Quartz`, `SCStream`, Accessibility, transparent click-through `NSWindow`). |
-| **Windows** | **Experimental** | Pure-Rust backend (`windows-sys` GDI, `SendInput`, UIPI gate, UIA). Cross-compiled locally; built and tested in CI (`windows-latest`). |
-| **Linux (X11)** | **Experimental** | Pure-Rust backend (`x11rb` X11/XTest, `XInput2`, AT-SPI2). Cross-compiled locally; built and tested in CI (`ubuntu-24.04`). |
+| **macOS** | **Available** | Runtime-verified locally and in CI (`Quartz`, `SCStream`, Accessibility, transparent click-through `NSWindow`). Official `v0.1.0` notarized `.dmg` & signed auto-updates. |
+| **Windows** | **Experimental** | Pure-Rust backend (`windows-sys` GDI, `SendInput`, UIPI gate, UIA). Built and tested in CI (`windows-latest`); official `v0.1.0` `.exe`/`.msi` & signed auto-updates. |
+| **Linux (X11)** | **Experimental** | Pure-Rust backend (`x11rb` X11/XTest, `XInput2`, AT-SPI2). Built and tested in CI (`ubuntu-24.04`, incl. Xvfb live X11 E2E); official `v0.1.0` `.AppImage`/`.deb` & signed auto-updates. |
 | **Linux (Wayland)** | **Capture-only / Planned** | Screen capture works via `grim`. Pointer and keyboard injection remain fail-closed pending RemoteDesktop/EIS portal consent. |
 
 ---
@@ -217,6 +234,9 @@ MateDive ships with **17 built-in presets**. Credentials are stored in **macOS K
 ---
 
 ## FAQ, Known Limitations & Roadmap
+
+**How do automatic updates work?**
+MateDive checks the Ed25519-signed [`latest.json`](https://github.com/mateaix/matedive/releases/latest/download/latest.json) manifest from GitHub Releases silently 6 seconds after startup or manually via **Settings → Software updates** / the tray menu. With `requireSignedVersion: true`, signatures are verified before locking active tasks or stopping services — updates never interrupt a running task.
 
 **Does `keep_local` block `Codex`, `Claude Code`, and `Gemini` CLIs?**
 Yes. Those CLIs process screenshots through their cloud services, so `keep_local` blocks them fail-closed. Use `Ollama`, `LM Studio`, or `vLLM` for strictly offline operation.
@@ -248,6 +268,8 @@ Wayland blocks unconsented synthetic input by design. MateDive stays fail-closed
 ## Documentation
 
 - [System Architecture & Crate DAG](docs/architecture/overview.md)
+- [Signing & Auto-Updates Guide](docs/release/signing-and-auto-updates.md)
+- [v0.1.0 Release Notes & Checksums](docs/releases/v0.1.0.md)
 - [Multi-Platform Roadmap](docs/architecture/multi-platform-roadmap.md)
 - [Freefall Parity Matrix](docs/architecture/freefall-parity-matrix.md)
 - [Engineering & Safety Standards](docs/harness/engineering-standards.md)
