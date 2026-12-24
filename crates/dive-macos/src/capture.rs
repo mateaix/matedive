@@ -1,11 +1,13 @@
 use crate::permissions::check_permissions;
 use crate::process::MacProcessProbe;
 use dive_action::ProcessProbe;
-use dive_capture::{
-    CaptureBackend, CaptureScope, ChangeGate, Frame, encode_rgb_jpeg, mask_rects_bgra,
-};
+use dive_capture::{CaptureBackend, CaptureScope, ChangeGate, Frame};
+#[cfg(target_os = "macos")]
+use dive_capture::{encode_rgb_jpeg, mask_rects_bgra};
 use dive_protocol::{DisplayGeometry, Point, Rect};
-use parking_lot::{Condvar, Mutex};
+#[cfg(target_os = "macos")]
+use parking_lot::Condvar;
+use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -298,11 +300,15 @@ pub fn bgra_to_rgb(bgra: &[u8]) -> Vec<u8> {
 /// `SCScreenshotManager` watchdog, Retina mapping, change gate, PID-reuse binding check,
 /// explicit 32-bit BGRA config, and in-place password masking.
 pub struct MacCapture {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     seq: Mutex<u64>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     gate: Mutex<ChangeGate>,
     frame_guard: Mutex<dive_vision::FrameGuard>,
     secure_rects: Arc<Mutex<Vec<Rect>>>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     max_edge: u32,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     quality: u8,
     watchdog_hits: AtomicU64,
     exclude_own_windows: AtomicBool,

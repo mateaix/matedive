@@ -26,6 +26,7 @@ use servers::{ControlPlaneManager, ControlPlaneStatus, GovStartInfo, McpStartInf
 use std::sync::Arc;
 use storage::{PersistedLive, PersistedProvider, PersistedSettings, PersistedStt, SecretSlot};
 use tauri::{AppHandle, Manager, State, WebviewWindow};
+#[cfg(target_os = "macos")]
 use tauri_plugin_opener::OpenerExt;
 use voice::{SttConfigInput, TranscriptResult, VoiceController, VoiceStatus};
 
@@ -2242,7 +2243,11 @@ pub(crate) fn configure_assistant_window(app: &AppHandle) {
     }
 }
 
-fn position_hud_top_center(app: &AppHandle, width: f64, height: f64) {
+fn position_hud_top_center(
+    app: &AppHandle,
+    width: f64,
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] height: f64,
+) {
     let Some(win) = app.get_webview_window("main") else {
         return;
     };
