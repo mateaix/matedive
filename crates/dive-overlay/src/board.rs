@@ -162,14 +162,7 @@ pub fn strip_links(text: &str) -> String {
 
 fn strip_invisible_and_fold_homoglyphs_keep_case(raw: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
-    raw.nfkc()
-        .filter(|c| {
-            !matches!(
-                *c,
-                '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{feff}' | '\u{00ad}'
-            )
-        })
-        .collect()
+    raw.nfkc().filter(|c| !dive_safety::is_invisible_char(*c)).collect()
 }
 
 fn parse_md_link(chars: &[char], start: usize) -> Option<(String, usize)> {

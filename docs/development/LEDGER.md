@@ -2515,3 +2515,16 @@ Independent reviewer subagent (`R57 Grand Final Adversarial Reviewer`) initially
 - **Adversarial Test (`tests/e2e/tests/skydive_adversarial.rs`)**: `adversarial_12_send_guard_newline_and_submit_batch_deferral` (**18/18 PASS**), covering `shift+command+d` `Confirm` short-circuit, `control+j` deferral, Chinese zero-LLM scroll event emission, non-tautological `AXTextArea` exemption, `AXTextArea` `"Message"` composer capture, and Branch B `note_executed_with_target`.
 - **Verification**: `cargo fmt --all`, `xtask check`, `skydive_adversarial` **`18/18`**, `cargo test --workspace --lib`, `matedive-cli smoke` **`ALL PASS`**.
 - **Independent Adversarial Review (`Round 5 Runtime Safety & Instant Channel Reviewer`)**: Initial `NO-GO` (4 P1s + 3 P2s) -> all fixed -> re-audit **`GO` (0 P0 / 0 P1)**. `/Users/mate/Codes/Open-Source/ai/freefall` clean.
+
+### Adversarial Round 6 (3/3) — Overlay Same-Spot Ripple, Bidi/Link Isolation, Live Verification Parity & HUD Progress Hygiene
+- **Overlay `BuddyAnimator` & `DrawBoard` (`crates/dive-overlay/src/{cursor,board,lib}.rs`)**:
+  - Enabled same-spot click ripple (`d < 1.0`, `!preview && !self.reduced_motion`) so repeated clicks on the same coordinate still pulse visually while respecting `reduced_motion`.
+  - Reused `dive_safety::is_invisible_char` in both `board::strip_invisible_and_fold_homoglyphs_keep_case` (closing the bidi-split `strip_links` bypass such as `"ja\u{202E}vascript:..."`) and `cursor::BuddyAnimator::show_bubble`, collapsing whitespace *before* `.take(280)` so 320+ char whitespace/newline prefixes cannot truncate real bubble text.
+  - Unit tests: `buddy_same_spot_click_emits_ripple_and_respects_reduced_motion`, `buddy_show_bubble_strips_bidi_controls_and_long_invisible_prefix`.
+- **Live-Delegated Task Parity (`apps/desktop/src-tauri/src/live.rs`)**:
+  - Enabled `.with_verify_after_mutation(true)` on Live-delegated tasks so they enforce the same post-mutation observation & intra-app batching cap as main HUD tasks. (Note: `servers.rs:295` / `mcp.rs:329` remain backlog candidates for the same flag.)
+- **HUD Progress Hygiene (`apps/desktop/src/lib/interactionState.{ts,test.ts}`)**:
+  - Updated `formatLiveProgress` to strip extended Unicode bidi/invisible chars without splitting tokens, convert ASCII & C1 controls (`\u0000-\u001F\u007F-\u009F`) to spaces, collapse whitespace, and fall back to `hud.stepTurn` if empty after stripping.
+- **Adversarial Test (`tests/e2e/tests/skydive_adversarial.rs`)**: `adversarial_13_overlay_same_spot_ripple_and_bubble_bidi_isolation` (**19/19 PASS**), covering same-spot ripple, bidi-split URL non-reassembly, and 360-char leading whitespace/control prefix collapse.
+- **Verification**: `--frontend` (Vitest `50/50` + `tsc` + Vite build), `cargo fmt --all`, `xtask check`, `skydive_adversarial` **`19/19`**, `cargo test --workspace --lib`, `verify-schemas`, `smoke`, `doctor`, `./scripts/verify.sh --cross` **`ALL PASS`**. Zero new dependencies.
+- **Independent Adversarial Review (`Round 6 Overlay, Live Parity & HUD Hygiene Reviewer`)**: **`GO` (0 P0 / 0 P1)**; followed up immediately by fixing the 3 P2 polish items (`strip_links` bidi-split bypass, collapse-before-`take(280)` + `is_invisible_char` reuse, C1 controls in `formatLiveProgress`) and re-running verification cleanly. `/Users/mate/Codes/Open-Source/ai/freefall` clean.

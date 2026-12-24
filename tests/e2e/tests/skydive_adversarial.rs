@@ -1643,3 +1643,33 @@ async fn adversarial_12_send_guard_newline_and_submit_batch_deferral() {
     let comp_nl = Command::ElementType { n: 3, text: "body\n".into() };
     assert!(sg_comp.should_confirm_repeat_send(2, &comp_nl, &composer, &[]).is_some());
 }
+
+#[test]
+fn adversarial_13_overlay_same_spot_ripple_and_bubble_bidi_isolation() {
+    let mut buddy = dive_overlay::BuddyAnimator::new(dive_protocol::Point::new(320.0, 240.0));
+    buddy.fly_to(dive_protocol::Point::new(320.0, 240.0), false);
+    assert!(
+        buddy.step(0.016, None).ripple.is_some(),
+        "repeated click on the same coordinate must still emit a visual ripple"
+    );
+
+    buddy.show_bubble("\u{202E}\u{2066}\u{200B}All\n\tset\u{FEFF}\u{061C}!");
+    let snap = buddy.step(0.016, None);
+    let text = snap.bubble.expect("bubble").text;
+    assert_eq!(text, "All set!");
+    for bad in ['\u{202E}', '\u{2066}', '\u{200B}', '\u{FEFF}', '\u{061C}', '\n', '\t'] {
+        assert!(!text.contains(bad), "leaked {bad:?} in bubble text {text:?}");
+    }
+
+    // Bidi-split link scheme bypass must NOT reassemble after stripping.
+    let bidi_url = "See ja\u{202E}vascript:alert(1) and w\u{202E}ww.evil.com";
+    buddy.show_bubble(bidi_url);
+    let after = buddy.step(0.016, None).bubble.expect("bubble").text;
+    assert!(!after.to_ascii_lowercase().contains("javascript:"), "reassembled js url: {after:?}");
+    assert!(!after.to_ascii_lowercase().contains("www.evil.com"), "reassembled url: {after:?}");
+
+    // 320-char leading whitespace/newline prefix must collapse before .take(280).
+    let padded = format!("{}Ready", " \n\t".repeat(120));
+    buddy.show_bubble(&padded);
+    assert_eq!(buddy.step(0.016, None).bubble.expect("bubble").text, "Ready");
+}

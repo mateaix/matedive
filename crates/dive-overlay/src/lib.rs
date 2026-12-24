@@ -54,6 +54,36 @@ mod tests {
     }
 
     #[test]
+    fn buddy_same_spot_click_emits_ripple_and_respects_reduced_motion() {
+        let mut buddy = BuddyAnimator::new(Point::new(200.0, 200.0));
+        buddy.fly_to(Point::new(200.0, 200.0), false);
+        let snap = buddy.step(0.016, None);
+        assert!(snap.ripple.is_some(), "same-spot click must emit ripple");
+
+        // Preview at same spot must NOT emit ripple.
+        let mut preview_buddy = BuddyAnimator::new(Point::new(200.0, 200.0));
+        preview_buddy.fly_to(Point::new(200.0, 200.0), true);
+        assert!(preview_buddy.step(0.016, None).ripple.is_none());
+
+        // reduced_motion suppresses ripple completely.
+        let mut rm = BuddyAnimator::new(Point::new(200.0, 200.0));
+        rm.reduced_motion = true;
+        rm.fly_to(Point::new(200.0, 200.0), false);
+        assert!(rm.step(0.016, None).ripple.is_none());
+    }
+
+    #[test]
+    fn buddy_show_bubble_strips_bidi_controls_and_long_invisible_prefix() {
+        let mut buddy = BuddyAnimator::new(Point::new(0.0, 0.0));
+        let mut text = "\u{200B}\u{202E}\u{2066}\u{FEFF}\u{00AD}".repeat(80); // 400 invisible chars > 280
+        text.push_str("Done\t\nnow\u{061C}\u{200F}!");
+        buddy.show_bubble(&text);
+        let snap = buddy.step(0.016, None);
+        let bubble = snap.bubble.expect("bubble should be present");
+        assert_eq!(bubble.text, "Done now!");
+    }
+
+    #[test]
     fn draw_board_guards_secrets_links_and_outline_hit_test() {
         let mut board = DrawBoard::new();
         let phishing = DrawCommand {

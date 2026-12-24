@@ -64,6 +64,8 @@ describe('control deck status precedence', () => {
     expect(formatLiveProgress({ turn: 2, summary: '', phase: 'steered' }, fakeT)).toBe('Steer');
     expect(formatLiveProgress({ turn: 2, summary: 'press #3', phase: 'working' }, fakeT)).toBe('press #3');
     expect(formatLiveProgress({ turn: 3, summary: '   ', phase: 'observing' }, fakeT)).toBe('Step 3');
+    expect(formatLiveProgress({ turn: 4, summary: '\u202E\u200B\n\uFEFF', phase: 'working' }, fakeT)).toBe('Step 4');
+    expect(formatLiveProgress({ turn: 4, summary: 'click\u202E\t(10,\u200B20)', phase: 'working' }, fakeT)).toBe('click (10,20)');
     expect(formatLiveProgress({ turn: 0, summary: '', phase: 'observing' }, fakeT)).toBeNull();
   });
 });

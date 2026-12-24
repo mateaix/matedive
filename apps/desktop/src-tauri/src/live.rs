@@ -1395,7 +1395,9 @@ async fn dispatch_live_tool(
                     let o_bg = overlay.clone();
                     let d_bg = decider.clone();
                     let jh = tauri::async_runtime::spawn(async move {
-                        let brain = Brain::new(s_bg.clone(), provider, 6).with_decider(d_bg);
+                        let brain = Brain::new(s_bg.clone(), provider, 6)
+                            .with_verify_after_mutation(true)
+                            .with_decider(d_bg);
                         match brain.run_with_guard(&prompt, busy).await {
                             Ok(rep) => {
                                 if let Some((cmd, reason)) = rep.pending_confirm {

@@ -285,7 +285,7 @@ impl BuddyAnimator {
             self.is_preview = false;
             self.tilt_deg = 0.0;
             self.scale = 1.0;
-            if !preview && !self.reduced_motion && d >= 1.0 {
+            if !preview && !self.reduced_motion {
                 self.ripple_state = Some((target, 0.0));
             }
             return;
@@ -340,7 +340,13 @@ impl BuddyAnimator {
 
     pub fn show_bubble(&mut self, raw_text: &str) {
         let safe = crate::board::strip_links(raw_text);
-        let trimmed: String = safe.trim().chars().take(280).collect();
+        let cleaned: String = safe
+            .chars()
+            .filter(|&c| !dive_safety::is_invisible_char(c))
+            .map(|c| if matches!(c, '\r' | '\n' | '\t') || c.is_control() { ' ' } else { c })
+            .collect();
+        let trimmed: String =
+            cleaned.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(280).collect();
         if trimmed.is_empty() {
             self.bubble = None;
             return;

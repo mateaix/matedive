@@ -51,15 +51,22 @@ export function restoreVisualStateAfterVoice(
   return activeRun ? 'working' : 'idle';
 }
 
-/** Formats a privacy-redacted live progress caption for the compact HUD pill. */
+/** Formats a privacy-redacted, bidi-safe live progress caption for the compact HUD pill. */
 export function formatLiveProgress(
   progress: LiveProgress | null | undefined,
   t: TranslateFn,
 ): string | null {
   if (!progress || progress.phase === 'done') return null;
   if (progress.phase === 'steered') return t('hud.steer');
-  const trimmed = progress.summary.trim();
-  if (trimmed) return trimmed;
+  const cleaned = progress.summary
+    // Strip Unicode bidi/invisible spoofing characters without splitting tokens.
+    .replace(/[\u00AD\u034F\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2069\u3164\uFE00-\uFE0F\uFEFF]/g, '')
+    // Replace ASCII and C1 control characters with spaces so adjacent words don't fuse.
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001F\u007F-\u009F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned) return cleaned;
   if (progress.turn > 0) return t('hud.stepTurn', { turn: progress.turn });
   return null;
 }
