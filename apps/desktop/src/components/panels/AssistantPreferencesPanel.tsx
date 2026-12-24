@@ -1,14 +1,18 @@
-import { Check, SlidersHorizontal, Volume2, VolumeX } from 'lucide-react';
+import { Check, SlidersHorizontal, Trash2, Volume2, VolumeX } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type {
   AssistantPreferences,
   BareModifierSummon,
   CursorSpeedPreset,
+  ModelSpeedPreset,
   PointerTolerancePreset,
   TranslateFn,
+  TypeWhileWorkingMode,
 } from '../../lib/types';
 
 const SPEED_OPTIONS: CursorSpeedPreset[] = ['slow', 'normal', 'fast'];
+const MODEL_SPEED_OPTIONS: ModelSpeedPreset[] = ['fast', 'default', 'detailed'];
+const TYPE_WHILE_WORKING_OPTIONS: TypeWhileWorkingMode[] = ['automatic', 'pause'];
 const TOLERANCE_OPTIONS: PointerTolerancePreset[] = ['standard', 'sensitive', 'assistive'];
 const SUMMON_OPTIONS: BareModifierSummon[] = [
   'off',
@@ -23,6 +27,7 @@ interface AssistantPreferencesPanelProps {
   isMacos: boolean;
   disabled: boolean;
   onSave: (next: AssistantPreferences) => Promise<void>;
+  onClearMemory?: () => Promise<void>;
   t: TranslateFn;
 }
 
@@ -31,18 +36,25 @@ export function AssistantPreferencesPanel({
   isMacos,
   disabled,
   onSave,
+  onClearMemory,
   t,
 }: AssistantPreferencesPanelProps) {
   const [instructions, setInstructions] = useState(prefs?.custom_instructions ?? '');
   const [saving, setSaving] = useState(false);
+  const [clearingMemory, setClearingMemory] = useState(false);
+  const [memoryClearedFlash, setMemoryClearedFlash] = useState(false);
   const [savedFlash, setSavedFlash] = useState(false);
   const [errMsg, setErrMsg] = useState<string | null>(null);
   const flashTimerRef = useRef<number | null>(null);
+  const memoryTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     return () => {
       if (flashTimerRef.current !== null) {
         window.clearTimeout(flashTimerRef.current);
+      }
+      if (memoryTimerRef.current !== null) {
+        window.clearTimeout(memoryTimerRef.current);
       }
     };
   }, []);
@@ -53,10 +65,33 @@ export function AssistantPreferencesPanel({
 
   const current: AssistantPreferences = {
     cursor_speed: prefs?.cursor_speed ?? 'normal',
+    model_speed: prefs?.model_speed ?? 'default',
+    type_while_working: prefs?.type_while_working ?? 'automatic',
     pointer_tolerance: prefs?.pointer_tolerance ?? 'standard',
     bare_modifier_summon: prefs?.bare_modifier_summon ?? (isMacos ? 'double-option' : 'off'),
     sound_cues_enabled: prefs?.sound_cues_enabled ?? true,
     custom_instructions: prefs?.custom_instructions ?? '',
+  };
+
+  const handleClearMemory = async () => {
+    if (!onClearMemory || disabled || clearingMemory) return;
+    setClearingMemory(true);
+    setErrMsg(null);
+    try {
+      await onClearMemory();
+      setMemoryClearedFlash(true);
+      if (memoryTimerRef.current !== null) {
+        window.clearTimeout(memoryTimerRef.current);
+      }
+      memoryTimerRef.current = window.setTimeout(() => {
+        setMemoryClearedFlash(false);
+        memoryTimerRef.current = null;
+      }, 1800);
+    } catch (err) {
+      setErrMsg(String(err));
+    } finally {
+      setClearingMemory(false);
+    }
   };
 
   const commit = async (next: AssistantPreferences) => {
@@ -96,6 +131,66 @@ export function AssistantPreferencesPanel({
             {t('prefs.saved')}
           </span>
         )}
+      </div>
+
+      {/* Model Speed (Global Brain Tuning Override) */}
+      <div className="mb-2.5">
+        <div className="mb-1 text-[10px] font-medium text-slate-400">{t('prefs.modelSpeed')}</div>
+        <div className="grid grid-cols-3 gap-1 rounded-lg bg-slate-950/70 p-0.5">
+          {MODEL_SPEED_OPTIONS.map((opt) => {
+            const active = current.model_speed === opt;
+            return (
+              <button
+                key={opt}
+                type="button"
+                disabled={disabled || saving}
+                aria-pressed={active}
+                onClick={() => void commit({ ...current, model_speed: opt })}
+                className={`rounded-md px-2 py-1 text-[10px] font-medium transition-colors disabled:opacity-50 ${
+                  active
+                    ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/40'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {t(`prefs.modelSpeed.${opt}`)}
+              </button>
+            );
+          })}
+        </div>
+        <p className="mt-1 text-[9px] text-slate-500">
+          {t(`prefs.modelSpeed.hint.${current.model_speed}`)}
+        </p>
+      </div>
+
+      {/* Type While Working (Seamless HUD Steering vs Strict Pause) */}
+      <div className="mb-2.5">
+        <div className="mb-1 text-[10px] font-medium text-slate-400">
+          {t('prefs.typeWhileWorking')}
+        </div>
+        <div className="grid grid-cols-2 gap-1 rounded-lg bg-slate-950/70 p-0.5">
+          {TYPE_WHILE_WORKING_OPTIONS.map((opt) => {
+            const active = current.type_while_working === opt;
+            return (
+              <button
+                key={opt}
+                type="button"
+                disabled={disabled || saving}
+                aria-pressed={active}
+                onClick={() => void commit({ ...current, type_while_working: opt })}
+                className={`rounded-md px-2 py-1 text-[10px] font-medium transition-colors disabled:opacity-50 ${
+                  active
+                    ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/40'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {t(`prefs.typeWhileWorking.${opt}`)}
+              </button>
+            );
+          })}
+        </div>
+        <p className="mt-1 text-[9px] text-slate-500">
+          {t(`prefs.typeWhileWorking.hint.${current.type_while_working}`)}
+        </p>
       </div>
 
       {/* AI Cursor Speed */}
@@ -247,6 +342,31 @@ export function AssistantPreferencesPanel({
         </div>
         {errMsg && <p className="mt-1 text-[10px] text-rose-400">{errMsg}</p>}
       </div>
+
+      {/* Clear Task Memory */}
+      {onClearMemory && (
+        <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-slate-800/80 pt-2.5">
+          <span className="text-[10px] font-medium text-slate-400">{t('prefs.clearMemory')}</span>
+          <button
+            type="button"
+            disabled={disabled || clearingMemory}
+            onClick={() => void handleClearMemory()}
+            className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-950/70 px-2.5 py-1 text-[10px] font-medium text-slate-200 transition-colors hover:border-rose-500/50 hover:text-rose-200 disabled:opacity-40"
+          >
+            {memoryClearedFlash ? (
+              <>
+                <Check aria-hidden="true" className="h-3 w-3 text-emerald-400" />
+                {t('prefs.memoryCleared')}
+              </>
+            ) : (
+              <>
+                <Trash2 aria-hidden="true" className="h-3 w-3" />
+                {t('prefs.clearMemoryAction')}
+              </>
+            )}
+          </button>
+        </div>
+      )}
     </section>
   );
 }

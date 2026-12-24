@@ -11,6 +11,7 @@ pub fn show_assistant(app: &AppHandle) -> tauri::Result<()> {
         win.unminimize()?;
         win.show()?;
         win.set_focus()?;
+        crate::sync_hud_window_state(app);
         branding::sync(app);
     }
     Ok(())
@@ -39,10 +40,12 @@ pub fn cancel_ui_talk(app: &AppHandle, invalidate_pending: bool) {
 
 pub fn hide_assistant(app: &AppHandle) -> tauri::Result<()> {
     cancel_ui_talk(app, true);
-    if let Some(state) = app.try_state::<AppState>()
-        && !state.session.agent_busy.load(std::sync::atomic::Ordering::SeqCst)
-    {
-        state.overlay.dismiss_idle_cursor();
+    if let Some(state) = app.try_state::<AppState>() {
+        state.input_arbiter.set_hud_bounds(None);
+        state.input_arbiter.set_hud_focused(false);
+        if !state.session.agent_busy.load(std::sync::atomic::Ordering::SeqCst) {
+            state.overlay.dismiss_idle_cursor();
+        }
     }
     if let Some(win) = app.get_webview_window("main") {
         win.hide()?;

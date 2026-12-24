@@ -850,10 +850,22 @@ impl XInput2TakeoverMonitor {
                         }
                         Ok(Some(Event::XinputRawButtonPress(ev))) => {
                             let tag = if xtest_ids.contains(&ev.sourceid) { EVENT_TAG } else { 0 };
-                            let busy = agent_busy.load(Ordering::SeqCst);
-                            let action = arbiter.handle(
+                            let mut busy = agent_busy.load(Ordering::SeqCst);
+                            let pt = if busy && tag != EVENT_TAG && arbiter.type_while_working() {
+                                let p = conn
+                                    .query_pointer(root)
+                                    .ok()
+                                    .and_then(|c| c.reply().ok())
+                                    .map(|ptr| (f64::from(ptr.root_x), f64::from(ptr.root_y)));
+                                busy = agent_busy.load(Ordering::SeqCst);
+                                p
+                            } else {
+                                None
+                            };
+                            let action = arbiter.handle_at(
                                 UserInputEvent::MouseDown { tag, at: Instant::now() },
                                 busy,
+                                pt,
                             );
                             if action != InterruptAction::Ignore {
                                 callback(action);

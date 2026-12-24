@@ -345,11 +345,15 @@ export interface LiveTranscriptEvent {
 }
 
 export type CursorSpeedPreset = 'slow' | 'normal' | 'fast';
+export type ModelSpeedPreset = 'fast' | 'default' | 'detailed';
+export type TypeWhileWorkingMode = 'automatic' | 'pause';
 export type PointerTolerancePreset = 'standard' | 'sensitive' | 'assistive';
 export type BareModifierSummon = 'off' | 'double-option' | 'double-command' | 'double-control';
 
 export interface AssistantPreferences {
   cursor_speed: CursorSpeedPreset;
+  model_speed: ModelSpeedPreset;
+  type_while_working: TypeWhileWorkingMode;
   pointer_tolerance: PointerTolerancePreset;
   bare_modifier_summon: BareModifierSummon;
   sound_cues_enabled: boolean;

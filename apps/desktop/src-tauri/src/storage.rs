@@ -326,6 +326,47 @@ impl CursorSpeedPreset {
             Self::Fast => 1.6,
         }
     }
+
+    pub fn settle_delay(self) -> std::time::Duration {
+        match self {
+            Self::Slow => std::time::Duration::from_millis(220),
+            Self::Normal => std::time::Duration::from_millis(120),
+            Self::Fast => std::time::Duration::from_millis(60),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModelSpeedPreset {
+    Fast,
+    #[default]
+    Default,
+    Detailed,
+}
+
+impl ModelSpeedPreset {
+    pub fn tuning_override(self) -> Option<dive_model::TuningProfile> {
+        match self {
+            Self::Fast => Some(dive_model::TuningProfile::Fast),
+            Self::Default => None,
+            Self::Detailed => Some(dive_model::TuningProfile::Detailed),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TypeWhileWorkingMode {
+    #[default]
+    Automatic,
+    Pause,
+}
+
+impl TypeWhileWorkingMode {
+    pub fn is_automatic(self) -> bool {
+        matches!(self, Self::Automatic)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -377,6 +418,10 @@ pub struct PersistedSettings {
     #[serde(default)]
     pub cursor_speed: CursorSpeedPreset,
     #[serde(default)]
+    pub model_speed: ModelSpeedPreset,
+    #[serde(default)]
+    pub type_while_working: TypeWhileWorkingMode,
+    #[serde(default)]
     pub pointer_tolerance: PointerTolerancePreset,
     #[serde(default = "default_bare_modifier_summon")]
     pub bare_modifier_summon: String,
@@ -399,6 +444,8 @@ impl Default for PersistedSettings {
             routes: ModelRoutes::default(),
             max_budget_micro_usd: None,
             cursor_speed: CursorSpeedPreset::default(),
+            model_speed: ModelSpeedPreset::default(),
+            type_while_working: TypeWhileWorkingMode::default(),
             pointer_tolerance: PointerTolerancePreset::default(),
             bare_modifier_summon: default_bare_modifier_summon(),
             sound_cues_enabled: default_true(),
@@ -650,6 +697,8 @@ mod tests {
             routes: ModelRoutes::default(),
             max_budget_micro_usd: Some(500_000),
             cursor_speed: CursorSpeedPreset::Fast,
+            model_speed: ModelSpeedPreset::Fast,
+            type_while_working: TypeWhileWorkingMode::Automatic,
             pointer_tolerance: PointerTolerancePreset::Standard,
             bare_modifier_summon: "double-option".into(),
             sound_cues_enabled: true,
@@ -734,14 +783,24 @@ mod tests {
         std::fs::write(&path, r#"{"keep_local":true,"api_key":"leaked"}"#).unwrap();
         assert_eq!(load_settings_from(&path), PersistedSettings::default());
 
-        // Legacy settings JSON without pointer_tolerance defaults to Standard;
-        // explicit preset values round-trip cleanly.
+        // Legacy settings JSON without pointer_tolerance / model_speed / type_while_working defaults cleanly.
         std::fs::write(&path, r#"{"locale":null,"provider":null,"stt":null,"live":null}"#).unwrap();
-        assert_eq!(load_settings_from(&path).pointer_tolerance, PointerTolerancePreset::Standard);
+        let legacy = load_settings_from(&path);
+        assert_eq!(legacy.pointer_tolerance, PointerTolerancePreset::Standard);
+        assert_eq!(legacy.model_speed, ModelSpeedPreset::Default);
+        assert_eq!(legacy.type_while_working, TypeWhileWorkingMode::Automatic);
+        assert_eq!(CursorSpeedPreset::Fast.settle_delay(), std::time::Duration::from_millis(60));
+        assert_eq!(CursorSpeedPreset::Normal.settle_delay(), std::time::Duration::from_millis(120));
+        assert_eq!(CursorSpeedPreset::Slow.settle_delay(), std::time::Duration::from_millis(220));
         let mut with_tol = settings.clone();
         with_tol.pointer_tolerance = PointerTolerancePreset::Assistive;
+        with_tol.model_speed = ModelSpeedPreset::Detailed;
+        with_tol.type_while_working = TypeWhileWorkingMode::Pause;
         save_settings_to(&path, &with_tol).unwrap();
-        assert_eq!(load_settings_from(&path).pointer_tolerance, PointerTolerancePreset::Assistive);
+        let reloaded = load_settings_from(&path);
+        assert_eq!(reloaded.pointer_tolerance, PointerTolerancePreset::Assistive);
+        assert_eq!(reloaded.model_speed, ModelSpeedPreset::Detailed);
+        assert_eq!(reloaded.type_while_working, TypeWhileWorkingMode::Pause);
         assert_eq!(
             with_tol.pointer_tolerance.into_safety(),
             dive_safety::PointerTolerance::Assistive

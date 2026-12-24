@@ -411,7 +411,19 @@ fn tap_thread(
                     ctx.detector.lock().cancel_pending();
                 }
                 let busy = ctx.agent_busy.load(Ordering::Relaxed);
-                let action = ctx.arbiter.handle(input_ev, busy);
+                let pt = if busy
+                    && tag != EVENT_TAG
+                    && ctx.arbiter.type_while_working()
+                    && matches!(
+                        input_ev,
+                        UserInputEvent::MouseDown { .. } | UserInputEvent::Scroll { .. }
+                    ) {
+                    let loc = CGEvent::location(Some(ev));
+                    Some((loc.x, loc.y))
+                } else {
+                    None
+                };
+                let action = ctx.arbiter.handle_at(input_ev, busy, pt);
                 if action != InterruptAction::Ignore {
                     (ctx.on_action)(action);
                 }

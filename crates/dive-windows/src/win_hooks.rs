@@ -62,7 +62,8 @@ unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 };
                 if let Some(ev) = ev {
                     let busy = state.agent_busy.load(Ordering::SeqCst);
-                    let action = state.arbiter.handle(ev, busy);
+                    let pt = Some((f64::from(info.pt.x), f64::from(info.pt.y)));
+                    let action = state.arbiter.handle_at(ev, busy, pt);
                     if action != InterruptAction::Ignore {
                         (state.callback)(action);
                     }

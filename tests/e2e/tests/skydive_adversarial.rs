@@ -1673,3 +1673,51 @@ fn adversarial_13_overlay_same_spot_ripple_and_bubble_bidi_isolation() {
     buddy.show_bubble(&padded);
     assert_eq!(buddy.step(0.016, None).bubble.expect("bubble").text, "Ready");
 }
+
+#[test]
+fn adversarial_14_hud_type_while_working_exempts_hud_never_escape() {
+    use dive_safety::{InputArbiter, InterruptAction, PointerTolerance, UserInputEvent};
+    use std::time::{Duration, Instant};
+
+    let arbiter = InputArbiter::for_platform(PointerTolerance::Standard, Platform::Macos);
+    arbiter.set_hud_bounds(Some(Rect::new(480.0, 50.0, 480.0, 76.0)));
+    arbiter.set_hud_focused(true);
+    let t0 = Instant::now();
+    let inside = Some((640.0, 88.0));
+    let outside = Some((120.0, 400.0));
+
+    // Clicking/typing/scrolling inside HUD steers without pausing.
+    assert_eq!(
+        arbiter.handle_at(UserInputEvent::MouseDown { tag: 0, at: t0 }, true, inside),
+        InterruptAction::Ignore
+    );
+    assert_eq!(
+        arbiter.handle_at(UserInputEvent::KeyDown { keycode: 0, tag: 0, at: t0 }, true, inside),
+        InterruptAction::Ignore
+    );
+    // Foreign window click immediately interrupts.
+    assert_eq!(
+        arbiter.handle_at(UserInputEvent::MouseDown { tag: 0, at: t0 }, true, outside),
+        InterruptAction::Interrupt
+    );
+    // Esc and double-Esc ALWAYS interrupt/kill even while HUD is focused.
+    assert_eq!(
+        arbiter.handle_at(UserInputEvent::KeyDown { keycode: 53, tag: 0, at: t0 }, true, inside),
+        InterruptAction::Interrupt
+    );
+    assert_eq!(
+        arbiter.handle_at(
+            UserInputEvent::KeyDown { keycode: 53, tag: 0, at: t0 + Duration::from_millis(250) },
+            true,
+            inside,
+        ),
+        InterruptAction::KillAll
+    );
+    // Pause mode restores strict pause on HUD input.
+    arbiter.kill_switch.reset();
+    arbiter.set_type_while_working(false);
+    assert_eq!(
+        arbiter.handle_at(UserInputEvent::MouseDown { tag: 0, at: t0 }, true, inside),
+        InterruptAction::Interrupt
+    );
+}

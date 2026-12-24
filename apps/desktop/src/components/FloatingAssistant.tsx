@@ -1859,6 +1859,11 @@ export function FloatingAssistant() {
             setAssistantPrefs(saved);
             soundCuesRef.current = saved.sound_cues_enabled;
           }}
+          onClearMemory={async () => {
+            if (!isTauriHost()) return;
+            await invoke('clear_task_memory');
+            await refresh();
+          }}
           t={t}
         />
 <HotkeysPanel

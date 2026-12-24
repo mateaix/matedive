@@ -1117,8 +1117,10 @@ async fn run_agent_prompt(
             tokio::time::sleep(std::time::Duration::from_millis(60)).await;
         }
     }
+    let settle_delay = state.settings.lock().cursor_speed.settle_delay();
     let brain = Brain::new(state.session.clone(), provider, 12)
         .with_verify_after_mutation(true)
+        .with_settle_delay(settle_delay)
         .with_decider(Arc::new(dive_model::LocalDecider))
         .with_observer(observer);
     struct ArbiterResetGuard<'a>(&'a dive_safety::InputArbiter);
@@ -1211,7 +1213,23 @@ fn steer_agent_task(
     text: String,
 ) -> Result<usize, String> {
     require_window(&window, "main")?;
-    state.session.steer(&text)
+    let depth = state.session.steer(&text)?;
+    let should_yield = state.settings.lock().type_while_working.is_automatic()
+        && state.session.agent_busy.load(std::sync::atomic::Ordering::SeqCst)
+        && state.session.mode() == Mode::Drive;
+    if should_yield {
+        #[cfg(target_os = "macos")]
+        {
+            let preferred_pid = match *state.target_scope.lock() {
+                CaptureScope::Private(binding) => Some(binding.pid),
+                CaptureScope::FullScreen => None,
+            };
+            tauri::async_runtime::spawn_blocking(move || {
+                let _ = dive_macos::yield_focus_to_foreign_app(preferred_pid);
+            });
+        }
+    }
+    Ok(depth)
 }
 
 #[tauri::command]
@@ -1452,6 +1470,25 @@ async fn clear_app_notes(
     })
     .await
     .map_err(|e| format!("clear notes task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn clear_task_memory(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    require_window(&window, "main")?;
+    let session = state.session.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        session.history.clear()?;
+        session.notes.clear_all()?;
+        if !session.agent_busy.load(std::sync::atomic::Ordering::SeqCst) {
+            session.clear_paused_prompt();
+        }
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| format!("clear task memory task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -2151,6 +2188,7 @@ fn dock_hud_below_system_settings(window: WebviewWindow) -> Result<bool, String>
         window
             .set_position(tauri::LogicalPosition::new(origin.x, origin.y))
             .map_err(|e| e.to_string())?;
+        sync_hud_window_state(window.app_handle());
         Ok(true)
     }
     #[cfg(not(target_os = "macos"))]
@@ -2227,6 +2265,7 @@ fn position_hud_top_center(app: &AppHandle, width: f64, height: f64) {
             if origin.x.is_finite() && origin.y.is_finite() {
                 let _ = win.set_position(tauri::LogicalPosition::new(origin.x, origin.y));
             }
+            sync_hud_window_state(app);
             return;
         }
     }
@@ -2247,6 +2286,7 @@ fn position_hud_top_center(app: &AppHandle, width: f64, height: f64) {
             let _ = win.set_position(tauri::LogicalPosition::new(x, y));
         }
     }
+    sync_hud_window_state(app);
 }
 
 fn hud_recenter_origin(
@@ -2317,7 +2357,9 @@ fn recenter_hud(window: WebviewWindow) -> Result<(), String> {
     let top_inset = if cfg!(target_os = "macos") { 38.0 } else { 28.0 };
     let (x, y) = hud_recenter_origin(mp.x, mp.y, ms.width, ms.height, win_w, win_h, top_inset)
         .ok_or_else(|| "invalid monitor geometry".to_string())?;
-    window.set_position(tauri::LogicalPosition::new(x, y)).map_err(|e| e.to_string())
+    window.set_position(tauri::LogicalPosition::new(x, y)).map_err(|e| e.to_string())?;
+    sync_hud_window_state(window.app_handle());
+    Ok(())
 }
 
 #[tauri::command]
@@ -2377,6 +2419,7 @@ fn set_hud_layout(window: WebviewWindow, mode: String) -> Result<(), String> {
             let _ = window.set_position(tauri::LogicalPosition::new(next_x, next_y));
         }
     }
+    sync_hud_window_state(window.app_handle());
     Ok(())
 }
 
@@ -2389,10 +2432,57 @@ fn overlay_emergency_stop(window: WebviewWindow, app: AppHandle) -> Result<(), S
     Ok(())
 }
 
+/// Keeps `InputArbiter` synchronized with the floating HUD window's screen bounds and focus
+/// so `type_while_working = Automatic` exempts MateDive self-interaction without ever exempting
+/// `Escape` or clicks on foreign apps.
+pub(crate) fn sync_hud_window_state(app: &AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let Some(win) = app.get_webview_window("main") else {
+        state.input_arbiter.set_hud_bounds(None);
+        state.input_arbiter.set_hud_focused(false);
+        return;
+    };
+    let visible = win.is_visible().unwrap_or(false) && !win.is_minimized().unwrap_or(true);
+    if !visible {
+        state.input_arbiter.set_hud_bounds(None);
+        state.input_arbiter.set_hud_focused(false);
+        return;
+    }
+    let bounds = win.outer_position().ok().zip(win.outer_size().ok()).map(|(pos, size)| {
+        #[cfg(target_os = "macos")]
+        {
+            // macOS CGEvent::location operates in global logical points matching the window's
+            // own backingScaleFactor (important when straddling mixed-DPI displays).
+            let scale = win
+                .scale_factor()
+                .ok()
+                .or_else(|| win.current_monitor().ok().flatten().map(|m| m.scale_factor()))
+                .filter(|s| s.is_finite() && *s >= 1.0)
+                .unwrap_or(1.0);
+            let lp = pos.to_logical::<f64>(scale);
+            let ls = size.to_logical::<f64>(scale);
+            Rect::new(lp.x, lp.y, ls.width, ls.height)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // Windows MSLLHOOKSTRUCT.pt and X11 root_x/root_y operate in physical pixels.
+            Rect::new(pos.x as f64, pos.y as f64, size.width as f64, size.height as f64)
+        }
+    });
+    state.input_arbiter.set_hud_bounds(bounds);
+    state.input_arbiter.set_hud_focused(win.is_focused().unwrap_or(false));
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AssistantPreferences {
     pub cursor_speed: storage::CursorSpeedPreset,
+    #[serde(default)]
+    pub model_speed: storage::ModelSpeedPreset,
+    #[serde(default)]
+    pub type_while_working: storage::TypeWhileWorkingMode,
     #[serde(default)]
     pub pointer_tolerance: storage::PointerTolerancePreset,
     pub bare_modifier_summon: String,
@@ -2436,6 +2526,8 @@ fn get_assistant_preferences(
     };
     Ok(AssistantPreferences {
         cursor_speed: s.cursor_speed,
+        model_speed: s.model_speed,
+        type_while_working: s.type_while_working,
         pointer_tolerance: s.pointer_tolerance,
         bare_modifier_summon: trigger,
         sound_cues_enabled: s.sound_cues_enabled,
@@ -2453,25 +2545,41 @@ fn set_assistant_preferences(
     let normalized_trigger = normalize_bare_modifier_tag(&prefs.bare_modifier_summon)?;
     let clean_instructions =
         dive_runtime::session::sanitize_custom_instructions(&prefs.custom_instructions)?;
-    let mut s = state.settings.lock();
-    let mut next = s.clone();
-    next.cursor_speed = prefs.cursor_speed;
-    next.pointer_tolerance = prefs.pointer_tolerance;
-    next.bare_modifier_summon = normalized_trigger.clone();
-    next.sound_cues_enabled = prefs.sound_cues_enabled;
-    next.custom_instructions = clean_instructions.clone();
+    let (prev_model_speed, next) = {
+        let s = state.settings.lock();
+        let mut next = s.clone();
+        next.cursor_speed = prefs.cursor_speed;
+        next.model_speed = prefs.model_speed;
+        next.type_while_working = prefs.type_while_working;
+        next.pointer_tolerance = prefs.pointer_tolerance;
+        next.bare_modifier_summon = normalized_trigger.clone();
+        next.sound_cues_enabled = prefs.sound_cues_enabled;
+        next.custom_instructions = clean_instructions.clone();
+        (s.model_speed, next)
+    };
+    let rebuilt_brain = if prefs.model_speed != prev_model_speed {
+        model_hub::prepare_brain_for_model_speed(&state, prefs.model_speed)?
+    } else {
+        None
+    };
     // Persist BEFORE mutating in-memory/live state so disk errors never split-brain runtime state.
     storage::save_settings(&next)?;
-    *s = next;
-    drop(s);
+    *state.settings.lock() = next;
     let _ = state.session.set_custom_instructions(&clean_instructions);
     state.overlay.set_cursor_speed(prefs.cursor_speed.multiplier());
     state.input_arbiter.set_tolerance(prefs.pointer_tolerance.into_safety());
+    state.input_arbiter.set_type_while_working(prefs.type_while_working.is_automatic());
     state
         .summon_trigger
         .store(summon_tag_to_u8(&normalized_trigger), std::sync::atomic::Ordering::Relaxed);
+    if let Some((cfg, provider)) = rebuilt_brain {
+        *state.provider_cfg.lock() = Some(cfg);
+        *state.provider.lock() = Some(provider);
+    }
     Ok(AssistantPreferences {
         cursor_speed: prefs.cursor_speed,
+        model_speed: prefs.model_speed,
+        type_while_working: prefs.type_while_working,
         pointer_tolerance: prefs.pointer_tolerance,
         bare_modifier_summon: normalized_trigger,
         sound_cues_enabled: prefs.sound_cues_enabled,
@@ -2598,7 +2706,17 @@ pub fn run() {
                 vision_max_edge: None,
                 prompt_caching: true,
             })
-            .or_else(ProviderConfig::from_env);
+            .or_else(ProviderConfig::from_env)
+            .map(|mut c| {
+                model_hub::apply_model_speed_override(
+                    &mut c,
+                    dive_model::TuningProfile::default(),
+                    None,
+                    None,
+                    persisted.model_speed,
+                );
+                c
+            });
         let prov = cfg.clone().and_then(|c| build_provider(c).ok());
         (cfg, prov, live_in, stt_in)
     };
@@ -2627,6 +2745,7 @@ pub fn run() {
     let talk = Arc::new(TalkGuard::new());
     let input_arbiter =
         Arc::new(dive_safety::InputArbiter::new(persisted.pointer_tolerance.into_safety()));
+    input_arbiter.set_type_while_working(persisted.type_while_working.is_automatic());
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -2919,6 +3038,7 @@ pub fn run() {
             get_session_tasks,
             get_app_notes,
             clear_app_notes,
+            clear_task_memory,
             get_run_history,
             clear_run_history,
             update_hotkeys,
@@ -2980,7 +3100,14 @@ pub fn run() {
                     }
                 }
                 tauri::WindowEvent::Focused(false) => {
+                    sync_hud_window_state(app);
+                    if let Some(state) = app.try_state::<AppState>() {
+                        state.input_arbiter.set_hud_focused(false);
+                    }
                     branding::sync(app);
+                }
+                tauri::WindowEvent::Moved(_) | tauri::WindowEvent::ScaleFactorChanged { .. } => {
+                    sync_hud_window_state(app);
                 }
                 tauri::WindowEvent::Resized(_) => {
                     if app
@@ -2989,9 +3116,19 @@ pub fn run() {
                     {
                         tray::cancel_ui_talk(app, true);
                     }
+                    sync_hud_window_state(app);
                     branding::sync(app);
                 }
-                tauri::WindowEvent::Focused(true) => branding::sync(app),
+                tauri::WindowEvent::Focused(true) => {
+                    sync_hud_window_state(app);
+                    branding::sync(app);
+                }
+                tauri::WindowEvent::Destroyed => {
+                    if let Some(state) = app.try_state::<AppState>() {
+                        state.input_arbiter.set_hud_bounds(None);
+                        state.input_arbiter.set_hud_focused(false);
+                    }
+                }
                 _ => {}
             },
             _ => {}

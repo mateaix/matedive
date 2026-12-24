@@ -506,6 +506,7 @@ fn prepare_routes(
     allowed_providers: Option<&[String]>,
     live_is_active: bool,
     secret_override: Option<(&str, &Option<String>)>,
+    model_speed: storage::ModelSpeedPreset,
 ) -> Result<PreparedRoutes, String> {
     if live_is_active {
         return Err("stop the active live session before changing model routes".to_string());
@@ -527,7 +528,7 @@ fn prepare_routes(
                 allowed_providers,
             )?;
             let secret = secret_for_profile(prof, secret_override);
-            let cfg = ProviderConfig {
+            let mut cfg = ProviderConfig {
                 kind: prof.kind,
                 model: eff_model,
                 base_url: Some(prof.effective_base_url().to_string()),
@@ -538,6 +539,13 @@ fn prepare_routes(
                 vision_max_edge: prof.vision_max_edge,
                 prompt_caching: prof.effective_prompt_caching(),
             };
+            apply_model_speed_override(
+                &mut cfg,
+                prof.tuning,
+                prof.vision_max_edge,
+                prof.timeout_secs,
+                model_speed,
+            );
             let provider = build_provider(cfg.clone()).map_err(|e| e.to_string())?;
             Some((cfg, provider))
         }
@@ -660,6 +668,58 @@ fn prepare_routes(
     Ok(PreparedRoutes { brain, live, stt })
 }
 
+pub fn apply_model_speed_override(
+    cfg: &mut ProviderConfig,
+    base_tuning: TuningProfile,
+    base_vision_max_edge: Option<u32>,
+    base_timeout_secs: Option<u64>,
+    model_speed: storage::ModelSpeedPreset,
+) {
+    let clamped_timeout = base_timeout_secs.map(|v| v.clamp(15, 300));
+    match model_speed.tuning_override() {
+        Some(t) => {
+            cfg.tuning = t;
+            cfg.vision_max_edge = None;
+            cfg.timeout_secs = clamped_timeout.unwrap_or_else(|| t.default_timeout_secs());
+        }
+        None => {
+            cfg.tuning = base_tuning;
+            cfg.vision_max_edge = base_vision_max_edge;
+            cfg.timeout_secs =
+                clamped_timeout.unwrap_or_else(|| base_tuning.default_timeout_secs());
+        }
+    }
+}
+
+pub type PreparedBrain = (ProviderConfig, Arc<dyn dive_model::Provider>);
+
+/// Validates and constructs the rebuilt Brain provider for a global Model Speed change
+/// BEFORE persisting settings or mutating live state — zero split-brain on error.
+pub fn prepare_brain_for_model_speed(
+    state: &AppState,
+    model_speed: storage::ModelSpeedPreset,
+) -> Result<Option<PreparedBrain>, String> {
+    let (mut cfg, base_tuning, base_edge, base_timeout) = {
+        let Some(cur) = state.provider_cfg.lock().clone() else {
+            return Ok(None);
+        };
+        let s = state.settings.lock();
+        let active_prof = match &s.routes.brain {
+            RoleRoute::Profile { provider_id, .. } => {
+                s.providers.iter().find(|p| &p.id == provider_id)
+            }
+            _ => None,
+        };
+        let base_tuning = active_prof.map(|p| p.tuning).unwrap_or(TuningProfile::Balanced);
+        let base_edge = active_prof.and_then(|p| p.vision_max_edge);
+        let base_timeout = active_prof.and_then(|p| p.timeout_secs);
+        (cur, base_tuning, base_edge, base_timeout)
+    };
+    apply_model_speed_override(&mut cfg, base_tuning, base_edge, base_timeout, model_speed);
+    let provider = build_provider(cfg.clone()).map_err(|e| e.to_string())?;
+    Ok(Some((cfg, provider)))
+}
+
 fn commit_prepared_routes(state: &AppState, prepared: PreparedRoutes) -> Result<(), String> {
     if let Some(live_in) = prepared.live {
         state.live.replace_config(live_in)?;
@@ -732,7 +792,7 @@ pub fn hydrate_routes_on_startup(settings: &PersistedSettings, keep_local: bool)
                     return None;
                 }
                 let (secret, _) = storage::resolve_profile_secret(prof);
-                let cfg = ProviderConfig {
+                let mut cfg = ProviderConfig {
                     kind: prof.kind,
                     model: eff_model,
                     base_url: Some(prof.effective_base_url().to_string()),
@@ -743,6 +803,13 @@ pub fn hydrate_routes_on_startup(settings: &PersistedSettings, keep_local: bool)
                     vision_max_edge: prof.vision_max_edge,
                     prompt_caching: prof.effective_prompt_caching(),
                 };
+                apply_model_speed_override(
+                    &mut cfg,
+                    prof.tuning,
+                    prof.vision_max_edge,
+                    prof.timeout_secs,
+                    settings.model_speed,
+                );
                 let prov = build_provider(cfg.clone()).ok()?;
                 Some((cfg, prov))
             })
@@ -1012,6 +1079,7 @@ pub async fn upsert_provider_profile(
         || matches!(&next_routes.live, RoleRoute::Profile { provider_id, .. } if provider_id == &id)
         || matches!(&next_routes.stt, RoleRoute::Profile { provider_id, .. } if provider_id == &id)
         || matches!(&next_routes.decider, RoleRoute::Profile { provider_id, .. } if provider_id == &id);
+    let model_speed = state.settings.lock().model_speed;
     let prepared_opt = if referenced {
         let override_arg = new_secret.as_ref().map(|_| (id.as_str(), &new_secret));
         let override_or_cleared = if new_secret.is_some() {
@@ -1028,6 +1096,7 @@ pub async fn upsert_provider_profile(
             policy.allowed_providers.as_deref(),
             state.live.is_active(),
             override_or_cleared,
+            model_speed,
         )?)
     } else {
         None
@@ -1085,7 +1154,7 @@ pub async fn delete_provider_profile(
     let _hub_guard = HUB_MUTATION_LOCK.lock().await;
 
     let id = provider_id.trim();
-    let (removed_cred, next_profiles, next_routes) = {
+    let (removed_cred, next_profiles, next_routes, model_speed) = {
         let s = state.settings.lock();
         let Some(pos) = s.providers.iter().position(|p| p.id == id) else {
             return Err(format!("unknown provider profile '{id}'"));
@@ -1107,7 +1176,7 @@ pub async fn delete_provider_profile(
         }
         let cred_to_del =
             removed.credential_name.filter(|c| !is_credential_shared(&profiles, c, id));
-        (cred_to_del, profiles, routes)
+        (cred_to_del, profiles, routes, s.model_speed)
     };
 
     let keep_local = state.session.keep_local();
@@ -1119,6 +1188,7 @@ pub async fn delete_provider_profile(
         policy.allowed_providers.as_deref(),
         state.live.is_active(),
         None,
+        model_speed,
     )?;
 
     {
@@ -1152,7 +1222,10 @@ pub async fn set_model_routes(
     require_window(&window, "main")?;
     let _hub_guard = HUB_MUTATION_LOCK.lock().await;
 
-    let profiles = state.settings.lock().providers.clone();
+    let (profiles, model_speed) = {
+        let s = state.settings.lock();
+        (s.providers.clone(), s.model_speed)
+    };
     let keep_local = state.session.keep_local();
     let policy = dive_governance::PolicyEngine::effective_policy(&*state.session.governance).await;
     let prepared = prepare_routes(
@@ -1162,6 +1235,7 @@ pub async fn set_model_routes(
         policy.allowed_providers.as_deref(),
         state.live.is_active(),
         None,
+        model_speed,
     )?;
     {
         let mut s = state.settings.lock();
@@ -1537,7 +1611,10 @@ pub async fn import_model_hub_config(
     require_window(&window, "main")?;
     let _hub_guard = HUB_MUTATION_LOCK.lock().await;
 
-    let existing = state.settings.lock().providers.clone();
+    let (existing, model_speed) = {
+        let s = state.settings.lock();
+        (s.providers.clone(), s.model_speed)
+    };
     let (next_profiles, next_routes, next_budget) = parse_and_validate_import(&json, &existing)?;
 
     let keep_local = state.session.keep_local();
@@ -1549,6 +1626,7 @@ pub async fn import_model_hub_config(
         policy.allowed_providers.as_deref(),
         state.live.is_active(),
         None,
+        model_speed,
     )?;
 
     let obsolete_creds: Vec<String> = existing
@@ -1639,17 +1717,32 @@ mod tests {
         };
 
         // Shared single OpenAI profile cleanly prepares all 3 roles.
-        let prepared =
-            prepare_routes(&routes, &[oa.clone(), ollama.clone()], false, None, false, None)
-                .unwrap();
+        let prepared = prepare_routes(
+            &routes,
+            &[oa.clone(), ollama.clone()],
+            false,
+            None,
+            false,
+            None,
+            storage::ModelSpeedPreset::Default,
+        )
+        .unwrap();
         assert!(prepared.brain.is_some());
         assert_eq!(prepared.live.unwrap().kind, LiveKind::OpenaiRealtime);
         assert_eq!(prepared.stt.unwrap().model, "gpt-4o-mini-transcribe");
 
         // Active live session blocks route changes.
         assert!(
-            prepare_routes(&routes, &[oa.clone(), ollama.clone()], false, None, true, None)
-                .is_err()
+            prepare_routes(
+                &routes,
+                &[oa.clone(), ollama.clone()],
+                false,
+                None,
+                true,
+                None,
+                storage::ModelSpeedPreset::Default,
+            )
+            .is_err()
         );
 
         // Custom HTTP base URL MUST NEVER fall back to public cloud Live WS (P0 #1).
@@ -1659,8 +1752,16 @@ mod tests {
 
         // keep_local blocks cloud routes while allowing loopback Ollama.
         assert!(
-            prepare_routes(&routes, &[oa.clone(), ollama.clone()], true, None, false, None)
-                .is_err()
+            prepare_routes(
+                &routes,
+                &[oa.clone(), ollama.clone()],
+                true,
+                None,
+                false,
+                None,
+                storage::ModelSpeedPreset::Default,
+            )
+            .is_err()
         );
         let local_routes = ModelRoutes {
             brain: RoleRoute::Profile { provider_id: "local".into(), model: None },
@@ -1669,8 +1770,16 @@ mod tests {
             decider: RoleRoute::Local,
         };
         assert!(
-            prepare_routes(&local_routes, &[oa.clone(), ollama.clone()], true, None, false, None)
-                .is_ok()
+            prepare_routes(
+                &local_routes,
+                &[oa.clone(), ollama.clone()],
+                true,
+                None,
+                false,
+                None,
+                storage::ModelSpeedPreset::Fast,
+            )
+            .is_ok()
         );
 
         // allowed_providers uses canonical runtime identity (spoofed profile_id="ollama" blocked!).
@@ -1684,11 +1793,28 @@ mod tests {
         };
         let allow = vec!["ollama".to_string()];
         assert!(
-            prepare_routes(&spoof_routes, &[spoofed], false, Some(&allow), false, None).is_err()
+            prepare_routes(
+                &spoof_routes,
+                &[spoofed],
+                false,
+                Some(&allow),
+                false,
+                None,
+                storage::ModelSpeedPreset::Default,
+            )
+            .is_err()
         );
         assert!(
-            prepare_routes(&local_routes, &[oa, ollama.clone()], false, Some(&allow), false, None)
-                .is_ok()
+            prepare_routes(
+                &local_routes,
+                &[oa, ollama.clone()],
+                false,
+                Some(&allow),
+                false,
+                None,
+                storage::ModelSpeedPreset::Default,
+            )
+            .is_ok()
         );
 
         // Fresh credential names are unique and <= 64 chars.

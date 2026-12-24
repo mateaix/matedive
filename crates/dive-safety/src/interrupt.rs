@@ -1,4 +1,4 @@
-use dive_protocol::Platform;
+use dive_protocol::{Platform, Point, Rect};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
@@ -124,6 +124,9 @@ impl KillSwitch {
 pub struct InputArbiter {
     tolerance: AtomicU8,
     was_busy: AtomicBool,
+    type_while_working: AtomicBool,
+    hud_focused: AtomicBool,
+    hud_bounds: Mutex<Option<Rect>>,
     pub platform: Platform,
     pub kill_switch: KillSwitch,
     moves: Mutex<Vec<(f64, f64, Instant)>>,
@@ -144,6 +147,9 @@ impl InputArbiter {
         Self {
             tolerance: AtomicU8::new(tolerance.to_u8()),
             was_busy: AtomicBool::new(false),
+            type_while_working: AtomicBool::new(true),
+            hud_focused: AtomicBool::new(false),
+            hud_bounds: Mutex::new(None),
             platform,
             kill_switch: KillSwitch::default(),
             moves: Mutex::new(Vec::new()),
@@ -160,6 +166,32 @@ impl InputArbiter {
         moves.clear();
     }
 
+    pub fn type_while_working(&self) -> bool {
+        self.type_while_working.load(Ordering::Relaxed)
+    }
+
+    pub fn set_type_while_working(&self, enabled: bool) {
+        self.type_while_working.store(enabled, Ordering::Release);
+    }
+
+    pub fn set_hud_focused(&self, focused: bool) {
+        self.hud_focused.store(focused, Ordering::Release);
+    }
+
+    pub fn set_hud_bounds(&self, bounds: Option<Rect>) {
+        let valid = bounds.filter(|r| {
+            [r.x, r.y, r.w, r.h].into_iter().all(f64::is_finite) && r.w > 0.0 && r.h > 0.0
+        });
+        *self.hud_bounds.lock() = valid;
+    }
+
+    fn point_in_hud(&self, x: f64, y: f64) -> bool {
+        if !x.is_finite() || !y.is_finite() {
+            return false;
+        }
+        self.hud_bounds.lock().is_some_and(|r| r.contains(Point::new(x, y)))
+    }
+
     /// Clears any buffered pointer movement samples and marks the arbiter idle.
     /// Uses a lock-free fast-path when already idle so high-frequency pointer events
     /// do not contend on `self.moves` while no agent run is active.
@@ -172,6 +204,18 @@ impl InputArbiter {
     }
 
     pub fn handle(&self, ev: UserInputEvent, agent_busy: bool) -> InterruptAction {
+        self.handle_at(ev, agent_busy, None)
+    }
+
+    /// Same as [`Self::handle`], with optional pointer coordinates so HUD self-interaction
+    /// (clicking/moving/scrolling/typing inside MateDive's own HUD when `type_while_working` is
+    /// enabled) can steer mid-flight without triggering takeover. `Escape` is NEVER exempted.
+    pub fn handle_at(
+        &self,
+        ev: UserInputEvent,
+        agent_busy: bool,
+        pt: Option<(f64, f64)>,
+    ) -> InterruptAction {
         if self.was_busy.load(Ordering::Relaxed) != agent_busy {
             let mut moves = self.moves.lock();
             if self.was_busy.swap(agent_busy, Ordering::AcqRel) != agent_busy {
@@ -191,8 +235,10 @@ impl InputArbiter {
         }
 
         let esc_code = escape_keycode_for(self.platform);
+        let exempt_hud = agent_busy && self.type_while_working.load(Ordering::Relaxed);
         match ev {
             UserInputEvent::KeyDown { keycode, at, .. } if keycode == esc_code => {
+                // Emergency stop & Esc interrupt are NEVER exempted even when typing in the HUD.
                 if self.kill_switch.press_escape(at) {
                     InterruptAction::KillAll
                 } else if agent_busy {
@@ -201,17 +247,32 @@ impl InputArbiter {
                     InterruptAction::Ignore
                 }
             }
-            UserInputEvent::KeyDown { .. }
-            | UserInputEvent::MouseDown { .. }
-            | UserInputEvent::Scroll { .. } => {
-                if agent_busy {
-                    InterruptAction::Interrupt
-                } else {
-                    InterruptAction::Ignore
+            UserInputEvent::KeyDown { .. } => {
+                if !agent_busy {
+                    return InterruptAction::Ignore;
                 }
+                if exempt_hud
+                    && self.hud_focused.load(Ordering::Relaxed)
+                    && self.hud_bounds.lock().is_some()
+                {
+                    return InterruptAction::Ignore;
+                }
+                InterruptAction::Interrupt
+            }
+            UserInputEvent::MouseDown { .. } | UserInputEvent::Scroll { .. } => {
+                if !agent_busy {
+                    return InterruptAction::Ignore;
+                }
+                if exempt_hud && pt.is_some_and(|(x, y)| self.point_in_hud(x, y)) {
+                    return InterruptAction::Ignore;
+                }
+                InterruptAction::Interrupt
             }
             UserInputEvent::MouseMove { x, y, at, .. } => {
                 if !agent_busy || !x.is_finite() || !y.is_finite() {
+                    return InterruptAction::Ignore;
+                }
+                if exempt_hud && self.point_in_hud(x, y) {
                     return InterruptAction::Ignore;
                 }
                 let mut moves = self.moves.lock();
@@ -371,6 +432,124 @@ mod tests {
                 },
                 true
             ),
+            InterruptAction::Interrupt
+        );
+    }
+
+    #[test]
+    fn type_while_working_exempts_hud_input_but_never_escape_or_outside_clicks() {
+        let arbiter = InputArbiter::for_platform(PointerTolerance::Standard, Platform::Macos);
+        arbiter.set_hud_bounds(Some(Rect::new(480.0, 50.0, 480.0, 76.0)));
+        arbiter.set_hud_focused(true);
+        let t0 = Instant::now();
+        let inside = Some((600.0, 80.0));
+        let outside = Some((100.0, 300.0));
+
+        // Typing, clicking, scrolling, and moving inside HUD are exempted in Automatic mode.
+        assert_eq!(
+            arbiter.handle_at(UserInputEvent::KeyDown { keycode: 0, tag: 0, at: t0 }, true, None),
+            InterruptAction::Ignore
+        );
+        assert_eq!(
+            arbiter.handle_at(UserInputEvent::MouseDown { tag: 0, at: t0 }, true, inside),
+            InterruptAction::Ignore
+        );
+        assert_eq!(
+            arbiter.handle_at(UserInputEvent::Scroll { tag: 0, at: t0 }, true, inside),
+            InterruptAction::Ignore
+        );
+        for ms in [0, 20, 40] {
+            assert_eq!(
+                arbiter.handle_at(
+                    UserInputEvent::MouseMove {
+                        x: 600.0 + ms as f64,
+                        y: 80.0,
+                        tag: 0,
+                        at: t0 + Duration::from_millis(ms),
+                    },
+                    true,
+                    None
+                ),
+                InterruptAction::Ignore
+            );
+        }
+
+        // Actions outside HUD immediately trigger takeover (including MouseMove & unknown point).
+        assert_eq!(
+            arbiter.handle_at(UserInputEvent::MouseDown { tag: 0, at: t0 }, true, outside),
+            InterruptAction::Interrupt
+        );
+        assert_eq!(
+            arbiter.handle_at(UserInputEvent::MouseDown { tag: 0, at: t0 }, true, None),
+            InterruptAction::Interrupt
+        );
+        assert_eq!(
+            arbiter.handle_at(UserInputEvent::Scroll { tag: 0, at: t0 }, true, outside),
+            InterruptAction::Interrupt
+        );
+        for ms in [0, 20, 40] {
+            assert_eq!(
+                arbiter.handle_at(
+                    UserInputEvent::MouseMove {
+                        x: 100.0 + ms as f64,
+                        y: 300.0,
+                        tag: 0,
+                        at: t0 + Duration::from_millis(ms),
+                    },
+                    true,
+                    None
+                ),
+                if ms == 40 { InterruptAction::Interrupt } else { InterruptAction::Ignore }
+            );
+        }
+
+        // Hidden HUD (bounds == None) fails closed even if hud_focused is still true.
+        arbiter.set_hud_bounds(None);
+        assert_eq!(
+            arbiter.handle_at(UserInputEvent::KeyDown { keycode: 0, tag: 0, at: t0 }, true, None),
+            InterruptAction::Interrupt
+        );
+        arbiter.set_hud_bounds(Some(Rect::new(480.0, 50.0, 480.0, 76.0)));
+
+        // Typing when HUD is unfocused interrupts immediately.
+        arbiter.set_hud_focused(false);
+        assert_eq!(
+            arbiter.handle_at(UserInputEvent::KeyDown { keycode: 0, tag: 0, at: t0 }, true, None),
+            InterruptAction::Interrupt
+        );
+
+        // Esc and double-Esc are NEVER exempted even when HUD is focused.
+        arbiter.set_hud_focused(true);
+        assert_eq!(
+            arbiter.handle_at(
+                UserInputEvent::KeyDown { keycode: 53, tag: 0, at: t0 },
+                true,
+                inside
+            ),
+            InterruptAction::Interrupt
+        );
+        assert_eq!(
+            arbiter.handle_at(
+                UserInputEvent::KeyDown {
+                    keycode: 53,
+                    tag: 0,
+                    at: t0 + Duration::from_millis(200),
+                },
+                true,
+                inside
+            ),
+            InterruptAction::KillAll
+        );
+
+        // Disabling type_while_working ("Pause") restores strict pause on HUD input.
+        arbiter.kill_switch.reset();
+        arbiter.set_type_while_working(false);
+        assert_eq!(
+            arbiter.handle_at(UserInputEvent::KeyDown { keycode: 0, tag: 0, at: t0 }, true, inside),
+            InterruptAction::Interrupt
+        );
+        assert_eq!(
+            arbiter.handle_at(UserInputEvent::MouseDown { tag: 0, at: t0 }, true, inside),
             InterruptAction::Interrupt
         );
     }
