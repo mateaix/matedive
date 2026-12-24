@@ -294,14 +294,16 @@ pub fn capture_rect_bgra(x: i32, y: i32, width: u32, height: u32) -> Result<Vec<
 
     let screen = ScreenDc::acquire()?;
     let mem_dc = MemDc::create(screen.0)?;
-    let mut bmi = BITMAPINFO::default();
-    bmi.bmiHeader = BITMAPINFOHEADER {
-        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: width as i32,
-        biHeight: -(height as i32), // top-down DIB
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB,
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -(height as i32), // top-down DIB
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..Default::default()
+        },
         ..Default::default()
     };
 

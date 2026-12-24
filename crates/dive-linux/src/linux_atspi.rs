@@ -51,27 +51,14 @@ struct CachedNode {
     read_only: bool,
 }
 
+type SnapshotReply = mpsc::Sender<Result<(Vec<AxElement>, Vec<Rect>), String>>;
+
 enum AtspiRequest {
-    Snapshot {
-        scope: CaptureScope,
-        reply: mpsc::Sender<Result<(Vec<AxElement>, Vec<Rect>), String>>,
-    },
-    IsFocusedSecure {
-        reply: mpsc::Sender<Result<bool, String>>,
-    },
-    Press {
-        n: u32,
-        reply: mpsc::Sender<Result<(), String>>,
-    },
-    Focus {
-        n: u32,
-        reply: mpsc::Sender<Result<(), String>>,
-    },
-    Type {
-        n: u32,
-        text: String,
-        reply: mpsc::Sender<Result<(), String>>,
-    },
+    Snapshot { scope: CaptureScope, reply: SnapshotReply },
+    IsFocusedSecure { reply: mpsc::Sender<Result<bool, String>> },
+    Press { n: u32, reply: mpsc::Sender<Result<(), String>> },
+    Focus { n: u32, reply: mpsc::Sender<Result<(), String>> },
+    Type { n: u32, text: String, reply: mpsc::Sender<Result<(), String>> },
 }
 
 fn atspi_role_name(role_id: u32) -> &'static str {

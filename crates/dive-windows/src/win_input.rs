@@ -122,7 +122,7 @@ pub fn current_process_integrity_rid() -> Option<u32> {
     read_token_integrity_rid(proc)
 }
 
-pub fn target_hwnd_integrity_rid(hwnd: HWND) -> Option<u32> {
+pub(crate) fn target_hwnd_integrity_rid(hwnd: HWND) -> Option<u32> {
     if hwnd.is_null() {
         return None;
     }
@@ -377,7 +377,7 @@ impl InputBackend for LiveWindowsInput {
                 let ax = self
                     .ax
                     .as_ref()
-                    .ok_or_else(|| "windows UIA backend unavailable for background mode")?;
+                    .ok_or("windows UIA backend unavailable for background mode")?;
                 for ev in events {
                     match ev {
                         PlannedEvent::ElementPress { n } => ax.perform_press(*n)?,
@@ -495,24 +495,15 @@ impl InputBackend for LiveWindowsInput {
                             post_key_edge(key, false)?;
                         }
                         PlannedEvent::ElementPress { n } => {
-                            let ax = self
-                                .ax
-                                .as_ref()
-                                .ok_or_else(|| "windows UIA backend unavailable")?;
+                            let ax = self.ax.as_ref().ok_or("windows UIA backend unavailable")?;
                             ax.perform_press(*n)?;
                         }
                         PlannedEvent::ElementFocus { n } => {
-                            let ax = self
-                                .ax
-                                .as_ref()
-                                .ok_or_else(|| "windows UIA backend unavailable")?;
+                            let ax = self.ax.as_ref().ok_or("windows UIA backend unavailable")?;
                             ax.perform_focus(*n)?;
                         }
                         PlannedEvent::ElementType { n, text, .. } => {
-                            let ax = self
-                                .ax
-                                .as_ref()
-                                .ok_or_else(|| "windows UIA backend unavailable")?;
+                            let ax = self.ax.as_ref().ok_or("windows UIA backend unavailable")?;
                             ax.perform_type(*n, text.as_str())?;
                         }
                         PlannedEvent::OpenTarget { target } => {

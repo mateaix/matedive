@@ -562,7 +562,7 @@ impl InputBackend for LiveX11Input {
                 let ax = self
                     .ax
                     .as_ref()
-                    .ok_or_else(|| "Linux AT-SPI2 backend unavailable for background mode")?;
+                    .ok_or("Linux AT-SPI2 backend unavailable for background mode")?;
                 for ev in events {
                     match ev {
                         PlannedEvent::ElementPress { n } => ax.perform_press(*n)?,
@@ -698,24 +698,15 @@ impl InputBackend for LiveX11Input {
                             self.send_fake_key(conn, root, kc, false)?;
                         }
                         PlannedEvent::ElementPress { n } => {
-                            let ax = self
-                                .ax
-                                .as_ref()
-                                .ok_or_else(|| "Linux AT-SPI2 backend unavailable")?;
+                            let ax = self.ax.as_ref().ok_or("Linux AT-SPI2 backend unavailable")?;
                             ax.perform_press(*n)?;
                         }
                         PlannedEvent::ElementFocus { n } => {
-                            let ax = self
-                                .ax
-                                .as_ref()
-                                .ok_or_else(|| "Linux AT-SPI2 backend unavailable")?;
+                            let ax = self.ax.as_ref().ok_or("Linux AT-SPI2 backend unavailable")?;
                             ax.perform_focus(*n)?;
                         }
                         PlannedEvent::ElementType { n, text, .. } => {
-                            let ax = self
-                                .ax
-                                .as_ref()
-                                .ok_or_else(|| "Linux AT-SPI2 backend unavailable")?;
+                            let ax = self.ax.as_ref().ok_or("Linux AT-SPI2 backend unavailable")?;
                             ax.perform_type(*n, text.as_str())?;
                         }
                         PlannedEvent::OpenTarget { target } => open_target_xdg(target)?,
