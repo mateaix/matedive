@@ -328,6 +328,25 @@ impl CursorSpeedPreset {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PointerTolerancePreset {
+    #[default]
+    Standard,
+    Sensitive,
+    Assistive,
+}
+
+impl PointerTolerancePreset {
+    pub fn into_safety(self) -> dive_safety::PointerTolerance {
+        match self {
+            Self::Standard => dive_safety::PointerTolerance::Standard,
+            Self::Sensitive => dive_safety::PointerTolerance::Sensitive,
+            Self::Assistive => dive_safety::PointerTolerance::Assistive,
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -357,6 +376,8 @@ pub struct PersistedSettings {
     pub max_budget_micro_usd: Option<u64>,
     #[serde(default)]
     pub cursor_speed: CursorSpeedPreset,
+    #[serde(default)]
+    pub pointer_tolerance: PointerTolerancePreset,
     #[serde(default = "default_bare_modifier_summon")]
     pub bare_modifier_summon: String,
     #[serde(default = "default_true")]
@@ -378,6 +399,7 @@ impl Default for PersistedSettings {
             routes: ModelRoutes::default(),
             max_budget_micro_usd: None,
             cursor_speed: CursorSpeedPreset::default(),
+            pointer_tolerance: PointerTolerancePreset::default(),
             bare_modifier_summon: default_bare_modifier_summon(),
             sound_cues_enabled: default_true(),
             custom_instructions: String::new(),
@@ -628,6 +650,7 @@ mod tests {
             routes: ModelRoutes::default(),
             max_budget_micro_usd: Some(500_000),
             cursor_speed: CursorSpeedPreset::Fast,
+            pointer_tolerance: PointerTolerancePreset::Standard,
             bare_modifier_summon: "double-option".into(),
             sound_cues_enabled: true,
             custom_instructions: "Prefer concise replies.".into(),
@@ -710,6 +733,19 @@ mod tests {
         // Unknown field (e.g. injected api_key) must fall back to Default cleanly.
         std::fs::write(&path, r#"{"keep_local":true,"api_key":"leaked"}"#).unwrap();
         assert_eq!(load_settings_from(&path), PersistedSettings::default());
+
+        // Legacy settings JSON without pointer_tolerance defaults to Standard;
+        // explicit preset values round-trip cleanly.
+        std::fs::write(&path, r#"{"locale":null,"provider":null,"stt":null,"live":null}"#).unwrap();
+        assert_eq!(load_settings_from(&path).pointer_tolerance, PointerTolerancePreset::Standard);
+        let mut with_tol = settings.clone();
+        with_tol.pointer_tolerance = PointerTolerancePreset::Assistive;
+        save_settings_to(&path, &with_tol).unwrap();
+        assert_eq!(load_settings_from(&path).pointer_tolerance, PointerTolerancePreset::Assistive);
+        assert_eq!(
+            with_tol.pointer_tolerance.into_safety(),
+            dive_safety::PointerTolerance::Assistive
+        );
 
         // Symlink target must be rejected fail-closed.
         let sym = dir.join("sym.json");

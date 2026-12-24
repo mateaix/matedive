@@ -26,6 +26,18 @@ pub fn sanitize_untrusted(raw: &str) -> String {
                         | '\u{27E9}'
                         | '\u{3008}'
                         | '\u{3009}'
+                        | '\u{FE64}'
+                        | '\u{FE65}'
+                        | '\u{2329}'
+                        | '\u{232A}'
+                        | '\u{2039}'
+                        | '\u{203A}'
+                        | '\u{00AB}'
+                        | '\u{00BB}'
+                        | '\u{276E}'
+                        | '\u{276F}'
+                        | '\u{27EA}'
+                        | '\u{27EB}'
                 )
             {
                 ' '
@@ -207,5 +219,18 @@ mod tests {
         );
         assert!(norm_prompt.contains("normalized [0..1000] coordinates for both x and y axes"));
         assert!(!norm_prompt.contains("1280x720 pixels"));
+    }
+
+    #[test]
+    fn sanitize_untrusted_strips_long_invisible_prefix_before_truncation() {
+        let mut raw = "\u{200B}\u{202E}\u{FEFF}".repeat(40); // 120 invisible chars > MAX_FIELD_CHARS
+        raw.push_str("hello");
+        assert_eq!(sanitize_untrusted(&raw), "hello");
+    }
+
+    #[test]
+    fn sanitize_untrusted_strips_extended_angle_lookalikes() {
+        let raw = "\u{FE64}a\u{FE65} \u{2329}b\u{232A} \u{2039}c\u{203A} \u{00AB}d\u{00BB} \u{276E}e\u{276F} \u{27EA}f\u{27EB}";
+        assert_eq!(sanitize_untrusted(raw), "a b c d e f");
     }
 }

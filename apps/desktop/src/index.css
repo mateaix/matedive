@@ -65,17 +65,17 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
   gap: 6px;
   height: 52px;
   padding: 0 8px 0 4px;
-  border: 1px solid rgba(148, 187, 210, 0.16);
+  border: 1px solid rgba(148, 187, 210, 0.20);
   border-radius: 18px;
-  background: rgba(10, 18, 30, 0.90);
-  backdrop-filter: blur(20px) saturate(140%);
-  -webkit-backdrop-filter: blur(20px) saturate(140%);
-  box-shadow: 0 5px 12px rgba(0, 0, 0, 0.40), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  background: linear-gradient(180deg, rgba(11, 20, 34, 0.95) 0%, rgba(8, 15, 26, 0.96) 100%);
+  backdrop-filter: blur(24px) saturate(115%);
+  -webkit-backdrop-filter: blur(24px) saturate(115%);
+  box-shadow: 0 4px 10px rgba(2, 6, 14, 0.42), 0 1px 3px rgba(2, 6, 14, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.10), inset 0 -1px 0 rgba(0, 0, 0, 0.24);
   transition: border-color 180ms ease, box-shadow 180ms ease, background-color 180ms ease;
 }
 .intent-bar:focus-within { border-color: rgba(101, 199, 207, 0.58); }
-.intent-bar--listening { border-color: rgba(52, 211, 153, 0.62); box-shadow: 0 5px 12px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(16, 185, 129, 0.22), inset 0 1px 0 rgba(167, 243, 208, 0.14); }
-.intent-bar--working { border-color: rgba(56, 189, 248, 0.56); box-shadow: 0 5px 12px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(56, 189, 248, 0.16), inset 0 1px 0 rgba(186, 230, 253, 0.12); }
+.intent-bar--listening { border-color: rgba(52, 211, 153, 0.62); box-shadow: 0 4px 10px rgba(2, 6, 14, 0.44), 0 1px 3px rgba(2, 6, 14, 0.28), 0 0 0 1px rgba(16, 185, 129, 0.22), inset 0 1px 0 rgba(167, 243, 208, 0.14); }
+.intent-bar--working { border-color: rgba(56, 189, 248, 0.56); box-shadow: 0 4px 10px rgba(2, 6, 14, 0.44), 0 1px 3px rgba(2, 6, 14, 0.28), 0 0 0 1px rgba(56, 189, 248, 0.16), inset 0 1px 0 rgba(186, 230, 253, 0.12); }
 .intent-bar--working::after {
   content: '';
   position: absolute;
@@ -89,8 +89,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
   background-size: 200% 100%;
   animation: hud-shimmer 1.6s linear infinite;
 }
-.intent-bar--approval, .intent-bar--paused { border-color: rgba(251, 191, 36, 0.56); box-shadow: 0 5px 12px rgba(0, 0, 0, 0.40), 0 0 0 1px rgba(251, 191, 36, 0.14), inset 0 1px 0 rgba(254, 243, 199, 0.1); }
-.intent-bar--stopped { border-color: rgba(244, 63, 94, 0.62); box-shadow: 0 5px 12px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(244, 63, 94, 0.18), inset 0 1px 0 rgba(254, 205, 211, 0.1); }
+.intent-bar--approval, .intent-bar--paused { border-color: rgba(251, 191, 36, 0.56); box-shadow: 0 4px 10px rgba(2, 6, 14, 0.44), 0 1px 3px rgba(2, 6, 14, 0.28), 0 0 0 1px rgba(251, 191, 36, 0.14), inset 0 1px 0 rgba(254, 243, 199, 0.10); }
+.intent-bar--stopped { border-color: rgba(244, 63, 94, 0.62); box-shadow: 0 4px 10px rgba(2, 6, 14, 0.44), 0 1px 3px rgba(2, 6, 14, 0.28), 0 0 0 1px rgba(244, 63, 94, 0.18), inset 0 1px 0 rgba(254, 205, 211, 0.10); }
 .intent-bar-identity { display: flex; flex-shrink: 0; align-items: center; gap: 1px; min-width: 0; }
 .intent-bar-logo { position: relative; display: flex; flex-shrink: 0; }
 .intent-bar-dot { position: absolute; right: 3px; bottom: 3px; width: 5px; height: 5px; border-radius: 50%; border: 1px solid #0b1725; }
@@ -98,7 +98,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 .intent-bar-state span { font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #c9e2ef; }
 .intent-bar-state small { font-size: 9px; color: #86a7bd; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .intent-input { display: flex; flex: 1; align-items: center; min-width: 0; gap: 5px; padding: 0; border: 0; border-radius: 0; background: transparent; }
-.intent-input input { min-width: 0; width: 100%; border: 0; outline: 0; background: transparent; color: #effaff; padding: 4px 2px; font-size: 13px; }
+.intent-input input { min-width: 0; width: 100%; border: 0; outline: 0; -webkit-appearance: none; appearance: none; background: transparent; background-color: transparent; box-shadow: none; color: #effaff; padding: 4px 2px; font-size: 13px; }
 .intent-input input::placeholder { color: #809fb5; }
 .intent-send { display: grid; place-items: center; flex-shrink: 0; width: 26px; height: 26px; border: 0; border-radius: 8px; background: #9ff1e7; color: #073c46; transition: background-color 150ms ease, transform 120ms ease; }
 .intent-send:hover:not(:disabled) { background: #bcfaf1; }
@@ -120,7 +120,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 .hud-voice-wave { display: inline-flex; flex-shrink: 0; align-items: center; gap: 2.5px; height: 20px; }
 .hud-voice-bar { display: block; width: 3px; min-height: 4px; border-radius: 999px; background: #5eead4; transition: height 90ms ease-out; }
 .hud-kbd { margin-left: auto; flex-shrink: 0; padding: 1px 5px; border: 1px solid #3c887880; border-radius: 5px; background: #0f2c2a; color: #99f6e4; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 10px; line-height: 1.4; }
-.control-deck { display: flex; flex: 1; min-height: 0; flex-direction: column; overflow: hidden; border: 1px solid rgba(148, 187, 210, 0.16); border-radius: 24px; background: rgba(11, 20, 34, 0.92); backdrop-filter: blur(20px) saturate(140%); -webkit-backdrop-filter: blur(20px) saturate(140%); color: var(--deck-ink); box-shadow: 0 6px 14px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.06); animation: deck-reveal 320ms cubic-bezier(.2,.8,.2,1); }
+.control-deck { display: flex; flex: 1; min-height: 0; flex-direction: column; overflow: hidden; border: 1px solid rgba(148, 187, 210, 0.20); border-radius: 24px; background: linear-gradient(180deg, rgba(11, 20, 34, 0.96) 0%, rgba(8, 15, 26, 0.97) 100%); backdrop-filter: blur(24px) saturate(115%); -webkit-backdrop-filter: blur(24px) saturate(115%); color: var(--deck-ink); box-shadow: 0 4px 10px rgba(2, 6, 14, 0.42), 0 1px 3px rgba(2, 6, 14, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.08), inset 0 -1px 0 rgba(0, 0, 0, 0.24); animation: deck-reveal 320ms cubic-bezier(.2,.8,.2,1); }
 .deck-header-actions { display: flex; gap: 6px; align-items: center; }
 .deck-header { display: flex; flex-shrink: 0; align-items: center; justify-content: space-between; gap: 10px; padding: 15px 18px 12px 12px; }
 .deck-identity { display: flex; align-items: center; gap: 6px; min-width: 0; }

@@ -1,5 +1,6 @@
 use dive_protocol::Platform;
 use parking_lot::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 /// Returns the native Escape keycode/keysym for each supported OS platform.
@@ -21,6 +22,24 @@ pub enum PointerTolerance {
     Standard,
     Sensitive,
     Assistive,
+}
+
+impl PointerTolerance {
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::Standard => 0,
+            Self::Sensitive => 1,
+            Self::Assistive => 2,
+        }
+    }
+
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Sensitive,
+            2 => Self::Assistive,
+            _ => Self::Standard,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -103,7 +122,7 @@ impl KillSwitch {
 
 /// Arbitrates raw OS events to ignore MateDive's own `EVENT_TAG` and detect human takeover.
 pub struct InputArbiter {
-    pub tolerance: PointerTolerance,
+    tolerance: AtomicU8,
     pub platform: Platform,
     pub kill_switch: KillSwitch,
     moves: Mutex<Vec<(f64, f64, Instant)>>,
@@ -122,11 +141,21 @@ impl InputArbiter {
 
     pub fn for_platform(tolerance: PointerTolerance, platform: Platform) -> Self {
         Self {
-            tolerance,
+            tolerance: AtomicU8::new(tolerance.to_u8()),
             platform,
             kill_switch: KillSwitch::default(),
             moves: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn tolerance(&self) -> PointerTolerance {
+        PointerTolerance::from_u8(self.tolerance.load(Ordering::Relaxed))
+    }
+
+    pub fn set_tolerance(&self, tolerance: PointerTolerance) {
+        let mut moves = self.moves.lock();
+        self.tolerance.store(tolerance.to_u8(), Ordering::Release);
+        moves.clear();
     }
 
     pub fn handle(&self, ev: UserInputEvent, agent_busy: bool) -> InterruptAction {
@@ -166,12 +195,12 @@ impl InputArbiter {
                 if !agent_busy {
                     return InterruptAction::Ignore;
                 }
-                let (window, need_count, min_dist) = match self.tolerance {
+                let mut moves = self.moves.lock();
+                let (window, need_count, min_dist) = match self.tolerance() {
                     PointerTolerance::Standard => (Duration::from_millis(250), 3, 0.0),
                     PointerTolerance::Sensitive => (Duration::from_millis(250), 2, 0.0),
                     PointerTolerance::Assistive => (Duration::from_millis(500), 3, 48.0),
                 };
-                let mut moves = self.moves.lock();
                 moves.retain(|(_, _, t)| at.saturating_duration_since(*t) <= window);
                 moves.push((x, y, at));
                 if moves.len() >= need_count {
@@ -216,6 +245,35 @@ mod tests {
             InterruptAction::KillAll
         );
         assert!(arbiter.kill_switch.is_killed());
+    }
+
+    #[test]
+    fn set_tolerance_switches_live_and_clears_move_buffer() {
+        let arbiter = InputArbiter::new(PointerTolerance::Standard);
+        let t0 = Instant::now();
+        let mv = |x: f64, ms: u64| UserInputEvent::MouseMove {
+            x,
+            y: 100.0,
+            tag: 0,
+            at: t0 + Duration::from_millis(ms),
+        };
+
+        // Standard requires 3 moves within 250ms.
+        assert_eq!(arbiter.handle(mv(10.0, 0), true), InterruptAction::Ignore);
+        assert_eq!(arbiter.handle(mv(20.0, 40), true), InterruptAction::Ignore);
+        // Switching to Sensitive clears prior buffered samples so the next single move won't trip.
+        arbiter.set_tolerance(PointerTolerance::Sensitive);
+        assert_eq!(arbiter.tolerance(), PointerTolerance::Sensitive);
+        assert_eq!(arbiter.handle(mv(30.0, 80), true), InterruptAction::Ignore);
+        assert_eq!(arbiter.handle(mv(40.0, 120), true), InterruptAction::Interrupt);
+
+        // Assistive requires 3 moves AND >= 48px displacement.
+        arbiter.set_tolerance(PointerTolerance::Assistive);
+        assert_eq!(arbiter.tolerance(), PointerTolerance::Assistive);
+        assert_eq!(arbiter.handle(mv(10.0, 200), true), InterruptAction::Ignore);
+        assert_eq!(arbiter.handle(mv(25.0, 260), true), InterruptAction::Ignore);
+        assert_eq!(arbiter.handle(mv(40.0, 320), true), InterruptAction::Ignore);
+        assert_eq!(arbiter.handle(mv(90.0, 400), true), InterruptAction::Interrupt);
     }
 
     #[test]

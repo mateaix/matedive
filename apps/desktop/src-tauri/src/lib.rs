@@ -287,6 +287,7 @@ pub struct AppState {
     pub servers: Arc<ControlPlaneManager>,
     pub settings: Mutex<PersistedSettings>,
     pub talk: Arc<TalkGuard>,
+    pub input_arbiter: Arc<dive_safety::InputArbiter>,
     #[cfg(target_os = "macos")]
     pub _event_tap: Mutex<Option<dive_macos::MacInputTap>>,
     pub summon_trigger: Arc<std::sync::atomic::AtomicU8>,
@@ -2384,6 +2385,8 @@ fn overlay_emergency_stop(window: WebviewWindow, app: AppHandle) -> Result<(), S
 #[serde(deny_unknown_fields)]
 pub struct AssistantPreferences {
     pub cursor_speed: storage::CursorSpeedPreset,
+    #[serde(default)]
+    pub pointer_tolerance: storage::PointerTolerancePreset,
     pub bare_modifier_summon: String,
     pub sound_cues_enabled: bool,
     pub custom_instructions: String,
@@ -2425,6 +2428,7 @@ fn get_assistant_preferences(
     };
     Ok(AssistantPreferences {
         cursor_speed: s.cursor_speed,
+        pointer_tolerance: s.pointer_tolerance,
         bare_modifier_summon: trigger,
         sound_cues_enabled: s.sound_cues_enabled,
         custom_instructions: state.session.custom_instructions(),
@@ -2444,6 +2448,7 @@ fn set_assistant_preferences(
     let mut s = state.settings.lock();
     let mut next = s.clone();
     next.cursor_speed = prefs.cursor_speed;
+    next.pointer_tolerance = prefs.pointer_tolerance;
     next.bare_modifier_summon = normalized_trigger.clone();
     next.sound_cues_enabled = prefs.sound_cues_enabled;
     next.custom_instructions = clean_instructions.clone();
@@ -2453,11 +2458,13 @@ fn set_assistant_preferences(
     drop(s);
     let _ = state.session.set_custom_instructions(&clean_instructions);
     state.overlay.set_cursor_speed(prefs.cursor_speed.multiplier());
+    state.input_arbiter.set_tolerance(prefs.pointer_tolerance.into_safety());
     state
         .summon_trigger
         .store(summon_tag_to_u8(&normalized_trigger), std::sync::atomic::Ordering::Relaxed);
     Ok(AssistantPreferences {
         cursor_speed: prefs.cursor_speed,
+        pointer_tolerance: prefs.pointer_tolerance,
         bare_modifier_summon: normalized_trigger,
         sound_cues_enabled: prefs.sound_cues_enabled,
         custom_instructions: clean_instructions,
@@ -2610,6 +2617,8 @@ pub fn run() {
         },
     )));
     let talk = Arc::new(TalkGuard::new());
+    let input_arbiter =
+        Arc::new(dive_safety::InputArbiter::new(persisted.pointer_tolerance.into_safety()));
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -2627,6 +2636,7 @@ pub fn run() {
             servers,
             settings: Mutex::new(persisted),
             talk: talk.clone(),
+            input_arbiter,
             #[cfg(target_os = "macos")]
             _event_tap: Mutex::new(None),
             summon_trigger: summon_trigger.clone(),
@@ -2667,7 +2677,7 @@ pub fn run() {
             // Dispatch actions asynchronously to avoid deadlocking the CGEventTap thread.
             #[cfg(target_os = "macos")]
             {
-                let arbiter = Arc::new(dive_safety::InputArbiter::default());
+                let arbiter = app.state::<AppState>().input_arbiter.clone();
                 let agent_busy = session.agent_busy.clone();
                 let sess = session.clone();
                 let ov = overlay.clone();

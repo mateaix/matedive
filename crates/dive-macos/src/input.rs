@@ -5,7 +5,7 @@ use crate::windows::{list_onscreen_windows, occluding_owner_at_point, window_id_
 use dive_action::{
     AccessibilityBackend, HeldState, InputBackend, PlannedEvent, PlatformCapabilities, ProcessProbe,
 };
-use dive_capture::CaptureScope;
+use dive_capture::{CaptureScope, TargetBinding};
 use dive_protocol::{Mode, MouseButton, ObservedVia, Platform, Point};
 use dive_safety::EVENT_TAG;
 use parking_lot::Mutex;
@@ -19,7 +19,7 @@ use std::sync::Arc;
 pub struct MacInput {
     ax: Arc<MacAccessibility>,
     target: Mutex<CaptureScope>,
-    last_mouse_down_mode: Mutex<Option<Mode>>,
+    last_mouse_down_mode: Mutex<Option<(Mode, Option<TargetBinding>)>>,
 }
 
 impl MacInput {
@@ -114,7 +114,8 @@ impl InputBackend for MacInput {
                                 )?;
                                 match other {
                                     PlannedEvent::MouseDown { .. } => {
-                                        *self.last_mouse_down_mode.lock() = Some(Mode::Background);
+                                        *self.last_mouse_down_mode.lock() =
+                                            Some((Mode::Background, Some(binding)));
                                     }
                                     PlannedEvent::MouseUp { .. } => {
                                         *self.last_mouse_down_mode.lock() = None;
@@ -173,7 +174,8 @@ impl InputBackend for MacInput {
                                 )?;
                                 match other {
                                     PlannedEvent::MouseDown { .. } => {
-                                        *self.last_mouse_down_mode.lock() = Some(Mode::Drive);
+                                        *self.last_mouse_down_mode.lock() =
+                                            Some((Mode::Drive, None));
                                     }
                                     PlannedEvent::MouseUp { .. } => {
                                         *self.last_mouse_down_mode.lock() = None;
@@ -204,20 +206,31 @@ impl InputBackend for MacInput {
 
     fn release_all(&self, held: &mut HeldState) {
         let evs = held.let_go_events();
-        let mouse_down_mode = self.last_mouse_down_mode.lock().take();
+        let mouse_down_info = self.last_mouse_down_mode.lock().take();
         #[cfg(target_os = "macos")]
         {
             let scope = *self.target.lock();
+            let pid_is_live = |binding: TargetBinding| {
+                binding.pid > 0
+                    && binding.pid <= i32::MAX as u32
+                    && MacProcessProbe.start_time_us(binding.pid) == Some(binding.start_time_us)
+            };
             let pid_alive = match scope {
                 CaptureScope::FullScreen => false,
-                CaptureScope::Private(binding) => {
-                    binding.pid > 0
-                        && binding.pid <= i32::MAX as u32
-                        && MacProcessProbe.start_time_us(binding.pid) == Some(binding.start_time_us)
-                }
+                CaptureScope::Private(binding) => pid_is_live(binding),
             };
-            let mouse_down_was_hid = matches!(mouse_down_mode, Some(Mode::Drive));
-            let plan = release_plan_for_scope(scope, &evs, pid_alive, mouse_down_was_hid);
+            let origin = match mouse_down_info {
+                Some((Mode::Drive, _)) => MouseDownOrigin::Hid,
+                Some((Mode::Background, Some(down_binding))) => {
+                    if pid_is_live(down_binding) {
+                        MouseDownOrigin::BackgroundLive(down_binding.pid)
+                    } else {
+                        MouseDownOrigin::BackgroundDead
+                    }
+                }
+                _ => MouseDownOrigin::Unknown,
+            };
+            let plan = release_plan_for_scope(scope, &evs, pid_alive, origin);
             let wins = if plan.iter().any(|(_, pid)| pid.is_some()) {
                 list_onscreen_windows()
             } else {
@@ -230,7 +243,7 @@ impl InputBackend for MacInput {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (evs, mouse_down_mode);
+            let _ = (evs, mouse_down_info);
         }
     }
 
@@ -246,25 +259,48 @@ impl InputBackend for MacInput {
     }
 }
 
+/// Tracks the originating mode/PID for an active `MouseDown` during cleanup.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MouseDownOrigin {
+    Unknown,
+    Hid,
+    BackgroundLive(u32),
+    BackgroundDead,
+}
+
 /// Builds a safe release plan for `scope`:
-/// - `FullScreen`: release everything on global HID (`None`).
+/// - `FullScreen`: release everything on global HID (`None`), except when `origin` is a
+///   recorded `Background` drag (`BackgroundLive(pid)` releases on `pid`, `BackgroundDead` drops).
 /// - `Private(binding)`:
 ///   - `KeyUp`: emit on target PID only when `pid_alive`, and ALWAYS emit on global HID (`None`)
 ///     so both `Background` and `Private Drive` modifiers release cleanly.
-///   - `MouseUp`: emit on global HID (`None`) when `mouse_down_was_hid` (i.e. `Private Drive`,
-///     using current cursor location during cleanup to avoid warping), and on target PID when
-///     `pid_alive && !mouse_down_was_hid` (i.e. `Background`).
+///   - `MouseUp`:
+///     - `Hid` -> emit on global HID (`None`) using current cursor location (no warp).
+///     - `BackgroundLive(orig_pid)` -> emit ONLY on `orig_pid` even if `set_target` switched mid-drag.
+///     - `BackgroundDead` -> drop unconditionally (never fall back to a different live target).
+///     - `Unknown` -> emit on current `binding.pid` only when `safe_pid`.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn release_plan_for_scope(
     scope: CaptureScope,
     evs: &[PlannedEvent],
     pid_alive: bool,
-    mouse_down_was_hid: bool,
+    origin: MouseDownOrigin,
 ) -> Vec<(PlannedEvent, Option<u32>)> {
+    let valid_pid = |pid: u32| pid > 0 && pid <= i32::MAX as u32;
     match scope {
-        CaptureScope::FullScreen => evs.iter().map(|ev| (ev.clone(), None)).collect(),
+        CaptureScope::FullScreen => evs
+            .iter()
+            .filter_map(|ev| match (ev, origin) {
+                (PlannedEvent::MouseUp { .. }, MouseDownOrigin::BackgroundLive(orig_pid)) => {
+                    valid_pid(orig_pid).then(|| (ev.clone(), Some(orig_pid)))
+                }
+                (PlannedEvent::MouseUp { .. }, MouseDownOrigin::BackgroundDead) => None,
+                _ => Some((ev.clone(), None)),
+            })
+            .collect(),
         CaptureScope::Private(binding) => {
-            let safe_pid = pid_alive && binding.pid > 0 && binding.pid <= i32::MAX as u32;
+            let safe_pid = pid_alive && valid_pid(binding.pid);
             let mut out = Vec::new();
             for ev in evs {
                 match ev {
@@ -274,13 +310,22 @@ pub(crate) fn release_plan_for_scope(
                         }
                         out.push((ev.clone(), None));
                     }
-                    PlannedEvent::MouseUp { .. } => {
-                        if mouse_down_was_hid {
+                    PlannedEvent::MouseUp { .. } => match origin {
+                        MouseDownOrigin::Hid => {
                             out.push((ev.clone(), None));
-                        } else if safe_pid {
-                            out.push((ev.clone(), Some(binding.pid)));
                         }
-                    }
+                        MouseDownOrigin::BackgroundLive(orig_pid) => {
+                            if valid_pid(orig_pid) {
+                                out.push((ev.clone(), Some(orig_pid)));
+                            }
+                        }
+                        MouseDownOrigin::BackgroundDead => {}
+                        MouseDownOrigin::Unknown => {
+                            if safe_pid {
+                                out.push((ev.clone(), Some(binding.pid)));
+                            }
+                        }
+                    },
                     _ => {}
                 }
             }
@@ -705,19 +750,25 @@ mod tests {
 
     #[test]
     fn release_plan_for_private_scope_releases_keys_without_global_mouse_warp() {
-        use super::{CaptureScope, release_plan_for_scope};
+        use super::{CaptureScope, MouseDownOrigin, release_plan_for_scope};
         let evs = vec![
             PlannedEvent::KeyUp { key: "command".into() },
             PlannedEvent::MouseUp { x: 120.0, y: 240.0, button: MouseButton::Left },
             PlannedEvent::Move { x: 50.0, y: 60.0 },
         ];
-        let full = release_plan_for_scope(CaptureScope::FullScreen, &evs, false, true);
+        let full =
+            release_plan_for_scope(CaptureScope::FullScreen, &evs, false, MouseDownOrigin::Hid);
         assert_eq!(full.len(), 3);
         assert!(full.iter().all(|(_, pid)| pid.is_none()));
 
         let binding = dive_capture::TargetBinding { pid: 4242, start_time_us: 0 };
         // Background mouse hold with live PID: releases keys on PID+HID, mouse on PID only.
-        let bg_plan = release_plan_for_scope(CaptureScope::Private(binding), &evs, true, false);
+        let bg_plan = release_plan_for_scope(
+            CaptureScope::Private(binding),
+            &evs,
+            true,
+            MouseDownOrigin::BackgroundLive(4242),
+        );
         assert_eq!(
             bg_plan,
             vec![
@@ -730,7 +781,12 @@ mod tests {
             ]
         );
         // Private Drive mouse hold: releases mouse on global HID (using current cursor loc on macOS).
-        let drive_plan = release_plan_for_scope(CaptureScope::Private(binding), &evs, true, true);
+        let drive_plan = release_plan_for_scope(
+            CaptureScope::Private(binding),
+            &evs,
+            true,
+            MouseDownOrigin::Hid,
+        );
         assert_eq!(
             drive_plan,
             vec![
@@ -740,7 +796,68 @@ mod tests {
             ]
         );
         // Dead/reused PID: skips PID-targeted posts completely, still releases global HID key.
-        let dead_plan = release_plan_for_scope(CaptureScope::Private(binding), &evs, false, false);
+        let dead_plan = release_plan_for_scope(
+            CaptureScope::Private(binding),
+            &evs,
+            false,
+            MouseDownOrigin::BackgroundDead,
+        );
         assert_eq!(dead_plan, vec![(PlannedEvent::KeyUp { key: "command".into() }, None)]);
+    }
+
+    #[test]
+    fn release_plan_mid_drag_target_switch_releases_original_pid() {
+        use super::{CaptureScope, MouseDownOrigin, release_plan_for_scope};
+        let evs = vec![PlannedEvent::MouseUp { x: 10.0, y: 20.0, button: MouseButton::Left }];
+        let other = dive_capture::TargetBinding { pid: 9002, start_time_us: 1 };
+
+        // Private(A=4242) -> Private(B=9002) mid-drag with A alive: MouseUp still goes to A (4242).
+        let switched_private = release_plan_for_scope(
+            CaptureScope::Private(other),
+            &evs,
+            true,
+            MouseDownOrigin::BackgroundLive(4242),
+        );
+        assert_eq!(
+            switched_private,
+            vec![(
+                PlannedEvent::MouseUp { x: 10.0, y: 20.0, button: MouseButton::Left },
+                Some(4242),
+            )]
+        );
+
+        // Private(A=4242) -> Private(B=9002) mid-drag with A DEAD/reused and B alive:
+        // MouseUp MUST be dropped, never delivered to unrelated target B.
+        let switched_dead = release_plan_for_scope(
+            CaptureScope::Private(other),
+            &evs,
+            true,
+            MouseDownOrigin::BackgroundDead,
+        );
+        assert!(switched_dead.is_empty());
+
+        // Private(A=4242) -> FullScreen mid-drag with A alive: MouseUp still goes to A (4242).
+        let switched_full = release_plan_for_scope(
+            CaptureScope::FullScreen,
+            &evs,
+            false,
+            MouseDownOrigin::BackgroundLive(4242),
+        );
+        assert_eq!(
+            switched_full,
+            vec![(
+                PlannedEvent::MouseUp { x: 10.0, y: 20.0, button: MouseButton::Left },
+                Some(4242),
+            )]
+        );
+
+        // Private(A=4242) -> FullScreen mid-drag with A DEAD: dropped, never global HID.
+        let switched_full_dead = release_plan_for_scope(
+            CaptureScope::FullScreen,
+            &evs,
+            false,
+            MouseDownOrigin::BackgroundDead,
+        );
+        assert!(switched_full_dead.is_empty());
     }
 }

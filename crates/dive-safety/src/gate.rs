@@ -1150,4 +1150,45 @@ mod tests {
             Verdict::Deny { .. }
         ));
     }
+
+    #[test]
+    fn click_and_double_click_deny_disabled_secure_field() {
+        let gate = SafetyGate::new();
+        let no_confirm = GateConfig { confirmations_enabled: false, ..GateConfig::default() };
+        let elements = vec![AxElement {
+            n: 1,
+            role: "AXSecureTextField".into(),
+            title: Some("Password".into()),
+            label: None,
+            placeholder: None,
+            id: None,
+            value: None,
+            help: None,
+            ancestor: None,
+            dialog: None,
+            frame: Rect::new(10.0, 10.0, 180.0, 32.0),
+            enabled: false,
+            layer: None,
+        }];
+        let mut drive_ctx = ctx(Mode::Drive, &elements);
+        drive_ctx.drive_consent = true;
+
+        assert!(matches!(
+            gate.evaluate(
+                &Command::Click {
+                    x: 50.0,
+                    y: 24.0,
+                    button: dive_protocol::MouseButton::Left,
+                    count: 1
+                },
+                &drive_ctx,
+                &no_confirm
+            ),
+            Verdict::Deny { .. }
+        ));
+        assert!(matches!(
+            gate.evaluate(&Command::DoubleClick { x: 50.0, y: 24.0 }, &drive_ctx, &no_confirm),
+            Verdict::Deny { .. }
+        ));
+    }
 }

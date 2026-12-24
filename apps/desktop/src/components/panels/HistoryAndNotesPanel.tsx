@@ -1,4 +1,4 @@
-import { Clock, RotateCcw, StickyNote, Trash2 } from 'lucide-react';
+import { Clock, CornerDownLeft, RotateCcw, StickyNote, Trash2 } from 'lucide-react';
 import { useId, useState } from 'react';
 import { isTauriHost } from '../../lib/overlayMath';
 import type { AppNote, RunHistoryEntry, TranslateFn } from '../../lib/types';
@@ -8,6 +8,7 @@ interface HistoryAndNotesPanelProps {
   notes: Record<string, AppNote[]>;
   disabled: boolean;
   onRerun: (prompt: string) => void;
+  onFillDraft?: (prompt: string) => void;
   onClearHistory: () => void;
   onClearNotes: (appKey?: string) => void;
   onRefresh: () => void;
@@ -19,6 +20,7 @@ export function HistoryAndNotesPanel({
   notes,
   disabled,
   onRerun,
+  onFillDraft,
   onClearHistory,
   onClearNotes,
   onRefresh,
@@ -92,16 +94,30 @@ export function HistoryAndNotesPanel({
                         {item.status} · {item.mode} · {item.turns}t
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      disabled={disabled || !inTauri}
-                      onClick={() => onRerun(item.prompt)}
-                      title={t('history.rerun')}
-                      className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] text-sky-300 hover:border-sky-500/60 hover:text-sky-200 disabled:cursor-not-allowed disabled:opacity-40"
-                    >
-                      <RotateCcw aria-hidden="true" className="h-3 w-3" />
-                      {t('history.rerun')}
-                    </button>
+                    <div className="flex shrink-0 items-center gap-1">
+                      {onFillDraft && (
+                        <button
+                          type="button"
+                          disabled={disabled}
+                          onClick={() => onFillDraft(item.prompt)}
+                          title={t('history.useAsDraft')}
+                          aria-label={t('history.useAsDraft')}
+                          className="inline-flex items-center rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-300 hover:border-slate-500 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+                        >
+                          <CornerDownLeft aria-hidden="true" className="h-3 w-3" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={disabled || !inTauri}
+                        onClick={() => onRerun(item.prompt)}
+                        title={t('history.rerun')}
+                        className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] text-sky-300 hover:border-sky-500/60 hover:text-sky-200 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        <RotateCcw aria-hidden="true" className="h-3 w-3" />
+                        {t('history.rerun')}
+                      </button>
+                    </div>
                   </li>
                 ))}
               </ul>

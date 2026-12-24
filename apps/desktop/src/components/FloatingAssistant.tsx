@@ -179,9 +179,17 @@ export function FloatingAssistant() {
   const providerOpenRef = useRef(false);
   const voiceOpenRef = useRef(false);
   const liveOpenRef = useRef(false);
+  const expandedRef = useRef(false);
+  const runningRef = useRef(false);
   const handleRunRef = useRef<(text: string) => Promise<void>>(async () => {});
   const tRef = useRef(t);
 
+  useEffect(() => {
+    expandedRef.current = expanded;
+  }, [expanded]);
+  useEffect(() => {
+    runningRef.current = running;
+  }, [running]);
   useEffect(() => {
     tRef.current = t;
   }, [t]);
@@ -1089,8 +1097,48 @@ export function FloatingAssistant() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && talkHeldRef.current && !talkStoppingRef.current) {
+      const active = document.activeElement;
+      const inEditable = Boolean(
+        active && (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT')
+      );
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') {
+        if (talkHeldRef.current || e.isComposing || e.keyCode === 229) return;
+        // Preserve native macOS Cocoa Ctrl+K (kill-to-EOL) inside text inputs/textareas.
+        if (e.ctrlKey && !e.metaKey && inEditable && statusRef.current?.platform === 'macos') {
+          return;
+        }
+        e.preventDefault();
+        const el = document.getElementById('matedive-intent') as HTMLInputElement | null;
+        if (el) {
+          el.focus();
+          if (el.value) el.select();
+        }
+        return;
+      }
+      if (e.key !== 'Escape') return;
+      if (talkHeldRef.current && !talkStoppingRef.current) {
         handleTalkCancelRef.current();
+        return;
+      }
+      if (
+        !e.repeat &&
+        !e.isComposing &&
+        e.keyCode !== 229 &&
+        expandedRef.current &&
+        !runningRef.current &&
+        !statusRef.current?.agent_busy
+      ) {
+        // Never discard unsaved form edits or dismiss native select menus on Escape.
+        if (
+          active &&
+          (active.tagName === 'SELECT' ||
+            active.tagName === 'TEXTAREA' ||
+            (active.tagName === 'INPUT' && active.id !== 'matedive-intent'))
+        ) {
+          return;
+        }
+        e.preventDefault();
+        setExpanded(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -1663,6 +1711,11 @@ export function FloatingAssistant() {
           notes={appNotes}
           disabled={!status || status.agent_busy || status.killed}
           onRerun={(text) => void handleRun(text)}
+          onFillDraft={(text) => {
+            setPrompt(text);
+            const el = document.getElementById('matedive-intent') as HTMLInputElement | null;
+            el?.focus();
+          }}
           onClearHistory={() => {
             if (!isTauriHost()) return;
             void invoke('clear_run_history')

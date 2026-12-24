@@ -230,10 +230,10 @@ impl AxElement {
     pub fn display_name(&self) -> Option<&str> {
         self.title
             .as_deref()
-            .filter(|s| !s.is_empty())
-            .or_else(|| self.label.as_deref().filter(|s| !s.is_empty()))
-            .or_else(|| self.placeholder.as_deref().filter(|s| !s.is_empty()))
-            .or_else(|| self.id.as_deref().filter(|s| !s.is_empty()))
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.label.as_deref().filter(|s| !s.trim().is_empty()))
+            .or_else(|| self.placeholder.as_deref().filter(|s| !s.trim().is_empty()))
+            .or_else(|| self.id.as_deref().filter(|s| !s.trim().is_empty()))
     }
 
     pub fn is_text_field(&self) -> bool {
@@ -278,5 +278,30 @@ impl ObservedVia {
             ObservedVia::Noop => "noop",
             ObservedVia::Overlay => "overlay",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_name_ignores_whitespace_only_fields() {
+        let el = AxElement {
+            n: 1,
+            role: "AXButton".into(),
+            title: Some("   \t ".into()),
+            label: Some("Send".into()),
+            placeholder: Some("Fallback".into()),
+            id: Some("btn-send".into()),
+            value: None,
+            help: None,
+            ancestor: None,
+            dialog: None,
+            frame: Rect::new(0.0, 0.0, 40.0, 24.0),
+            enabled: true,
+            layer: None,
+        };
+        assert_eq!(el.display_name(), Some("Send"));
     }
 }
