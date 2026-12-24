@@ -2888,12 +2888,9 @@ pub fn run() {
                 for label in ["main", "overlay"] {
                     if let Some(win) = handle.get_webview_window(label)
                         && let Ok(hwnd) = win.hwnd()
+                        && !dive_windows::exclude_hwnd_from_capture(hwnd.0 as isize)
                     {
-                        if !dive_windows::exclude_hwnd_from_capture(hwnd.0 as isize) {
-                            eprintln!(
-                                "warning: WDA_EXCLUDEFROMCAPTURE failed for window `{label}`"
-                            );
-                        }
+                        eprintln!("warning: WDA_EXCLUDEFROMCAPTURE failed for window `{label}`");
                     }
                 }
                 let agent_busy = session.agent_busy.clone();

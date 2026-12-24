@@ -807,9 +807,9 @@ mod tests {
         );
 
         // Symlink target must be rejected fail-closed.
-        let sym = dir.join("sym.json");
         #[cfg(unix)]
         {
+            let sym = dir.join("sym.json");
             std::os::unix::fs::symlink(&path, &sym).unwrap();
             assert!(save_settings_to(&sym, &settings).is_err());
             assert_eq!(load_settings_from(&sym), PersistedSettings::default());

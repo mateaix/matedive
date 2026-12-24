@@ -665,9 +665,9 @@ mod tests {
         assert!(gov.next_task().await.is_none());
 
         // Symlink audit target must fail closed.
-        let sym = dir.join("sym.jsonl");
         #[cfg(unix)]
         {
+            let sym = dir.join("sym.jsonl");
             std::os::unix::fs::symlink(&path, &sym).unwrap();
             let sym_gov = LocalGovernance::new(Some(sym));
             let ev2 = AuditEvent {

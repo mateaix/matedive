@@ -77,7 +77,7 @@ jobs:
 
       - name: Linux Xvfb live X11 E2E test
         if: runner.os == 'Linux'
-        run: xvfb-run -a cargo test -p dive-linux --test x11_xvfb -- --nocapture
+        run: xvfb-run -a -s "-screen 0 1280x800x24 -noreset" cargo test -p dive-linux --test x11_xvfb -- --nocapture
 
       - name: CLI smoke & doctor
         run: |
