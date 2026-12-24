@@ -61,8 +61,8 @@ pub fn rms_dbfs(pcm16_le: &[u8]) -> f64 {
         return -100.0;
     }
     let mut sum_sq = 0.0f64;
-    for chunk in pcm16_le.chunks_exact(2) {
-        let s = i16::from_le_bytes([chunk[0], chunk[1]]) as f64 / 32768.0;
+    for &chunk in pcm16_le.as_chunks::<2>().0 {
+        let s = i16::from_le_bytes(chunk) as f64 / 32768.0;
         sum_sq += s * s;
     }
     let rms = (sum_sq / samples as f64).sqrt();

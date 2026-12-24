@@ -424,4 +424,26 @@ export interface DiagnosticReport {
   checks: DiagnosticCheck[];
 }
 
+export interface DesktopUpdateInfo {
+  current_version: string;
+  update_available: boolean;
+  latest_version: string | null;
+  release_date: string | null;
+  release_notes: string | null;
+  checked_at_ms: number;
+}
+
+export interface DesktopUpdateProgress {
+  stage: 'downloading' | 'installing' | 'restarting' | string;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  percent: number | null;
+}
+
+export interface DesktopUpdateInstallResult {
+  installed: boolean;
+  version: string | null;
+  message: string;
+}
+
 export type TranslateFn = (key: string, params?: Record<string, string | number>) => string;

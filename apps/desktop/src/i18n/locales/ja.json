@@ -371,5 +371,17 @@
   "prefs.soundCues": "音声・タスク通知音",
   "prefs.customInstructions": "カスタム指示",
   "prefs.customInstructionsPlaceholder": "例：簡潔に回答し、ショートカットキーを優先する。",
-  "prefs.customInstructionsHint": "安全ルールは上書きできません。"
+  "prefs.customInstructionsHint": "安全ルールは上書きできません。",
+  "updater.title": "ソフトウェアアップデート",
+  "updater.check": "確認",
+  "updater.install": "ダウンロードして再起動",
+  "updater.status.idle": "署名付き自動更新が有効です",
+  "updater.status.checking": "更新を確認中…",
+  "updater.status.upToDate": "最新バージョンです",
+  "updater.status.available": "バージョン {version} が利用可能です",
+  "updater.status.downloading": "更新をダウンロード中…",
+  "updater.status.installing": "更新をインストール中…",
+  "updater.status.restarting": "MateDive を再起動中…",
+  "updater.busyHint": "更新前に実行中のタスクを停止してください。",
+  "updater.signedHint": "インストール時に Ed25519 署名を検証します。"
 }

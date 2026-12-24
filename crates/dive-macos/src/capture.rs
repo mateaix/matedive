@@ -286,7 +286,7 @@ pub fn downscale_bgra(src: &[u8], src_w: u32, src_h: u32, max_edge: u32) -> (Vec
 pub fn bgra_to_rgb(bgra: &[u8]) -> Vec<u8> {
     let px = bgra.len() / 4;
     let mut rgb = Vec::with_capacity(px * 3);
-    for c in bgra.chunks_exact(4) {
+    for c in bgra.as_chunks::<4>().0 {
         rgb.push(c[2]);
         rgb.push(c[1]);
         rgb.push(c[0]);

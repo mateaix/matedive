@@ -237,7 +237,7 @@ pub fn encode_bgra_jpeg(
         return Err(format!("BGRA buffer too short: {} < {}", bgra.len(), needed));
     }
     let mut rgb = Vec::with_capacity(px_count * 3);
-    for px in bgra[..needed].chunks_exact(4) {
+    for px in bgra[..needed].as_chunks::<4>().0 {
         rgb.push(px[2]);
         rgb.push(px[1]);
         rgb.push(px[0]);

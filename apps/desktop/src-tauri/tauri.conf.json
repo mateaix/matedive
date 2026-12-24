@@ -48,6 +48,7 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": "all",
     "icon": [
       "icons/32x32.png",
@@ -71,6 +72,18 @@
       },
       "nsis": {
         "installMode": "currentUser"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEQ5N0ZBNERCQ0JEODU5M0EKUldRNldkakwyNlIvMmFQQnhFME9iNnBOdFNPVmd0ZW5tN1BqQjNlT2MyM3ZQNVhOcStCRUFhRHkK",
+      "requireSignedVersion": true,
+      "endpoints": [
+        "https://github.com/mateaix/matedive/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
       }
     }
   }

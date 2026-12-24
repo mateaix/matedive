@@ -27,6 +27,9 @@ jobs:
             label: Linux-x86_64
             bundles: deb,appimage
     steps:
+      - name: Configure git LF line endings
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v4
 
       - name: Install Linux system dependencies
@@ -61,13 +64,24 @@ jobs:
 
       - name: Build Tauri bundles
         working-directory: apps/desktop
-        run: npx tauri build --bundles ${{ matrix.bundles }}
+        shell: bash
+        env:
+          NO_STRIP: "true"
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
+            npx tauri build --bundles ${{ matrix.bundles }}
+          else
+            npx tauri build --bundles ${{ matrix.bundles }} --config '{"bundle":{"createUpdaterArtifacts":false}}'
+          fi
 
       - name: Stage release artifacts
         shell: bash
         run: |
           mkdir -p dist-artifacts
-          find target/release/bundle -type f \( -name '*.dmg' -o -name '*.msi' -o -name '*.exe' -o -name '*.deb' -o -name '*.AppImage' \) -exec cp {} dist-artifacts/ \;
+          find target/release/bundle -type f \( -name '*.dmg' -o -name '*.app.tar.gz' -o -name '*.msi' -o -name '*.exe' -o -name '*.deb' -o -name '*.AppImage' -o -name '*.sig' \) -exec cp {} dist-artifacts/ \;
           ls -lh dist-artifacts/
 
       - name: Upload bundle artifact

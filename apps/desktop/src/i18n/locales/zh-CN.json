@@ -371,5 +371,17 @@
   "prefs.soundCues": "语音与任务提示音",
   "prefs.customInstructions": "全局偏好指令",
   "prefs.customInstructionsPlaceholder": "例如：回答尽量简洁，优先使用快捷键完成操作。",
-  "prefs.customInstructionsHint": "无法覆盖安全规则与审批门禁。"
+  "prefs.customInstructionsHint": "无法覆盖安全规则与审批门禁。",
+  "updater.title": "软件更新",
+  "updater.check": "检查更新",
+  "updater.install": "下载并重启",
+  "updater.status.idle": "已启用签名自动更新",
+  "updater.status.checking": "正在检查更新…",
+  "updater.status.upToDate": "已是最新版本",
+  "updater.status.available": "发现新版本 {version}",
+  "updater.status.downloading": "正在下载更新…",
+  "updater.status.installing": "正在安装更新…",
+  "updater.status.restarting": "正在重启 MateDive…",
+  "updater.busyHint": "请先停止当前任务再执行更新。",
+  "updater.signedHint": "安装前校验 Ed25519 签名。"
 }

@@ -427,7 +427,7 @@ pub fn resample_pcm16(pcm: &[u8], src_rate: u32, dst_rate: u32) -> Vec<u8> {
         return pcm.to_vec();
     }
     let src_samples: Vec<f32> =
-        pcm.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32).collect();
+        pcm.as_chunks::<2>().0.iter().map(|&c| i16::from_le_bytes(c) as f32).collect();
     let dst_len = ((src_samples.len() as u64 * dst_rate as u64) / src_rate as u64) as usize;
     let mut out = Vec::with_capacity(dst_len * 2);
     for i in 0..dst_len {

@@ -84,6 +84,8 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let kill =
         MenuItem::with_id(app, "kill_switch", "Emergency Stop (Esc ×2)", true, None::<&str>)?;
     let sep3 = PredefinedMenuItem::separator(app)?;
+    let check_updates =
+        MenuItem::with_id(app, "check_updates", "Check for Updates...", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit MateDive", true, None::<&str>)?;
 
     let menu = Menu::with_items(
@@ -99,6 +101,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             &clear_ann,
             &kill,
             &sep3,
+            &check_updates,
             &quit,
         ],
     )?;
@@ -154,6 +157,12 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 }
                 "kill_switch" => {
                     crate::emergency_stop(app, "tray emergency stop");
+                }
+                "check_updates" => {
+                    if let Err(err) = show_assistant(app) {
+                        eprintln!("MateDive show warning: {err}");
+                    }
+                    let _ = app.emit_to("main", "updater://check-requested", true);
                 }
                 "quit" => app.exit(0),
                 _ => {}

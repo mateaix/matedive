@@ -20,6 +20,7 @@ interface ControlDeckProps {
   microphoneOn: boolean;
   attached: boolean;
   keepLocal: boolean;
+  updateAvailable?: boolean;
   activeTab?: DeckTab;
   onTabChange?: (tab: DeckTab) => void;
   sessionScrollSignal?: number;
@@ -86,7 +87,14 @@ export function ControlDeck(props: ControlDeckProps) {
               buttons.current[next]?.focus();
             }}
           >
-            <Icon aria-hidden="true" size={15} />{t(`deck.tab.${key}`)}
+            <Icon aria-hidden="true" size={15} />
+            {t(`deck.tab.${key}`)}
+            {key === 'settings' && props.updateAvailable && (
+              <span
+                aria-hidden="true"
+                className="ml-1 inline-block h-1.5 w-1.5 rounded-full bg-emerald-400"
+              />
+            )}
           </button>
         ))}
       </div>

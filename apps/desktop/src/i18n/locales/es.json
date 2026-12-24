@@ -371,5 +371,17 @@
   "prefs.soundCues": "Tonos de voz y tareas",
   "prefs.customInstructions": "Instrucciones personalizadas",
   "prefs.customInstructionsPlaceholder": "Ej.: Responde de forma concisa y prioriza atajos de teclado.",
-  "prefs.customInstructionsHint": "Nunca anula las reglas de seguridad."
+  "prefs.customInstructionsHint": "Nunca anula las reglas de seguridad.",
+  "updater.title": "Actualizaciones",
+  "updater.check": "Buscar",
+  "updater.install": "Descargar y reiniciar",
+  "updater.status.idle": "Actualizaciones automáticas firmadas listas",
+  "updater.status.checking": "Buscando actualizaciones…",
+  "updater.status.upToDate": "Estás al día",
+  "updater.status.available": "Versión {version} disponible",
+  "updater.status.downloading": "Descargando actualización…",
+  "updater.status.installing": "Instalando actualización…",
+  "updater.status.restarting": "Reiniciando MateDive…",
+  "updater.busyHint": "Detén la tarea activa antes de actualizar.",
+  "updater.signedHint": "Firma Ed25519 verificada al instalar."
 }

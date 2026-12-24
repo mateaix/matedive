@@ -108,13 +108,15 @@ fn normalize_ximage_to_bgra(
     }
     if byte_order == ImageOrder::LSB_FIRST {
         let mut out = raw[..needed].to_vec();
-        for px in out.chunks_exact_mut(4) {
+        for px in out.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
         Ok(out)
     } else {
         let mut out = vec![0u8; needed];
-        for (src, dst) in raw[..needed].chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+        for (src, dst) in
+            raw[..needed].as_chunks::<4>().0.iter().zip(out.as_chunks_mut::<4>().0.iter_mut())
+        {
             // MSB_FIRST: xRGB -> BGRA
             dst[0] = src[3];
             dst[1] = src[2];

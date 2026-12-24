@@ -6,6 +6,7 @@ mod overlay;
 mod servers;
 mod storage;
 mod tray;
+mod updater;
 mod voice;
 
 use dive_capture::{CaptureScope, TargetBinding};
@@ -288,6 +289,7 @@ pub struct AppState {
     pub settings: Mutex<PersistedSettings>,
     pub talk: Arc<TalkGuard>,
     pub input_arbiter: Arc<dive_safety::InputArbiter>,
+    pub updater_busy: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(target_os = "macos")]
     pub _event_tap: Mutex<Option<dive_macos::MacInputTap>>,
     pub summon_trigger: Arc<std::sync::atomic::AtomicU8>,
@@ -313,7 +315,7 @@ pub(crate) fn projected_secure_rects(
         .collect()
 }
 
-fn require_window(win: &WebviewWindow, expected: &str) -> Result<(), String> {
+pub(crate) fn require_window(win: &WebviewWindow, expected: &str) -> Result<(), String> {
     if win.label() != expected {
         return Err(format!("command restricted to `{expected}` window"));
     }
@@ -1098,6 +1100,9 @@ async fn run_agent_prompt(
         }
     });
 
+    if state.updater_busy.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("Cannot start a task while an update is being installed.".to_string());
+    }
     let busy = dive_runtime::BusyGuard::try_acquire(state.session.agent_busy.clone())?;
     if !state.session.kill_switch.is_killed() && state.session.is_interrupted() {
         state.session.clear_interrupt();
@@ -2743,12 +2748,14 @@ pub fn run() {
         },
     )));
     let talk = Arc::new(TalkGuard::new());
+    let updater_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let input_arbiter =
         Arc::new(dive_safety::InputArbiter::new(persisted.pointer_tolerance.into_safety()));
     input_arbiter.set_type_while_working(persisted.type_while_working.is_automatic());
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState {
             session: session.clone(),
             overlay: overlay.clone(),
@@ -2764,6 +2771,7 @@ pub fn run() {
             settings: Mutex::new(persisted),
             talk: talk.clone(),
             input_arbiter,
+            updater_busy,
             #[cfg(target_os = "macos")]
             _event_tap: Mutex::new(None),
             summon_trigger: summon_trigger.clone(),
@@ -3081,7 +3089,9 @@ pub fn run() {
             dock_hud_below_system_settings,
             start_app_bundle_drag,
             recenter_hud,
-            toggle_assistant_window
+            toggle_assistant_window,
+            updater::check_desktop_update,
+            updater::install_desktop_update
         ])
         .build(tauri::generate_context!())
         .expect("error while building MateDive desktop")

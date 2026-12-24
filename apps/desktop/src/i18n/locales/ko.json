@@ -371,5 +371,17 @@
   "prefs.soundCues": "음성 및 작업 알림음",
   "prefs.customInstructions": "사용자 지정 지침",
   "prefs.customInstructionsPlaceholder": "예: 간결하게 답변하고 단축키 사용을 우선합니다.",
-  "prefs.customInstructionsHint": "보안 규칙을 재정의할 수 없습니다."
+  "prefs.customInstructionsHint": "보안 규칙을 재정의할 수 없습니다.",
+  "updater.title": "소프트웨어 업데이트",
+  "updater.check": "확인",
+  "updater.install": "다운로드 및 재시작",
+  "updater.status.idle": "서명된 자동 업데이트 준비됨",
+  "updater.status.checking": "업데이트 확인 중…",
+  "updater.status.upToDate": "최신 버전입니다",
+  "updater.status.available": "버전 {version} 사용 가능",
+  "updater.status.downloading": "업데이트 다운로드 중…",
+  "updater.status.installing": "업데이트 설치 중…",
+  "updater.status.restarting": "MateDive 재시작 중…",
+  "updater.busyHint": "업데이트 전에 실행 중인 작업을 중지하세요.",
+  "updater.signedHint": "설치 시 Ed25519 서명을 검증합니다."
 }

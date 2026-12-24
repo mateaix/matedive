@@ -49,7 +49,7 @@ pub fn resample_pcm16_mono(pcm: &[u8], src_rate: u32, dst_rate: u32) -> Vec<u8> 
         return pcm[..(pcm.len() & !1)].to_vec();
     }
     let src_samples: Vec<f32> =
-        pcm.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32).collect();
+        pcm.as_chunks::<2>().0.iter().map(|&c| i16::from_le_bytes(c) as f32).collect();
     let dst_len = ((src_samples.len() as u64 * dst_rate as u64) / src_rate as u64)
         .min(MAX_RESAMPLED_SAMPLES as u64) as usize;
     let mut out = Vec::with_capacity(dst_len * 2);
@@ -438,11 +438,11 @@ impl AudioPlayer {
         };
         let converted = resample_pcm16_mono(slice, rate, self.out_rate);
         let mut q = self.ring.lock();
-        for c in converted.chunks_exact(2) {
+        for &c in converted.as_chunks::<2>().0 {
             if q.len() >= self.max_samples {
                 q.pop_front();
             }
-            q.push_back(i16::from_le_bytes([c[0], c[1]]));
+            q.push_back(i16::from_le_bytes(c));
         }
     }
 
@@ -489,12 +489,11 @@ mod tests {
         }
         let ref_48 = resample_pcm16_mono(&src_pcm, 48_000, 16_000);
         let max_diff = chunked_48
-            .chunks_exact(2)
-            .zip(ref_48.chunks_exact(2))
-            .map(|(a, b)| {
-                (i16::from_le_bytes([a[0], a[1]]) as i32 - i16::from_le_bytes([b[0], b[1]]) as i32)
-                    .abs()
-            })
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(ref_48.as_chunks::<2>().0.iter())
+            .map(|(&a, &b)| (i16::from_le_bytes(a) as i32 - i16::from_le_bytes(b) as i32).abs())
             .max()
             .unwrap_or(0);
         assert!(max_diff <= 2, "boundary phase drift too large: max_diff={max_diff}");
@@ -515,7 +514,7 @@ mod tests {
         );
         // Verify smooth continuity (no boundary spike between adjacent samples).
         let samples_44: Vec<i32> =
-            chunked_44.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as i32).collect();
+            chunked_44.as_chunks::<2>().0.iter().map(|&c| i16::from_le_bytes(c) as i32).collect();
         let max_step = samples_44.windows(2).map(|w| (w[1] - w[0]).abs()).max().unwrap_or(0);
         assert!(max_step < 4000, "unexpected discontinuity spike in 44.1k stream: {max_step}");
 

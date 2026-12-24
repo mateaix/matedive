@@ -39,6 +39,9 @@ import type {
   AuditEvent,
   BudgetStatus,
   ControlPlaneStatus,
+  DesktopUpdateInfo,
+  DesktopUpdateInstallResult,
+  DesktopUpdateProgress,
   DiscoveryReport,
   GovStartInfo,
   HotkeyStatus,
@@ -85,6 +88,7 @@ import { PermissionsAndTargetPanel } from './panels/PermissionsAndTargetPanel';
 import { ProviderPanel } from './panels/ProviderPanel';
 import { ReadinessPanel } from './panels/ReadinessPanel';
 import { TakeoverBanner } from './panels/TakeoverBanner';
+import { UpdatePanel } from './panels/UpdatePanel';
 import { VoicePanel } from './panels/VoicePanel';
 
 const MODES: Array<{ id: string; labelKey: string }> = [
@@ -149,6 +153,13 @@ export function FloatingAssistant() {
   const [appNotes, setAppNotes] = useState<Record<string, AppNote[]>>({});
   const [capabilities, setCapabilities] = useState<PlatformCapabilities | null>(null);
   const [assistantPrefs, setAssistantPrefs] = useState<AssistantPreferences | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<DesktopUpdateInfo | null>(null);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateInstalling, setUpdateInstalling] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<DesktopUpdateProgress | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const updateBusyRef = useRef(false);
+  const updateAutoCheckedRef = useRef(false);
   const soundCuesRef = useRef(true);
   const prevTakeoverActiveRef = useRef(false);
   const prefsSeqRef = useRef(0);
@@ -374,6 +385,90 @@ export function FloatingAssistant() {
       unlistenErr?.();
     };
   }, []);
+
+  const handleCheckUpdate = useCallback(async (silent = false) => {
+    if (!isTauriHost() || updateBusyRef.current) return;
+    updateBusyRef.current = true;
+    if (!silent) {
+      setUpdateChecking(true);
+      setUpdateError(null);
+    }
+    try {
+      const res = await invoke<DesktopUpdateInfo>('check_desktop_update');
+      setUpdateInfo(res);
+      if (!silent) setUpdateError(null);
+    } catch (err) {
+      if (!silent) setUpdateError(String(err));
+    } finally {
+      updateBusyRef.current = false;
+      if (!silent) setUpdateChecking(false);
+    }
+  }, []);
+
+  const handleInstallUpdate = useCallback(async () => {
+    if (!isTauriHost() || updateBusyRef.current) return;
+    updateBusyRef.current = true;
+    setUpdateInstalling(true);
+    setUpdateError(null);
+    setUpdateProgress({
+      stage: 'downloading',
+      downloaded_bytes: 0,
+      total_bytes: null,
+      percent: 0,
+    });
+    try {
+      const res = await invoke<DesktopUpdateInstallResult>('install_desktop_update');
+      if (!res.installed) {
+        setUpdateInstalling(false);
+        setUpdateProgress(null);
+        setUpdateInfo((prev) =>
+          prev ? { ...prev, update_available: false, latest_version: null } : prev,
+        );
+      }
+    } catch (err) {
+      setUpdateInstalling(false);
+      setUpdateProgress(null);
+      setUpdateError(String(err));
+    } finally {
+      updateBusyRef.current = false;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isTauriHost()) return;
+    let cancelled = false;
+    let unlistenProgress: (() => void) | undefined;
+    let unlistenReq: (() => void) | undefined;
+    void listen<DesktopUpdateProgress>('updater://progress', (ev) => {
+      if (!cancelled) setUpdateProgress(ev.payload);
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenProgress = fn;
+    });
+    void listen<boolean>('updater://check-requested', () => {
+      if (cancelled) return;
+      setExpanded(true);
+      setDeckTab('settings');
+      void handleCheckUpdate(false);
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenReq = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlistenProgress?.();
+      unlistenReq?.();
+    };
+  }, [handleCheckUpdate]);
+
+  useEffect(() => {
+    if (!attached || !isTauriHost() || updateAutoCheckedRef.current) return;
+    const timer = window.setTimeout(() => {
+      updateAutoCheckedRef.current = true;
+      void handleCheckUpdate(true);
+    }, 6_000);
+    return () => window.clearTimeout(timer);
+  }, [attached, handleCheckUpdate]);
 
   useEffect(() => {
     if (!isTauriHost()) return;
@@ -1625,6 +1720,7 @@ export function FloatingAssistant() {
           microphoneOn={microphoneOn}
           attached={attached}
           keepLocal={Boolean(status?.keep_local)}
+          updateAvailable={Boolean(updateInfo?.update_available)}
           activeTab={deckTab}
           onTabChange={setDeckTab}
           sessionScrollSignal={sessionScrollSignal}
@@ -1864,6 +1960,18 @@ export function FloatingAssistant() {
             await invoke('clear_task_memory');
             await refresh();
           }}
+          t={t}
+        />
+        <UpdatePanel
+          info={updateInfo}
+          checking={updateChecking}
+          installing={updateInstalling}
+          progress={updateProgress}
+          error={updateError}
+          agentBusy={Boolean(running || status?.agent_busy)}
+          disabled={!attached || !isTauriHost()}
+          onCheck={() => void handleCheckUpdate(false)}
+          onInstall={() => void handleInstallUpdate()}
           t={t}
         />
 <HotkeysPanel

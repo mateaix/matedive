@@ -215,13 +215,15 @@ rm -rf "$BUNDLE_DIR/macos" "$BUNDLE_DIR/dmg"
 echo "[release-mac] Running Tauri build..."
 (
   # Unset notarization credentials inside tauri build so we perform a single
-  # deterministic sign -> verify -> notarize -> staple -> spctl pass afterward.
+  # deterministic sign -> verify -> notarize -> staple -> spctl pass afterward,
+  # and defer updater archive creation until AFTER MateDive.app is stapled.
   unset APPLE_ID APPLE_PASSWORD APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
   unset APPLE_NOTARY_PROFILE APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_PATH
   if [[ "$ALLOW_UNSIGNED" == true ]]; then
     unset APPLE_SIGNING_IDENTITY APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD
   fi
-  npm --prefix "$DESKTOP_DIR" run tauri -- build --bundles "$BUNDLES"
+  npm --prefix "$DESKTOP_DIR" run tauri -- build --bundles "$BUNDLES" \
+    --config '{"bundle":{"createUpdaterArtifacts":false}}'
 )
 
 APP_PATH="$BUNDLE_DIR/macos/MateDive.app"
@@ -293,6 +295,7 @@ if [[ "$ALLOW_UNSIGNED" == false ]]; then
     verify_dmg_signature "$dmg"
   done
 
+  MAC_NOTARIZED=false
   if [[ "$SKIP_NOTARIZE" == false ]]; then
     if has_notarize_creds; then
       echo "[release-mac] Notarizing and stapling..."
@@ -301,11 +304,42 @@ if [[ "$ALLOW_UNSIGNED" == false ]]; then
         NOTARIZE_TARGETS+=(${DMG_FILES[@]+"${DMG_FILES[@]}"})
       fi
       bash "$SCRIPT_DIR/desktop-notarize-macos.sh" "${NOTARIZE_TARGETS[@]}"
+      MAC_NOTARIZED=true
     else
       echo "[release-mac] WARN: Developer ID signed, notarization skipped (no credentials in env)."
     fi
   else
     echo "[release-mac] Notarization skipped (--skip-notarize)."
+  fi
+
+  # Package & Ed25519-sign macOS updater bundle (.app.tar.gz + .sig) only from a notarized & stapled app.
+  UPDATER_KEY_PATH="${TAURI_SIGNING_PRIVATE_KEY_PATH:-}"
+  if [[ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" && -z "$UPDATER_KEY_PATH" && -f "$HOME/.tauri/matedive.key" ]]; then
+    UPDATER_KEY_PATH="$HOME/.tauri/matedive.key"
+  fi
+  if [[ "$MAC_NOTARIZED" == true && ( -n "${TAURI_SIGNING_PRIVATE_KEY:-}" || ( -n "$UPDATER_KEY_PATH" && -f "$UPDATER_KEY_PATH" ) ) ]]; then
+    ARCH_LABEL="aarch64"
+    [[ "$(uname -m)" == "x86_64" ]] && ARCH_LABEL="x64"
+    UPDATER_TAR="$BUNDLE_DIR/macos/MateDive_${EXPECTED_VERSION}_${ARCH_LABEL}.app.tar.gz"
+    UPDATER_SIG="${UPDATER_TAR}.sig"
+    rm -f "$UPDATER_TAR" "$UPDATER_SIG"
+    echo "[release-mac] Packaging signed updater archive: $(basename "$UPDATER_TAR")"
+    COPYFILE_DISABLE=1 tar -czf "$UPDATER_TAR" -C "$(dirname "$APP_PATH")" "$(basename "$APP_PATH")"
+    SIGN_PASS="${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}"
+    if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
+      env -u TAURI_SIGNING_PRIVATE_KEY_PATH TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$SIGN_PASS" \
+        "$DESKTOP_DIR/node_modules/.bin/tauri" signer sign --app-version "$EXPECTED_VERSION" "$UPDATER_TAR" >/dev/null
+    else
+      env -u TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$SIGN_PASS" \
+        "$DESKTOP_DIR/node_modules/.bin/tauri" signer sign --app-version "$EXPECTED_VERSION" -f "$UPDATER_KEY_PATH" "$UPDATER_TAR" >/dev/null
+    fi
+    if [[ ! -s "$UPDATER_TAR" || ! -s "$UPDATER_SIG" ]]; then
+      echo "[release-mac] ERROR: Signed updater archive or .sig missing/empty." >&2
+      exit 1
+    fi
+    echo "[release-mac] Updater archive ready: $(basename "$UPDATER_TAR") + .sig"
+  else
+    echo "[release-mac] WARN: No Tauri updater signing key found; skipping .app.tar.gz generation."
   fi
 fi
 

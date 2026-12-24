@@ -64,7 +64,7 @@ impl CaptureBackend for SequenceCapture {
         let mut rgb = vec![0u8; 64 * 40 * 3];
         // Ensure each frame differs slightly so change detection always marks it changed.
         let shade = ((seq * 19) % 250) as u8;
-        for px in rgb.chunks_exact_mut(3) {
+        for px in rgb.as_chunks_mut::<3>().0 {
             px[0] = shade;
             px[1] = 24;
             px[2] = 48;

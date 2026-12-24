@@ -371,5 +371,17 @@
   "prefs.soundCues": "Voice & task chimes",
   "prefs.customInstructions": "Custom instructions",
   "prefs.customInstructionsPlaceholder": "E.g. Reply concisely in English. Prefer keyboard shortcuts.",
-  "prefs.customInstructionsHint": "Never overrides safety rules."
+  "prefs.customInstructionsHint": "Never overrides safety rules.",
+  "updater.title": "Software updates",
+  "updater.check": "Check",
+  "updater.install": "Download & restart",
+  "updater.status.idle": "Signed automatic updates ready",
+  "updater.status.checking": "Checking for updates…",
+  "updater.status.upToDate": "You're up to date",
+  "updater.status.available": "Version {version} available",
+  "updater.status.downloading": "Downloading update…",
+  "updater.status.installing": "Installing update…",
+  "updater.status.restarting": "Restarting MateDive…",
+  "updater.busyHint": "Stop the active task before updating.",
+  "updater.signedHint": "Ed25519 signature verified on install."
 }
