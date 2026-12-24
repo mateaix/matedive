@@ -3,6 +3,7 @@ use crate::links::validate_open_target;
 use crate::types::{AxElement, CoordinateSpace, MouseButton, Platform, Point, Rect};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use unicode_normalization::UnicodeNormalization;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -98,16 +99,23 @@ pub enum Command {
 }
 
 /// Strips URL query strings, fragments, userinfo (`user:pass@`, including nested `://`),
-/// and opaque non-`://` scheme payloads (`mailto:`, `data:`) for privacy-safe debug logs.
-fn sanitize_open_target_for_debug(raw: &str) -> String {
-    let without_qf = raw.split(['?', '#']).next().unwrap_or("");
-    if !without_qf.contains("://") {
-        if let Some((scheme, rest)) = without_qf.split_once(':') {
-            let lower = scheme.to_ascii_lowercase();
-            if matches!(lower.as_str(), "mailto" | "data" | "javascript" | "file") {
-                return format!("{scheme}:<redacted len={}>", rest.chars().count());
-            }
+/// and opaque/local scheme payloads (`mailto:`, `data:`, `javascript:`, `file:`) after
+/// trimming and NFKC folding so debug/audit/confirm strings stay aligned with `validate_open_target`.
+pub fn sanitize_open_target_for_debug(raw: &str) -> String {
+    let folded: String = raw.nfkc().collect();
+    let trimmed = folded.trim();
+    let without_qf = trimmed.split(['?', '#']).next().unwrap_or("");
+    if let Some((scheme, rest)) = without_qf.split_once(':')
+        && !scheme.is_empty()
+        && !scheme.contains('/')
+        && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        let lower = scheme.to_ascii_lowercase();
+        if matches!(lower.as_str(), "mailto" | "data" | "javascript" | "file") {
+            return format!("{lower}:<redacted len={}>", rest.chars().count());
         }
+    }
+    if !without_qf.contains("://") {
         return without_qf.to_string();
     }
     let mut out = String::with_capacity(without_qf.len());
@@ -116,13 +124,8 @@ fn sanitize_open_target_for_debug(raw: &str) -> String {
         let rest_start = scheme_pos + 3;
         out.push_str(&cursor[..rest_start]);
         let rest = &cursor[rest_start..];
-        let next_nested = rest.find("://");
-        let auth_end = match (rest.find('/'), next_nested) {
-            (Some(slash), Some(nested)) => slash.min(nested),
-            (Some(slash), None) => slash,
-            (None, Some(nested)) => nested,
-            (None, None) => rest.len(),
-        };
+        let auth_limit = rest.find("://").unwrap_or(rest.len());
+        let auth_end = rest[..auth_limit].find('/').unwrap_or(auth_limit);
         let authority = &rest[..auth_end];
         if let Some(at_pos) = authority.rfind('@') {
             out.push_str("***@");

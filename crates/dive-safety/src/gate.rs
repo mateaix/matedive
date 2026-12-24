@@ -176,9 +176,9 @@ impl SafetyGate {
                     return deny_match_to_verdict(m);
                 }
                 if cfg.require_confirm_for_all_mutations {
-                    let base = target.split(['?', '#']).next().unwrap_or("");
+                    let safe = dive_protocol::command::sanitize_open_target_for_debug(target);
                     return Verdict::Confirm {
-                        reason: format!("policy confirm: open {}", crate::redact(base, &[])),
+                        reason: format!("policy confirm: open {}", crate::redact(&safe, &[])),
                     };
                 }
                 Verdict::Allow

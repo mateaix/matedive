@@ -13,6 +13,11 @@ impl Mapping {
     pub fn new(display: DisplayGeometry, shot_width: u32, shot_height: u32) -> Option<Self> {
         if shot_width == 0
             || shot_height == 0
+            || !display.width_pt.is_finite()
+            || !display.height_pt.is_finite()
+            || !display.scale.is_finite()
+            || !display.origin.x.is_finite()
+            || !display.origin.y.is_finite()
             || display.width_pt <= 0.0
             || display.height_pt <= 0.0
             || display.scale <= 0.0

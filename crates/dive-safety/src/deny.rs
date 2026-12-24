@@ -300,6 +300,7 @@ static WIN_DENY_PATTERNS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|
         ("windows format drive", Regex::new(r"(?i)\bformat(\.com)?\s+[a-z]:").unwrap()),
         ("windows rd/rmdir /s", Regex::new(r"(?i)\b(rd|rmdir)(\.exe)?\s+[^\n]*/s").unwrap()),
         ("windows del /f /s", Regex::new(r"(?i)\bdel(\.exe)?\s+[^\n]*/[fs]").unwrap()),
+        ("windows reg delete", Regex::new(r"(?i)\breg(\.exe)?\s+delete\b").unwrap()),
     ]
 });
 

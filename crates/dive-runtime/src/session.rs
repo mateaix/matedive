@@ -1384,8 +1384,8 @@ impl Session {
                 format!("el_type(#{n}, {} chars)", text.chars().count())
             }
             Command::Open { target } => {
-                let sanitized = target.split(['?', '#']).next().unwrap_or("");
-                format!("open({})", dive_safety::redact(sanitized, &[]))
+                let safe = dive_protocol::command::sanitize_open_target_for_debug(target);
+                format!("open({})", dive_safety::redact(&safe, &[]))
             }
             Command::Move { x, y } => format!("move({x:.0},{y:.0})"),
             Command::Click { x, y, button, count } => {

@@ -150,35 +150,279 @@ pub trait TtsProvider: Send + Sync {
     async fn synthesize(&self, text: &str, locale: Locale) -> Result<Vec<u8>, TtsError>;
 }
 
-/// Strips control chars, Unicode bidi/zero-width chars, and macOS `say(1)` inline
-/// `[[...]]` speech directives, collapsing whitespace before capping length.
-pub fn sanitize_tts_text(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_control()
-                || matches!(
-                    c,
-                    '\u{200b}'..='\u{200f}'
-                        | '\u{2028}'..='\u{202e}'
-                        | '\u{2060}'..='\u{2069}'
-                        | '\u{feff}'
-                )
-            {
-                ' '
-            } else {
-                c
+fn is_word_boundary_before(b: &[u8], idx: usize) -> bool {
+    idx == 0 || !b[idx - 1].is_ascii_alphanumeric()
+}
+
+fn match_ci(b: &[u8], idx: usize, kw: &[u8]) -> bool {
+    b.len() >= idx + kw.len() && b[idx..idx + kw.len()].eq_ignore_ascii_case(kw)
+}
+
+fn take_while(b: &[u8], start: usize, pred: fn(u8) -> bool) -> usize {
+    let mut j = start;
+    while j < b.len() && pred(b[j]) {
+        j += 1;
+    }
+    j
+}
+
+fn is_tok_alnum_ud(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'-'
+}
+
+fn is_tok_alnum_dash(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'-'
+}
+
+fn is_tok_alnum(c: u8) -> bool {
+    c.is_ascii_alphanumeric()
+}
+
+fn is_tok_alnum_u(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_'
+}
+
+fn is_tok_upper_num(c: u8) -> bool {
+    c.is_ascii_uppercase() || c.is_ascii_digit()
+}
+
+fn match_secret_prefix_end(b: &[u8], idx: usize) -> Option<usize> {
+    if !is_word_boundary_before(b, idx) {
+        return None;
+    }
+    let rest = &b[idx..];
+    // JWT: eyJ...{8,}.eyJ...{8,}....{8,}
+    if rest.starts_with(b"eyJ") {
+        let p1 = take_while(b, idx + 3, is_tok_alnum_ud);
+        if p1 - (idx + 3) >= 8 && b.get(p1) == Some(&b'.') && b[p1 + 1..].starts_with(b"eyJ") {
+            let p2 = take_while(b, p1 + 4, is_tok_alnum_ud);
+            if p2 - (p1 + 4) >= 8 && b.get(p2) == Some(&b'.') {
+                let p3 = take_while(b, p2 + 1, is_tok_alnum_ud);
+                if p3 - (p2 + 1) >= 8 {
+                    return Some(p3);
+                }
             }
-        })
-        .collect();
+        }
+    }
+    type PrefixSpec = (&'static [u8], usize, fn(u8) -> bool);
+    let specs: &[PrefixSpec] = &[
+        (b"github_pat_", 20, is_tok_alnum_u),
+        (b"sk-", 12, is_tok_alnum_ud),
+        (b"AIza", 20, is_tok_alnum_ud),
+        (b"AKIA", 16, is_tok_upper_num),
+        (b"xoxb-", 10, is_tok_alnum_dash),
+        (b"xoxp-", 10, is_tok_alnum_dash),
+        (b"xoxa-", 10, is_tok_alnum_dash),
+        (b"xoxr-", 10, is_tok_alnum_dash),
+        (b"xoxs-", 10, is_tok_alnum_dash),
+        (b"vck_", 12, is_tok_alnum_ud),
+        (b"ghp_", 20, is_tok_alnum),
+        (b"gho_", 20, is_tok_alnum),
+        (b"ghu_", 20, is_tok_alnum),
+        (b"ghs_", 20, is_tok_alnum),
+        (b"ghr_", 20, is_tok_alnum),
+    ];
+    for &(prefix, min_tail, pred) in specs {
+        if rest.starts_with(prefix) {
+            let end = take_while(b, idx + prefix.len(), pred);
+            if end - (idx + prefix.len()) >= min_tail {
+                return Some(end);
+            }
+        }
+    }
+    None
+}
+
+fn consume_secret_value(b: &[u8], start: usize) -> (usize, Option<char>) {
+    if start >= b.len() {
+        return (start, None);
+    }
+    let first = b[start];
+    if first == b'"' || first == b'\'' {
+        let mut j = start + 1;
+        while j < b.len() {
+            if b[j] == b'\\' && j + 1 < b.len() {
+                j += 2;
+                continue;
+            }
+            if b[j] == first {
+                return (j + 1, Some(first as char));
+            }
+            j += 1;
+        }
+        return (j, None);
+    }
+    let mut j = start;
+    while j < b.len()
+        && !b[j].is_ascii_whitespace()
+        && !matches!(b[j], b',' | b';' | b'&' | b'}' | b']' | b'"' | b'\'')
+    {
+        j += 1;
+    }
+    (j, None)
+}
+
+fn match_kv_secret_prefix_end(b: &[u8], idx: usize) -> Option<usize> {
+    if !is_word_boundary_before(b, idx) {
+        return None;
+    }
+    const KEYS: &[&[u8]] = &[
+        b"refresh_token",
+        b"session_token",
+        b"access_token",
+        b"bearer_token",
+        b"client_secret",
+        b"private_key",
+        b"passphrase",
+        b"api_secret",
+        b"auth_token",
+        b"password",
+        b"api_key",
+        b"api-key",
+        b"passwd",
+        b"apikey",
+        b"secret",
+        b"token",
+        b"pwd",
+    ];
+    for &kw in KEYS {
+        if !match_ci(b, idx, kw) {
+            continue;
+        }
+        let mut j = idx + kw.len();
+        if j < b.len() && (b[j] == b'"' || b[j] == b'\'') {
+            j += 1;
+        }
+        while j < b.len() && b[j] == b' ' {
+            j += 1;
+        }
+        if j < b.len() && (b[j] == b':' || b[j] == b'=') {
+            j += 1;
+            while j < b.len() && b[j] == b' ' {
+                j += 1;
+            }
+            if j < b.len() {
+                return Some(j);
+            }
+        }
+    }
+    None
+}
+
+fn redact_tts_secrets(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < b.len() {
+        // 1. URL userinfo (scheme://user:pass@host)
+        if b[i..].starts_with(b"://") {
+            out.push_str("://");
+            i += 3;
+            let mut j = i;
+            let mut last_at = None;
+            while j < b.len()
+                && !b[j].is_ascii_whitespace()
+                && !matches!(b[j], b'/' | b'?' | b'#' | b'"' | b'\'')
+            {
+                if b[j] == b'@' {
+                    last_at = Some(j);
+                }
+                j += 1;
+            }
+            if let Some(at_pos) = last_at
+                && b[i..at_pos].contains(&b':')
+            {
+                out.push_str("[redacted]@");
+                i = at_pos + 1;
+                continue;
+            }
+            continue;
+        }
+        // 2. Key-value secret (password=..., api_key:..., JSON "secret":"...")
+        if let Some(val_start) = match_kv_secret_prefix_end(b, i) {
+            out.push_str(&text[i..val_start]);
+            let (val_end, quote) = consume_secret_value(b, val_start);
+            if val_end > val_start {
+                if let Some(q) = quote {
+                    out.push(q);
+                    out.push_str("[redacted]");
+                    out.push(q);
+                } else {
+                    out.push_str("[redacted]");
+                }
+                i = val_end;
+                continue;
+            }
+        }
+        // 3. Bearer / Bearer: / Authorization:Bearer (handles repeated "Bearer Bearer <tok>")
+        if is_word_boundary_before(b, i) && match_ci(b, i, b"bearer") {
+            let mut sep = i + 6;
+            while sep < b.len() && (b[sep] == b' ' || b[sep] == b':') {
+                sep += 1;
+            }
+            if sep > i + 6 && sep < b.len() {
+                while match_ci(b, sep, b"bearer") {
+                    let next_after = sep + 6;
+                    let mut next_sep = next_after;
+                    while next_sep < b.len() && (b[next_sep] == b' ' || b[next_sep] == b':') {
+                        next_sep += 1;
+                    }
+                    if next_sep > next_after && next_sep < b.len() {
+                        sep = next_sep;
+                    } else {
+                        break;
+                    }
+                }
+                out.push_str(&text[i..sep]);
+                let (val_end, quote) = consume_secret_value(b, sep);
+                if val_end > sep {
+                    if let Some(q) = quote {
+                        out.push(q);
+                        out.push_str("[redacted]");
+                        out.push(q);
+                    } else {
+                        out.push_str("[redacted]");
+                    }
+                    i = val_end;
+                    continue;
+                }
+            }
+        }
+        // 4. Prefixed API keys, cloud keys, and JWTs anywhere in the text
+        if let Some(end) = match_secret_prefix_end(b, i) {
+            out.push_str("[redacted]");
+            i = end;
+            continue;
+        }
+        // 5. Copy next UTF-8 character safely
+        let ch = text[i..].chars().next().expect("valid UTF-8 char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Strips control chars, removes zero-width/bidi chars before redaction (preventing
+/// split-token bypasses), strips macOS `say(1)` inline `[[...]]` speech directives,
+/// redacts common secret/token shapes in linear time, and collapses whitespace.
+pub fn sanitize_tts_text(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if matches!(
+            c,
+            '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
+        ) {
+            continue;
+        }
+        if c.is_control() {
+            cleaned.push(' ');
+        } else {
+            cleaned.push(c);
+        }
+    }
     let no_directives = cleaned.replace("[[", " ").replace("]]", " ");
-    no_directives
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(MAX_TTS_CHARS)
-        .collect()
+    let collapsed = no_directives.split_whitespace().collect::<Vec<_>>().join(" ");
+    redact_tts_secrets(&collapsed).chars().take(MAX_TTS_CHARS).collect()
 }
 
 /// Instant-interruptible local OS speech synthesizer.

@@ -290,8 +290,8 @@ pub fn safe_command_summary(cmd: &Command) -> String {
         Command::ElementPress { n } => format!("el_press(#{n})"),
         Command::ElementFocus { n } => format!("el_focus(#{n})"),
         Command::Open { target } => {
-            let base = target.split(['?', '#']).next().unwrap_or("");
-            format!("open({})", dive_safety::redact(base, &[]))
+            let safe = dive_protocol::command::sanitize_open_target_for_debug(target);
+            format!("open({})", dive_safety::redact(&safe, &[]))
         }
         Command::Wait { ms } => format!("wait({ms}ms)"),
         Command::Say { text } => format!("say({} chars)", text.chars().count()),
