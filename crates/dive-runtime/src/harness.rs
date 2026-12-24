@@ -45,18 +45,23 @@ const MAX_PREAMBLE_LINES: usize = 8;
 pub const MAX_MUTATING_PER_TURN: usize = 16;
 
 /// Returns `true` for keyboard submissions (`return`/`enter`/`kp_enter`/`numpadenter`,
-/// `control+m`, `control+j`) unless modified solely by `shift` (which typically inserts
+/// `control+m`, `control+j`) and known OS send shortcuts (`shift+command+d`, `option+s`),
+/// merging any held modifiers, unless modified solely by `shift` (which typically inserts
 /// a newline instead of submitting; chords like `cmd+shift+return` still defer).
-fn is_turn_ending_submit(cmd: &Command) -> bool {
+fn is_turn_ending_submit(cmd: &Command, held_keys: &[String]) -> bool {
     match cmd {
         Command::Press { combo } => {
-            if matches!(combo.canonical().as_str(), "control+m" | "control+j") {
+            let effective = crate::guards::merge_held_modifiers(combo, held_keys);
+            if matches!(
+                effective.canonical().as_str(),
+                "control+m" | "control+j" | "shift+command+d" | "option+s"
+            ) {
                 return true;
             }
-            let k = combo.key.trim().to_ascii_lowercase();
+            let k = effective.key.trim().to_ascii_lowercase();
             let is_enter = matches!(k.as_str(), "return" | "enter" | "kp_enter" | "numpadenter");
-            let shift_only = !combo.modifiers.is_empty()
-                && combo.modifiers.iter().all(|m| m.trim().eq_ignore_ascii_case("shift"));
+            let shift_only = !effective.modifiers.is_empty()
+                && effective.modifiers.iter().all(|m| m.trim().eq_ignore_ascii_case("shift"));
             is_enter && !shift_only
         }
         _ => false,
@@ -1483,8 +1488,9 @@ impl Brain {
                 let rec_mutating = rec.command.is_mutating();
                 let defer_after_open =
                     executed && state.can_defer_turn && matches!(rec.command, Command::Open { .. });
-                let defer_after_submit =
-                    executed && state.can_defer_turn && is_turn_ending_submit(&rec.command);
+                let defer_after_submit = executed
+                    && state.can_defer_turn
+                    && is_turn_ending_submit(&rec.command, &held_keys_before);
                 let batch_cap_reached = executed
                     && rec_mutating
                     && state.turn_mutating_cmds.len() >= MAX_MUTATING_PER_TURN;
@@ -1499,7 +1505,7 @@ impl Brain {
                 }
                 if defer_after_submit {
                     state.turn_notes.push(
-                        "Submitted with return/enter; paused remaining commands in this turn so you can observe the updated screen in the next screenshot."
+                        "Submitted with return/enter or send shortcut; paused remaining commands in this turn so you can observe the updated screen in the next screenshot."
                             .to_string(),
                     );
                     return Ok(CommandOutcome::EndTurn { executed: true, mutating: rec_mutating });

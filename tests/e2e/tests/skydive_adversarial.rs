@@ -1552,3 +1552,94 @@ fn adversarial_11_cross_run_pointer_takeover_and_nan_isolation() {
     assert_eq!(arbiter.handle(mv(30.0, 10.0, 0, 280), true), InterruptAction::Ignore);
     assert_eq!(arbiter.handle(mv(80.0, 10.0, 0, 320), true), InterruptAction::Interrupt);
 }
+
+#[tokio::test]
+async fn adversarial_12_send_guard_newline_and_submit_batch_deferral() {
+    let els = vec![
+        mk_el(1, "AXTextField", Some("Message"), Rect::new(20.0, 40.0, 240.0, 32.0)),
+        mk_el(2, "AXTextArea", Some("Notes"), Rect::new(20.0, 90.0, 240.0, 120.0)),
+    ];
+    let ax = Arc::new(RecordingAx::new(els.clone()));
+    let input = Arc::new(RecordingInput::new(ax.clone()));
+    let session = Arc::new(Session::new(
+        make_backends(ax, input.clone()),
+        Arc::new(LocalGovernance::new(None)),
+    ));
+    session.set_mode_with_consent(Mode::Drive, true).await.unwrap();
+
+    // 1. OS send shortcut `shift+command+d` requires confirmation fail-closed and NEVER runs trailing click.
+    let rep_confirm = Brain::new(
+        session.clone(),
+        Arc::new(FakeProvider::scripted(vec![
+            "press shift+command+d\nclick 180 180\n".into(),
+            "done \"sent\"\n".into(),
+        ])),
+        4,
+    )
+    .with_verify_after_mutation(true)
+    .with_settle_delay(Duration::ZERO)
+    .run("send draft")
+    .await
+    .unwrap();
+    assert_eq!(rep_confirm.status, RunStatus::NeedsConfirm);
+    assert!(input.events.lock().is_empty(), "trailing click must never run behind Confirm");
+
+    // 2. `control+j` submit defers trailing `click 180 180` until after fresh screenshot observation.
+    let rep_cj = Brain::new(
+        session.clone(),
+        Arc::new(FakeProvider::scripted(vec![
+            "click 100 100\npress control+j\nclick 180 180\n".into(),
+            "done \"observed\"\n".into(),
+        ])),
+        4,
+    )
+    .with_verify_after_mutation(true)
+    .with_settle_delay(Duration::ZERO)
+    .run("submit via ctrl+j")
+    .await
+    .unwrap();
+    assert_eq!((rep_cj.status, rep_cj.turns), (RunStatus::Completed, 2));
+    assert_eq!(
+        input.events.lock().clone(),
+        vec!["click:100,100", "key:control+j"],
+        "control+j must defer trailing click until next observation"
+    );
+
+    // 3. Channel-1 Chinese instant command runs zero-LLM and emits scroll event.
+    input.events.lock().clear();
+    let rep_inst = Brain::new(session, Arc::new(FakeProvider::scripted(vec![])), 2)
+        .with_settle_delay(Duration::ZERO)
+        .run("向下滚动。")
+        .await
+        .unwrap();
+    assert_eq!(rep_inst.status, RunStatus::Completed);
+    assert!(rep_inst.used_instant_channel);
+    assert_eq!(rep_inst.turns, 0);
+    assert!(
+        input.events.lock().iter().any(|e| e.starts_with("scroll:")),
+        "expected recorded scroll event, got {:?}",
+        *input.events.lock()
+    );
+
+    // 4. Embedded newline repeat-send in SendGuard blocks on Turn 2 (and handles Branch B).
+    let mut sg = dive_runtime::guards::SendGuard::new();
+    let nl = Command::ElementType { n: 1, text: "secret-body\n".into() };
+    assert!(sg.should_confirm_repeat_send(1, &nl, &els, &[]).is_none());
+    sg.note_executed(1, &nl, &els, &[]);
+    assert!(sg.should_confirm_repeat_send(2, &nl, &els, &[]).is_some());
+
+    // Multi-line non-message AXTextArea remains exempt on a fresh SendGuard (non-tautological!).
+    let mut sg_area = dive_runtime::guards::SendGuard::new();
+    let area_nl = Command::ElementType { n: 2, text: "line1\nline2".into() };
+    sg_area.note_executed(1, &area_nl, &els, &[]);
+    assert!(sg_area.should_confirm_repeat_send(2, &area_nl, &els, &[]).is_none());
+
+    // Chat composer AXTextArea labeled "Message" is NOT exempt.
+    let composer =
+        vec![mk_el(3, "AXTextArea", Some("Message"), Rect::new(20.0, 220.0, 240.0, 80.0))];
+    let mut sg_comp = dive_runtime::guards::SendGuard::new();
+    let raw_nl = Command::Type { text: "body\n".into() };
+    sg_comp.note_executed_with_target(1, &raw_nl, &composer, &[], Some(3));
+    let comp_nl = Command::ElementType { n: 3, text: "body\n".into() };
+    assert!(sg_comp.should_confirm_repeat_send(2, &comp_nl, &composer, &[]).is_some());
+}

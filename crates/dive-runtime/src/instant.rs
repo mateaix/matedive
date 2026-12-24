@@ -54,38 +54,91 @@ pub fn match_instant(
         return None;
     }
     let lower = text.to_ascii_lowercase();
-
-    if lower == "scroll down" {
-        return Some(Command::Scroll { x: center_x, y: center_y, dx: 0.0, dy: NOTCH_PX });
-    }
-    if lower == "scroll up" {
-        return Some(Command::Scroll { x: center_x, y: center_y, dx: 0.0, dy: -NOTCH_PX });
-    }
-    if lower == "page down" {
-        return Some(Command::Scroll { x: center_x, y: center_y, dx: 0.0, dy: NOTCH_PX * 4.0 });
-    }
-    if lower == "page up" {
-        return Some(Command::Scroll { x: center_x, y: center_y, dx: 0.0, dy: -NOTCH_PX * 4.0 });
-    }
-    if lower == "next tab" {
-        let combo = parse_combo("ctrl+tab", platform).ok()?;
-        return Some(Command::Press { combo });
-    }
-    if lower == "previous tab" || lower == "prev tab" {
-        let combo = parse_combo("ctrl+shift+tab", platform).ok()?;
-        return Some(Command::Press { combo });
-    }
-    if lower == "zoom in" {
-        let chord = if platform == Platform::Macos { "cmd+=" } else { "ctrl+=" };
-        return Some(Command::Press { combo: parse_combo(chord, platform).ok()? });
-    }
-    if lower == "zoom out" {
-        let chord = if platform == Platform::Macos { "cmd+-" } else { "ctrl+-" };
-        return Some(Command::Press { combo: parse_combo(chord, platform).ok()? });
-    }
-    if lower == "undo" {
-        let chord = if platform == Platform::Macos { "cmd+z" } else { "ctrl+z" };
-        return Some(Command::Press { combo: parse_combo(chord, platform).ok()? });
+    let lower_unicode = text.to_lowercase();
+    let trimmed_punct =
+        lower_unicode.strip_suffix(['。', '！', '!', '.']).unwrap_or(lower_unicode.as_str()).trim();
+    if !trimmed_punct.ends_with(['?', '？']) {
+        if matches!(
+            trimmed_punct,
+            "scroll down"
+                | "向下滚动"
+                | "往下滚"
+                | "下にスクロール"
+                | "desplazar hacia abajo"
+                | "아래로 스크롤"
+        ) {
+            return Some(Command::Scroll { x: center_x, y: center_y, dx: 0.0, dy: NOTCH_PX });
+        }
+        if matches!(
+            trimmed_punct,
+            "scroll up"
+                | "向上滚动"
+                | "往上滚"
+                | "上にスクロール"
+                | "desplazar hacia arriba"
+                | "위로 스크롤"
+        ) {
+            return Some(Command::Scroll { x: center_x, y: center_y, dx: 0.0, dy: -NOTCH_PX });
+        }
+        if matches!(
+            trimmed_punct,
+            "page down" | "下一页" | "向下翻页" | "次のページ" | "avanzar página" | "다음 페이지"
+        ) {
+            return Some(Command::Scroll { x: center_x, y: center_y, dx: 0.0, dy: NOTCH_PX * 4.0 });
+        }
+        if matches!(
+            trimmed_punct,
+            "page up" | "上一页" | "向上翻页" | "前のページ" | "retroceder página" | "이전 페이지"
+        ) {
+            return Some(Command::Scroll {
+                x: center_x,
+                y: center_y,
+                dx: 0.0,
+                dy: -NOTCH_PX * 4.0,
+            });
+        }
+        if matches!(
+            trimmed_punct,
+            "next tab"
+                | "下一个标签页"
+                | "下一标签页"
+                | "次のタブ"
+                | "siguiente pestaña"
+                | "다음 탭"
+        ) {
+            let combo = parse_combo("ctrl+tab", platform).ok()?;
+            return Some(Command::Press { combo });
+        }
+        if matches!(
+            trimmed_punct,
+            "previous tab"
+                | "prev tab"
+                | "上一个标签页"
+                | "上一标签页"
+                | "前のタブ"
+                | "pestaña anterior"
+                | "이전 탭"
+        ) {
+            let combo = parse_combo("ctrl+shift+tab", platform).ok()?;
+            return Some(Command::Press { combo });
+        }
+        if matches!(trimmed_punct, "zoom in" | "放大页面" | "放大" | "拡大" | "acercar" | "확대")
+        {
+            let chord = if platform == Platform::Macos { "cmd+=" } else { "ctrl+=" };
+            return Some(Command::Press { combo: parse_combo(chord, platform).ok()? });
+        }
+        if matches!(trimmed_punct, "zoom out" | "缩小页面" | "缩小" | "縮小" | "alejar" | "축소")
+        {
+            let chord = if platform == Platform::Macos { "cmd+-" } else { "ctrl+-" };
+            return Some(Command::Press { combo: parse_combo(chord, platform).ok()? });
+        }
+        if matches!(
+            trimmed_punct,
+            "undo" | "撤销" | "撤销一步" | "元に戻す" | "deshacer" | "실행 취소"
+        ) {
+            let chord = if platform == Platform::Macos { "cmd+z" } else { "ctrl+z" };
+            return Some(Command::Press { combo: parse_combo(chord, platform).ok()? });
+        }
     }
     if let Some((target, is_cjk_prefix)) = extract_instant_open_target(text, &lower)
         && let Ok(resolved) = resolve_app_alias(target, platform)
@@ -188,6 +241,90 @@ mod tests {
         assert!(matches!(
             match_instant("打开 Safari", Platform::Macos, 640.0, 400.0),
             Some(Command::Open { ref target }) if target == "Safari"
+        ));
+    }
+
+    #[test]
+    fn matches_five_language_instant_commands_and_rejects_questions() {
+        for cmd_text in
+            ["向下滚动。", "往下滚", "下にスクロール", "Desplazar hacia abajo!", "아래로 스크롤"]
+        {
+            assert!(
+                matches!(
+                    match_instant(cmd_text, Platform::Macos, 100.0, 200.0),
+                    Some(Command::Scroll { dy: 120.0, .. })
+                ),
+                "expected scroll down for {cmd_text:?}"
+            );
+        }
+        for cmd_text in
+            ["向上滚动", "往上滚", "上にスクロール", "desplazar hacia arriba", "위로 스크롤"]
+        {
+            assert!(matches!(
+                match_instant(cmd_text, Platform::Macos, 100.0, 200.0),
+                Some(Command::Scroll { dy: -120.0, .. })
+            ));
+        }
+        for cmd_text in ["下一页", "向下翻页", "次のページ", "avanzar página", "다음 페이지"]
+        {
+            assert!(matches!(
+                match_instant(cmd_text, Platform::Macos, 100.0, 200.0),
+                Some(Command::Scroll { dy: 480.0, .. })
+            ));
+        }
+        for cmd_text in ["上一页", "向上翻页", "前のページ", "retroceder página", "이전 페이지"]
+        {
+            assert!(matches!(
+                match_instant(cmd_text, Platform::Macos, 100.0, 200.0),
+                Some(Command::Scroll { dy: -480.0, .. })
+            ));
+        }
+        for cmd_text in ["放大页面", "放大", "拡大", "acercar", "확대"] {
+            assert!(matches!(
+                match_instant(cmd_text, Platform::Macos, 100.0, 200.0),
+                Some(Command::Press { .. })
+            ));
+        }
+        for cmd_text in ["缩小页面", "缩小", "縮小", "alejar", "축소"] {
+            assert!(matches!(
+                match_instant(cmd_text, Platform::Windows, 100.0, 200.0),
+                Some(Command::Press { .. })
+            ));
+        }
+        for cmd_text in ["撤销", "撤销一步", "元に戻す", "deshacer", "실행 취소"] {
+            assert!(matches!(
+                match_instant(cmd_text, Platform::Macos, 100.0, 200.0),
+                Some(Command::Press { .. })
+            ));
+        }
+        for cmd_text in ["下一个标签页", "下一标签页", "次のタブ", "siguiente pestaña", "다음 탭"]
+        {
+            assert!(matches!(
+                match_instant(cmd_text, Platform::Linux, 100.0, 200.0),
+                Some(Command::Press { .. })
+            ));
+        }
+        for cmd_text in ["上一个标签页", "上一标签页", "前のタブ", "pestaña anterior", "이전 탭"]
+        {
+            assert!(matches!(
+                match_instant(cmd_text, Platform::Linux, 100.0, 200.0),
+                Some(Command::Press { .. })
+            ));
+        }
+        // Questions, hesitant ellipses, and multi-clause prompts must route to the planner.
+        assert!(match_instant("向下滚动？", Platform::Macos, 100.0, 200.0).is_none());
+        assert!(match_instant("undo?", Platform::Macos, 100.0, 200.0).is_none());
+        assert!(match_instant("undo...", Platform::Macos, 100.0, 200.0).is_none());
+        assert!(match_instant("向下滚动然后截图", Platform::Macos, 100.0, 200.0).is_none());
+        assert!(match_instant("放大页面并总结", Platform::Macos, 100.0, 200.0).is_none());
+        // Spanish non-ASCII uppercase folds cleanly.
+        assert!(matches!(
+            match_instant("AVANZAR PÁGINA", Platform::Macos, 100.0, 200.0),
+            Some(Command::Scroll { dy: 480.0, .. })
+        ));
+        assert!(matches!(
+            match_instant("SIGUIENTE PESTAÑA", Platform::Linux, 100.0, 200.0),
+            Some(Command::Press { .. })
         ));
     }
 }

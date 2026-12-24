@@ -2498,3 +2498,20 @@ Independent reviewer subagent (`R57 Grand Final Adversarial Reviewer`) initially
 - **Adversarial Test (`tests/e2e/tests/skydive_adversarial.rs`)**: `adversarial_11_cross_run_pointer_takeover_and_nan_isolation` (**17/17 PASS**).
 - **Verification**: `cargo fmt --all`, `xtask check`, `skydive_adversarial` **`17/17`**, `cargo test --workspace --lib`, `verify-schemas`, `smoke`, `doctor`, `./scripts/verify.sh --cross` (`dive-windows` + `dive-linux`) **`ALL PASS`**. Note: `r92_macos_live_process_probe_and_displays` reported `active_displays=0, online_displays=1` because the physical Mac display entered power-save sleep (non-code OS state).
 - **Independent Adversarial Review (`Round 4 Takeover & Arbiter Reviewer`)**: Initial `NO-GO` (1 P1 Linux post-IPC hardcoded `true` + P2 idle mutex traffic, stationary-cursor `ArbiterResetGuard`, `adversarial_11` coverage, Windows `vkCode` nit) -> all fixed -> re-audit **`GO` (0 P0 / 0 P1 / 0 P2)**. Backlog note: `live.rs:1372` `BusyGuard` path can wrap `ArbiterResetGuard` in a later round; Wayland has no global pointer hook. `/Users/mate/Codes/Open-Source/ai/freefall` clean.
+
+### Adversarial Round 5 (2/3) — `SendGuard` Embedded-Newline Closure, Held-Modifier Submit Deferral & 5-Language Instant Channel
+- **Shared Role Helper (`crates/dive-safety/src/{gate,lib}.rs`)**: Exported `is_multiline_text_role` for reuse by `dive-runtime` without duplicating role tables.
+- **`SendGuard` Embedded-Newline Hardening (`crates/dive-runtime/src/guards.rs`)**:
+  - Added `classify_newline_element` & `classify_send_with_target` (preserving privacy — stores only `newline_type(#{n})` / `newline_type(focused)`).
+  - `dive_safety::is_message_field_label` takes precedence over `is_multiline_text_role` and `is_search_label` so chat composers exposing `AXTextArea`/`TextArea`/`Document` labeled `"Message"` are NOT exempted.
+  - Branch B (`fallback_target_n`) classifies `Command::Type` against the target element identically to `ElementType`.
+  - Turn-1 `Command::Type` with `\n`/`\r` into freshly clicked unnamed fields fails closed whenever `!self.typed_in_search_field`.
+  - Exported `pub(crate) fn merge_held_modifiers` for reuse in `harness.rs`.
+- **Submit-Shortcut Batch Deferral (`crates/dive-runtime/src/harness.rs`)**:
+  - Extended `is_turn_ending_submit(&rec.command, &held_keys_before)` to merge held modifiers and defer trailing intra-turn commands after `shift+command+d` / `option+s` in addition to Enter/`control+m`/`control+j` (still exempting `shift`-only Enter). Updated deferral turn note.
+- **5-Language Channel-1 Zero-LLM Instant Commands (`crates/dive-runtime/src/instant.rs`)**:
+  - Added exact normalized matches across `en`, `zh-CN`, `ja`, `es`, `ko` for scroll down/up, page down/up, next/prev tab, zoom in/out, and undo (all flowing through `SafetyGate` + `Governance`).
+  - Used `text.to_lowercase()` for Unicode folding (`AVANZAR PÁGINA`, `SIGUIENTE PESTAÑA`) while keeping `to_ascii_lowercase()` for `open` byte slicing; single-char `strip_suffix` rejects hesitant `"undo..."` and questions (`?`/`？`).
+- **Adversarial Test (`tests/e2e/tests/skydive_adversarial.rs`)**: `adversarial_12_send_guard_newline_and_submit_batch_deferral` (**18/18 PASS**), covering `shift+command+d` `Confirm` short-circuit, `control+j` deferral, Chinese zero-LLM scroll event emission, non-tautological `AXTextArea` exemption, `AXTextArea` `"Message"` composer capture, and Branch B `note_executed_with_target`.
+- **Verification**: `cargo fmt --all`, `xtask check`, `skydive_adversarial` **`18/18`**, `cargo test --workspace --lib`, `matedive-cli smoke` **`ALL PASS`**.
+- **Independent Adversarial Review (`Round 5 Runtime Safety & Instant Channel Reviewer`)**: Initial `NO-GO` (4 P1s + 3 P2s) -> all fixed -> re-audit **`GO` (0 P0 / 0 P1)**. `/Users/mate/Codes/Open-Source/ai/freefall` clean.

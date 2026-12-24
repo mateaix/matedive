@@ -457,7 +457,7 @@ fn element_candidate_texts(el: &AxElement) -> Vec<&str> {
     .collect()
 }
 
-fn is_multiline_text_role(role: &str) -> bool {
+pub fn is_multiline_text_role(role: &str) -> bool {
     matches!(role, "AXTextArea" | "Document" | "TextArea")
 }
 

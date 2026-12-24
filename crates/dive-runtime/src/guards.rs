@@ -186,7 +186,7 @@ impl BatchRepeatGuard {
     }
 }
 
-fn merge_held_modifiers(combo: &KeyCombo, held_keys: &[String]) -> KeyCombo {
+pub(crate) fn merge_held_modifiers(combo: &KeyCombo, held_keys: &[String]) -> KeyCombo {
     let mut modifiers = combo.modifiers.clone();
     for m in dive_protocol::keys::MODIFIER_ORDER {
         if held_keys.iter().any(|k| k == m) && !modifiers.iter().any(|x| x == m) {
@@ -246,11 +246,40 @@ impl SendGuard {
         *self = Self::default();
     }
 
+    fn classify_newline_element(n: u32, elements: &[AxElement]) -> Option<String> {
+        match elements.iter().find(|e| e.n == n) {
+            Some(el) => {
+                let labels = element_all_labels(el);
+                // Chat composers often expose AXTextArea/TextArea/Document; message labels win.
+                if labels.iter().copied().any(dive_safety::is_message_field_label) {
+                    Some(format!("newline_type(#{n})"))
+                } else if dive_safety::is_multiline_text_role(&el.role)
+                    || labels.iter().copied().any(dive_safety::is_search_label)
+                {
+                    None
+                } else {
+                    Some(format!("newline_type(#{n})"))
+                }
+            }
+            None => Some(format!("newline_type(#{n})")),
+        }
+    }
+
     fn classify_send(
         &self,
         cmd: &Command,
         elements: &[AxElement],
         held_keys: &[String],
+    ) -> Option<String> {
+        self.classify_send_with_target(cmd, elements, held_keys, None)
+    }
+
+    fn classify_send_with_target(
+        &self,
+        cmd: &Command,
+        elements: &[AxElement],
+        held_keys: &[String],
+        fallback_target_n: Option<u32>,
     ) -> Option<String> {
         match cmd {
             Command::Press { combo } => {
@@ -270,6 +299,19 @@ impl SendGuard {
                     }
                 }
                 None
+            }
+            Command::ElementType { n, text } if text.contains('\n') || text.contains('\r') => {
+                Self::classify_newline_element(*n, elements)
+            }
+            Command::Type { text } if text.contains('\n') || text.contains('\r') => {
+                if let Some(target_n) = fallback_target_n {
+                    Self::classify_newline_element(target_n, elements)
+                } else if !self.typed_in_search_field {
+                    // Fail closed: line breaks in unnamed/message/freshly-clicked fields may send.
+                    Some("newline_type(focused)".to_string())
+                } else {
+                    None
+                }
             }
             Command::ElementPress { n } => {
                 let el = elements.iter().find(|e| e.n == *n)?;
@@ -352,7 +394,9 @@ impl SendGuard {
         held_keys: &[String],
         fallback_target_n: Option<u32>,
     ) {
-        if let Some(key) = self.classify_send(cmd, elements, held_keys) {
+        if let Some(key) =
+            self.classify_send_with_target(cmd, elements, held_keys, fallback_target_n)
+        {
             if self.first_send_turn.is_none() {
                 self.first_send_turn = Some(turn);
             }
@@ -863,5 +907,87 @@ mod tests {
         g.reset();
         g.note_typed(secret);
         assert!(!g.repeats_previous_turn_typing());
+    }
+
+    #[test]
+    fn send_guard_catches_embedded_newline_and_exempts_textarea_and_search() {
+        let mk_el = |n: u32, role: &str, title: &str| AxElement {
+            n,
+            role: role.into(),
+            title: Some(title.into()),
+            label: None,
+            placeholder: None,
+            id: None,
+            value: None,
+            help: None,
+            ancestor: None,
+            dialog: None,
+            frame: dive_protocol::Rect::new(0.0, 0.0, 200.0, 32.0),
+            enabled: true,
+            layer: None,
+        };
+        let els = vec![
+            mk_el(1, "AXTextField", "Message"),
+            mk_el(2, "AXTextArea", "Notes"),
+            mk_el(3, "AXSearchField", "Search"),
+        ];
+
+        // 1. Single-line message field with embedded newline counts as a send.
+        let mut g = SendGuard::new();
+        let el_nl = Command::ElementType { n: 1, text: "hello\n".into() };
+        assert!(g.should_confirm_repeat_send(1, &el_nl, &els, &[]).is_none());
+        g.note_executed(1, &el_nl, &els, &[]);
+        // Repeat in turn 2 must require confirmation.
+        assert!(g.should_confirm_repeat_send(2, &el_nl, &els, &[]).is_some());
+        // No raw text retained in sent_keys.
+        assert!(g.sent_keys.iter().all(|k| !k.contains("hello")));
+
+        // 2. Focused Type with embedded newline after typing in message field counts as a send.
+        let mut g2 = SendGuard::new();
+        let msg_type = Command::ElementType { n: 1, text: "draft".into() };
+        g2.note_executed(1, &msg_type, &els, &[]);
+        let raw_nl = Command::Type { text: "send now\r\n".into() };
+        assert!(g2.should_confirm_repeat_send(1, &raw_nl, &els, &[]).is_none());
+        g2.note_executed(1, &raw_nl, &els, &[]);
+        assert!(g2.should_confirm_repeat_send(2, &raw_nl, &els, &[]).is_some());
+
+        // 3. AXTextArea (non-message) and Search fields are exempt from embedded-newline send classification.
+        let mut g3 = SendGuard::new();
+        let area_nl = Command::ElementType { n: 2, text: "line1\nline2".into() };
+        g3.note_executed(1, &area_nl, &els, &[]);
+        assert!(g3.should_confirm_repeat_send(2, &area_nl, &els, &[]).is_none());
+
+        let search_nl = Command::ElementType { n: 3, text: "query\n".into() };
+        g3.note_executed(1, &search_nl, &els, &[]);
+        assert!(g3.should_confirm_repeat_send(2, &search_nl, &els, &[]).is_none());
+
+        // 4. AXTextArea labeled "Message" (chat composer) MUST NOT be exempt.
+        let composer = vec![mk_el(4, "AXTextArea", "Message")];
+        let mut g4 = SendGuard::new();
+        let comp_nl = Command::ElementType { n: 4, text: "hi\n".into() };
+        g4.note_executed(1, &comp_nl, &composer, &[]);
+        assert!(g4.should_confirm_repeat_send(2, &comp_nl, &composer, &[]).is_some());
+
+        // 5. Turn-1 Type with newline in a freshly clicked unnamed box records send and blocks Turn 2.
+        let mut g5 = SendGuard::new();
+        let click = Command::Click {
+            x: 100.0,
+            y: 100.0,
+            button: dive_protocol::MouseButton::Left,
+            count: 1,
+        };
+        g5.note_executed(1, &click, &els, &[]);
+        let unnamed_nl = Command::Type { text: "ping\n".into() };
+        assert!(g5.should_confirm_repeat_send(1, &unnamed_nl, &els, &[]).is_none());
+        g5.note_executed(1, &unnamed_nl, &els, &[]);
+        assert!(g5.should_confirm_repeat_send(2, &unnamed_nl, &els, &[]).is_some());
+
+        // 6. Branch B fallback_target_n classifies against target element identically to ElementType.
+        let mut g6 = SendGuard::new();
+        g6.note_executed_with_target(1, &unnamed_nl, &composer, &[], Some(4));
+        assert!(g6.should_confirm_repeat_send(2, &comp_nl, &composer, &[]).is_some());
+        let mut g7 = SendGuard::new();
+        g7.note_executed_with_target(1, &unnamed_nl, &els, &[], Some(2));
+        assert!(g7.should_confirm_repeat_send(2, &area_nl, &els, &[]).is_none());
     }
 }
