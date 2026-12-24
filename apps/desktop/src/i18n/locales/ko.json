@@ -133,6 +133,7 @@
   "hud.collapse": "미니 바로 접기",
   "hud.steerPlaceholder": "실행 중인 작업 방향 전환...",
   "hud.steer": "지시",
+  "hud.stepTurn": "{turn}단계",
   "hud.listeningHint": "듣는 중… 다시 눌러 전송",
   "hud.cancelVoice": "녹음 취소",
   "hud.cancelTask": "작업 취소",

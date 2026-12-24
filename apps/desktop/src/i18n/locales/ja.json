@@ -133,6 +133,7 @@
   "hud.collapse": "ピルに折りたたむ",
   "hud.steerPlaceholder": "実行中タスクに指示を追加...",
   "hud.steer": "指示",
+  "hud.stepTurn": "ステップ {turn}",
   "hud.listeningHint": "聞き取り中… もう一度押して送信",
   "hud.cancelVoice": "録音をキャンセル",
   "hud.cancelTask": "タスクをキャンセル",

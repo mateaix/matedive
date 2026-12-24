@@ -2,7 +2,7 @@ use crate::deny::{DenyMatch, check_text_deny};
 use crate::risk::{
     is_always_ask_target, is_backs_out, is_message_field_label, is_risky, is_sensitive_field,
 };
-use dive_protocol::{AxElement, Command, KeyCombo, Mode, validate_open_target};
+use dive_protocol::{AxElement, Command, KeyCombo, Mode, Point, validate_open_target};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
@@ -255,29 +255,32 @@ impl SafetyGate {
                 Verdict::Allow
             }
             Command::ElementPress { n } => {
-                if let Some(el) = ctx.elements.iter().find(|e| e.n == *n) {
-                    if el.is_secure_field() {
-                        return Verdict::Deny { reason: "cannot press secure field".to_string() };
-                    }
-                    // Check ALL metadata fields unconditionally so a primary "Cancel" title can
-                    // never mask secondary risky/always-ask metadata (e.g. label="Cancel & Pay").
-                    for label in element_candidate_texts(el) {
-                        if is_always_ask_target(label) || is_risky(label) {
-                            return Verdict::Confirm { reason: format!("risky element: {label}") };
-                        }
-                    }
-                    let primary = el.display_name().unwrap_or("");
-                    if !is_backs_out(primary)
-                        && let Some(dialog) = el.dialog.as_deref()
-                        && (is_risky(dialog) || is_always_ask_target(dialog))
-                    {
-                        return Verdict::Confirm {
-                            reason: "action inside sensitive dialog".to_string(),
-                        };
-                    }
+                if let Some(el) = ctx.elements.iter().find(|e| e.n == *n)
+                    && let Some(verdict) = evaluate_element_target(el)
+                {
+                    return verdict;
                 }
                 if cfg.require_confirm_for_all_mutations {
                     return Verdict::Confirm { reason: format!("policy confirm: press #{n}") };
+                }
+                Verdict::Allow
+            }
+            Command::Click { x, y, .. } | Command::DoubleClick { x, y } => {
+                match resolve_click_target(Point::new(*x, *y), ctx.elements) {
+                    Err(()) => {
+                        return Verdict::Deny { reason: "cannot click secure field".to_string() };
+                    }
+                    Ok(Some(el)) => {
+                        if let Some(verdict) = evaluate_element_target(el) {
+                            return verdict;
+                        }
+                    }
+                    Ok(None) => {}
+                }
+                if cfg.require_confirm_for_all_mutations {
+                    return Verdict::Confirm {
+                        reason: "policy requires confirmation for mutations".to_string(),
+                    };
                 }
                 Verdict::Allow
             }
@@ -329,6 +332,43 @@ impl SafetyGate {
             Verdict::Allow
         }
     }
+}
+
+fn evaluate_element_target(el: &AxElement) -> Option<Verdict> {
+    if el.is_secure_field() {
+        return Some(Verdict::Deny { reason: "cannot press secure field".to_string() });
+    }
+    // Check ALL metadata fields unconditionally so a primary "Cancel" title can
+    // never mask secondary risky/always-ask metadata (e.g. label="Cancel & Pay").
+    for label in element_candidate_texts(el) {
+        if is_always_ask_target(label) || is_risky(label) {
+            return Some(Verdict::Confirm { reason: format!("risky element: {label}") });
+        }
+    }
+    let primary = el.display_name().unwrap_or("");
+    if !is_backs_out(primary)
+        && let Some(dialog) = el.dialog.as_deref()
+        && (is_risky(dialog) || is_always_ask_target(dialog))
+    {
+        return Some(Verdict::Confirm { reason: "action inside sensitive dialog".to_string() });
+    }
+    None
+}
+
+fn resolve_click_target(pt: Point, elements: &[AxElement]) -> Result<Option<&AxElement>, ()> {
+    if !pt.x.is_finite() || !pt.y.is_finite() {
+        return Ok(None);
+    }
+    if elements.iter().any(|el| el.is_secure_field() && el.frame.contains(pt)) {
+        return Err(());
+    }
+    let hit = elements
+        .iter()
+        .filter(|el| el.enabled && !el.is_secure_field() && el.frame.contains(pt))
+        .min_by(|a, b| {
+            a.frame.area().partial_cmp(&b.frame.area()).unwrap_or(std::cmp::Ordering::Equal)
+        });
+    Ok(hit)
 }
 
 fn element_candidate_texts(el: &AxElement) -> Vec<&str> {
@@ -807,6 +847,120 @@ mod tests {
         assert!(matches!(
             gate.evaluate(&Command::ElementType { n: 11, text: "hi\n".into() }, &cc, &no_confirm),
             Verdict::Confirm { .. }
+        ));
+    }
+
+    #[test]
+    fn raw_click_and_double_click_enforce_element_safety_rules() {
+        let gate = SafetyGate::new();
+        let no_confirm = GateConfig { confirmations_enabled: false, ..GateConfig::default() };
+        let elements = vec![
+            AxElement {
+                n: 1,
+                role: "AXButton".into(),
+                title: Some("Send".into()),
+                label: None,
+                placeholder: None,
+                id: None,
+                value: None,
+                help: None,
+                ancestor: None,
+                dialog: None,
+                frame: Rect::new(460.0, 480.0, 80.0, 40.0),
+                enabled: true,
+                layer: None,
+            },
+            AxElement {
+                n: 2,
+                role: "AXButton".into(),
+                title: Some("Pay now".into()),
+                label: None,
+                placeholder: None,
+                id: None,
+                value: None,
+                help: None,
+                ancestor: None,
+                dialog: Some("Confirm payment".into()),
+                frame: Rect::new(100.0, 100.0, 200.0, 100.0),
+                enabled: true,
+                layer: None,
+            },
+            AxElement {
+                n: 3,
+                role: "AXButton".into(),
+                title: Some("Cancel".into()),
+                label: None,
+                placeholder: None,
+                id: None,
+                value: None,
+                help: None,
+                ancestor: None,
+                dialog: Some("Confirm payment".into()),
+                frame: Rect::new(120.0, 140.0, 60.0, 30.0),
+                enabled: true,
+                layer: None,
+            },
+            AxElement {
+                n: 4,
+                role: "AXSecureTextField".into(),
+                title: Some("Password".into()),
+                label: None,
+                placeholder: None,
+                id: None,
+                value: None,
+                help: None,
+                ancestor: None,
+                dialog: None,
+                frame: Rect::new(10.0, 10.0, 120.0, 28.0),
+                enabled: true,
+                layer: None,
+            },
+        ];
+        let mut drive_ctx = ctx(Mode::Drive, &elements);
+        drive_ctx.drive_consent = true;
+
+        assert!(matches!(
+            gate.evaluate(
+                &Command::Click {
+                    x: 500.0,
+                    y: 500.0,
+                    button: dive_protocol::MouseButton::Left,
+                    count: 1,
+                },
+                &drive_ctx,
+                &no_confirm
+            ),
+            Verdict::Confirm { .. }
+        ));
+        assert!(matches!(
+            gate.evaluate(&Command::DoubleClick { x: 250.0, y: 150.0 }, &drive_ctx, &no_confirm),
+            Verdict::Confirm { .. }
+        ));
+        assert_eq!(
+            gate.evaluate(
+                &Command::Click {
+                    x: 140.0,
+                    y: 155.0,
+                    button: dive_protocol::MouseButton::Left,
+                    count: 1,
+                },
+                &drive_ctx,
+                &no_confirm
+            ),
+            Verdict::Allow
+        );
+        assert!(matches!(
+            gate.evaluate(
+                &Command::Click {
+                    x: 50.0,
+                    y: 20.0,
+                    button: dive_protocol::MouseButton::Left,
+                    count: 1,
+                },
+                &drive_ctx,
+                &no_confirm
+            ),
+            Verdict::Deny { .. }
         ));
     }
 }

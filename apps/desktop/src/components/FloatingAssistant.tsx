@@ -44,6 +44,7 @@ import type {
   HotkeyStatus,
   LiveKind,
   LiveProbeResult,
+  LiveProgress,
   LiveTranscriptEvent,
   LiveUiStatus,
   MacPermissions,
@@ -69,7 +70,11 @@ import { ControlDeck, type DeckTab } from './deck/ControlDeck';
 import { IntentOverview } from './deck/IntentOverview';
 import { ModeControls } from './deck/ModeControls';
 import { SessionActivity } from './deck/SessionActivity';
-import { interactionState } from '../lib/interactionState';
+import {
+  interactionState,
+  restoreVisualStateAfterVoice,
+  shouldRouteToSteer,
+} from '../lib/interactionState';
 import { ApprovalBanner } from './panels/ApprovalBanner';
 import { AssistantPreferencesPanel } from './panels/AssistantPreferencesPanel';
 import { ControlPlanePanel } from './panels/ControlPlanePanel';
@@ -136,6 +141,7 @@ export function FloatingAssistant() {
   const [deckTab, setDeckTab] = useState<DeckTab>('session');
   const [sessionScrollSignal, setSessionScrollSignal] = useState(0);
   const [running, setRunning] = useState(false);
+  const [liveProgress, setLiveProgress] = useState<LiveProgress | null>(null);
   const firstConnectionRef = useRef(true);
   const autoScannedRef = useRef(false);
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
@@ -393,6 +399,7 @@ export function FloatingAssistant() {
     let cancelled = false;
     let unlisten: (() => void) | undefined;
     let unlistenTakeover: (() => void) | undefined;
+    let unlistenProgress: (() => void) | undefined;
     let prevHasConfirm = false;
     void listen<{ buddy: { state: BuddyVisualState; mic_level?: number }; confirm: unknown }>(
       'overlay://snapshot',
@@ -428,15 +435,30 @@ export function FloatingAssistant() {
       else unlisten = fn;
     });
     void listen<boolean>('session://takeover', () => {
-      if (!cancelled) void refresh();
+      if (!cancelled) {
+        setLiveProgress(null);
+        void refresh();
+      }
     }).then((fn) => {
       if (cancelled) fn();
       else unlistenTakeover = fn;
+    });
+    void listen<LiveProgress>('session://progress', (ev) => {
+      if (cancelled) return;
+      if (ev.payload.phase === 'done') {
+        setLiveProgress(null);
+      } else {
+        setLiveProgress(ev.payload);
+      }
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenProgress = fn;
     });
     return () => {
       cancelled = true;
       unlisten?.();
       unlistenTakeover?.();
+      unlistenProgress?.();
     };
   }, [refresh]);
 
@@ -586,7 +608,7 @@ export function FloatingAssistant() {
     setOutputAction(guided.action);
   }, []);
 
-  const handleRun = async (textToRun: string) => {
+  const handleRun = async (textToRun: string, preserveDraftOnSteer = false) => {
     const trimmed = textToRun.trim();
     if (!trimmed) return;
     if (!isTauriHost()) {
@@ -597,19 +619,35 @@ export function FloatingAssistant() {
       setOutput(t('status.browserPreview'));
       return;
     }
-    if (statusRef.current?.agent_busy) {
-      try {
-        const count = await invoke<number>('steer_agent_task', { text: trimmed });
-        setPrompt('');
-        clearOutputMeta();
-        setOutput(t('hud.steered', { count }));
-      } catch (err) {
-        setExpanded(true);
-        setDeckTab('session');
-        showError(err);
-        await refresh();
+    if (shouldRouteToSteer(Boolean(statusRef.current?.agent_busy), runBusyRef.current)) {
+      let steered = false;
+      const retryDelaysMs = [80, 140];
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          const count = await invoke<number>('steer_agent_task', { text: trimmed });
+          if (!preserveDraftOnSteer) setPrompt('');
+          clearOutputMeta();
+          setOutput(t('hud.steered', { count }));
+          steered = true;
+          break;
+        } catch (err) {
+          const msg = String(err);
+          const noActiveRun = /no active agent run|not busy|inactive/i.test(msg);
+          if (noActiveRun && runBusyRef.current && attempt < retryDelaysMs.length) {
+            await new Promise((resolve) => window.setTimeout(resolve, retryDelaysMs[attempt]));
+            continue;
+          }
+          if (noActiveRun && !runBusyRef.current) {
+            break;
+          }
+          setExpanded(true);
+          setDeckTab('session');
+          showError(err);
+          await refresh();
+          return;
+        }
       }
-      return;
+      if (steered) return;
     }
     const isDriveMode = statusRef.current?.mode === 'drive';
     if (isDriveMode) {
@@ -625,7 +663,7 @@ export function FloatingAssistant() {
     if (runBusyRef.current) return;
     runBusyRef.current = true;
     setRunning(true);
-    setPrompt('');
+    if (!preserveDraftOnSteer) setPrompt('');
     setVisualState('working');
     clearOutputMeta();
     setOutput(t('command.running'));
@@ -719,6 +757,7 @@ export function FloatingAssistant() {
     } finally {
       runBusyRef.current = false;
       setRunning(false);
+      setLiveProgress(null);
     }
   };
 
@@ -846,7 +885,12 @@ export function FloatingAssistant() {
     talkStopRequestedRef.current = false;
     talkCancelDiscardRef.current = false;
     talkStoppingRef.current = true;
-    setVisualState((previous) => (previous === 'listening' ? 'idle' : previous));
+    setVisualState((previous) =>
+      restoreVisualStateAfterVoice(
+        previous,
+        shouldRouteToSteer(Boolean(statusRef.current?.agent_busy), runBusyRef.current),
+      ),
+    );
     try {
       await invoke('voice_cancel_listening', { token }).catch(() => undefined);
     } finally {
@@ -882,10 +926,21 @@ export function FloatingAssistant() {
         await refresh();
       } else if (res.silence || !res.transcript.trim()) {
         showInfo(t('voice.silence'));
-        setVisualState('idle');
+        setVisualState((previous) =>
+          restoreVisualStateAfterVoice(
+            previous,
+            shouldRouteToSteer(Boolean(statusRef.current?.agent_busy), runBusyRef.current),
+          ),
+        );
       } else {
-        setPrompt(res.transcript);
-        await handleRun(res.transcript);
+        const steeringNow = shouldRouteToSteer(
+          Boolean(statusRef.current?.agent_busy),
+          runBusyRef.current,
+        );
+        if (!steeringNow) {
+          setPrompt(res.transcript);
+        }
+        await handleRun(res.transcript, steeringNow);
       }
     } catch (err) {
       if (gesture === talkGestureRef.current) {
@@ -946,7 +1001,12 @@ export function FloatingAssistant() {
             talkTokenRef.current = null;
             talkStoppingRef.current = false;
             void refreshMicrophone();
-            setVisualState((previous) => (previous === 'listening' ? 'idle' : previous));
+            setVisualState((previous) =>
+              restoreVisualStateAfterVoice(
+                previous,
+                shouldRouteToSteer(Boolean(statusRef.current?.agent_busy), runBusyRef.current),
+              ),
+            );
           }
           return;
         }
@@ -965,7 +1025,12 @@ export function FloatingAssistant() {
         talkTokenRef.current = null;
         void refreshMicrophone();
         if (discarded) {
-          setVisualState((previous) => (previous === 'listening' ? 'idle' : previous));
+          setVisualState((previous) =>
+            restoreVisualStateAfterVoice(
+              previous,
+              shouldRouteToSteer(Boolean(statusRef.current?.agent_busy), runBusyRef.current),
+            ),
+          );
           return;
         }
         setVisualState('error');
@@ -1375,6 +1440,7 @@ export function FloatingAssistant() {
     try {
       await invoke('cancel_active_task');
       setRunning(false);
+      setLiveProgress(null);
       setVisualState('idle');
       showInfo(t('hud.stoppedGracefully'));
     } catch (err) {
@@ -1387,6 +1453,7 @@ export function FloatingAssistant() {
     if (!isTauriHost()) return;
     try {
       await invoke('reset_kill_switch');
+      setLiveProgress(null);
       setVisualState('idle');
     } catch (err) {
       showError(err);
@@ -1440,6 +1507,7 @@ export function FloatingAssistant() {
         liveConnected={Boolean(liveStatus?.connected)}
         agentBusy={Boolean(status?.agent_busy)}
         working={running || Boolean(status?.agent_busy)}
+        liveProgress={liveProgress}
         killed={Boolean(status?.killed)}
         listening={microphoneOn}
         uiState={uiState}

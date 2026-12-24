@@ -599,12 +599,42 @@ pub fn emergency_stop(app: &AppHandle, reason: &str) {
     state.overlay.clear_interactive_rects();
     state.overlay.clear_chord_toast();
     state.overlay.set_state(BuddyVisualState::Error, Some("Emergency stop".into()));
+    emit_session_progress(app, 0, "", "done", &[]);
     reset_click_through(app);
     let sess = state.session.clone();
     let msg = reason.to_string();
     tauri::async_runtime::spawn(async move {
         sess.record_emergency_stop_audit(&msg).await;
     });
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct SessionProgressEvent {
+    turn: u32,
+    summary: String,
+    phase: &'static str,
+}
+
+fn format_session_progress_summary(summary: &str, extra_secrets: &[String]) -> String {
+    let redacted = dive_safety::redact(summary, extra_secrets);
+    let single_line: String =
+        redacted.chars().map(|c| if matches!(c, '\n' | '\r' | '\t') { ' ' } else { c }).collect();
+    single_line.trim().chars().take(48).collect()
+}
+
+fn emit_session_progress(
+    app: &AppHandle,
+    turn: u32,
+    summary: &str,
+    phase: &'static str,
+    extra_secrets: &[String],
+) {
+    let payload = SessionProgressEvent {
+        turn,
+        summary: format_session_progress_summary(summary, extra_secrets),
+        phase,
+    };
+    let _ = tauri::Emitter::emit_to(app, "main", "session://progress", payload);
 }
 
 fn queue_overlay_confirm(state: &AppState, cmd: dive_protocol::Command, reason: String) {
@@ -929,6 +959,8 @@ async fn run_agent_prompt(
     let obs_voice = state.voice.clone();
     let obs_session = state.session.clone();
     let obs_secure = state.secure_rects.clone();
+    let obs_secrets = Arc::new(extra_secrets.clone());
+    let obs_turn = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let observer: dive_runtime::HarnessObserver = Arc::new(move |ev| match ev {
         HarnessEvent::Status { status, .. } => {
             let bubble = overlay.is_spatial_active().then(|| status.to_string());
@@ -953,6 +985,15 @@ async fn run_agent_prompt(
             match verdict {
                 dive_safety::Verdict::Allow => {
                     maybe_show_chord_toast(&overlay, &obs_session, &summary, &verdict, executed);
+                    if executed {
+                        emit_session_progress(
+                            &obs_app,
+                            obs_turn.load(std::sync::atomic::Ordering::Relaxed),
+                            &summary,
+                            "working",
+                            &obs_secrets,
+                        );
+                    }
                     overlay.set_state(BuddyVisualState::Working, Some(summary));
                 }
                 dive_safety::Verdict::Confirm { reason } => {
@@ -963,7 +1004,9 @@ async fn run_agent_prompt(
                 }
             }
         }
-        HarnessEvent::TurnObserved { .. } => {
+        HarnessEvent::TurnObserved { turn, .. } => {
+            obs_turn.store(turn, std::sync::atomic::Ordering::Relaxed);
+            emit_session_progress(&obs_app, turn, "", "observing", &obs_secrets);
             if let Some(frame) = obs_session.frames.latest()
                 && let Some(disp) = &frame.display
                 && let Some(host_disp) = overlay::resolve_host_display(disp)
@@ -1020,6 +1063,13 @@ async fn run_agent_prompt(
             }
         }
         HarnessEvent::Steered { .. } => {
+            emit_session_progress(
+                &obs_app,
+                obs_turn.load(std::sync::atomic::Ordering::Relaxed),
+                "",
+                "steered",
+                &obs_secrets,
+            );
             overlay.set_state(BuddyVisualState::Working, Some("Redirecting...".into()));
         }
         HarnessEvent::TaskUpdated { op, .. } => {
@@ -1031,6 +1081,7 @@ async fn run_agent_prompt(
             overlay.set_state(BuddyVisualState::Working, Some(label.into()));
         }
         HarnessEvent::Finished { status, .. } => {
+            emit_session_progress(&obs_app, 0, "", "done", &obs_secrets);
             if !overlay.is_spatial_active() && !matches!(status, RunStatus::NeedsConfirm) {
                 overlay.set_state(BuddyVisualState::Idle, None);
             } else {
@@ -1072,6 +1123,7 @@ async fn run_agent_prompt(
     let rep = match brain.run_with_guard(trimmed, busy).await {
         Ok(r) => r,
         Err(e) => {
+            emit_session_progress(window.app_handle(), 0, "", "done", &extra_secrets);
             let interrupted = state.session.is_interrupted();
             if !interrupted {
                 state.session.clear_paused_prompt();
@@ -1877,6 +1929,7 @@ fn cancel_active_task(
     if !state.session.kill_switch.is_killed() {
         state.overlay.set_state(BuddyVisualState::Idle, None);
     }
+    emit_session_progress(&app, 0, "", "done", &[]);
     reset_click_through(&app);
     Ok(())
 }

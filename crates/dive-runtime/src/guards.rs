@@ -281,6 +281,26 @@ impl SendGuard {
                     None
                 }
             }
+            Command::Click { x, y, .. } | Command::DoubleClick { x, y } => {
+                let pt = dive_protocol::Point::new(*x, *y);
+                if !pt.x.is_finite() || !pt.y.is_finite() {
+                    return None;
+                }
+                let el = elements
+                    .iter()
+                    .filter(|e| e.enabled && !e.is_secure_field() && e.frame.contains(pt))
+                    .min_by(|a, b| {
+                        a.frame
+                            .area()
+                            .partial_cmp(&b.frame.area())
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })?;
+                if element_all_labels(el).into_iter().any(dive_safety::is_send_label) {
+                    Some(format!("el_press(#{})", el.n))
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }

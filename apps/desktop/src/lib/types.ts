@@ -80,6 +80,14 @@ export interface ObserveSummary {
   secure_field_count: number;
 }
 
+export type LiveProgressPhase = 'observing' | 'working' | 'steered' | 'done';
+
+export interface LiveProgress {
+  turn: number;
+  summary: string;
+  phase: LiveProgressPhase;
+}
+
 export type ProviderKind = 'openai' | 'openai-compat' | 'anthropic' | 'gemini' | 'cli';
 
 export type CoordinateSpace = 'pixel' | 'norm1000';

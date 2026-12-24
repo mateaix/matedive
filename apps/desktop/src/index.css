@@ -104,6 +104,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 .intent-send:hover:not(:disabled) { background: #bcfaf1; }
 .intent-send:disabled { background: #2a4354; color: #8099a9; }
 .intent-working { display: grid; place-items: center; flex-shrink: 0; width: 26px; height: 26px; border-radius: 8px; background: #173744; color: #80f4e8; }
+.intent-working--labeled { display: inline-flex; align-items: center; gap: 5px; width: auto; max-width: 148px; padding: 0 8px; font-size: 11px; line-height: 1; white-space: nowrap; }
+.intent-working-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #c7f9f2; }
 .intent-tool { display: grid; place-items: center; flex-shrink: 0; width: 30px; height: 32px; padding: 0; border: 1px solid transparent; border-radius: 10px; background: transparent; color: #a1b9ca; transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease, transform 120ms ease; }
 .intent-tool:hover:not(:disabled), .intent-tool--selected { background: #1e3447; color: #e4f8ff; }
 .intent-tool:active:not(:disabled), .intent-send:active:not(:disabled) { transform: scale(0.95); }
@@ -193,6 +195,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 }
 @media (max-width: 420px) {
   .intent-bar-state { display: none; }
+  .intent-working-text { display: none; }
   .deck-page { padding: 14px; }
   .deck-tabs { margin-inline: 14px; }
   .mode-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }

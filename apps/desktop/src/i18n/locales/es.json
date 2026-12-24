@@ -133,6 +133,7 @@
   "hud.collapse": "Contraer a barra",
   "hud.steerPlaceholder": "Redirigir tarea activa...",
   "hud.steer": "Guiar",
+  "hud.stepTurn": "Paso {turn}",
   "hud.listeningHint": "Escuchando… pulsa para enviar",
   "hud.cancelVoice": "Cancelar grabación",
   "hud.cancelTask": "Cancelar tarea",

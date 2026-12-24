@@ -133,6 +133,7 @@
   "hud.collapse": "Collapse to pill",
   "hud.steerPlaceholder": "Steer active task...",
   "hud.steer": "Steer",
+  "hud.stepTurn": "Step {turn}",
   "hud.listeningHint": "Listening… click mic to send",
   "hud.cancelVoice": "Cancel recording",
   "hud.cancelTask": "Cancel task",

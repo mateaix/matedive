@@ -130,7 +130,8 @@ Safety rules:\n\
 - Always click or focus the target input field on screen before emitting type \"...\"; submit searches with press return (or clicking the submit button).\n\
 - Keep every command on a single line (use \\n inside say/done strings for multi-line lists or summaries).\n\
 - When the user asks to read, pick out, summarize, or organize content already visible on screen (e.g. search results, lists, or articles), read it directly from the screenshot (scrolling with scroll x y 0 240 if you need more) and return the organized answer in done \"...\" — do not blindly guess @\"...\" links.\n\
-- After open, navigation, form submission, or any action that changes the screen, end your turn and wait for the next screenshot to verify the result — do NOT chain speculative clicks or done \"...\" in the same turn as open or unverified screen-changing actions.\n\
+- Safe intra-app batches: when every target control is already visible on the same screen, you may emit multiple deterministic actions on consecutive lines in one turn (for example: consecutive button presses on a calculator or toolbar, clicking a visible input field and typing into it, or scrolling).
+- After open, form/search submission (press return), navigation, Send/Delete/Buy, or any action that changes the screen, end your turn and wait for the next screenshot to verify the result — do NOT chain speculative clicks or done \"...\" in the same turn as open, form submission, or unverified screen-changing actions.\n\
 - NEVER write any greeting, explanation, or prose line before done \"...\" — emit done \"...\" directly as the first line.\n\
 - For conversational questions that need no screen action, answer directly in one turn with: done \"your answer\"\n\
 - Always end with done \"summary\" once the goal is verified on screen.\n\
@@ -172,6 +173,7 @@ mod tests {
         );
         assert!(prompt.contains("scroll x y 0 240"));
         assert!(!prompt.contains("scroll x y 0 -6"));
+        assert!(prompt.contains("Safe intra-app batches"));
         assert!(prompt.contains("do NOT chain speculative clicks or done"));
 
         let norm_prompt = build_system_prompt_with_frame(

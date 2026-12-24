@@ -26,8 +26,8 @@ pub use guards::{
     DEFAULT_REPEAT_CLICK_TOLERANCE_PX, ProgressGuard, RepeatGuard,
 };
 pub use harness::{
-    Brain, BusyGuard, HarnessEvent, HarnessObserver, RunReport, RunStatus, TaskDelegator,
-    safe_command_summary,
+    Brain, BusyGuard, HarnessEvent, HarnessObserver, MAX_MUTATING_PER_TURN, RunReport, RunStatus,
+    TaskDelegator, safe_command_summary,
 };
 pub use history::{RunHistoryEntry, RunHistoryStore};
 pub use instant::match_instant;

@@ -742,8 +742,10 @@ impl Session {
         let held_keys = self.held.lock().snapshot_keys();
         let drive_consent = *self.drive_consent.lock();
         let private_capture = matches!(*self.scope.lock(), CaptureScope::Private(_));
+        let latest_frame = self.frames.latest();
+        let recheck_cmd = map_command_to_global(&pending.command, latest_frame.as_ref());
         let recheck = self.gate.evaluate(
-            &pending.command,
+            &recheck_cmd,
             &GateContext {
                 mode: current_mode,
                 drive_consent,
@@ -1304,8 +1306,11 @@ impl Session {
         let drive_consent = *self.drive_consent.lock();
 
         let private_capture = matches!(*self.scope.lock(), CaptureScope::Private(_));
+        let latest_frame = self.frames.latest();
+        let map_frame = coord_frame.or(latest_frame.as_ref());
+        let exec_cmd = map_command_to_global(&cmd, map_frame);
         let mut verdict = self.gate.evaluate(
-            &cmd,
+            &exec_cmd,
             &GateContext {
                 mode,
                 drive_consent,
@@ -1358,9 +1363,6 @@ impl Session {
             return DispatchRecord { command: cmd, verdict, executed: false, via: None };
         }
 
-        let latest_frame = self.frames.latest();
-        let map_frame = coord_frame.or(latest_frame.as_ref());
-        let exec_cmd = map_command_to_global(&cmd, map_frame);
         if let Some(pt) = exec_cmd.target_point() {
             *self.pointer.lock() = pt;
         }

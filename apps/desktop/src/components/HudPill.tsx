@@ -10,9 +10,9 @@ import {
   Square,
   X,
 } from 'lucide-react';
-import { hudPillAction, type InteractionState } from '../lib/interactionState';
+import { formatLiveProgress, hudPillAction, type InteractionState } from '../lib/interactionState';
 import { isTauriHost } from '../lib/overlayMath';
-import type { TranslateFn } from '../lib/types';
+import type { LiveProgress, TranslateFn } from '../lib/types';
 import { BrandIcon } from './BrandIcon';
 
 export interface HudPillProps {
@@ -24,6 +24,7 @@ export interface HudPillProps {
   liveConnected: boolean;
   agentBusy: boolean;
   working?: boolean;
+  liveProgress?: LiveProgress | null;
   killed: boolean;
   listening: boolean;
   expanded: boolean;
@@ -43,15 +44,16 @@ const WAVE_FACTORS = [0.45, 0.8, 1.0, 0.72, 0.4];
 
 export function HudPill({
   modeLabel, stateLabel, uiState, micLevel = 0, disabled, liveConnected, agentBusy, working = false,
-  listening, expanded, prompt, setPrompt, onSubmit, onTalk, onTalkCancel,
+  liveProgress = null, listening, expanded, prompt, setPrompt, onSubmit, onTalk, onTalkCancel,
   onCancelTask, onResetKill, onRecenter, onToggleExpand, t,
 }: HudPillProps) {
   const composing = useRef(false);
   const isWorking = Boolean(working || agentBusy);
+  const progressText = isWorking ? formatLiveProgress(liveProgress, t) : null;
   const effectiveState: InteractionState =
     uiState === 'ready' && isWorking && !listening ? 'working' : uiState;
   const action = hudPillAction(effectiveState);
-  const submitLabel = agentBusy ? t('hud.steer') : t('command.run');
+  const submitLabel = isWorking ? t('hud.steer') : t('command.run');
   const expandLabel = expanded ? t('hud.collapse') : t('hud.expand');
   const clampedLevel = Number.isFinite(micLevel) ? Math.max(0, Math.min(1, micLevel)) : 0;
   const triggerSubmit = (forceFromButton = false) => {
@@ -102,7 +104,7 @@ export function HudPill({
         <div className="intent-input">
           <input
             id="matedive-intent"
-            aria-label={agentBusy ? t('hud.steerPlaceholder') : t('command.placeholder')}
+            aria-label={isWorking ? t('hud.steerPlaceholder') : t('command.placeholder')}
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
             onCompositionStart={() => { composing.current = true; }}
@@ -117,7 +119,7 @@ export function HudPill({
               e.preventDefault();
               triggerSubmit(false);
             }}
-            placeholder={agentBusy ? t('hud.steerPlaceholder') : isWorking ? t('command.running') : t('deck.inputPlaceholder')}
+            placeholder={isWorking ? t('hud.steerPlaceholder') : t('deck.inputPlaceholder')}
             autoComplete="off"
             spellCheck={false}
           />
@@ -134,13 +136,20 @@ export function HudPill({
             </button>
           ) : isWorking ? (
             <span
-              className="intent-working"
-              role={expanded ? undefined : 'status'}
-              aria-hidden={expanded ? true : undefined}
-              title={t('command.running')}
+              className={progressText ? 'intent-working intent-working--labeled' : 'intent-working'}
+              title={progressText ? `${t('command.running')} · ${progressText}` : t('command.running')}
             >
-              <Loader2 aria-hidden="true" size={15} className="motion-safe:animate-spin" />
-              {!expanded && <span className="sr-only">{t('command.running')}</span>}
+              <Loader2 aria-hidden="true" size={14} className="shrink-0 motion-safe:animate-spin" />
+              {progressText && (
+                <span className="intent-working-text" aria-hidden="true">
+                  {progressText}
+                </span>
+              )}
+              {!expanded && (
+                <span className="sr-only" role="status">
+                  {t('command.running')}
+                </span>
+              )}
             </span>
           ) : null}
         </div>

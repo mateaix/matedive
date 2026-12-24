@@ -1,4 +1,5 @@
-import type { RuntimeStatus } from './types';
+import type { BuddyVisualState } from './overlayMath';
+import type { LiveProgress, RuntimeStatus, TranslateFn } from './types';
 
 export type InteractionState = 'offline' | 'stopped' | 'approval' | 'paused' | 'listening' | 'working' | 'ready';
 
@@ -34,4 +35,31 @@ export function hudPillAction(state: InteractionState): HudPillAction {
     case 'paused':
       return 'none';
   }
+}
+
+/** Routes text or voice submissions to mid-flight steering whenever a run is active or launching. */
+export function shouldRouteToSteer(agentBusy: boolean, runBusy: boolean): boolean {
+  return Boolean(agentBusy || runBusy);
+}
+
+/** Restores the HUD buddy visual state after voice ends without clobbering an active run. */
+export function restoreVisualStateAfterVoice(
+  current: BuddyVisualState,
+  activeRun: boolean,
+): BuddyVisualState {
+  if (current !== 'listening') return current;
+  return activeRun ? 'working' : 'idle';
+}
+
+/** Formats a privacy-redacted live progress caption for the compact HUD pill. */
+export function formatLiveProgress(
+  progress: LiveProgress | null | undefined,
+  t: TranslateFn,
+): string | null {
+  if (!progress || progress.phase === 'done') return null;
+  if (progress.phase === 'steered') return t('hud.steer');
+  const trimmed = progress.summary.trim();
+  if (trimmed) return trimmed;
+  if (progress.turn > 0) return t('hud.stepTurn', { turn: progress.turn });
+  return null;
 }

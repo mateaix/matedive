@@ -40,6 +40,28 @@ const MAX_TRANSIENT_RETRIES: u32 = 2;
 const MAX_STALL_TURNS: u32 = 3;
 const MAX_GROUNDING_RECOVERIES: u32 = 2;
 const MAX_PREAMBLE_LINES: usize = 8;
+/// Hard ceiling on mutating commands allowed to execute within a single planner turn before
+/// pausing for a fresh screenshot observation (`verify_after_mutation` / safe intra-app batching).
+pub const MAX_MUTATING_PER_TURN: usize = 16;
+
+/// Returns `true` for keyboard submissions (`return`/`enter`/`kp_enter`/`numpadenter`,
+/// `control+m`, `control+j`) unless modified solely by `shift` (which typically inserts
+/// a newline instead of submitting; chords like `cmd+shift+return` still defer).
+fn is_turn_ending_submit(cmd: &Command) -> bool {
+    match cmd {
+        Command::Press { combo } => {
+            if matches!(combo.canonical().as_str(), "control+m" | "control+j") {
+                return true;
+            }
+            let k = combo.key.trim().to_ascii_lowercase();
+            let is_enter = matches!(k.as_str(), "return" | "enter" | "kp_enter" | "numpadenter");
+            let shift_only = !combo.modifiers.is_empty()
+                && combo.modifiers.iter().all(|m| m.trim().eq_ignore_ascii_case("shift"));
+            is_enter && !shift_only
+        }
+        _ => false,
+    }
+}
 
 /// Recovers pure display turns (`say`/`done` ending with `done`) when a local model emits
 /// brief conversational prose (`UnknownVerb`) strictly BEFORE the first valid display command.
@@ -133,7 +155,7 @@ pub type TaskDelegator =
 
 enum CommandOutcome {
     Continue { executed: bool, mutating: bool, done: bool },
-    EndTurn,
+    EndTurn { executed: bool, mutating: bool },
     SteerInterrupt,
     Stop,
     Deny,
@@ -883,7 +905,7 @@ impl Brain {
                 "You wrote done after only drawing on the screen, and a drawing changes nothing in the app. If the task only asked to show it, reply with say \"<what you showed>\" then done. If it asks for an action, perform it with click/type/press/el_press, or explain what blocks you."
                     .to_string(),
             );
-            return Ok(CommandOutcome::EndTurn);
+            return Ok(CommandOutcome::EndTurn { executed: false, mutating: false });
         }
         if is_done
             && matches!(self.session.mode(), Mode::Drive | Mode::Background)
@@ -896,14 +918,14 @@ impl Brain {
                 "You wrote done after typing the exact same text as last turn. Typing it again is not progress: the field may now hold it twice. Check the field and fix it, or explain what blocks you."
                     .to_string(),
             );
-            return Ok(CommandOutcome::EndTurn);
+            return Ok(CommandOutcome::EndTurn { executed: false, mutating: false });
         }
         if is_done && state.can_defer_turn && state.any_mutating {
             state.turn_notes.push(
                 "Deferred premature done after screen-changing action; inspect the refreshed screenshot first, then continue or emit done \"summary\" once verified."
                     .to_string(),
             );
-            return Ok(CommandOutcome::EndTurn);
+            return Ok(CommandOutcome::EndTurn { executed: false, mutating: false });
         }
 
         // Fail closed when Screen Recording permission is unavailable: only pure conversational
@@ -1018,9 +1040,10 @@ impl Brain {
         let mut fallback_type_target_n: Option<u32> = None;
         let held_keys_before = self.session.held_keys_snapshot();
         let frame_for_decider = state.frame.cloned();
+        let send_guard_cmd = crate::session::map_command_to_global(&cmd, state.frame);
         let repeat_send_reason = state.send_guard.should_confirm_repeat_send(
             state.turns,
-            &cmd,
+            &send_guard_cmd,
             state.latest_table.map(|t| t.elements.as_slice()).unwrap_or(&[]),
             &held_keys_before,
         );
@@ -1215,9 +1238,10 @@ impl Brain {
                 .as_deref()
                 .or_else(|| state.latest_table.map(|t| t.elements.as_slice()))
                 .unwrap_or(&[]);
+            let note_cmd = crate::session::map_command_to_global(&rec.command, state.frame);
             state.send_guard.note_executed_with_target(
                 state.turns,
-                &rec.command,
+                &note_cmd,
                 note_els,
                 &held_keys_before,
                 fallback_type_target_n,
@@ -1444,7 +1468,7 @@ impl Brain {
                     );
                     state.turn_notes.push(note);
                     state.records.push(rec);
-                    return Ok(CommandOutcome::EndTurn);
+                    return Ok(CommandOutcome::EndTurn { executed: false, mutating: false });
                 }
                 state.records.push(rec);
                 Ok(CommandOutcome::Deny)
@@ -1456,8 +1480,14 @@ impl Brain {
             }
             Verdict::Allow => {
                 let executed = rec.executed;
+                let rec_mutating = rec.command.is_mutating();
                 let defer_after_open =
                     executed && state.can_defer_turn && matches!(rec.command, Command::Open { .. });
+                let defer_after_submit =
+                    executed && state.can_defer_turn && is_turn_ending_submit(&rec.command);
+                let batch_cap_reached = executed
+                    && rec_mutating
+                    && state.turn_mutating_cmds.len() >= MAX_MUTATING_PER_TURN;
                 state.records.push(rec);
                 if defer_after_open {
                     *state.any_open = true;
@@ -1465,9 +1495,22 @@ impl Brain {
                         "Launched target; paused remaining commands in this turn so you can observe the opened window or page in the next screenshot."
                             .to_string(),
                     );
-                    return Ok(CommandOutcome::EndTurn);
+                    return Ok(CommandOutcome::EndTurn { executed: true, mutating: rec_mutating });
                 }
-                Ok(CommandOutcome::Continue { executed, mutating, done: is_done })
+                if defer_after_submit {
+                    state.turn_notes.push(
+                        "Submitted with return/enter; paused remaining commands in this turn so you can observe the updated screen in the next screenshot."
+                            .to_string(),
+                    );
+                    return Ok(CommandOutcome::EndTurn { executed: true, mutating: rec_mutating });
+                }
+                if batch_cap_reached {
+                    state.turn_notes.push(format!(
+                        "Reached per-turn batch limit ({MAX_MUTATING_PER_TURN} mutating actions); paused to observe a fresh screenshot before continuing."
+                    ));
+                    return Ok(CommandOutcome::EndTurn { executed: true, mutating: rec_mutating });
+                }
+                Ok(CommandOutcome::Continue { executed, mutating: rec_mutating, done: is_done })
             }
         }
     }
@@ -2057,7 +2100,6 @@ impl Brain {
                             } else {
                                 raw_cmd
                             };
-                            let prev_open = any_open;
                             let mut exec_state = TurnExecState {
                                 scope,
                                 turns,
@@ -2095,11 +2137,13 @@ impl Brain {
                                         break;
                                     }
                                 }
-                                CommandOutcome::EndTurn => {
-                                    if !prev_open && any_open {
+                                CommandOutcome::EndTurn { executed, mutating } => {
+                                    if executed {
                                         executed_count += 1;
-                                        any_mutating = true;
-                                        run_mutating = true;
+                                        if mutating {
+                                            any_mutating = true;
+                                            run_mutating = true;
+                                        }
                                     }
                                     end_turn = true;
                                     break;
@@ -2368,7 +2412,6 @@ impl Brain {
                             } else {
                                 raw_cmd
                             };
-                            let prev_open = any_open;
                             let mut exec_state = TurnExecState {
                                 scope,
                                 turns,
@@ -2409,11 +2452,13 @@ impl Brain {
                                         break;
                                     }
                                 }
-                                CommandOutcome::EndTurn => {
-                                    if !prev_open && any_open {
+                                CommandOutcome::EndTurn { executed, mutating } => {
+                                    if executed {
                                         executed_count += 1;
-                                        any_mutating = true;
-                                        run_mutating = true;
+                                        if mutating {
+                                            any_mutating = true;
+                                            run_mutating = true;
+                                        }
                                     }
                                     end_turn = true;
                                     break;
