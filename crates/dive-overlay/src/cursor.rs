@@ -211,6 +211,7 @@ pub struct BuddyAnimator {
     breath_t: f64,
     tilt_deg: f64,
     scale: f64,
+    flight_speed: f64,
     pub reduced_motion: bool,
 }
 
@@ -231,8 +232,17 @@ impl BuddyAnimator {
             breath_t: 0.0,
             tilt_deg: 0.0,
             scale: 1.0,
+            flight_speed: 1.0,
             reduced_motion: false,
         }
+    }
+
+    pub fn set_flight_speed(&mut self, speed: f64) {
+        self.flight_speed = if speed.is_finite() { speed.clamp(0.4, 2.5) } else { 1.0 };
+    }
+
+    pub fn flight_speed(&self) -> f64 {
+        self.flight_speed
     }
 
     pub fn pos(&self) -> Point {
@@ -281,7 +291,7 @@ impl BuddyAnimator {
             return;
         }
         self.is_preview = preview;
-        self.flight = Some((Flight::new(start, target, 1.0), 0.0));
+        self.flight = Some((Flight::new(start, target, self.flight_speed), 0.0));
     }
 
     pub fn cancel_preview(&mut self) {

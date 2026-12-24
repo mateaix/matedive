@@ -331,5 +331,21 @@
   "models.importOk": "Config imported.",
   "models.importPlaceholder": "Paste exported Model Hub JSON…",
   "models.importApply": "Apply Import",
-  "models.deleteActiveWarn": "Unassigns active role(s): {roles}"
+  "models.deleteActiveWarn": "Unassigns active role(s): {roles}",
+  "prefs.title": "Assistant Experience",
+  "prefs.saved": "Saved",
+  "prefs.save": "Save",
+  "prefs.cursorSpeed": "AI cursor speed",
+  "prefs.cursorSpeed.slow": "Slow",
+  "prefs.cursorSpeed.normal": "Normal",
+  "prefs.cursorSpeed.fast": "Fast",
+  "prefs.doubleTapSummon": "Quick summon (double-tap)",
+  "prefs.summon.off": "Off",
+  "prefs.summon.double-option": "⌥ Option ×2",
+  "prefs.summon.double-command": "⌘ Cmd ×2",
+  "prefs.summon.double-control": "⌃ Ctrl ×2",
+  "prefs.soundCues": "Voice & task chimes",
+  "prefs.customInstructions": "Custom instructions",
+  "prefs.customInstructionsPlaceholder": "E.g. Reply concisely in English. Prefer keyboard shortcuts.",
+  "prefs.customInstructionsHint": "Never overrides safety rules."
 }

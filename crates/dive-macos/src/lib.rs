@@ -33,7 +33,10 @@ pub use permissions::{
 pub use process::{
     FrontmostApp, MacProcessProbe, activate_app_pid, frontmost_app, yield_focus_to_foreign_app,
 };
-pub use tap::{MacInputTap, TapCallback};
+pub use tap::{
+    BareModifierTrigger, DoubleModifierDetector, MacInputTap, ModifierFlags, SummonCallback,
+    TapCallback,
+};
 pub use window::{
     OverlayLayer, current_mouse_location_quartz, notch_safe_panel_origin, quartz_to_appkit_y,
 };

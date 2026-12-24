@@ -336,6 +336,16 @@ export interface LiveTranscriptEvent {
   is_final: boolean;
 }
 
+export type CursorSpeedPreset = 'slow' | 'normal' | 'fast';
+export type BareModifierSummon = 'off' | 'double-option' | 'double-command' | 'double-control';
+
+export interface AssistantPreferences {
+  cursor_speed: CursorSpeedPreset;
+  bare_modifier_summon: BareModifierSummon;
+  sound_cues_enabled: boolean;
+  custom_instructions: string;
+}
+
 export interface ControlPlaneStatus {
   mcp_running: boolean;
   mcp_addr: string | null;

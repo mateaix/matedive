@@ -1790,6 +1790,10 @@ impl Brain {
                 sys_prompt.push_str("\n\n");
                 sys_prompt.push_str(&notes_block);
             }
+            if let Some(custom_block) = self.session.custom_instructions_prompt_block() {
+                sys_prompt.push_str("\n\n");
+                sys_prompt.push_str(&custom_block);
+            }
             let mut messages = Vec::with_capacity(history.len() + 1);
             messages.push(Message { role: Role::System, content: sys_prompt });
             messages.extend(history.iter().cloned());

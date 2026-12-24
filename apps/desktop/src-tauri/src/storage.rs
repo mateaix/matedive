@@ -309,9 +309,36 @@ pub struct PersistedHotkeys {
     pub emergency_stop: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CursorSpeedPreset {
+    Slow,
+    #[default]
+    Normal,
+    Fast,
+}
+
+impl CursorSpeedPreset {
+    pub fn multiplier(self) -> f64 {
+        match self {
+            Self::Slow => 0.55,
+            Self::Normal => 1.0,
+            Self::Fast => 1.6,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_bare_modifier_summon() -> String {
+    if cfg!(target_os = "macos") { "double-option".to_string() } else { "off".to_string() }
+}
+
 /// Non-secret persisted user settings. NEVER stores API keys, bearer/HMAC tokens,
 /// or `drive_consent` (Drive consent always requires explicit per-session opt-in).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PersistedSettings {
     pub locale: Option<Locale>,
@@ -328,6 +355,34 @@ pub struct PersistedSettings {
     pub routes: ModelRoutes,
     #[serde(default)]
     pub max_budget_micro_usd: Option<u64>,
+    #[serde(default)]
+    pub cursor_speed: CursorSpeedPreset,
+    #[serde(default = "default_bare_modifier_summon")]
+    pub bare_modifier_summon: String,
+    #[serde(default = "default_true")]
+    pub sound_cues_enabled: bool,
+    #[serde(default)]
+    pub custom_instructions: String,
+}
+
+impl Default for PersistedSettings {
+    fn default() -> Self {
+        Self {
+            locale: None,
+            keep_local: false,
+            provider: None,
+            stt: None,
+            live: None,
+            hotkeys: None,
+            providers: Vec::new(),
+            routes: ModelRoutes::default(),
+            max_budget_micro_usd: None,
+            cursor_speed: CursorSpeedPreset::default(),
+            bare_modifier_summon: default_bare_modifier_summon(),
+            sound_cues_enabled: default_true(),
+            custom_instructions: String::new(),
+        }
+    }
 }
 
 impl PersistedSettings {
@@ -572,6 +627,10 @@ mod tests {
             providers: vec![],
             routes: ModelRoutes::default(),
             max_budget_micro_usd: Some(500_000),
+            cursor_speed: CursorSpeedPreset::Fast,
+            bare_modifier_summon: "double-option".into(),
+            sound_cues_enabled: true,
+            custom_instructions: "Prefer concise replies.".into(),
         };
         save_settings_to(&path, &settings).unwrap();
         let raw = std::fs::read_to_string(&path).unwrap();

@@ -331,5 +331,21 @@
   "models.importOk": "설정을 가져왔습니다.",
   "models.importPlaceholder": "내보낸 모델 허브 JSON 붙여넣기…",
   "models.importApply": "적용",
-  "models.deleteActiveWarn": "활성 역할 해제됨: {roles}"
+  "models.deleteActiveWarn": "활성 역할 해제됨: {roles}",
+  "prefs.title": "어시스턴트 경험",
+  "prefs.saved": "저장됨",
+  "prefs.save": "저장",
+  "prefs.cursorSpeed": "AI 커서 속도",
+  "prefs.cursorSpeed.slow": "느림",
+  "prefs.cursorSpeed.normal": "보통",
+  "prefs.cursorSpeed.fast": "빠름",
+  "prefs.doubleTapSummon": "두 번 눌러 호출",
+  "prefs.summon.off": "끄기",
+  "prefs.summon.double-option": "⌥ Option ×2",
+  "prefs.summon.double-command": "⌘ Cmd ×2",
+  "prefs.summon.double-control": "⌃ Ctrl ×2",
+  "prefs.soundCues": "음성 및 작업 알림음",
+  "prefs.customInstructions": "사용자 지정 지침",
+  "prefs.customInstructionsPlaceholder": "예: 간결하게 답변하고 단축키 사용을 우선합니다.",
+  "prefs.customInstructionsHint": "보안 규칙을 재정의할 수 없습니다."
 }

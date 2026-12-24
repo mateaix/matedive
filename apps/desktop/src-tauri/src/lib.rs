@@ -289,6 +289,7 @@ pub struct AppState {
     pub talk: Arc<TalkGuard>,
     #[cfg(target_os = "macos")]
     pub _event_tap: Mutex<Option<dive_macos::MacInputTap>>,
+    pub summon_trigger: Arc<std::sync::atomic::AtomicU8>,
     #[cfg(target_os = "windows")]
     pub _win_hook: Mutex<Option<dive_windows::WindowsInputHookHandle>>,
     #[cfg(target_os = "windows")]
@@ -2313,6 +2314,90 @@ fn overlay_emergency_stop(window: WebviewWindow, app: AppHandle) -> Result<(), S
     Ok(())
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantPreferences {
+    pub cursor_speed: storage::CursorSpeedPreset,
+    pub bare_modifier_summon: String,
+    pub sound_cues_enabled: bool,
+    pub custom_instructions: String,
+}
+
+fn normalize_bare_modifier_tag(raw: &str) -> Result<String, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "disabled" | "none" => Ok("off".to_string()),
+        "double-option" | "double_option" => Ok("double-option".to_string()),
+        "double-command" | "double_command" => Ok("double-command".to_string()),
+        "double-control" | "double_control" => Ok("double-control".to_string()),
+        _ => Err("unsupported bare modifier summon trigger".to_string()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn summon_tag_to_u8(tag: &str) -> u8 {
+    dive_macos::BareModifierTrigger::from_tag(tag)
+        .unwrap_or(dive_macos::BareModifierTrigger::Off)
+        .to_u8()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn summon_tag_to_u8(_tag: &str) -> u8 {
+    0
+}
+
+#[tauri::command]
+fn get_assistant_preferences(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<AssistantPreferences, String> {
+    require_window(&window, "main")?;
+    let s = state.settings.lock();
+    let trigger = if s.bare_modifier_summon.trim().is_empty() {
+        if cfg!(target_os = "macos") { "double-option".to_string() } else { "off".to_string() }
+    } else {
+        s.bare_modifier_summon.clone()
+    };
+    Ok(AssistantPreferences {
+        cursor_speed: s.cursor_speed,
+        bare_modifier_summon: trigger,
+        sound_cues_enabled: s.sound_cues_enabled,
+        custom_instructions: state.session.custom_instructions(),
+    })
+}
+
+#[tauri::command]
+fn set_assistant_preferences(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    prefs: AssistantPreferences,
+) -> Result<AssistantPreferences, String> {
+    require_window(&window, "main")?;
+    let normalized_trigger = normalize_bare_modifier_tag(&prefs.bare_modifier_summon)?;
+    let clean_instructions =
+        dive_runtime::session::sanitize_custom_instructions(&prefs.custom_instructions)?;
+    let mut s = state.settings.lock();
+    let mut next = s.clone();
+    next.cursor_speed = prefs.cursor_speed;
+    next.bare_modifier_summon = normalized_trigger.clone();
+    next.sound_cues_enabled = prefs.sound_cues_enabled;
+    next.custom_instructions = clean_instructions.clone();
+    // Persist BEFORE mutating in-memory/live state so disk errors never split-brain runtime state.
+    storage::save_settings(&next)?;
+    *s = next;
+    drop(s);
+    let _ = state.session.set_custom_instructions(&clean_instructions);
+    state.overlay.set_cursor_speed(prefs.cursor_speed.multiplier());
+    state
+        .summon_trigger
+        .store(summon_tag_to_u8(&normalized_trigger), std::sync::atomic::Ordering::Relaxed);
+    Ok(AssistantPreferences {
+        cursor_speed: prefs.cursor_speed,
+        bare_modifier_summon: normalized_trigger,
+        sound_cues_enabled: prefs.sound_cues_enabled,
+        custom_instructions: clean_instructions,
+    })
+}
+
 #[tauri::command]
 fn toggle_assistant_window(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
     require_window(&window, "main")?;
@@ -2447,6 +2532,17 @@ pub fn run() {
     let init_provider = Arc::new(Mutex::new(init_prov_arc));
     let servers = Arc::new(ControlPlaneManager::new(audit_path_str));
 
+    overlay.set_cursor_speed(persisted.cursor_speed.multiplier());
+    if !persisted.custom_instructions.trim().is_empty() {
+        let _ = session.set_custom_instructions(&persisted.custom_instructions);
+    }
+    let summon_trigger = Arc::new(std::sync::atomic::AtomicU8::new(summon_tag_to_u8(
+        if persisted.bare_modifier_summon.trim().is_empty() {
+            if cfg!(target_os = "macos") { "double-option" } else { "off" }
+        } else {
+            &persisted.bare_modifier_summon
+        },
+    )));
     let talk = Arc::new(TalkGuard::new());
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -2467,6 +2563,7 @@ pub fn run() {
             talk: talk.clone(),
             #[cfg(target_os = "macos")]
             _event_tap: Mutex::new(None),
+            summon_trigger: summon_trigger.clone(),
             #[cfg(target_os = "windows")]
             _win_hook: Mutex::new(None),
             #[cfg(target_os = "windows")]
@@ -2551,7 +2648,21 @@ pub fn run() {
                     }
                     dive_safety::InterruptAction::Ignore => {}
                 });
-                if let Ok(tap) = dive_macos::MacInputTap::start(arbiter, agent_busy, cb) {
+                let summon_app = handle.clone();
+                let on_summon: dive_macos::SummonCallback = Arc::new(move || {
+                    let h = summon_app.clone();
+                    let _ = summon_app.run_on_main_thread(move || {
+                        tray::toggle_assistant(&h);
+                    });
+                });
+                let summon_flag = app.state::<AppState>().summon_trigger.clone();
+                if let Ok(tap) = dive_macos::MacInputTap::start_with_summon(
+                    arbiter,
+                    agent_busy,
+                    cb,
+                    summon_flag,
+                    on_summon,
+                ) {
                     *app.state::<AppState>()._event_tap.lock() = Some(tap);
                 }
             }
@@ -2724,6 +2835,8 @@ pub fn run() {
             get_run_history,
             clear_run_history,
             update_hotkeys,
+            get_assistant_preferences,
+            set_assistant_preferences,
             run_diagnostics,
             run_instant_command,
             get_voice_status,

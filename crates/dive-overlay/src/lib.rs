@@ -356,4 +356,21 @@ mod tests {
         assert!(!b.has_bubble());
         assert_eq!(final_snap.state, BuddyVisualState::Idle);
     }
+
+    #[test]
+    fn buddy_animator_flight_speed_scales_duration_and_clamps() {
+        let slow_f = Flight::new(Point::new(0.0, 400.0), Point::new(800.0, 400.0), 0.55);
+        let normal_f = Flight::new(Point::new(0.0, 400.0), Point::new(800.0, 400.0), 1.0);
+        let fast_f = Flight::new(Point::new(0.0, 400.0), Point::new(800.0, 400.0), 1.6);
+        assert!(slow_f.duration_s > normal_f.duration_s);
+        assert!(normal_f.duration_s > fast_f.duration_s);
+
+        let mut b = BuddyAnimator::new(Point::new(0.0, 0.0));
+        b.set_flight_speed(f64::NAN);
+        assert_eq!(b.flight_speed(), 1.0);
+        b.set_flight_speed(99.0);
+        assert_eq!(b.flight_speed(), 2.5);
+        b.set_flight_speed(0.01);
+        assert_eq!(b.flight_speed(), 0.4);
+    }
 }

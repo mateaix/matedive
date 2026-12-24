@@ -331,5 +331,21 @@
   "models.importOk": "配置已导入。",
   "models.importPlaceholder": "粘贴导出的模型中心 JSON…",
   "models.importApply": "应用导入",
-  "models.deleteActiveWarn": "将解除以下角色绑定：{roles}"
+  "models.deleteActiveWarn": "将解除以下角色绑定：{roles}",
+  "prefs.title": "交互体验",
+  "prefs.saved": "已保存",
+  "prefs.save": "保存",
+  "prefs.cursorSpeed": "AI 光标速度",
+  "prefs.cursorSpeed.slow": "舒缓",
+  "prefs.cursorSpeed.normal": "标准",
+  "prefs.cursorSpeed.fast": "疾速",
+  "prefs.doubleTapSummon": "双击修饰键唤起",
+  "prefs.summon.off": "关闭",
+  "prefs.summon.double-option": "⌥ Option ×2",
+  "prefs.summon.double-command": "⌘ Cmd ×2",
+  "prefs.summon.double-control": "⌃ Ctrl ×2",
+  "prefs.soundCues": "语音与任务提示音",
+  "prefs.customInstructions": "全局偏好指令",
+  "prefs.customInstructionsPlaceholder": "例如：回答尽量简洁，优先使用快捷键完成操作。",
+  "prefs.customInstructionsHint": "无法覆盖安全规则与审批门禁。"
 }

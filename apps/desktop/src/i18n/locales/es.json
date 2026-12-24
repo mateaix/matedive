@@ -331,5 +331,21 @@
   "models.importOk": "Configuración importada.",
   "models.importPlaceholder": "Pega el JSON exportado…",
   "models.importApply": "Aplicar",
-  "models.deleteActiveWarn": "Desasignará roles activos: {roles}"
+  "models.deleteActiveWarn": "Desasignará roles activos: {roles}",
+  "prefs.title": "Experiencia del asistente",
+  "prefs.saved": "Guardado",
+  "prefs.save": "Guardar",
+  "prefs.cursorSpeed": "Velocidad del cursor IA",
+  "prefs.cursorSpeed.slow": "Lenta",
+  "prefs.cursorSpeed.normal": "Normal",
+  "prefs.cursorSpeed.fast": "Rápida",
+  "prefs.doubleTapSummon": "Invocar con doble toque",
+  "prefs.summon.off": "Desactivado",
+  "prefs.summon.double-option": "⌥ Option ×2",
+  "prefs.summon.double-command": "⌘ Cmd ×2",
+  "prefs.summon.double-control": "⌃ Ctrl ×2",
+  "prefs.soundCues": "Tonos de voz y tareas",
+  "prefs.customInstructions": "Instrucciones personalizadas",
+  "prefs.customInstructionsPlaceholder": "Ej.: Responde de forma concisa y prioriza atajos de teclado.",
+  "prefs.customInstructionsHint": "Nunca anula las reglas de seguridad."
 }

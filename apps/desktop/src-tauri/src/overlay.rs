@@ -225,6 +225,14 @@ impl OverlayController {
         self.wake_loop();
     }
 
+    pub fn set_cursor_speed(&self, speed: f64) {
+        self.inner.lock().buddy.set_flight_speed(speed);
+    }
+
+    pub fn cursor_speed(&self) -> f64 {
+        self.inner.lock().buddy.flight_speed()
+    }
+
     pub fn show_chord_toast(&self, label: &str) {
         let mut s = self.inner.lock();
         s.chord_toast.show(label, DEFAULT_CHORD_TOAST_TTL_S);

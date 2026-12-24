@@ -331,5 +331,21 @@
   "models.importOk": "設定を読み込みました。",
   "models.importPlaceholder": "出力したモデルハブ JSON を貼り付け…",
   "models.importApply": "適用",
-  "models.deleteActiveWarn": "次のロール割り当てを解除：{roles}"
+  "models.deleteActiveWarn": "次のロール割り当てを解除：{roles}",
+  "prefs.title": "操作エクスペリエンス",
+  "prefs.saved": "保存済み",
+  "prefs.save": "保存",
+  "prefs.cursorSpeed": "AI カーソル速度",
+  "prefs.cursorSpeed.slow": "ゆっくり",
+  "prefs.cursorSpeed.normal": "標準",
+  "prefs.cursorSpeed.fast": "高速",
+  "prefs.doubleTapSummon": "修飾キー2回押しで呼出",
+  "prefs.summon.off": "オフ",
+  "prefs.summon.double-option": "⌥ Option ×2",
+  "prefs.summon.double-command": "⌘ Cmd ×2",
+  "prefs.summon.double-control": "⌃ Ctrl ×2",
+  "prefs.soundCues": "音声・タスク通知音",
+  "prefs.customInstructions": "カスタム指示",
+  "prefs.customInstructionsPlaceholder": "例：簡潔に回答し、ショートカットキーを優先する。",
+  "prefs.customInstructionsHint": "安全ルールは上書きできません。"
 }

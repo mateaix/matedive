@@ -29,11 +29,13 @@ import {
   type PermissionGuideStepId,
   type PrivacyPane,
 } from '../lib/readiness';
+import { playSoundCue } from '../lib/soundCues';
 import { decideTalkRelease } from '../lib/talkGesture';
 import type {
   AgentRunResult,
   AppNote,
   ApplyRoutesResult,
+  AssistantPreferences,
   AuditEvent,
   BudgetStatus,
   ControlPlaneStatus,
@@ -69,6 +71,7 @@ import { ModeControls } from './deck/ModeControls';
 import { SessionActivity } from './deck/SessionActivity';
 import { interactionState } from '../lib/interactionState';
 import { ApprovalBanner } from './panels/ApprovalBanner';
+import { AssistantPreferencesPanel } from './panels/AssistantPreferencesPanel';
 import { ControlPlanePanel } from './panels/ControlPlanePanel';
 import { HistoryAndNotesPanel } from './panels/HistoryAndNotesPanel';
 import { HotkeysPanel } from './panels/HotkeysPanel';
@@ -139,6 +142,10 @@ export function FloatingAssistant() {
   const [history, setHistory] = useState<RunHistoryEntry[]>([]);
   const [appNotes, setAppNotes] = useState<Record<string, AppNote[]>>({});
   const [capabilities, setCapabilities] = useState<PlatformCapabilities | null>(null);
+  const [assistantPrefs, setAssistantPrefs] = useState<AssistantPreferences | null>(null);
+  const soundCuesRef = useRef(true);
+  const prevTakeoverActiveRef = useRef(false);
+  const prefsSeqRef = useRef(0);
 
   const talkHeldRef = useRef(false);
   const talkLatchedRef = useRef(false);
@@ -186,7 +193,15 @@ export function FloatingAssistant() {
   }, [visualState]);
   useEffect(() => {
     statusRef.current = status;
+    const takeoverNow = Boolean(status?.user_interrupted || status?.killed);
+    if (takeoverNow && !prevTakeoverActiveRef.current) {
+      playSoundCue('takeover', soundCuesRef.current);
+    }
+    prevTakeoverActiveRef.current = takeoverNow;
   }, [status]);
+  useEffect(() => {
+    soundCuesRef.current = assistantPrefs?.sound_cues_enabled ?? true;
+  }, [assistantPrefs?.sound_cues_enabled]);
   const dockActive = Boolean(permissionDockStep && status?.platform === 'macos');
   const hasBlockingAlert = Boolean(status?.pending_approval || status?.user_interrupted);
   const hudLayoutMode = computeHudLayoutMode(expanded, hasBlockingAlert, dockActive);
@@ -206,7 +221,8 @@ export function FloatingAssistant() {
   const refresh = useCallback(async () => {
     if (!isTauriHost()) return;
     try {
-      const [s, hk, a, p, w, pv, vs, lv, cp, tk, rh, an, caps, hub] = await Promise.all([
+      const prefsSeq = prefsSeqRef.current;
+      const [s, hk, a, p, w, pv, vs, lv, cp, tk, rh, an, caps, hub, ap] = await Promise.all([
         invoke<RuntimeStatus>('get_runtime_status'),
         invoke<HotkeyStatus>('get_hotkey_status'),
         invoke<AuditEvent[]>('get_recent_audits', { limit: 6 }),
@@ -221,6 +237,7 @@ export function FloatingAssistant() {
         invoke<Record<string, AppNote[]>>('get_app_notes'),
         invoke<unknown>('get_platform_capabilities'),
         invoke<ModelHubState>('get_model_hub_state'),
+        invoke<AssistantPreferences>('get_assistant_preferences'),
       ]);
       statusRef.current = s;
       setStatus(s);
@@ -237,6 +254,10 @@ export function FloatingAssistant() {
       setHistory(rh);
       setAppNotes(an);
       setCapabilities(isPlatformCapabilities(caps) ? caps : null);
+      if (prefsSeq === prefsSeqRef.current) {
+        setAssistantPrefs(ap);
+        soundCuesRef.current = ap.sound_cues_enabled;
+      }
       // Do not clobber open unsaved config forms on background status refreshes.
       if (!liveOpenRef.current) {
         setLiveKind(lv.kind);
@@ -673,6 +694,9 @@ export function FloatingAssistant() {
           setVisualState('waiting-for-user');
         } else {
           setVisualState('done');
+          if (res.status === 'Completed') {
+            playSoundCue('task-done', soundCuesRef.current);
+          }
         }
         setSessionScrollSignal((n) => n + 1);
         await refresh();
@@ -841,6 +865,7 @@ export function FloatingAssistant() {
     talkStopRequestedRef.current = false;
     talkCancelDiscardRef.current = false;
     talkStoppingRef.current = true;
+    playSoundCue('listen-end', soundCuesRef.current);
     void refreshMicrophone();
     try {
       const res = await invoke<TranscriptResult>('voice_stop_and_transcribe', { token });
@@ -926,6 +951,7 @@ export function FloatingAssistant() {
           return;
         }
         talkTokenRef.current = token;
+        playSoundCue('listen-start', soundCuesRef.current);
         await refreshMicrophone();
         if (gesture === talkGestureRef.current) setVisualState('listening');
       } catch (err) {
@@ -1697,6 +1723,21 @@ export function FloatingAssistant() {
           onDismissGovToken={() => setGovOnceToken(null)}
           onToggleMcp={() => void handleToggleMcp()}
           onToggleGov={() => void handleToggleGov()}
+          t={t}
+        />
+        <AssistantPreferencesPanel
+          prefs={assistantPrefs}
+          isMacos={status?.platform === 'macos'}
+          disabled={!attached || !isTauriHost()}
+          onSave={async (next) => {
+            if (!isTauriHost()) return;
+            const saved = await invoke<AssistantPreferences>('set_assistant_preferences', {
+              prefs: next,
+            });
+            prefsSeqRef.current += 1;
+            setAssistantPrefs(saved);
+            soundCuesRef.current = saved.sound_cues_enabled;
+          }}
           t={t}
         />
 <HotkeysPanel
