@@ -22,14 +22,14 @@ export const topNavLabels = {
       ['models', '模型'],
       ['architecture', '架构'],
       ['safety', '安全'],
-      ['changelog', 'Changelog'],
+      ['changelog', '更新日志'],
     ],
     groupTabs: [
       [2, '快速入门', 'install'],
       [3, '使用指南', 'modes'],
       [4, '工程与安全', 'architecture'],
     ],
-    changelogLabel: 'Changelog',
+    changelogLabel: '更新日志',
   },
   ja: {
     aria: 'メインナビゲーション',
@@ -38,14 +38,14 @@ export const topNavLabels = {
       ['models', 'モデル'],
       ['architecture', 'アーキテクチャ'],
       ['safety', '安全性'],
-      ['changelog', 'Changelog'],
+      ['changelog', '変更履歴'],
     ],
     groupTabs: [
       [2, 'はじめに', 'install'],
       [3, '使い方', 'modes'],
       [4, '設計と安全', 'architecture'],
     ],
-    changelogLabel: 'Changelog',
+    changelogLabel: '変更履歴',
   },
   es: {
     aria: 'Navegación principal',
@@ -54,14 +54,14 @@ export const topNavLabels = {
       ['models', 'Modelos'],
       ['architecture', 'Arquitectura'],
       ['safety', 'Seguridad'],
-      ['changelog', 'Changelog'],
+      ['changelog', 'Cambios'],
     ],
     groupTabs: [
       [2, 'Primeros pasos', 'install'],
       [3, 'Uso diario', 'modes'],
       [4, 'Ingeniería', 'architecture'],
     ],
-    changelogLabel: 'Changelog',
+    changelogLabel: 'Cambios',
   },
   ko: {
     aria: '주요 탐색',
@@ -70,14 +70,14 @@ export const topNavLabels = {
       ['models', '모델'],
       ['architecture', '아키텍처'],
       ['safety', '안전'],
-      ['changelog', 'Changelog'],
+      ['changelog', '변경 로그'],
     ],
     groupTabs: [
       [2, '시작하기', 'install'],
       [3, '사용 가이드', 'modes'],
       [4, '설계 및 안전', 'architecture'],
     ],
-    changelogLabel: 'Changelog',
+    changelogLabel: '변경 로그',
   },
 };
 

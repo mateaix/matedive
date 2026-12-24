@@ -17,10 +17,10 @@ export const languages = {
 export const labels = {
   en: 'Docs|Search docs|Get started|Using MateDive|Engineering|On this page|Previous|Next|Appearance|Dark|Light|System|Copy|Copied|No results|Close|Open navigation|Language|Enlarge image|Back to top|Real UI capture|Select and copy manually|Changelog|Source repository|Skip to content',
   'zh-CN':
-    '文档中心|搜索文档|快速入门|使用指南|工程与安全|本页目录|上一页|下一页|外观|暗黑|浅色|跟随系统|复制|已复制|没有找到相关内容|关闭|展开导航|语言|放大截图|返回顶部|真实界面截图|复制失败，请手动复制|Changelog|源代码仓库|跳转到正文',
-  ja: 'ドキュメント|ドキュメントを検索|はじめに|使い方|設計と安全|このページの内容|前へ|次へ|外観|ダーク|ライト|システム|コピー|コピーしました|該当する記事はありません|閉じる|メニュー|言語|画像を拡大|トップへ|実画面キャプチャ|手動でコピーしてください|Changelog|ソースコード|本文へスキップ',
-  es: 'Documentación|Buscar en la guía|Primeros pasos|Uso diario|Ingeniería y seguridad|En esta página|Anterior|Siguiente|Apariencia|Oscuro|Claro|Sistema|Copiar|Copiado|Sin resultados|Cerrar|Abrir menú|Idioma|Ampliar imagen|Volver arriba|Captura real|Copia el texto manualmente|Changelog|Repositorio|Ir al contenido',
-  ko: '문서|문서 검색|시작하기|사용 가이드|설계 및 안전|이 페이지에서|이전|다음|화면 설정|다크|라이트|시스템|복사|복사됨|검색 결과 없음|닫기|메뉴 열기|언어|이미지 확대|맨 위로|실제 UI 캡처|직접 복사하세요|Changelog|소스 저장소|본문으로 건너뛰기',
+    '文档中心|搜索文档|快速入门|使用指南|工程与安全|本页目录|上一页|下一页|外观|暗黑|浅色|跟随系统|复制|已复制|没有找到相关内容|关闭|展开导航|语言|放大截图|返回顶部|真实界面截图|复制失败，请手动复制|更新日志|源代码仓库|跳转到正文',
+  ja: 'ドキュメント|ドキュメントを検索|はじめに|使い方|設計と安全|このページの内容|前へ|次へ|外観|ダーク|ライト|システム|コピー|コピーしました|該当する記事はありません|閉じる|メニュー|言語|画像を拡大|トップへ|実画面キャプチャ|手動でコピーしてください|変更履歴|ソースコード|本文へスキップ',
+  es: 'Documentación|Buscar en la guía|Primeros pasos|Uso diario|Ingeniería y seguridad|En esta página|Anterior|Siguiente|Apariencia|Oscuro|Claro|Sistema|Copiar|Copiado|Sin resultados|Cerrar|Abrir menú|Idioma|Ampliar imagen|Volver arriba|Captura real|Copia el texto manualmente|Cambios|Repositorio|Ir al contenido',
+  ko: '문서|문서 검색|시작하기|사용 가이드|설계 및 안전|이 페이지에서|이전|다음|화면 설정|다크|라이트|시스템|복사|복사됨|검색 결과 없음|닫기|메뉴 열기|언어|이미지 확대|맨 위로|실제 UI 캡처|직접 복사하세요|변경 로그|소스 저장소|본문으로 건너뛰기',
 };
 
 export const homeMenus = {
@@ -29,6 +29,14 @@ export const homeMenus = {
   ja: 'ホーム',
   es: 'Inicio',
   ko: '홈',
+};
+
+export const changelogMenus = {
+  en: 'All releases',
+  'zh-CN': '全部版本',
+  ja: 'すべてのリリース',
+  es: 'Todas las versiones',
+  ko: '전체 릴리스',
 };
 
 export const topicsMeta = [
@@ -102,7 +110,9 @@ function parsePage(files, lang, [id, folder, fileName, menuOverride]) {
     path,
     group: groups[folder],
     title,
-    menu: menuOverride || (id === 'home' ? homeMenus[lang] : title),
+    menu:
+      menuOverride ||
+      (id === 'home' ? homeMenus[lang] : id === 'changelog' ? changelogMenus[lang] : title),
     isRelease: Boolean(menuOverride),
     lead: leadLines.join('\n').trim(),
     sections,
