@@ -84,17 +84,20 @@ export function Home({ lang, pages }) {
       </section>
 
       <section className="home-section" data-tabs="modes">
-        <h2>{copy.modesTitle}</h2>
+        <h2 id="modes-heading">{copy.modesTitle}</h2>
         <p className="section-sub">{copy.modesSub}</p>
         <div className="tabs-shell">
-          <div className="tab-bar" role="tablist">
+          <div className="tab-bar" role="tablist" aria-labelledby="modes-heading">
             {copy.modes.map(([id, label], i) => (
               <button
                 key={id}
+                id={`modes-tab-${i}`}
                 type="button"
                 role="tab"
                 data-tab-btn={String(i)}
                 aria-selected={modeIdx === i}
+                aria-controls={`modes-panel-${i}`}
+                tabIndex={modeIdx === i ? 0 : -1}
                 onClick={() => setModeIdx(i)}
               >
                 {label}
@@ -102,7 +105,15 @@ export function Home({ lang, pages }) {
             ))}
           </div>
           {copy.modes.map(([id, label, meta, desc], i) => (
-            <div key={id} className="tab-panel" role="tabpanel" data-tab-panel={String(i)} hidden={modeIdx !== i}>
+            <div
+              key={id}
+              id={`modes-panel-${i}`}
+              className="tab-panel"
+              role="tabpanel"
+              aria-labelledby={`modes-tab-${i}`}
+              data-tab-panel={String(i)}
+              hidden={modeIdx !== i}
+            >
               <span className="mode-meta">{meta}</span>
               <p>
                 <strong>{label}</strong> — {desc}
@@ -113,17 +124,20 @@ export function Home({ lang, pages }) {
       </section>
 
       <section className="home-section" data-tabs="install">
-        <h2>{copy.installTitle}</h2>
+        <h2 id="install-heading">{copy.installTitle}</h2>
         <p className="section-sub">{copy.installSub}</p>
         <div className="tabs-shell">
-          <div className="tab-bar" role="tablist">
+          <div className="tab-bar" role="tablist" aria-labelledby="install-heading">
             {copy.installTabs.map(([id, label], i) => (
               <button
                 key={id}
+                id={`install-tab-${i}`}
                 type="button"
                 role="tab"
                 data-tab-btn={String(i)}
                 aria-selected={installIdx === i}
+                aria-controls={`install-panel-${i}`}
+                tabIndex={installIdx === i ? 0 : -1}
                 onClick={() => {
                   setInstallIdx(i);
                   clearTimeout(timerRef.current);
@@ -135,10 +149,18 @@ export function Home({ lang, pages }) {
             ))}
           </div>
           {copy.installTabs.map(([id, _label, note, cmd], i) => (
-            <div key={id} className="tab-panel" role="tabpanel" data-tab-panel={String(i)} hidden={installIdx !== i}>
+            <div
+              key={id}
+              id={`install-panel-${i}`}
+              className="tab-panel"
+              role="tabpanel"
+              aria-labelledby={`install-tab-${i}`}
+              data-tab-panel={String(i)}
+              hidden={installIdx !== i}
+            >
               <p>{note}</p>
               <div className="home-code">
-                <code>{cmd}</code>
+                <code tabIndex={0}>{cmd}</code>
                 <button
                   type="button"
                   data-copy={cmd}
@@ -190,9 +212,9 @@ export function Home({ lang, pages }) {
         </div>
       </section>
 
-      <div className="home-footer">
+      <footer className="home-footer">
         <span>{copy.licenseNote}</span>
-        <div style={{ display: 'flex', gap: '16px', flexWrap: 'wrap' }}>
+        <div className="home-footer-links">
           <a href="https://github.com/mateaix/matedive" target="_blank" rel="noopener noreferrer">
             GitHub
           </a>
@@ -201,7 +223,7 @@ export function Home({ lang, pages }) {
             target="_blank"
             rel="noopener noreferrer"
           >
-            Releases
+            {copy.releasesLabel}
           </a>
           <a
             href="https://github.com/mateaix/matedive/releases/latest/download/latest.json"
@@ -211,7 +233,7 @@ export function Home({ lang, pages }) {
             latest.json
           </a>
         </div>
-      </div>
+      </footer>
     </article>
   );
 }

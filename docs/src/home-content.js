@@ -121,6 +121,7 @@ export const homeCopy = {
     exploreSub: 'Jump straight to setup, model configuration, safety invariants, or release notes.',
     copyLabel: 'Copy',
     copiedLabel: 'Copied',
+    releasesLabel: 'Releases',
     licenseNote: 'MIT License · Zero telemetry by default',
   },
   'zh-CN': {
@@ -162,6 +163,7 @@ export const homeCopy = {
     exploreSub: '快速查阅安装、模型配置、安全不变量与 v0.1.0 发布记录。',
     copyLabel: '复制',
     copiedLabel: '已复制',
+    releasesLabel: '版本发布',
     licenseNote: 'MIT 协议 · 默认零遥测',
   },
   ja: {
@@ -203,6 +205,7 @@ export const homeCopy = {
     exploreSub: 'インストール、モデル設定、安全不変量、v0.1.0 リリース記録へすぐにアクセス。',
     copyLabel: 'コピー',
     copiedLabel: 'コピー済み',
+    releasesLabel: 'リリース',
     licenseNote: 'MIT ライセンス · 既定でテレメトリなし',
   },
   es: {
@@ -244,6 +247,7 @@ export const homeCopy = {
     exploreSub: 'Accede directamente a instalación, modelos, seguridad y notas de v0.1.0.',
     copyLabel: 'Copiar',
     copiedLabel: 'Copiado',
+    releasesLabel: 'Versiones',
     licenseNote: 'Licencia MIT · Sin telemetría por defecto',
   },
   ko: {
@@ -285,6 +289,7 @@ export const homeCopy = {
     exploreSub: '설치, 모델 설정, 안전 불변량, v0.1.0 릴리스 기록으로 바로 이동하세요.',
     copyLabel: '복사',
     copiedLabel: '복사됨',
+    releasesLabel: '릴리스',
     licenseNote: 'MIT 라이선스 · 기본 원격 측정 없음',
   },
 };

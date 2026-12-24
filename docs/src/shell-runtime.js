@@ -10,7 +10,7 @@ export const languages = {
 };
 
 const fallbackUI =
-  'Docs|Search docs|Get started|Using MateDive|Engineering|On this page|Previous|Next|Appearance|Dark|Light|System|Copy|Copied|No results|Close|Open navigation|Language|Enlarge image|Back to top|Real UI capture|Select and copy manually|Support|Source repository';
+  'Docs|Search docs|Get started|Using MateDive|Engineering|On this page|Previous|Next|Appearance|Dark|Light|System|Copy|Copied|No results|Close|Open navigation|Language|Enlarge image|Back to top|Real UI capture|Select and copy manually|Support|Source repository|Skip to content';
 
 export const themes = ['dark', 'light', 'system'];
 

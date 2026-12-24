@@ -34,8 +34,13 @@
     15px/1.75 -apple-system,
     BlinkMacSystemFont,
     'SF Pro Text',
+    'PingFang SC',
+    'Hiragino Sans',
+    'Apple SD Gothic Neo',
     'Inter',
     'Segoe UI',
+    'Microsoft YaHei',
+    'Malgun Gothic',
     sans-serif;
   background: var(--bg);
   color: var(--text);
@@ -49,7 +54,7 @@
   --hover: #edf2f6;
   --text: #0f172a;
   --body: #334155;
-  --muted: #64748b;
+  --muted: #4b5868;
   --line: #d4dfe8;
   --code: #eef2f5;
   --accent: #0f766e;
@@ -474,12 +479,28 @@ li::marker {
   grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
   padding: 10px;
 }
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .btn-primary:hover,
+  .btn-secondary:hover,
+  .topic-card:hover,
+  footer a:hover {
+    transform: none !important;
+  }
+}
 @media (max-width: 1150px) {
   main {
     grid-template-columns: minmax(0, 760px);
   }
 }
-@media (max-width: 900px) {
+@media (max-width: 1080px) {
   :root {
     --bar: 56px;
   }
@@ -505,6 +526,7 @@ li::marker {
     margin: 0;
     border: none;
     background: none;
+    box-shadow: none;
     color: inherit;
     padding: 8px;
   }
@@ -534,16 +556,18 @@ li::marker {
   }
   .drawer nav a,
   .drawer summary,
-  header button {
+  header button,
+  .controls a {
     min-height: 44px;
   }
 }
-@media (min-width: 901px) and (max-width: 1180px) {
+@media (min-width: 1081px) and (max-width: 1240px) {
   .find {
     width: auto;
     margin-right: 2px;
     border: none;
     background: none;
+    box-shadow: none;
     padding: 8px;
   }
   .find span,
@@ -551,10 +575,13 @@ li::marker {
     display: none;
   }
 }
-@media (max-width: 400px) {
+@media (max-width: 420px) {
   .controls {
     gap: 0;
     margin-right: 4px;
+  }
+  .controls a.repo {
+    display: none;
   }
   .mobile {
     margin-left: 4px;

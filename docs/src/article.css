@@ -62,7 +62,10 @@ code {
   font:
     0.88em/1.6 ui-monospace,
     'SF Mono',
+    'Cascadia Mono',
     Menlo,
+    Consolas,
+    'Liberation Mono',
     monospace;
   background: var(--hover);
   padding: 2px 5px;
@@ -213,9 +216,14 @@ footer a:last-child span {
 .table-wrap th {
   background: var(--tint);
   color: var(--accent);
+  white-space: nowrap;
 }
 .table-wrap td {
   border-top: 1px solid var(--line);
+}
+.table-wrap td code,
+.table-wrap td[style*='right'] {
+  white-space: nowrap;
 }
 .table-wrap tr:hover td {
   background: var(--panel);
@@ -286,6 +294,11 @@ footer a:last-child span {
   footer {
     margin-top: 16px;
     gap: 10px;
+  }
+}
+@media (max-width: 900px) {
+  .code-tools button {
+    min-height: 40px;
   }
 }
 @media (max-width: 600px) {

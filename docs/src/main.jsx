@@ -180,7 +180,7 @@ export function App({ start, guide, sizes, MarkdownComp }) {
           <button
             type="button"
             className="shot"
-            title={t[20]}
+            title={path?.includes('/screens/') ? t[20] : t[18]}
             aria-label={t[18] + ' · ' + (alt || '')}
             data-src={src}
             data-alt={alt || ''}
@@ -244,7 +244,7 @@ export function App({ start, guide, sizes, MarkdownComp }) {
   return (
     <>
       <a className="skip" href="#content">
-        {t[0]}
+        {t[24]}
       </a>
       <header className={isHome ? 'is-home' : undefined}>
         <div className="header-inner">
@@ -450,6 +450,7 @@ export function App({ start, guide, sizes, MarkdownComp }) {
         <dialog
           ref={dialogRef}
           className={photo ? 'zoom' : panel === 'nav' ? 'drawer' : 'search'}
+          aria-label={photo ? photo.alt || t[18] : panel === 'nav' ? t[0] : t[1]}
           onCancel={() => {
             setPanel('');
             setPhoto(null);
@@ -471,10 +472,11 @@ export function App({ start, guide, sizes, MarkdownComp }) {
           )}
           {panel === 'search' && (
             <div>
-              <label>
+              <div className="search-bar">
                 <Search />
                 <input
                   autoFocus
+                  aria-label={t[1]}
                   value={query}
                   placeholder={t[1]}
                   onChange={(e) => setQuery(e.target.value)}
@@ -483,7 +485,7 @@ export function App({ start, guide, sizes, MarkdownComp }) {
                 <button type="button" aria-label={t[15]} onClick={() => setPanel('')}>
                   <X />
                 </button>
-              </label>
+              </div>
               <div>
                 {results.length === 0 ? (
                   <p>{t[14]}</p>
@@ -512,7 +514,7 @@ export function App({ start, guide, sizes, MarkdownComp }) {
           {photo && (
             <div className="viewer">
               <div className="viewer-bar">
-                <a href={photo.src} target="_blank" rel="noopener noreferrer">
+                <a href={photo.src} target="_blank" rel="noopener noreferrer" aria-label={t[18]} title={t[18]}>
                   ↗
                 </a>
                 <button type="button" aria-label={t[15]} onClick={() => setPhoto(null)}>

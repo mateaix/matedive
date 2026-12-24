@@ -134,7 +134,12 @@ try {
       const title = escape(
         page.id === 'home' ? page.title : page.title + ' · MateDive ' + labels[lang].split('|')[0],
       );
-      const description = escape(plain(page.lead.split(/\n\n/)[0]).slice(0, 180) || page.title);
+      const rawDesc = plain(page.lead.split(/\n\n/)[0]) || page.title;
+      const clippedDesc =
+        rawDesc.length > 160
+          ? (rawDesc.slice(0, 159).match(/^[\s\S]*[\s、。.,;:!?]/)?.[0] || rawDesc.slice(0, 159)).trimEnd() + '…'
+          : rawDesc;
+      const description = escape(clippedDesc);
       const rawBody = renderToString(
         createElement(App, {
           start: [lang, page.id, ''],
@@ -172,7 +177,7 @@ try {
       const translations = Object.entries(languages)
         .map(([code, name]) => `<a lang="${escape(code)}" href="./${escape(code)}-${page.id}.html">${escape(name)}</a>`)
         .join('');
-      const fallback = `<details class="static-nav"><summary>MateDive · ${escape(labels[lang].split('|')[0])}</summary><nav>${translations}${links}</nav></details>`;
+      const fallback = `<details class="static-nav"><summary>MateDive · ${escape(labels[lang].split('|')[0])}</summary><nav aria-label="${escape(labels[lang].split('|')[0])}">${translations}${links}</nav></details>`;
       const uiAttr = escape(labels[lang]);
       const shell = page.id === 'home' ? homeShell : articleShell;
       const html = shell

@@ -24,7 +24,7 @@ export function openViewerModal({ src, alt, ratio, lang, dismiss }) {
 
   const dialog = document.createElement('dialog');
   dialog.className = 'zoom';
-  dialog.setAttribute('aria-label', alt);
+  dialog.setAttribute('aria-label', alt || original);
 
   const viewer = document.createElement('div');
   viewer.className = 'viewer';

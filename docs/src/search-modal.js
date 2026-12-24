@@ -51,7 +51,8 @@ export function openSearchModal({ lang, t, onClose }) {
   dialog.setAttribute('aria-label', t[1]);
 
   const container = document.createElement('div');
-  const label = document.createElement('label');
+  const label = document.createElement('div');
+  label.className = 'search-bar';
   const input = document.createElement('input');
   input.autofocus = true;
   input.setAttribute('aria-label', t[1]);

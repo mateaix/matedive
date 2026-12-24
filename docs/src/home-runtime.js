@@ -13,12 +13,29 @@ try {
     for (const group of document.querySelectorAll('[data-tabs]')) {
       const buttons = [...group.querySelectorAll('[data-tab-btn]')];
       const panels = [...group.querySelectorAll('[data-tab-panel]')];
-      const select = (target) => {
-        for (const b of buttons) b.setAttribute('aria-selected', String(b.dataset.tabBtn === target));
+      const select = (target, focusBtn = false) => {
+        for (const b of buttons) {
+          const active = b.dataset.tabBtn === target;
+          b.setAttribute('aria-selected', String(active));
+          b.tabIndex = active ? 0 : -1;
+          if (active && focusBtn) b.focus();
+        }
         for (const p of panels) p.hidden = p.dataset.tabPanel !== target;
       };
-      for (const b of buttons) {
+      for (let i = 0; i < buttons.length; i++) {
+        const b = buttons[i];
         b.addEventListener('click', () => select(b.dataset.tabBtn));
+        b.addEventListener('keydown', (e) => {
+          let next = -1;
+          if (e.key === 'ArrowRight') next = (i + 1) % buttons.length;
+          else if (e.key === 'ArrowLeft') next = (i - 1 + buttons.length) % buttons.length;
+          else if (e.key === 'Home') next = 0;
+          else if (e.key === 'End') next = buttons.length - 1;
+          if (next >= 0) {
+            e.preventDefault();
+            select(buttons[next].dataset.tabBtn, true);
+          }
+        });
       }
     }
 
