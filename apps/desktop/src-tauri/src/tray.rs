@@ -7,6 +7,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 pub fn show_assistant(app: &AppHandle) -> tauri::Result<()> {
     if let Some(win) = app.get_webview_window("main") {
+        crate::configure_assistant_window(app);
         win.unminimize()?;
         win.show()?;
         win.set_focus()?;

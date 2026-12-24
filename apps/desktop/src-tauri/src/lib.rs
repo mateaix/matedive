@@ -2177,6 +2177,19 @@ async fn start_app_bundle_drag(window: WebviewWindow, app: AppHandle) -> Result<
     }
 }
 
+/// Keeps the floating assistant HUD interactive across all desktop Spaces and fullscreen
+/// Spaces (macOS `CanJoinAllSpaces | FullScreenAuxiliary`, `setHidesOnDeactivate(false)`).
+pub(crate) fn configure_assistant_window(app: &AppHandle) {
+    let Some(win) = app.get_webview_window("main") else {
+        return;
+    };
+    let _ = win.set_visible_on_all_workspaces(true);
+    #[cfg(target_os = "macos")]
+    if let Ok(ptr) = win.ns_window() {
+        let _ = unsafe { dive_macos::window::configure_assistant_nswindow(ptr) };
+    }
+}
+
 fn position_hud_top_center(app: &AppHandle, width: f64, height: f64) {
     let Some(win) = app.get_webview_window("main") else {
         return;
@@ -2633,6 +2646,7 @@ pub fn run() {
             app.manage(branding::BrandState::default());
             let handle = app.handle().clone();
             position_hud_top_center(&handle, 480.0, 76.0);
+            configure_assistant_window(&handle);
             overlay::configure_overlay_window(&handle, &overlay);
             overlay::spawn_overlay_loop(handle.clone(), overlay.clone());
             if let Err(err) = tray::setup_tray(&handle) {

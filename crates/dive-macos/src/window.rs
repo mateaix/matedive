@@ -98,6 +98,39 @@ pub unsafe fn configure_overlay_nswindow(
     Ok(())
 }
 
+/// Configures the interactive floating assistant HUD `NSWindow` to follow the user across
+/// all desktop Spaces and fullscreen Spaces (`CanJoinAllSpaces | FullScreenAuxiliary`) without
+/// hiding on deactivate. Preserves mouse interactivity and capture-sharing settings.
+///
+/// # Safety
+/// Caller must pass a valid live Objective-C `NSWindow*` pointer (or null, which returns `Err`).
+#[cfg(target_os = "macos")]
+pub unsafe fn configure_assistant_nswindow(
+    ns_window_ptr: *mut std::ffi::c_void,
+) -> Result<(), String> {
+    use objc2::{ClassType, MainThreadMarker, runtime::AnyObject};
+    use objc2_app_kit::{NSWindow, NSWindowCollectionBehavior};
+
+    let _mtm =
+        MainThreadMarker::new().ok_or("configure_assistant_nswindow must run on main thread")?;
+    if ns_window_ptr.is_null() {
+        return Err("null NSWindow pointer".to_string());
+    }
+    let obj = unsafe { &*(ns_window_ptr as *const AnyObject) };
+    if !obj.class().responds_to(objc2::sel!(setCollectionBehavior:))
+        || !unsafe { objc2::msg_send![obj, isKindOfClass: NSWindow::class()] }
+    {
+        return Err("pointer is not an NSWindow instance".to_string());
+    }
+    let window = unsafe { &*(ns_window_ptr as *const NSWindow) };
+    window.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary,
+    );
+    window.setHidesOnDeactivate(false);
+    Ok(())
+}
+
 /// Returns the display whose Quartz point bounds contain `pt`, ignoring non-finite coordinates.
 pub fn display_containing_point(
     displays: &[DisplayGeometry],
@@ -406,5 +439,19 @@ mod dock_icon_tests {
             .expect("worker panicked")
             .expect_err("background AppKit access must be refused");
         assert!(error.contains("main thread"));
+    }
+
+    #[test]
+    fn configure_assistant_nswindow_fails_closed_off_main_thread_or_null() {
+        let error = std::thread::spawn(|| unsafe {
+            super::configure_assistant_nswindow(std::ptr::null_mut())
+        })
+        .join()
+        .expect("worker panicked")
+        .expect_err("background or null call must fail closed");
+        assert!(
+            error.contains("main thread") || error.contains("null"),
+            "unexpected error: {error}"
+        );
     }
 }
