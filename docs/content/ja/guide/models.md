@@ -1,0 +1,41 @@
+# モデル・CLI・音声
+
+**17 種の組み込みプリセット**で、既存の CLI・ローカルエンジン・クラウド API をそのまま活用できます。
+
+![MateDive ミニマルなモデルと CLI 設定](../../../public/screens/settings-models.png)
+
+## ローカル CLI とサンドボックス隔離
+
+検出された `Codex CLI`・`Claude Code CLI`・`Gemini CLI` は **設定 → モデル** の上部に自動表示されます。
+
+- 新規作成した `0o700` 読み取り専用・ツール無効化の一時ディレクトリで実行。
+- 一時 `0o600` JPEG は呼び出し終了直後に削除。
+- クラウドでスクリーンショットを処理するため、`keep_local` 有効時は fail-closed で遮断。
+
+## ローカルエンジンとクラウド API
+
+| カテゴリ | 対応一覧 | 備考 |
+| :--- | :--- | :--- |
+| **ローカルエンジン** | `Ollama`、`LM Studio`、`vLLM` | localhost 自動検出。画面データは端末外に出ません。 |
+| **クラウド API** | 11 種（`OpenAI`、`Anthropic`、`Gemini`、`OpenRouter`、`xAI`、`DeepSeek`、`Bailian`、`Zhipu`、`Moonshot`、`Volcengine`、`SiliconFlow`） | ロール間キー共有、階層化 HTTP/WS 確認、速度・予算上限。 |
+
+認証情報は **macOS キーチェーン**（Windows/Linux は所有者専用ローカルファイル）に保存され、JSON 入出力に秘密情報は含まれません。
+
+## ライブ音声とオーディオ
+
+- **音声入力**：`cpal` 取得、サンプル計数 `EnergyVAD`、定常ノイズ回避（`750ms`）、投機的 `EarlyTranscriber`。
+- **全二重 Live セッション**：`OpenAI Realtime` / `Gemini Live` による即時割り込み、差分フレーム、9 つの安全ゲート付きツール。
+
+## 環境変数（CLI）
+
+```bash
+# ローカル Ollama（OpenAI 互換）
+export MATEDIVE_PROVIDER=openai-compat
+export MATEDIVE_BASE_URL=http://127.0.0.1:11434/v1
+export MATEDIVE_MODEL=qwen2.5vl:7b
+
+# またはマルチモーダル CLI
+export MATEDIVE_PROVIDER=cli
+export MATEDIVE_BASE_URL=cli://codex
+export MATEDIVE_MODEL=default
+```

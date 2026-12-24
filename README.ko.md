@@ -267,6 +267,7 @@ Wayland는 동의 없는 합성 입력을 기본적으로 차단합니다. Remot
 
 ## 문서
 
+- [온라인 문서 사이트 (5개 언어)](docs/README.md)
 - [시스템 아키텍처 및 Crate 의존성](docs/architecture/overview.md)
 - [서명 및 자동 업데이트 가이드](docs/release/signing-and-auto-updates.md)
 - [v0.1.0 릴리스 노트 및 체크섬](docs/releases/v0.1.0.md)

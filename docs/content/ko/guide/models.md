@@ -1,0 +1,41 @@
+# 모델, CLI 및 음성
+
+MateDive는 **17개 내장 프리셋**과 역할 간 공유 자격 증명으로 로컬 CLI, localhost 엔진, 클라우드 API 등 이미 보유한 모델을 바로 활용할 수 있습니다.
+
+![MateDive 미니멀 설정 -> 모델 화면](../../../public/screens/settings-models.png)
+
+## 로컬 CLI 및 샌드박스 격리
+
+감지된 `Codex CLI`, `Claude Code CLI`, `Gemini CLI` 로그인 세션이 **설정 → 모델** 상단에 자동으로 표시됩니다:
+
+- 매 호출마다 새로운 `0o700` 읽기 전용 / 도구 비활성 임시 디렉터리에서 실행됩니다.
+- 임시 `0o600` JPEG 스크린샷은 호출 직후 즉시 삭제됩니다.
+- 이 CLI들은 클라우드 서비스로 프레임을 처리하므로 `keep_local` 활성화 시 fail-closed로 차단됩니다.
+
+## 로컬 엔진 및 클라우드 API
+
+| 분류 | 지원 항목 | 참고 |
+| :--- | :--- | :--- |
+| **로컬 엔진** | `Ollama`, `LM Studio`, `vLLM` | localhost 자동 탐색; 스크린샷이 기기 외부로 전송되지 않음. |
+| **클라우드 API** | 11개 프리셋 (`OpenAI`, `Anthropic`, `Gemini`, `OpenRouter`, `xAI`, `DeepSeek`, `Bailian`, `Zhipu`, `Moonshot`, `Volcengine`, `SiliconFlow`) | 역할 간 자격 증명 공유, 계층형 HTTP/WS 프로브, 속도 및 예산 제한. |
+
+자격 증명은 **macOS Keychain**(Windows 및 Linux는 소유자 전용 로컬 파일)에 저장됩니다. JSON 설정 내보내기/가져오기에는 API 키가 절대 포함되지 않습니다.
+
+## 실시간 음성 및 오디오
+
+- **음성 입력**: `cpal` 마이크 캡처, 샘플 카운트 기반 `EnergyVAD`, 고정 팬 소음 회피(`750ms`), 추측성 `EarlyTranscriber` 사전 전사.
+- **전이중 Live 세션**: `OpenAI Realtime` 및 `Gemini Live`에서 즉시 끼어들기(barge-in), 적응형 델타 박스 프레임, 9개 안전 게이트 도구(`observe`, `act`, `find`, `draw`, `check`, `task`, `point`, `set_mode`, `stop`) 지원.
+
+## 환경 변수 (CLI)
+
+```bash
+# 로컬 Ollama (OpenAI 호환)
+export MATEDIVE_PROVIDER=openai-compat
+export MATEDIVE_BASE_URL=http://127.0.0.1:11434/v1
+export MATEDIVE_MODEL=qwen2.5vl:7b
+
+# 또는 멀티모달 CLI
+export MATEDIVE_PROVIDER=cli
+export MATEDIVE_BASE_URL=cli://codex
+export MATEDIVE_MODEL=default
+```

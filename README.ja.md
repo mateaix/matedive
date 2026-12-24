@@ -267,6 +267,7 @@ Wayland は未許可の合成入力を既定で禁止しています。RemoteDes
 
 ## ドキュメント
 
+- [オンラインドキュメントサイト（5 言語）](docs/README.md)
 - [システムアーキテクチャと Crate 依存図](docs/architecture/overview.md)
 - [署名・自動更新ガイド](docs/release/signing-and-auto-updates.md)
 - [v0.1.0 リリースノートとチェックサム](docs/releases/v0.1.0.md)

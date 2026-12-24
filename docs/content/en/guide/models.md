@@ -1,0 +1,41 @@
+# Models, CLIs & Voice
+
+MateDive works with the models you already have — local CLIs, localhost engines, or cloud APIs — using **17 built-in presets** and shared credentials across roles.
+
+![MateDive minimalist Settings -> Models view](../../../public/screens/settings-models.png)
+
+## Local CLIs & sandbox isolation
+
+Detected logins for `Codex CLI`, `Claude Code CLI`, and `Gemini CLI` appear automatically at the top of **Settings → Models**:
+
+- Executed inside fresh `0o700` read-only / tool-disabled temporary directories.
+- Temporary `0o600` JPEG screenshots are deleted immediately after each call.
+- Because these CLIs process frames through their cloud services, turning on `keep_local` blocks them fail-closed.
+
+## Local engines & cloud APIs
+
+| Category | Supported | Notes |
+| :--- | :--- | :--- |
+| **Local engines** | `Ollama`, `LM Studio`, `vLLM` | Auto-discovered on localhost; screenshots never leave your machine. |
+| **Cloud APIs** | 11 presets (`OpenAI`, `Anthropic`, `Gemini`, `OpenRouter`, `xAI`, `DeepSeek`, `Bailian`, `Zhipu`, `Moonshot`, `Volcengine`, `SiliconFlow`) | Shared credentials across roles, stratified HTTP/WS probes, speed & budget limits. |
+
+Credentials are stored in **macOS Keychain** (private owner-only local credential file on Windows and Linux). JSON config export/import never includes API keys.
+
+## Live voice & audio
+
+- **Voice input**: `cpal` mic capture with sample-counted `EnergyVAD`, steady-fan noise-escape (`750ms`), and speculative `EarlyTranscriber` pre-transcription.
+- **Full-duplex Live sessions**: `OpenAI Realtime` and `Gemini Live` support instant barge-in, adaptive delta-box frames, and 9 safety-gated tools (`observe`, `act`, `find`, `draw`, `check`, `task`, `point`, `set_mode`, `stop`).
+
+## Environment variables (CLI)
+
+```bash
+# Local Ollama (OpenAI-compatible)
+export MATEDIVE_PROVIDER=openai-compat
+export MATEDIVE_BASE_URL=http://127.0.0.1:11434/v1
+export MATEDIVE_MODEL=qwen2.5vl:7b
+
+# Or a multimodal CLI
+export MATEDIVE_PROVIDER=cli
+export MATEDIVE_BASE_URL=cli://codex
+export MATEDIVE_MODEL=default
+```

@@ -1,0 +1,195 @@
+import { useState } from 'react';
+import { ArrowRight, Copy, Download } from 'lucide-react';
+import { homeCopy } from './home-content.js';
+import { guideURL } from './routes.js';
+
+export function Home({ lang, pages }) {
+  const copy = homeCopy[lang] || homeCopy.en;
+  const [modeIdx, setModeIdx] = useState(3);
+  const [installIdx, setInstallIdx] = useState(0);
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = async (text) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1600);
+    } catch {
+      setCopied(false);
+    }
+  };
+
+  return (
+    <article className="landing" id="content" tabIndex={-1}>
+      <section className="hero">
+        <div className="hero-pill">{copy.badge}</div>
+        <h1>{copy.headline}</h1>
+        <p className="lead">{copy.lead}</p>
+        <div className="hero-actions">
+          <a
+            className="btn-primary"
+            href="https://github.com/mateaix/matedive/releases/tag/v0.1.0"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <Download />
+            {copy.ctaDownload}
+          </a>
+          <a className="btn-secondary" href={guideURL(lang, 'install')}>
+            {copy.ctaInstall}
+            <ArrowRight />
+          </a>
+        </div>
+      </section>
+
+      <figure className="demo-frame">
+        <img
+          src="./media/matedive-demo.gif"
+          alt={copy.demoAlt}
+          width="720"
+          height="405"
+          loading="eager"
+          fetchPriority="high"
+        />
+        <figcaption className="demo-caption">{copy.demoCaption}</figcaption>
+      </figure>
+
+      <section className="home-section">
+        <h2>{copy.pillarsTitle}</h2>
+        <p className="section-sub">{copy.pillarsSub}</p>
+        <div className="pillars">
+          {copy.pillars.map(([title, body]) => (
+            <div className="pillar-card" key={title}>
+              <h3>{title}</h3>
+              <p>{body}</p>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      <section className="home-section" data-tabs="modes">
+        <h2>{copy.modesTitle}</h2>
+        <p className="section-sub">{copy.modesSub}</p>
+        <div className="tabs-shell">
+          <div className="tab-bar" role="tablist">
+            {copy.modes.map(([id, label], i) => (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                data-tab-btn={String(i)}
+                aria-selected={modeIdx === i}
+                onClick={() => setModeIdx(i)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          {copy.modes.map(([id, label, meta, desc], i) => (
+            <div key={id} className="tab-panel" role="tabpanel" data-tab-panel={String(i)} hidden={modeIdx !== i}>
+              <span className="mode-meta">{meta}</span>
+              <p>
+                <strong>{label}</strong> — {desc}
+              </p>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      <section className="home-section" data-tabs="install">
+        <h2>{copy.installTitle}</h2>
+        <p className="section-sub">{copy.installSub}</p>
+        <div className="tabs-shell">
+          <div className="tab-bar" role="tablist">
+            {copy.installTabs.map(([id, label], i) => (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                data-tab-btn={String(i)}
+                aria-selected={installIdx === i}
+                onClick={() => {
+                  setInstallIdx(i);
+                  setCopied(false);
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          {copy.installTabs.map(([id, _label, note, cmd], i) => (
+            <div key={id} className="tab-panel" role="tabpanel" data-tab-panel={String(i)} hidden={installIdx !== i}>
+              <p>{note}</p>
+              <div className="home-code">
+                <code>{cmd}</code>
+                <button
+                  type="button"
+                  data-copy={cmd}
+                  data-copy-label={copy.copyLabel}
+                  data-copied-label={copy.copiedLabel}
+                  onClick={() => handleCopy(cmd)}
+                >
+                  <Copy />
+                  {copied && installIdx === i ? copy.copiedLabel : copy.copyLabel}
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      <section className="home-section">
+        <h2>{copy.archTitle}</h2>
+        <p className="section-sub">{copy.archSub}</p>
+        <a className="arch-card" href={guideURL(lang, 'architecture')}>
+          <img
+            src="./diagrams/architecture.svg"
+            alt={copy.archAlt}
+            width="1120"
+            height="680"
+            loading="lazy"
+            decoding="async"
+          />
+        </a>
+      </section>
+
+      <section className="home-section">
+        <h2>{copy.exploreTitle}</h2>
+        <p className="section-sub">{copy.exploreSub}</p>
+        <div className="topic-grid">
+          {pages
+            .filter((p) => p.id !== 'home')
+            .map((p) => (
+              <a className="topic-card" key={p.id} href={guideURL(lang, p.id)}>
+                <strong>{p.title}</strong>
+                <span>{p.lead.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/[`*]/g, '').slice(0, 96)}</span>
+              </a>
+            ))}
+        </div>
+      </section>
+
+      <div className="home-footer">
+        <span>{copy.licenseNote}</span>
+        <div style={{ display: 'flex', gap: '16px', flexWrap: 'wrap' }}>
+          <a href="https://github.com/mateaix/matedive" target="_blank" rel="noopener noreferrer">
+            GitHub
+          </a>
+          <a
+            href="https://github.com/mateaix/matedive/releases/tag/v0.1.0"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Releases
+          </a>
+          <a
+            href="https://github.com/mateaix/matedive/releases/latest/download/latest.json"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            latest.json
+          </a>
+        </div>
+      </div>
+    </article>
+  );
+}

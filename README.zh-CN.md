@@ -267,6 +267,7 @@ Wayland 默认禁止未经授权的合成输入。在 RemoteDesktop/EIS Portal �
 
 ## 文档
 
+- [在线文档站（5 种语言）](docs/README.md)
 - [系统架构与 Crate 依赖图](docs/architecture/overview.md)
 - [签名与自动升级指南](docs/release/signing-and-auto-updates.md)
 - [v0.1.0 发布说明与校验值](docs/releases/v0.1.0.md)

@@ -267,6 +267,7 @@ Wayland bloquea por diseño la entrada sintética sin consentimiento explícito.
 
 ## Documentación
 
+- [Sitio de documentación en línea (5 idiomas)](docs/README.md)
 - [Arquitectura del sistema y grafo de crates](docs/architecture/overview.md)
 - [Guía de firma y actualizaciones automáticas](docs/release/signing-and-auto-updates.md)
 - [Notas de lanzamiento y checksums v0.1.0](docs/releases/v0.1.0.md)

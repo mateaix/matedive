@@ -267,6 +267,7 @@ Wayland blocks unconsented synthetic input by design. MateDive stays fail-closed
 
 ## Documentation
 
+- [Online Documentation Site (5 Languages)](docs/README.md)
 - [System Architecture & Crate DAG](docs/architecture/overview.md)
 - [Signing & Auto-Updates Guide](docs/release/signing-and-auto-updates.md)
 - [v0.1.0 Release Notes & Checksums](docs/releases/v0.1.0.md)
