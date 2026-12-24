@@ -32,11 +32,11 @@
 ## Product Preview
 
 <p align="center">
-  <img src="assets/demo/matedive-demo.gif" alt="MateDive real macOS recording: global shortcut wake, plain-English command, live Apple Calculator execution (7 × 6 = 42), instant human takeover, and brand card" width="720" />
+  <img src="assets/demo/matedive-demo.gif" alt="MateDive real macOS showcase with Codex CLI: reading Anthropic's Building effective agents and boxing key concepts on screen, drawing a bicycle-riding bird, playing 2048 (0 → 52), and instant click takeover" width="720" />
 </p>
 
 <p align="center">
-  <sub>Real macOS recording of the MateDive desktop app on a clean backdrop (edited with framing cuts and English captions; idle model wait times trimmed). Shows global-shortcut wake, plain-English prompt, live Apple Calculator execution, and instant pause when you click.</sub>
+  <sub>Real macOS screen recording of MateDive driven by Codex CLI on a clean backdrop (idle model waits trimmed). Four live tasks: scrolling Anthropic's <em>Building effective agents</em> and drawing on-screen highlight boxes around Workflows / Agents, a 7-turn bicycle-riding bird sketch, strategic 2048 gameplay (0 → 52), and instant pause when you click. <a href="docs/public/media/matedive-demo.mp4">Watch the full 60s 720p MP4</a> (embedded natively in the <a href="docs/README.md">online docs site</a>).</sub>
 </p>
 
 <details>

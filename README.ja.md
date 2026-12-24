@@ -32,11 +32,11 @@
 ## 製品プレビュー
 
 <p align="center">
-  <img src="assets/demo/matedive-demo.gif" alt="MateDive macOS 実機デモ：ショートカット起動、自然言語の依頼、計算機アプリでの 7 × 6 = 42 実行、クリックでの即時引き継ぎ、ブランドエンドカード" width="720" />
+  <img src="assets/demo/matedive-demo.gif" alt="MateDive + Codex CLI の macOS 実機デモ：Anthropic「Building effective agents」の閲覧と画面上の直接枠囲み、7 ターンでの自転車に乗る鳥の描画、2048 の戦略プレイ（0 → 52）、クリックによる即時引き継ぎ" width="720" />
 </p>
 
 <p align="center">
-  <sub>クリーンな背景上で MateDive デスクトップアプリを実機録画・編集したデモ（待機時間を短縮し英語字幕を付与）。ショートカット起動、自然言語での依頼、実際の計算機操作と結果確認、クリックによる即時一時停止を示します。</sub>
+  <sub>Codex CLI を接続した MateDive デスクトップアプリの macOS 実機録画（モデル待機時間を短縮）。Anthropic「Building effective agents」のスクロールと Workflows / Agents の画面上オーバーレイ枠囲み、7 ターンの多色ドローイング（自転車に乗る鳥）、2048 の戦略プレイ（0 → 52）、クリックでの即時一時停止を収録。<a href="docs/public/media/matedive-demo.mp4">フル 60 秒 720p MP4 を見る</a>（<a href="docs/README.md">オンラインドキュメント</a>では MP4 を直接再生できます）。</sub>
 </p>
 
 <details>

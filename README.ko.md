@@ -32,11 +32,11 @@
 ## 제품 미리 보기
 
 <p align="center">
-  <img src="assets/demo/matedive-demo.gif" alt="MateDive macOS 실기 데모: 단축키 호출, 자연어 요청, 계산기 앱에서 7 × 6 = 42 실행, 클릭 시 즉시 제어권 회수 및 브랜드 엔딩" width="720" />
+  <img src="assets/demo/matedive-demo.gif" alt="MateDive + Codex CLI macOS 실기 데모: Anthropic Building effective agents 탐색 및 화면 직접 박스 표시, 7턴 자전거 타는 새 그리기, 2048 전략 플레이(0 → 52), 클릭 시 즉시 제어권 회수" width="720" />
 </p>
 
 <p align="center">
-  <sub>깔끔한 배경 위에서 촬영한 MateDive macOS 데스크톱 앱 실제 녹화 편집본(모델 대기 시간 편집 및 영문 자막 포함)입니다. 단축키 호출, 자연어 명령, 실제 계산기 조작과 결과 확인, 클릭 시 즉시 일시정지를 보여줍니다.</sub>
+  <sub>Codex CLI에 연결한 MateDive macOS 데스크톱 앱의 실제 녹화 편집본(모델 대기 시간 생략)입니다. Anthropic <em>Building effective agents</em> 문서를 스크롤하며 Workflows / Agents 핵심 개념에 화면 오버레이 박스를 표시하고, 7턴 동안 자전거 타는 새를 그린 뒤, 2048을 전략적으로 플레이(0 → 52)하며 클릭 시 즉시 일시정지되는 과정을 담았습니다. <a href="docs/public/media/matedive-demo.mp4">전체 60초 720p MP4 보기</a>(<a href="docs/README.md">온라인 문서 사이트</a>에서 MP4를 바로 재생합니다).</sub>
 </p>
 
 <details>

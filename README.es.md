@@ -32,11 +32,11 @@
 ## Vista del producto
 
 <p align="center">
-  <img src="assets/demo/matedive-demo.gif" alt="Grabación real en macOS de MateDive: activación por atajo, instrucción en lenguaje natural, ejecución en Calculadora (7 × 6 = 42), toma de control instantánea y cierre de marca" width="720" />
+  <img src="assets/demo/matedive-demo.gif" alt="Grabación real en macOS de MateDive con Codex CLI: lectura de Building effective agents de Anthropic con recuadros en pantalla, dibujo de un pájaro en bicicleta en 7 turnos, partida estratégica de 2048 (0 → 52) y toma de control instantánea" width="720" />
 </p>
 
 <p align="center">
-  <sub>Grabación real de la app de escritorio MateDive en macOS sobre un fondo limpio (editada con recortes y subtítulos en inglés; se han omitido las esperas del modelo). Muestra la activación por atajo, el prompt, el control real de Calculadora y la pausa instantánea al hacer clic.</sub>
+  <sub>Grabación real en macOS de la app de escritorio MateDive con Codex CLI sobre un fondo limpio (esperas del modelo recortadas). Muestra cuatro tareas reales: desplazamiento por <em>Building effective agents</em> de Anthropic con recuadros flotantes sobre Workflows / Agents, dibujo multicolor de un pájaro en bicicleta en 7 turnos, partida estratégica de 2048 (0 → 52) y pausa instantánea al hacer clic. <a href="docs/public/media/matedive-demo.mp4">Ver el MP4 completo de 60 s en 720p</a> (reproducido de forma nativa en el <a href="docs/README.md">sitio de documentación</a>).</sub>
 </p>
 
 <details>

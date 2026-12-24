@@ -10,7 +10,7 @@ All existing engineering documents (`docs/architecture/`, `docs/harness/`, `docs
 ```text
 docs/
 ├── content/{en,zh-CN,ja,es,ko}/   # 10 guide topics + per-version changelog/v*.md (55 Markdown files)
-├── public/                        # Logo, diagrams, screenshots, and demo GIF
+├── public/                        # Logo, diagrams, screenshots, and 60s demo MP4 + poster
 ├── src/                           # React 19 renderer, CSS theme, search, and lean runtimes
 ├── index.html                     # Multi-entry shell
 ├── vite.config.js                 # Vite 8 manifest & image-size build config

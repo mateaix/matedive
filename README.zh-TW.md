@@ -32,11 +32,11 @@
 ## 產品預覽
 
 <p align="center">
-  <img src="assets/demo/matedive-demo.gif" alt="MateDive macOS 實機示範：快捷鍵喚醒、自然語言指令、真實操作計算機完成 7 × 6 = 42、點擊即時接管及品牌收束" width="720" />
+  <img src="assets/demo/matedive-demo.gif" alt="MateDive + Codex CLI macOS 實機示範：閱讀 Anthropic《Building effective agents》並直接在網頁上框選關鍵概念、7 輪繪製騎行小鳥、策略遊玩 2048（0 → 52）與點擊即時接管" width="720" />
 </p>
 
 <p align="center">
-  <sub>基於 MateDive 桌面端於 macOS 純色背景下的真實錄影剪輯（精簡等待耗時並加上極簡英文字幕），完整呈現快捷鍵喚醒、輸入指令、真實操控計算機得出 42，以及點擊畫面即刻暫停並由你接管。</sub>
+  <sub>基於 MateDive 桌面端接入 Codex CLI 於 macOS 純色背景下的真實錄影剪輯（精簡模型等待耗時）。完整呈現 4 項真實任務：瀏覽 Anthropic《Building effective agents》並直接以懸浮框標註 Workflows / Agents 重點、7 輪多色繪製騎行小鳥、策略遊玩 2048（0 → 52），以及點擊畫面即刻暫停並由你接管。<a href="docs/public/media/matedive-demo.mp4">檢視完整 60 秒 720p MP4 影片</a>（<a href="docs/README.md">線上文件站</a>已直接內嵌 MP4 播放）。</sub>
 </p>
 
 <details>
