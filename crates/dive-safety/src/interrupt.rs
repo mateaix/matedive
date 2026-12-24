@@ -304,19 +304,20 @@ mod tests {
     #[test]
     fn ignores_own_tag_and_triggers_double_esc() {
         let arbiter = InputArbiter::default();
+        let esc = escape_keycode_for(Platform::current());
         let t0 = Instant::now();
         assert_eq!(
-            arbiter.handle(UserInputEvent::KeyDown { keycode: 53, tag: EVENT_TAG, at: t0 }, true),
+            arbiter.handle(UserInputEvent::KeyDown { keycode: esc, tag: EVENT_TAG, at: t0 }, true),
             InterruptAction::Ignore
         );
         assert_eq!(
-            arbiter.handle(UserInputEvent::KeyDown { keycode: 53, tag: 0, at: t0 }, true),
+            arbiter.handle(UserInputEvent::KeyDown { keycode: esc, tag: 0, at: t0 }, true),
             InterruptAction::Interrupt
         );
         assert_eq!(
             arbiter.handle(
                 UserInputEvent::KeyDown {
-                    keycode: 53,
+                    keycode: esc,
                     tag: 0,
                     at: t0 + Duration::from_millis(300)
                 },
