@@ -5,7 +5,7 @@ MateDive incluye actualizaciones automáticas integradas firmadas con Ed25519 (`
 ## Cómo funcionan las actualizaciones
 
 1. **Comprobación silenciosa al iniciar** — 6 segundos después de acoplarse, la app de escritorio consulta el manifiesto firmado en `https://github.com/mateaix/matedive/releases/latest/download/latest.json`.
-2. **Comprobación manual** — Lánzala en cualquier momento desde **Configuración → Actualizaciones de software** o el menú de la bandeja (**Buscar actualizaciones...**).
+2. **Comprobación manual** — Lánzala en cualquier momento desde **Configuración → Actualizaciones de software** o el menú de la bandeja (**Check for Updates...**).
 3. **Indicador de actualización** — Cuando hay una versión más reciente, aparece un discreto punto en la pestaña **Configuración**.
 4. **Descargar y reiniciar** — Consulta las notas de versión saneadas, sigue el progreso de descarga en vivo y reinicia limpiamente en la nueva versión.
 

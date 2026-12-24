@@ -22,7 +22,7 @@ cargo run -p dive-runtime --bin matedive-cli -- connect cursor --dry-run --json
 cargo run -p dive-runtime --bin matedive-cli -- connect codex --dry-run
 ```
 
-파일 쓰기는 `toml_edit`, symlink 및 `O_NOFOLLOW` 가드, 원자적 교체를 사용합니다.
+TOML 설정 파일 쓰기는 `toml_edit`을 사용하며 모든 쓰기에 symlink 및 `O_NOFOLLOW` 가드와 원자적 교체를 적용합니다.
 
 ## 핵심 CLI 명령
 
@@ -34,6 +34,6 @@ cargo run -p dive-runtime --bin matedive-cli -- smoke
 cargo run -p dive-runtime --bin matedive-cli -- doctor
 cargo run -p dive-runtime --bin matedive-cli -- doctor --json
 
-# 가짜 모델로 단일 오프라인 계획 미리보기
+# 가짜 모델로 단일 오프라인 계획 미리보기 (replay, mcp 서브커맨드도 제공)
 cargo run -p dive-runtime --bin matedive-cli -- plan --prompt "open Calculator" --fake
 ```

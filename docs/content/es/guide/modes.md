@@ -27,5 +27,5 @@ Abre **Configuración → Preferencias del asistente** para ajustar la respuesta
 - **Velocidad del modelo** (`Fast` / `Default` / `Detailed`) — Ajuste global que regula la resolución de captura y el presupuesto de razonamiento en todas las rutas.
 - **Escribir mientras trabaja** (`Automatic` / `Pause`) — En modo `Automatic`, hacer clic o escribir dentro del HUD redirige la tarea en curso sin pausarla; `Esc` **nunca** está exento y siempre detiene.
 - **Velocidad del cursor de IA** (`Slow` / `Normal` / `Fast`) — Controla la cadencia del cursor y el retardo tras cada acción (`220ms` / `120ms` / `60ms`).
-- **Sensibilidad de toma de control** (`Standard` / `Sensitive` / `Assistive`) — Configura el umbral multiplataforma de `InputArbiter` (`Standard`: 3 movimientos / 250ms, `Sensitive`: 2 movimientos / 250ms, `Assistive`: 48px / 500ms).
+- **Sensibilidad de toma de control** (`Standard` / `Sensitive` / `Assistive`) — Configura el umbral multiplataforma de `InputArbiter` (`Standard`: 3 movimientos / 250ms, `Sensitive`: 2 movimientos / 250ms, `Assistive`: 3 movimientos y 48px / 500ms).
 - **Borrar memoria de tareas** — Restablecimiento en un clic del historial, notas por aplicación y mensajes pausados cuando está inactivo.

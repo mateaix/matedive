@@ -24,7 +24,7 @@ shasum -a 256 -c SHA256SUMS
 사전 요구 사항:
 
 - **Rust** `1.95+` 안정 툴체인 (Edition `2024`, Cargo Resolver `3`)
-- **Node.js** `20+` 및 `npm`
+- **Node.js** `20.19+` / `22+` 및 `npm`
 - **macOS 14+** (로컬 런타임 검증 완료 데스크톱 앱 기준; Windows 및 Linux 상태는 [아키텍처](../engineering/architecture.md) 참고)
 
 ```bash

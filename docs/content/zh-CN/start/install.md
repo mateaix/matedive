@@ -24,7 +24,7 @@ shasum -a 256 -c SHA256SUMS
 安装前提：
 
 - **Rust** `1.95+` stable 工具链（Edition `2024`，Cargo Resolver `3`）
-- **Node.js** `20+` 与 `npm`
+- **Node.js** `20.19+` / `22+` 与 `npm`
 - **macOS 14+**（本地已实测桌面端；Windows 与 Linux 状态见[系统架构](../engineering/architecture.md)）
 
 ```bash

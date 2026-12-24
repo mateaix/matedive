@@ -27,5 +27,5 @@ MateDive는 요청하기 전까지 조용히 대기하며, 모든 작업의 자�
 - **모델 속도** (`Fast` / `Default` / `Detailed`) — 모든 경로에서 캡처 해상도와 추론 예산을 전역 조정합니다.
 - **작업 중 입력** (`Automatic` / `Pause`) — `Automatic` 모드에서는 HUD 내 클릭/입력 시 작업을 일시 정지하지 않고 실시간으로 방향을 수정합니다. **`Esc`는 절대 예외 처리되지 않으며** 항상 정지합니다.
 - **AI 커서 속도** (`Slow` / `Normal` / `Fast`) — 커서 이동 속도와 작업 후 안정화 대기 시간(`220ms` / `120ms` / `60ms`)을 제어합니다.
-- **인계 민감도** (`Standard` / `Sensitive` / `Assistive`) — 크로스 플랫폼 `InputArbiter` 임계값(`Standard`: 3회 이동 / 250ms, `Sensitive`: 2회 이동 / 250ms, `Assistive`: 48px / 500ms)을 설정합니다.
+- **인계 민감도** (`Standard` / `Sensitive` / `Assistive`) — 크로스 플랫폼 `InputArbiter` 임계값(`Standard`: 3회 이동 / 250ms, `Sensitive`: 2회 이동 / 250ms, `Assistive`: 3회 이동 및 48px / 500ms)을 설정합니다.
 - **작업 메모리 초기화** — 유휴 상태에서 실행 기록, 앱별 메모, 일시 정지된 프롬프트를 한 번에 초기화합니다.

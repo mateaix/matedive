@@ -22,7 +22,7 @@ cargo run -p dive-runtime --bin matedive-cli -- connect cursor --dry-run --json
 cargo run -p dive-runtime --bin matedive-cli -- connect codex --dry-run
 ```
 
-`toml_edit`、シンボリックリンク/`O_NOFOLLOW` 検証、アトミック置換で安全に書き込みます。
+TOML 設定は `toml_edit` で編集し、シンボリックリンク/`O_NOFOLLOW` 検証とアトミック置換で安全に書き込みます。
 
 ## 主要な CLI コマンド
 
@@ -34,6 +34,6 @@ cargo run -p dive-runtime --bin matedive-cli -- smoke
 cargo run -p dive-runtime --bin matedive-cli -- doctor
 cargo run -p dive-runtime --bin matedive-cli -- doctor --json
 
-# フェイクモデルで単発プランを確認
+# フェイクモデルで単発プランを確認（他に replay・mcp も利用可能）
 cargo run -p dive-runtime --bin matedive-cli -- plan --prompt "open Calculator" --fake
 ```

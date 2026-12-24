@@ -24,7 +24,7 @@ shasum -a 256 -c SHA256SUMS
 前提条件：
 
 - **Rust** `1.95+` stable（Edition `2024` / Cargo Resolver `3`）
-- **Node.js** `20+` と `npm`
+- **Node.js** `20.19+` / `22+` と `npm`
 - **macOS 14+**（ローカル実機検証済み。Windows / Linux は[アーキテクチャ](../engineering/architecture.md)を参照）
 
 ```bash
@@ -46,4 +46,4 @@ npx tauri build --bundles app,dmg
 1. MateDive を起動し、ショートカットまたはトレイアイコンでピルを呼び出します。
 2. [権限と準備状況](permissions.md) に従って画面収録・アクセシビリティ・入力監視を許可します。
 3. **設定 → モデル** で検出済み CLI・ローカルエンジン・API キーを有効化します。
-4. まず `計算機を開く` や `Dry-run` で動作確認してから `Drive` を使います。
+4. まず `下にスクロール`（即時コマンド）や `Dry-run` で動作確認してから `Drive` を使います。

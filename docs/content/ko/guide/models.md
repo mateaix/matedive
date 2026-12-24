@@ -16,7 +16,7 @@ MateDive는 **17개 내장 프리셋**과 역할 간 공유 자격 증명으로 
 
 | 분류 | 지원 항목 | 참고 |
 | :--- | :--- | :--- |
-| **로컬 엔진** | `Ollama`, `LM Studio`, `vLLM` | localhost 자동 탐색; 스크린샷이 기기 외부로 전송되지 않음. |
+| **로컬 엔진** | `Ollama`, `LM Studio`, `vLLM / llama.cpp` | localhost 자동 탐색; 스크린샷이 기기 외부로 전송되지 않음. |
 | **클라우드 API** | 11개 프리셋 (`OpenAI`, `Anthropic`, `Gemini`, `OpenRouter`, `xAI`, `DeepSeek`, `Bailian`, `Zhipu`, `Moonshot`, `Volcengine`, `SiliconFlow`) | 역할 간 자격 증명 공유, 계층형 HTTP/WS 프로브, 속도 및 예산 제한. |
 
 자격 증명은 **macOS Keychain**(Windows 및 Linux는 소유자 전용 로컬 파일)에 저장됩니다. JSON 설정 내보내기/가져오기에는 API 키가 절대 포함되지 않습니다.
@@ -24,7 +24,7 @@ MateDive는 **17개 내장 프리셋**과 역할 간 공유 자격 증명으로 
 ## 실시간 음성 및 오디오
 
 - **음성 입력**: `cpal` 마이크 캡처, 샘플 카운트 기반 `EnergyVAD`, 고정 팬 소음 회피(`750ms`), 추측성 `EarlyTranscriber` 사전 전사.
-- **전이중 Live 세션**: `OpenAI Realtime` 및 `Gemini Live`에서 즉시 끼어들기(barge-in), 적응형 델타 박스 프레임, 9개 안전 게이트 도구(`observe`, `act`, `find`, `draw`, `check`, `task`, `point`, `set_mode`, `stop`) 지원.
+- **전이중 Live 세션**: `OpenAI Realtime` 및 `Gemini Live`에서 즉시 끼어들기(barge-in), 적응형 델타 박스 프레임, 9개 안전 게이트 도구(`matedive_observe`, `matedive_act`, `matedive_find`, `matedive_draw`, `matedive_check`, `matedive_task`, `matedive_point`, `matedive_set_mode`, `matedive_stop`) 지원.
 
 ## 환경 변수 (CLI)
 

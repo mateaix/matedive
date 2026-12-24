@@ -16,7 +16,7 @@
 
 | カテゴリ | 対応一覧 | 備考 |
 | :--- | :--- | :--- |
-| **ローカルエンジン** | `Ollama`、`LM Studio`、`vLLM` | localhost 自動検出。画面データは端末外に出ません。 |
+| **ローカルエンジン** | `Ollama`、`LM Studio`、`vLLM / llama.cpp` | localhost 自動検出。画面データは端末外に出ません。 |
 | **クラウド API** | 11 種（`OpenAI`、`Anthropic`、`Gemini`、`OpenRouter`、`xAI`、`DeepSeek`、`Bailian`、`Zhipu`、`Moonshot`、`Volcengine`、`SiliconFlow`） | ロール間キー共有、階層化 HTTP/WS 確認、速度・予算上限。 |
 
 認証情報は **macOS キーチェーン**（Windows/Linux は所有者専用ローカルファイル）に保存され、JSON 入出力に秘密情報は含まれません。
@@ -24,7 +24,7 @@
 ## ライブ音声とオーディオ
 
 - **音声入力**：`cpal` 取得、サンプル計数 `EnergyVAD`、定常ノイズ回避（`750ms`）、投機的 `EarlyTranscriber`。
-- **全二重 Live セッション**：`OpenAI Realtime` / `Gemini Live` による即時割り込み、差分フレーム、9 つの安全ゲート付きツール。
+- **全二重 Live セッション**：`OpenAI Realtime` / `Gemini Live` による即時割り込み、差分フレーム、9 つの安全ゲート付きツール（`matedive_observe`、`matedive_act`、`matedive_find`、`matedive_draw`、`matedive_check`、`matedive_task`、`matedive_point`、`matedive_set_mode`、`matedive_stop`）。
 
 ## 環境変数（CLI）
 

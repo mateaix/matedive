@@ -12,7 +12,7 @@
 
 ## 引き継ぎと緊急停止
 
-- **統一 `InputArbiter`** — macOS（`CGEventTap`）、Windows（低レベルフック）、Linux X11（`XInput2`）で共通の感度制御。
+- **統一 `InputArbiter`** — macOS（`CGEventTap`）、Windows（`WH_MOUSE_LL`/`WH_KEYBOARD_LL`）、Linux X11（`XInput2`）で `Standard` / `Sensitive` / `Assistive` の感度制御。
 - **実行中の入力** — `自動` モードでは HUD 内操作のみ免除してライブ修正できますが、**`Esc` は常に非免除**です。
 - **緊急停止（`Esc ×2`）** — `KillSwitch` を発動し、キューを消去し、音声/Live を停止して押下中入力を解放します。
 
@@ -25,4 +25,4 @@
 
 ## 単調強化ガバナンス SPI
 
-`v0.1.0` は JVM も DB も不要で単体動作します。任意の企業統制基盤（`MateGovern` / `MateHive` / `MateOne`）は HMAC-SHA256 + TTL 防御付きで接続でき、**制約を強化できるのみ**でローカル安全を弱められません。
+`v0.1.0` は JVM も DB も不要で単体動作します。任意の企業統制基盤（`MateGovern` / `MateHive` / `MateOne`）は `dive-governance` 経由・HMAC-SHA256 + TTL 防御付きで接続でき、**制約を強化できるのみ**でローカル安全を弱められません。

@@ -16,7 +16,7 @@ Los inicios de sesión detectados para `Codex CLI`, `Claude Code CLI` y `Gemini 
 
 | Categoría | Soportado | Notas |
 | :--- | :--- | :--- |
-| **Motores locales** | `Ollama`, `LM Studio`, `vLLM` | Descubiertos automáticamente en localhost; las capturas nunca salen de tu equipo. |
+| **Motores locales** | `Ollama`, `LM Studio`, `vLLM / llama.cpp` | Descubiertos automáticamente en localhost; las capturas nunca salen de tu equipo. |
 | **APIs en la nube** | 11 preajustes (`OpenAI`, `Anthropic`, `Gemini`, `OpenRouter`, `xAI`, `DeepSeek`, `Bailian`, `Zhipu`, `Moonshot`, `Volcengine`, `SiliconFlow`) | Credenciales compartidas entre roles, sondeos HTTP/WS estratificados y límites de velocidad y presupuesto. |
 
 Las credenciales se almacenan en **macOS Keychain** (archivo local privado exclusivo del propietario en Windows y Linux). La exportación/importación JSON de la configuración nunca incluye claves de API.
@@ -24,7 +24,7 @@ Las credenciales se almacenan en **macOS Keychain** (archivo local privado exclu
 ## Voz y audio en vivo
 
 - **Entrada de voz**: Captura de micrófono con `cpal`, `EnergyVAD` contado por muestras, escape de ruido constante de ventilador (`750ms`) y pretranscripción especulativa `EarlyTranscriber`.
-- **Sesiones Live dúplex completo**: `OpenAI Realtime` y `Gemini Live` admiten interrupción instantánea (barge-in), fotogramas adaptativos delta-box y 9 herramientas protegidas por seguridad (`observe`, `act`, `find`, `draw`, `check`, `task`, `point`, `set_mode`, `stop`).
+- **Sesiones Live dúplex completo**: `OpenAI Realtime` y `Gemini Live` admiten interrupción instantánea (barge-in), fotogramas adaptativos delta-box y 9 herramientas protegidas por seguridad (`matedive_observe`, `matedive_act`, `matedive_find`, `matedive_draw`, `matedive_check`, `matedive_task`, `matedive_point`, `matedive_set_mode`, `matedive_stop`).
 
 ## Variables de entorno (CLI)
 

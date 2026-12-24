@@ -2578,3 +2578,13 @@ Independent reviewer subagent (`R57 Grand Final Adversarial Reviewer`) initially
   - Plain portable `npm --prefix docs run build` -> **`Verified 51 static HTML pages`** (no `sitemap.xml`)
   - Live preview HTTP check -> `/`, `/en-home.html`, `/zh-CN-home.html`, `/ja-install.html`, `/es-safety.html`, `/ko-updates.html` all HTTP 200 with `h1=1`; `/diagrams/architecture.svg`, `/screens/workspace-hud.png`, `/media/matedive-demo.gif` all HTTP 200.
 - **Independent Adversarial Review (`Standalone Docs Site Reviewer`)**: **`GO` (0 P0 / 0 P1 / 3 P2 / 6 P3)** — fixed all 3 P2s (`Home.jsx` intrinsic image dimensions `720×405` / `1120×680`, stripped redundant React 19 SSR `<link rel="preload" href="./logo.svg"/>`, added non-macOS `Ctrl K` shortcut label) plus `prerender.mjs` `escape()` & callback hardening, and re-verified `npm --prefix docs run build`.
+
+### Docs Adversarial Review Round 1 — Content Truthfulness, Code Parity & 5-Language Completeness
+- **Scope**: Independent read-only audit of all 50 articles, `home-content.js`, `catalog-data.js`, `prerender.mjs`, `main.jsx`, `docs/README.md`, and 6 root `README*.md` `## Documentation` sections against live repo code (`Cargo.toml`, `tauri.conf.json`, `updater.rs`, `storage.rs`, `interrupt.rs`, `instant.rs`, `catalog.rs`, `dive-live`, `tray.rs`, `docs/releases/v0.1.0.md`).
+- **Fixes Applied (3 P1 / 5 P2 groups / P3s)**:
+  - Clarified `open` instant command matches EN/ZH prefixes while `scroll`/`page`/`tab`/`zoom`/`undo` run in 5 languages (`home-content.js`); replaced unsupported `計算機を開く` in `ja/start/install.md` with `下にスクロール`.
+  - Restored hardcoded English tray menu label `Check for Updates...` in `es`/`ko` `engineering/updates.md` (`tray.rs:88`).
+  - Fixed duplicate `<title>` on all 5 home pages (`prerender.mjs`, `main.jsx`), e.g. `MateDive 文档中心` instead of `MateDive 文档中心 · MateDive 文档中心`.
+  - Restored 8 missing literal identifiers/details in `ja` (`dive-macos`/`windows`/`linux`, Unicode folding, `RepeatGuard`/`ProgressGuard`/`BudgetGuard`, `WH_MOUSE_LL`/`WH_KEYBOARD_LL`, `Standard`/`Sensitive`/`Assistive`, `dive-governance`, `check_desktop_update`/`install_desktop_update`, `TalkGuard`).
+  - Standardized `matedive_*` Live tool names, `vLLM / llama.cpp`, `Node.js 20.19+ / 22+`, `Assistant Experience` / `Local Control Plane`, `Assistive: 3 moves & 48px / 500ms`, `toml_edit` (TOML configs), and `replay`/`mcp` subcommand mentions across all 5 languages.
+- **Verification**: `python3 docs/check.py` (50 articles / 10 topics), `search.test.js` (3/3), `npm --prefix docs run build` (51 static HTML pages), all 5 home `<title>` tags clean.

@@ -16,7 +16,7 @@ Detected logins for `Codex CLI`, `Claude Code CLI`, and `Gemini CLI` appear auto
 
 | Category | Supported | Notes |
 | :--- | :--- | :--- |
-| **Local engines** | `Ollama`, `LM Studio`, `vLLM` | Auto-discovered on localhost; screenshots never leave your machine. |
+| **Local engines** | `Ollama`, `LM Studio`, `vLLM / llama.cpp` | Auto-discovered on localhost; screenshots never leave your machine. |
 | **Cloud APIs** | 11 presets (`OpenAI`, `Anthropic`, `Gemini`, `OpenRouter`, `xAI`, `DeepSeek`, `Bailian`, `Zhipu`, `Moonshot`, `Volcengine`, `SiliconFlow`) | Shared credentials across roles, stratified HTTP/WS probes, speed & budget limits. |
 
 Credentials are stored in **macOS Keychain** (private owner-only local credential file on Windows and Linux). JSON config export/import never includes API keys.
@@ -24,7 +24,7 @@ Credentials are stored in **macOS Keychain** (private owner-only local credentia
 ## Live voice & audio
 
 - **Voice input**: `cpal` mic capture with sample-counted `EnergyVAD`, steady-fan noise-escape (`750ms`), and speculative `EarlyTranscriber` pre-transcription.
-- **Full-duplex Live sessions**: `OpenAI Realtime` and `Gemini Live` support instant barge-in, adaptive delta-box frames, and 9 safety-gated tools (`observe`, `act`, `find`, `draw`, `check`, `task`, `point`, `set_mode`, `stop`).
+- **Full-duplex Live sessions**: `OpenAI Realtime` and `Gemini Live` support instant barge-in, adaptive delta-box frames, and 9 safety-gated tools (`matedive_observe`, `matedive_act`, `matedive_find`, `matedive_draw`, `matedive_check`, `matedive_task`, `matedive_point`, `matedive_set_mode`, `matedive_stop`).
 
 ## Environment variables (CLI)
 

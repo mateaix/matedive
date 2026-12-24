@@ -24,7 +24,7 @@ shasum -a 256 -c SHA256SUMS
 Prerequisites:
 
 - **Rust** `1.95+` stable toolchain (Edition `2024`, Cargo Resolver `3`)
-- **Node.js** `20+` and `npm`
+- **Node.js** `20.19+` / `22+` and `npm`
 - **macOS 14+** for the locally runtime-verified desktop app (see [Architecture](../engineering/architecture.md) for Windows & Linux status)
 
 ```bash

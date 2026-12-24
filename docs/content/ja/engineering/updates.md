@@ -13,8 +13,8 @@ macOS・Windows・Linux のすべてで Ed25519 署名付きアプリ内自動�
 
 - **Ed25519 公開鍵固定** — `apps/desktop/src-tauri/tauri.conf.json` にピン留め（`~/.tauri/matedive.key.pub` と一致）。
 - **`requireSignedVersion: true`** — 改ざんマニフェストによる古い署名済みパッケージのすり替えを防止。
-- **webview 直接バイパス禁止** — `capabilities/default.json` から `updater:default` を除外し、`require_window("main")` 付き Rust コマンド経由に限定。
-- **検証完了後に停止** — `update.download(...)` で署名・バージョンを検証してから `agent_busy` をロックし、音声/Live/確認/ローカルサーバーを停止して `update.install(bytes)` を実行。
+- **webview 直接バイパス禁止** — `capabilities/default.json` から `updater:default` を除外し、`require_window("main")` 付き `check_desktop_update` / `install_desktop_update` 経由に限定。
+- **検証完了後に停止** — `update.download(...)` で署名・バージョンを検証してから `agent_busy` をロックし、`TalkGuard` をクリアし、音声/Live/確認/ローカルサーバーを停止して `update.install(bytes)` を実行。
 - **作業中の中断なし** — タスク実行中は更新を拒否し、更新中は `run_agent_prompt` も即座に拒否。
 - **文字列サニタイズ** — エラー・リリースノートから制御/bidi/不可視文字を除去。
 

@@ -139,7 +139,7 @@ export function App({ start, guide, sizes, MarkdownComp }) {
 
   useEffect(() => {
     if (import.meta.env.SSR) return;
-    document.title = page.title + ' · MateDive ' + t[0];
+    document.title = page.id === 'home' ? page.title : page.title + ' · MateDive ' + t[0];
     document.documentElement.lang = lang;
     preference('docs.language', lang);
     const el = anchor !== '' ? document.getElementById('part-' + anchor) : null;

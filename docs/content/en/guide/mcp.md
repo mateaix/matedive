@@ -4,7 +4,7 @@ MateDive ships a strongly typed 9-tool MCP server and a standalone `matedive-cli
 
 ## 9-tool MCP server
 
-Disabled by default (local-first). Enable loopback HTTP from **Settings → Control plane** or run `stdio` directly:
+Disabled by default (local-first). Enable loopback HTTP from **Settings → Local Control Plane** or run `stdio` directly:
 
 - Every tool call routes through the same `SafetyGate` and governance audit hooks as the desktop HUD.
 - Loopback HTTP requires a CSPRNG bearer token (`>= 32` ASCII characters, constant-time comparison).
@@ -22,7 +22,7 @@ cargo run -p dive-runtime --bin matedive-cli -- connect cursor --dry-run --json
 cargo run -p dive-runtime --bin matedive-cli -- connect codex --dry-run
 ```
 
-File writes use `toml_edit`, symlink and `O_NOFOLLOW` guards, and atomic replacement.
+File writes use `toml_edit` for TOML configs, symlink and `O_NOFOLLOW` guards, and atomic replacement.
 
 ## Essential CLI commands
 
@@ -34,6 +34,6 @@ cargo run -p dive-runtime --bin matedive-cli -- smoke
 cargo run -p dive-runtime --bin matedive-cli -- doctor
 cargo run -p dive-runtime --bin matedive-cli -- doctor --json
 
-# Single offline plan preview with fake model
+# Single offline plan preview with fake model (also available: replay, mcp)
 cargo run -p dive-runtime --bin matedive-cli -- plan --prompt "open Calculator" --fake
 ```

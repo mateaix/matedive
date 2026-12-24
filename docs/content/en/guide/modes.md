@@ -22,10 +22,10 @@ MateDive stays quiet until you ask, and lets you decide exactly how much autonom
 
 ## Speed, steering & takeover preferences
 
-Open **Settings → Assistant preferences** to tune responsiveness and human control:
+Open **Settings → Assistant Experience** to tune responsiveness and human control:
 
 - **Model speed** (`Fast` / `Default` / `Detailed`) — Global brain tuning override adjusting capture resolution and reasoning budget across routes.
 - **Type while working** (`Automatic` / `Pause`) — In `Automatic` mode, clicking or typing inside the HUD steers the running task without pausing it; `Esc` is **never** exempted and always stops.
 - **AI cursor speed** (`Slow` / `Normal` / `Fast`) — Controls cursor cadence and post-action settle delay (`220ms` / `120ms` / `60ms`).
-- **Takeover sensitivity** (`Standard` / `Sensitive` / `Assistive`) — Configures the cross-platform `InputArbiter` threshold (`Standard`: 3 moves / 250ms, `Sensitive`: 2 moves / 250ms, `Assistive`: 48px / 500ms).
+- **Takeover sensitivity** (`Standard` / `Sensitive` / `Assistive`) — Configures the cross-platform `InputArbiter` threshold (`Standard`: 3 moves / 250ms, `Sensitive`: 2 moves / 250ms, `Assistive`: 3 moves & 48px / 500ms).
 - **Clear task memory** — One-click reset for run history, per-app notes, and paused prompts when idle.

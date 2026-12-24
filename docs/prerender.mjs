@@ -131,7 +131,9 @@ try {
   for (const lang of Object.keys(languages)) {
     const pages = await loadGuide(lang);
     for (const page of pages) {
-      const title = escape(page.title + ' · MateDive ' + labels[lang].split('|')[0]);
+      const title = escape(
+        page.id === 'home' ? page.title : page.title + ' · MateDive ' + labels[lang].split('|')[0],
+      );
       const description = escape(plain(page.lead.split(/\n\n/)[0]).slice(0, 180) || page.title);
       const rawBody = renderToString(
         createElement(App, {

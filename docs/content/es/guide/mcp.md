@@ -22,7 +22,7 @@ cargo run -p dive-runtime --bin matedive-cli -- connect cursor --dry-run --json
 cargo run -p dive-runtime --bin matedive-cli -- connect codex --dry-run
 ```
 
-Las escrituras de archivos usan `toml_edit`, protecciones de symlink y `O_NOFOLLOW`, y reemplazo atómico.
+Las escrituras de archivos usan `toml_edit` para configuraciones TOML, protecciones de symlink y `O_NOFOLLOW`, y reemplazo atómico.
 
 ## Comandos esenciales de CLI
 
@@ -34,6 +34,6 @@ cargo run -p dive-runtime --bin matedive-cli -- smoke
 cargo run -p dive-runtime --bin matedive-cli -- doctor
 cargo run -p dive-runtime --bin matedive-cli -- doctor --json
 
-# Vista previa de un plan sin conexión con modelo simulado
+# Vista previa de un plan sin conexión con modelo simulado (también: replay, mcp)
 cargo run -p dive-runtime --bin matedive-cli -- plan --prompt "open Calculator" --fake
 ```
