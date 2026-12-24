@@ -104,6 +104,7 @@ impl InputBackend for MacInput {
                                     Some((binding.pid, &wins)),
                                     click_states[idx],
                                     next_is_mouse_down,
+                                    false,
                                 )?;
                             }
                         }
@@ -146,9 +147,13 @@ impl InputBackend for MacInput {
                             PlannedEvent::ElementType { n, text, .. } => {
                                 self.ax.perform_type(*n, text.as_str())?
                             }
-                            other => {
-                                post_cg_event(other, None, click_states[idx], next_is_mouse_down)?
-                            }
+                            other => post_cg_event(
+                                other,
+                                None,
+                                click_states[idx],
+                                next_is_mouse_down,
+                                matches!(scope, CaptureScope::FullScreen),
+                            )?,
                         }
                     }
                     Ok(ObservedVia::HidEvents)
@@ -179,7 +184,7 @@ impl InputBackend for MacInput {
                 return;
             }
             for ev in &evs {
-                let _ = post_cg_event(ev, None, 0, false);
+                let _ = post_cg_event(ev, None, 0, false, false);
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -290,6 +295,7 @@ fn post_cg_event(
     pid_target: Option<(u32, &[crate::windows::WindowInfo])>,
     click_state: i64,
     next_is_mouse_down: bool,
+    activate_foreground: bool,
 ) -> Result<(), String> {
     match ev {
         PlannedEvent::WaitMs { ms } => {
@@ -304,6 +310,12 @@ fn post_cg_event(
                 .map_err(|e| format!("failed to launch open: {e}"))?;
             if !status.success() {
                 return Err(format!("open exited with status {status}"));
+            }
+            if activate_foreground
+                && args.first().map(String::as_str) == Some("-a")
+                && let Some(app_name) = args.get(1)
+            {
+                let _ = crate::process::activate_launched_app_by_name(app_name);
             }
             return Ok(());
         }

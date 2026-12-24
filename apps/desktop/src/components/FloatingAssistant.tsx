@@ -613,34 +613,70 @@ export function FloatingAssistant() {
       // Sync live `agent_busy` promptly so subsequent submits/voice steer mid-flight.
       void refresh();
       const res = await runPromise;
-      const isFailure = res.status === 'Denied' || res.status === 'Stopped' || res.status === 'Stuck';
+      const isFailure = res.status === 'Denied' || res.status === 'Stuck';
+      const isStopped = res.status === 'Stopped';
       const outcome = formatRunOutcome(
         res,
         statusRef.current?.mode,
         statusRef.current?.platform,
         t,
       );
-      setOutputTone(outcome.tone);
-      setOutput(outcome.text);
-      setOutputAction(outcome.action);
-      if (
-        isFailure ||
-        res.status === 'NeedsConfirm' ||
-        (res.reply_text?.trim().length ?? 0) > 0 ||
-        !isDriveMode
-      ) {
-        setExpanded(true);
-        setDeckTab('session');
-      }
-      if (isFailure) {
-        setVisualState('error');
-      } else if (res.status === 'NeedsConfirm') {
-        setVisualState('waiting-for-user');
+      if (isStopped) {
+        let freshStatus: RuntimeStatus | null = null;
+        try {
+          freshStatus = await invoke<RuntimeStatus>('get_runtime_status');
+          statusRef.current = freshStatus;
+          setStatus(freshStatus);
+        } catch {
+          freshStatus = null;
+        }
+        const takeoverActive = Boolean(
+          freshStatus?.user_interrupted || freshStatus?.killed,
+        );
+        const isKilled = Boolean(freshStatus ? freshStatus.killed : statusRef.current?.killed);
+        if (takeoverActive) {
+          clearOutputMeta();
+          setOutput('');
+        } else {
+          setOutputTone(outcome.tone);
+          setOutput(outcome.text);
+          setOutputAction(outcome.action);
+          if (
+            outcome.tone === 'error' ||
+            outcome.action !== null ||
+            (res.reply_text?.trim().length ?? 0) > 0 ||
+            !isDriveMode
+          ) {
+            setExpanded(true);
+            setDeckTab('session');
+          }
+        }
+        setVisualState(isKilled || outcome.tone === 'error' ? 'error' : 'idle');
+        setSessionScrollSignal((n) => n + 1);
+        void refresh();
       } else {
-        setVisualState('done');
+        setOutputTone(outcome.tone);
+        setOutput(outcome.text);
+        setOutputAction(outcome.action);
+        if (
+          isFailure ||
+          res.status === 'NeedsConfirm' ||
+          (res.reply_text?.trim().length ?? 0) > 0 ||
+          !isDriveMode
+        ) {
+          setExpanded(true);
+          setDeckTab('session');
+        }
+        if (isFailure) {
+          setVisualState('error');
+        } else if (res.status === 'NeedsConfirm') {
+          setVisualState('waiting-for-user');
+        } else {
+          setVisualState('done');
+        }
+        setSessionScrollSignal((n) => n + 1);
+        await refresh();
       }
-      setSessionScrollSignal((n) => n + 1);
-      await refresh();
     } catch (err) {
       const msg = String(err);
       setExpanded(true);
@@ -1230,14 +1266,47 @@ export function FloatingAssistant() {
         statusRef.current?.platform,
         t,
       );
-      setOutputTone(outcome.tone);
-      setOutputAction(outcome.action);
-      setOutput(
-        outcome.tone === 'error'
-          ? outcome.text
-          : `${t('takeover.resumed')} ${outcome.text}`,
-      );
-      await refresh();
+      if (res.status === 'Stopped') {
+        let freshStatus: RuntimeStatus | null = null;
+        try {
+          freshStatus = await invoke<RuntimeStatus>('get_runtime_status');
+          statusRef.current = freshStatus;
+          setStatus(freshStatus);
+        } catch {
+          freshStatus = null;
+        }
+        const takeoverActive = Boolean(
+          freshStatus?.user_interrupted || freshStatus?.killed,
+        );
+        const isKilled = Boolean(freshStatus ? freshStatus.killed : statusRef.current?.killed);
+        if (takeoverActive) {
+          clearOutputMeta();
+          setOutput('');
+        } else {
+          setOutputTone(outcome.tone);
+          setOutputAction(outcome.action);
+          setOutput(outcome.text);
+          if (
+            outcome.tone === 'error' ||
+            outcome.action !== null ||
+            (res.reply_text?.trim().length ?? 0) > 0
+          ) {
+            setExpanded(true);
+            setDeckTab('session');
+          }
+        }
+        setVisualState(isKilled || outcome.tone === 'error' ? 'error' : 'idle');
+        void refresh();
+      } else {
+        setOutputTone(outcome.tone);
+        setOutputAction(outcome.action);
+        setOutput(
+          outcome.tone === 'error'
+            ? outcome.text
+            : `${t('takeover.resumed')} ${outcome.text}`,
+        );
+        await refresh();
+      }
     } catch (err) {
       showError(err);
       await refresh();
@@ -1253,8 +1322,19 @@ export function FloatingAssistant() {
     setTakeoverBusy(true);
     try {
       await invoke('dismiss_takeover');
-      setVisualState('idle');
-      await refresh();
+      clearOutputMeta();
+      setOutput('');
+      let isKilled = Boolean(statusRef.current?.killed);
+      try {
+        const freshStatus = await invoke<RuntimeStatus>('get_runtime_status');
+        statusRef.current = freshStatus;
+        setStatus(freshStatus);
+        isKilled = Boolean(freshStatus.killed);
+      } catch {
+        // Keep last-known kill-switch state on transient status error.
+      }
+      setVisualState(isKilled ? 'error' : 'idle');
+      void refresh();
     } catch (err) {
       showError(err);
       await refresh();

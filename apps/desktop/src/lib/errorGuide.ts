@@ -174,6 +174,14 @@ export function formatRunOutcome(
         action: openSettingsAction(),
       };
     }
+
+    if (res.status === 'Stopped') {
+      return {
+        tone: 'info',
+        text: reply.length > 0 ? reply : t('hud.stoppedGracefully'),
+        action: null,
+      };
+    }
   }
 
   if (res.status === 'Completed' && reply.length === 0 && res.summary_lines.length > 0) {

@@ -192,4 +192,48 @@ describe('errorGuide', () => {
       action: { kind: 'open-settings', labelKey: 'command.openModelSettings' },
     });
   });
+
+  it('localizes Stopped outcomes cleanly while preserving known error guidance and replies', () => {
+    const plainStopped: AgentRunResult = {
+      status: 'Stopped',
+      mode: 'drive',
+      used_instant_channel: false,
+      turns: 1,
+      summary_lines: [],
+      reply_text: null,
+    };
+    expect(formatRunOutcome(plainStopped, 'drive', 'macos', t)).toEqual({
+      tone: 'info',
+      text: 'hud.stoppedGracefully',
+      action: null,
+    });
+
+    const repliedStopped: AgentRunResult = {
+      status: 'Stopped',
+      mode: 'drive',
+      used_instant_channel: false,
+      turns: 2,
+      summary_lines: [],
+      reply_text: 'Stopped safely before submitting.',
+    };
+    expect(formatRunOutcome(repliedStopped, 'drive', 'macos', t)).toEqual({
+      tone: 'info',
+      text: 'Stopped safely before submitting.',
+      action: null,
+    });
+
+    const guidedStopped: AgentRunResult = {
+      status: 'Stopped',
+      mode: 'drive',
+      used_instant_channel: false,
+      turns: 1,
+      summary_lines: ['screen recording permission required'],
+      reply_text: null,
+    };
+    expect(formatRunOutcome(guidedStopped, 'drive', 'macos', t)).toEqual({
+      tone: 'error',
+      text: 'command.errScreenPermission',
+      action: { kind: 'privacy', pane: 'screen', labelKey: 'command.openScreenSettings' },
+    });
+  });
 });

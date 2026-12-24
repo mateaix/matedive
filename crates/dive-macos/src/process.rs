@@ -180,9 +180,134 @@ pub fn yield_focus_to_foreign_app(preferred_pid: Option<u32>) -> Option<u32> {
     }
 }
 
+/// Pure matcher comparing an app launch target (e.g. `"Calculator"`, `"Calculator.app"`)
+/// against a running app's localized name (e.g. `"计算器"`) and `.app` bundle stem
+/// (e.g. `"Calculator"`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn matches_app_name(
+    target: &str,
+    localized_name: Option<&str>,
+    bundle_stem: Option<&str>,
+) -> bool {
+    let strip_app = |raw: &str| -> String {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_lowercase();
+        if let Some(stem) = lower.strip_suffix(".app") { stem.trim().to_string() } else { lower }
+    };
+    let needle = strip_app(target);
+    if needle.is_empty() {
+        return false;
+    }
+    if localized_name.is_some_and(|n| {
+        let cand = strip_app(n);
+        !cand.is_empty() && cand == needle
+    }) {
+        return true;
+    }
+    bundle_stem.is_some_and(|s| {
+        let cand = strip_app(s);
+        !cand.is_empty() && cand == needle
+    })
+}
+
+/// Polls running macOS GUI (`Regular`) apps briefly after `/usr/bin/open -a <app_name>`
+/// and raises the matching foreign app to the foreground so cold-launched apps are
+/// immediately visible. Skips helpers, agents, `.appex`/`.xpc`, and terminated processes.
+pub fn activate_launched_app_by_name(app_name: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if app_name.trim().is_empty() {
+            return false;
+        }
+        use objc2_app_kit::{
+            NSApplicationActivationOptions, NSApplicationActivationPolicy, NSWorkspace,
+        };
+        let own_pid = std::process::id();
+        const MAX_ATTEMPTS: usize = 12;
+        for attempt in 0..MAX_ATTEMPTS {
+            let activated = objc2::rc::autoreleasepool(|_| {
+                let ws = NSWorkspace::sharedWorkspace();
+                let apps = ws.runningApplications();
+                let mut found_unready = Vec::new();
+                for app in apps.iter() {
+                    let pid = app.processIdentifier();
+                    if pid <= 0
+                        || pid as u32 == own_pid
+                        || app.isTerminated()
+                        || app.activationPolicy() != NSApplicationActivationPolicy::Regular
+                    {
+                        continue;
+                    }
+                    let localized = app.localizedName().map(|s| s.to_string());
+                    let bundle_stem =
+                        app.bundleURL().and_then(|u| u.path()).map(|p| p.to_string()).and_then(
+                            |p| {
+                                let path = std::path::Path::new(&p);
+                                if !path
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+                                {
+                                    return None;
+                                }
+                                path.file_stem().and_then(|s| s.to_str()).map(str::to_string)
+                            },
+                        );
+                    if matches_app_name(app_name, localized.as_deref(), bundle_stem.as_deref()) {
+                        if app.isFinishedLaunching() {
+                            #[allow(deprecated)]
+                            if app.activateWithOptions(
+                                NSApplicationActivationOptions::ActivateIgnoringOtherApps,
+                            ) {
+                                return true;
+                            }
+                        } else {
+                            found_unready.push(app);
+                        }
+                    }
+                }
+                if attempt + 1 == MAX_ATTEMPTS {
+                    for app in found_unready {
+                        #[allow(deprecated)]
+                        if app.activateWithOptions(
+                            NSApplicationActivationOptions::ActivateIgnoringOtherApps,
+                        ) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            });
+            if activated {
+                return true;
+            }
+            if attempt + 1 < MAX_ATTEMPTS {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app_name;
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matches_app_name_handles_localized_and_bundle_stem() {
+        assert!(matches_app_name("Calculator", Some("计算器"), Some("Calculator")));
+        assert!(matches_app_name("calculator.app", Some("计算器"), Some("Calculator")));
+        assert!(matches_app_name("CALCULATOR", Some("Calculator"), None));
+        assert!(matches_app_name("计算器", Some("计算器"), Some("Calculator")));
+        assert!(!matches_app_name("", Some("Calculator"), Some("Calculator")));
+        assert!(!matches_app_name(".app", Some("Calculator"), Some("Calculator")));
+        assert!(!matches_app_name("Safari", Some("计算器"), Some("Calculator")));
+    }
 
     #[test]
     #[cfg(target_os = "macos")]
