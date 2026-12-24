@@ -71,7 +71,7 @@ for (const [file, html] of pages) {
     if (anchor) assert.ok(pages.get(target).includes(`id="${anchor}"`), file + ' -> missing anchor ' + target + '#' + anchor);
   }
 
-  for (const [, asset] of html.matchAll(/(?:src|href|data-src)="\.\/((?:assets|diagrams|screens|media)\/[^"#?]+)"/g)) {
+  for (const [, asset] of html.matchAll(/(?:src|href|poster|data-src)="\.\/((?:assets|diagrams|screens|media)\/[^"#?]+)"/g)) {
     assert.ok(existsSync(path.join('dist', asset)), file + ' -> missing asset ' + asset);
     if (asset.startsWith('assets/')) referencedAssets.add(path.basename(asset));
   }

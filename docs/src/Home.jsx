@@ -59,13 +59,18 @@ export function Home({ lang, pages }) {
       </section>
 
       <figure className="demo-frame">
-        <img
-          src="./media/matedive-demo.gif"
-          alt={copy.demoAlt}
-          width="720"
-          height="405"
-          loading="eager"
-          fetchPriority="high"
+        <video
+          src="./media/matedive-demo.mp4"
+          poster="./media/matedive-demo-poster.jpg"
+          width="1280"
+          height="720"
+          autoPlay
+          muted
+          loop
+          playsInline
+          controls
+          preload="metadata"
+          aria-label={copy.demoAlt}
         />
         <figcaption className="demo-caption">{copy.demoCaption}</figcaption>
       </figure>
