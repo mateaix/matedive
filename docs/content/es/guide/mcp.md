@@ -7,7 +7,7 @@ MateDive incluye un servidor MCP de 9 herramientas fuertemente tipado y el binar
 Deshabilitado por defecto (local-first). Activa HTTP en loopback desde **Configuración → Plano de control** o ejecuta `stdio` directamente:
 
 - Cada llamada de herramienta pasa por los mismos hooks de `SafetyGate` y auditoría de gobernanza que el HUD de escritorio.
-- HTTP en loopback exige un token bearer CSPRNG (`>= 32` caracteres ASCII, comparación en tiempo constante).
+- HTTP en loopback aplica protecciones anti-CSRF / DNS-rebinding (`Host`, `Origin` y `Sec-Fetch-Site`) junto con un token bearer CSPRNG (`>= 32` caracteres ASCII, comparación en tiempo constante).
 - El transporte `stdio` es seguro ante cancelaciones y preemptible.
 
 ## Conectar agentes de programación

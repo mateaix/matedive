@@ -20,8 +20,8 @@
 ## 3 つの実行チャネル
 
 1. **チャネル 1 — ローカル即時コマンド（`dive-runtime::instant`）**：Unicode フォールディング対応・5 言語（`en`、`zh-CN`、`ja`、`es`、`ko`）の決定論的ルール（目標 `<= 25ms` p50）。
-2. **チャネル 2 — Live マルチモーダル（`dive-live`）**：`OpenAI Realtime` / `Gemini Live` の全二重音声・差分フレーム・割り込み・9 ツール。
-3. **チャネル 3 — ストリーミングプランナー（`dive-runtime::harness`）**：`StreamGuard`・投機実行・`SteeringQueue`・`RepeatGuard`・`ProgressGuard`・`BudgetGuard` 付き多ターン制御。
+2. **チャネル 2 — Live マルチモーダル（`dive-live`）**：`OpenAI Realtime` / `Gemini Live` の全二重音声・差分フレーム・割り込み・長時間セッション維持（`contextWindowCompression` + `sessionResumption`）・9 ツール。
+3. **チャネル 3 — ストリーミングプランナー（`dive-runtime::harness`）**：`StreamGuard`・投機実行・`SteeringQueue`・`RepeatGuard`・`ProgressGuard`・`BudgetGuard`・KV-Cache 最適化 `ContextMemory`（ヒステリシス圧縮）・閉ループ視覚セルフチェック（`dive-capture::annotate` 赤い照準＋オーバーレイミラー）付き多ターン制御。
 
 ## プラットフォーム対応マトリクス
 

@@ -7,7 +7,7 @@ MateDive ships a strongly typed 9-tool MCP server and a standalone `matedive-cli
 Disabled by default (local-first). Enable loopback HTTP from **Settings → Local Control Plane** or run `stdio` directly:
 
 - Every tool call routes through the same `SafetyGate` and governance audit hooks as the desktop HUD.
-- Loopback HTTP requires a CSPRNG bearer token (`>= 32` ASCII characters, constant-time comparison).
+- Loopback HTTP enforces `Host`, `Origin`, and `Sec-Fetch-Site` anti-CSRF / DNS-rebinding guards alongside a CSPRNG bearer token (`>= 32` ASCII characters, constant-time comparison).
 - `stdio` transport is cancel-safe and preemptible.
 
 ## Connect coding agents

@@ -20,8 +20,8 @@ Every step follows **Observe → Understand → Act → Verify**, with safety ga
 ## Three execution channels
 
 1. **Channel 1 — Local Instant Commands (`dive-runtime::instant`)**: Deterministic zero-LLM grammar across 5 languages (`en`, `zh-CN`, `ja`, `es`, `ko`) with Unicode folding. Targets `<= 25ms` p50.
-2. **Channel 2 — Live Multimodal Session (`dive-live`)**: Full-duplex `OpenAI Realtime` and `Gemini Live` with adaptive delta-box frames, instant barge-in, and 9 safety-gated tools.
-3. **Channel 3 — Streaming Agent Harness (`dive-runtime::harness`)**: Multi-turn vision-action loop with `StreamGuard`, speculative execution, `SteeringQueue`, `RepeatGuard`, `ProgressGuard`, and `BudgetGuard`.
+2. **Channel 2 — Live Multimodal Session (`dive-live`)**: Full-duplex `OpenAI Realtime` and `Gemini Live` with adaptive delta-box frames, instant barge-in, long-session keepalive (`contextWindowCompression` + `sessionResumption`), and 9 safety-gated tools.
+3. **Channel 3 — Streaming Agent Harness (`dive-runtime::harness`)**: Multi-turn vision-action loop with `StreamGuard`, speculative execution, `SteeringQueue`, `RepeatGuard`, `ProgressGuard`, `BudgetGuard`, KV-cache-friendly append-only `ContextMemory` (hysteresis block compaction), and in-memory closed-loop visual self-check (`dive-capture::annotate` red crosshair + mirrored overlays).
 
 ## Platform support matrix
 

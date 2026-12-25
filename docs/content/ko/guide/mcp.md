@@ -7,7 +7,7 @@ MateDive는 강타입 9개 도구 MCP 서버와 오프라인 검증, 진단, 계
 기본적으로 비활성화되어 있습니다(로컬 우선). **설정 → 제어 평면**에서 루프백 HTTP를 활성화하거나 `stdio`를 직접 실행하세요:
 
 - 모든 도구 호출은 데스크톱 HUD와 동일한 `SafetyGate` 및 거버넌스 감사 훅을 거칩니다.
-- 루프백 HTTP에는 CSPRNG bearer 토큰(`>= 32` ASCII 문자, 상수 시간 비교)이 필수입니다.
+- 루프백 HTTP는 CSPRNG bearer 토큰(`>= 32` ASCII 문자, 상수 시간 비교)과 함께 `Host`, `Origin`, `Sec-Fetch-Site` CSRF/DNS 리바인딩 방어를 강제합니다.
 - `stdio` 전송은 취소 안전하며 선점 가능합니다.
 
 ## 코딩 에이전트 연결

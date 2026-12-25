@@ -25,4 +25,4 @@ Toda acción — desde voz, comandos instantáneos locales, modelos en la nube, 
 
 ## SPI de gobernanza monotónica
 
-`v0.1.0` se ejecuta 100% de forma independiente sin JVM ni base de datos. Los planos de control empresariales opcionales (`MateGovern`, `MateHive`, `MateOne`) se conectan mediante `dive-governance` con HMAC-SHA256 + protección contra repetición TTL y **solo pueden endurecer reglas** — nunca debilitar la seguridad local ni omitir confirmaciones del usuario.
+`v0.1.0` se ejecuta 100% de forma independiente sin JVM ni base de datos. Los planos de control empresariales opcionales (`MateGovern`, `MateHive`, `MateOne`) se conectan mediante `dive-governance` con HMAC-SHA256 + protección contra repetición TTL y **solo pueden endurecer reglas** — nunca debilitar la seguridad local ni omitir confirmaciones del usuario. Los servidores HTTP en loopback (`dive-governance` y `dive-mcp`) aplican además comprobaciones `Host`, `Origin` y `Sec-Fetch-Site` junto con tokens bearer CSPRNG.

@@ -7,7 +7,7 @@ MateDive 内置强类型 9 工具 MCP 服务与独立的 `matedive-cli` 工具�
 默认关闭（local-first）。可在 **设置 → 本地控制平面** 开启环回 HTTP，或直接通过 `stdio` 运行：
 
 - 所有工具调用都与桌面胶囊经过同一道 `SafetyGate` 与治理审计钩子。
-- 环回 HTTP 强制要求 CSPRNG Bearer Token（至少 32 位 ASCII 字符，常量时间比对）。
+- 环回 HTTP 同时强制执行 `Host`、`Origin` 与 `Sec-Fetch-Site` 防跨站 / DNS 重绑定校验，并要求 CSPRNG Bearer Token（至少 32 位 ASCII 字符，常量时间比对）。
 - `stdio` 传输支持安全取消与抢占。
 
 ## 对接编码智能体

@@ -25,4 +25,4 @@
 
 ## 단조 강화 거버넌스 SPI
 
-`v0.1.0`은 JVM이나 데이터베이스 없이 100% 독립 실행됩니다. 선택적 엔터프라이즈 제어 평면(`MateGovern`, `MateHive`, `MateOne`)은 HMAC-SHA256 + TTL 재전송 방지를 사용하는 `dive-governance`로 연결되며 **규칙을 강화하는 것만 가능**합니다. 로컬 안전 정책을 약화하거나 사용자 확인을 우회할 수 없습니다.
+`v0.1.0`은 JVM이나 데이터베이스 없이 100% 독립 실행됩니다. 선택적 엔터프라이즈 제어 평면(`MateGovern`, `MateHive`, `MateOne`)은 HMAC-SHA256 + TTL 재전송 방지를 사용하는 `dive-governance`로 연결되며 **규칙을 강화하는 것만 가능**합니다. 로컬 안전 정책을 약화하거나 사용자 확인을 우회할 수 없습니다. 루프백 HTTP 서버(`dive-governance`, `dive-mcp`)는 CSPRNG bearer 토큰과 함께 `Host`, `Origin`, `Sec-Fetch-Site` 교차 사이트 방어도 강제합니다.

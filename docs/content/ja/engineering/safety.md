@@ -25,4 +25,4 @@
 
 ## 単調強化ガバナンス SPI
 
-`v0.1.0` は JVM も DB も不要で単体動作します。任意の企業統制基盤（`MateGovern` / `MateHive` / `MateOne`）は `dive-governance` 経由・HMAC-SHA256 + TTL 防御付きで接続でき、**制約を強化できるのみ**でローカル安全を弱められません。
+`v0.1.0` は JVM も DB も不要で単体動作します。任意の企業統制基盤（`MateGovern` / `MateHive` / `MateOne`）は `dive-governance` 経由・HMAC-SHA256 + TTL 防御付きで接続でき、**制約を強化できるのみ**でローカル安全を弱められません。ループバック HTTP サーバー（`dive-governance`・`dive-mcp`）は CSPRNG Bearer トークンに加え、`Host`・`Origin`・`Sec-Fetch-Site` クロスサイト防御を強制します。

@@ -20,8 +20,8 @@ MateDive는 실시간 Rust 실행 경로를 빠르고 독립적으로 유지합�
 ## 3가지 실행 채널
 
 1. **채널 1 — 로컬 즉시 명령 (`dive-runtime::instant`)**: Unicode 폴딩을 적용한 5개 언어(`en`, `zh-CN`, `ja`, `es`, `ko`) 결정론적 무-LLM 문법. 목표 `<= 25ms` p50.
-2. **채널 2 — Live 멀티모달 세션 (`dive-live`)**: 적응형 델타 박스 프레임, 즉시 끼어들기, 9개 안전 게이트 도구를 갖춘 전이중 `OpenAI Realtime` 및 `Gemini Live`.
-3. **채널 3 — 스트리밍 에이전트 하니스 (`dive-runtime::harness`)**: `StreamGuard`, 추측 실행, `SteeringQueue`, `RepeatGuard`, `ProgressGuard`, `BudgetGuard`가 포함된 멀티턴 비전-액션 루프.
+2. **채널 2 — Live 멀티모달 세션 (`dive-live`)**: 적응형 델타 박스 프레임, 즉시 끼어들기, 장기 세션 유지(`contextWindowCompression` + `sessionResumption`), 9개 안전 게이트 도구를 갖춘 전이중 `OpenAI Realtime` 및 `Gemini Live`.
+3. **채널 3 — 스트리밍 에이전트 하니스 (`dive-runtime::harness`)**: `StreamGuard`, 추측 실행, `SteeringQueue`, `RepeatGuard`, `ProgressGuard`, `BudgetGuard`, KV-Cache 친화적 추가 전용 `ContextMemory`(히스테리시스 블록 압축), 메모리 내 폐루프 시각 자체 검증(`dive-capture::annotate` 빨간 조준선 + 오버레이 미러)이 포함된 멀티턴 비전-액션 루프.
 
 ## 플랫폼 지원 매트릭스
 

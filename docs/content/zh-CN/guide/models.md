@@ -24,7 +24,7 @@ MateDive 直接复用你已有的模型资源——本机 CLI、本地推理引�
 ## 实时语音与音频
 
 - **语音输入**：`cpal` 麦克风采集，配合采样计数 `EnergyVAD`、稳态风扇噪音逃逸（`750ms`）与投机式 `EarlyTranscriber` 预转写。
-- **全双工 Live 会话**：`OpenAI Realtime` 与 `Gemini Live` 支持随时打断、自适应增量框帧与 9 个受安全门禁保护的工具（`matedive_observe`、`matedive_act`、`matedive_find`、`matedive_draw`、`matedive_check`、`matedive_task`、`matedive_point`、`matedive_set_mode`、`matedive_stop`）。
+- **全双工 Live 会话**：`OpenAI Realtime` 与 `Gemini Live` 支持随时打断、自适应增量框帧、长会话保活（`Gemini Live` 的 `contextWindowCompression` + `sessionResumption`）与 9 个受安全门禁保护的工具（`matedive_observe`、`matedive_act`、`matedive_find`、`matedive_draw`、`matedive_check`、`matedive_task`、`matedive_point`、`matedive_set_mode`、`matedive_stop`）。
 
 ## 命令行环境变量
 

@@ -20,8 +20,8 @@ MateDive 让实时 Rust 执行路径保持高速与独立。模型、CLI 与企�
 ## 三条执行通道
 
 1. **通道 1 — 本地即时指令（`dive-runtime::instant`）**：覆盖 5 种语言（`en`、`zh-CN`、`ja`、`es`、`ko`）的确定性无模型语法，支持 Unicode 折叠，目标 `<= 25ms` p50。
-2. **通道 2 — Live 多模态会话（`dive-live`）**：`OpenAI Realtime` 与 `Gemini Live` 全双工音频、自适应增量框帧、随时打断与 9 个安全门禁工具。
-3. **通道 3 — 流式规划器（`dive-runtime::harness`）**：多轮视觉-动作闭环，内置 `StreamGuard`、投机执行、`SteeringQueue`、`RepeatGuard`、`ProgressGuard` 与 `BudgetGuard`。
+2. **通道 2 — Live 多模态会话（`dive-live`）**：`OpenAI Realtime` 与 `Gemini Live` 全双工音频、自适应增量框帧、随时打断、长会话保活（`contextWindowCompression` + `sessionResumption`）与 9 个安全门禁工具。
+3. **通道 3 — 流式规划器（`dive-runtime::harness`）**：多轮视觉-动作闭环，内置 `StreamGuard`、投机执行、`SteeringQueue`、`RepeatGuard`、`ProgressGuard`、`BudgetGuard`、KV-Cache 友好的只追加 `ContextMemory`（滞回块压缩）与内存闭环视觉自检（`dive-capture::annotate` 红十字准星 + Overlay 镜像）。
 
 ## 平台支持矩阵
 

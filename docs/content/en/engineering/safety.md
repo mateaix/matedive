@@ -25,4 +25,4 @@ Every action — from voice, local instant commands, cloud models, CLIs, or MCP 
 
 ## Monotonic governance SPI
 
-`v0.1.0` runs 100% standalone with zero JVM or database. Optional enterprise control planes (`MateGovern`, `MateHive`, `MateOne`) connect via `dive-governance` using HMAC-SHA256 + TTL replay protection and **can only tighten rules** — never weaken local safety or bypass user confirmations.
+`v0.1.0` runs 100% standalone with zero JVM or database. Optional enterprise control planes (`MateGovern`, `MateHive`, `MateOne`) connect via `dive-governance` using HMAC-SHA256 + TTL replay protection and **can only tighten rules** — never weaken local safety or bypass user confirmations. Loopback local HTTP servers (`dive-governance` and `dive-mcp`) enforce `Host`, `Origin`, and `Sec-Fetch-Site` cross-site request guards alongside CSPRNG bearer tokens.

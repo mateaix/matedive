@@ -25,4 +25,4 @@
 
 ## 单调收紧治理 SPI
 
-`v0.1.0` 完全独立运行，零 JVM、零数据库。可选企业控制平面（`MateGovern`、`MateHive`、`MateOne`）通过 `dive-governance` 以 HMAC-SHA256 + TTL 防重放接入，且**只能收紧规则**——绝不能削弱本地安全或绕过用户确认。
+`v0.1.0` 完全独立运行，零 JVM、零数据库。可选企业控制平面（`MateGovern`、`MateHive`、`MateOne`）通过 `dive-governance` 以 HMAC-SHA256 + TTL 防重放接入，且**只能收紧规则**——绝不能削弱本地安全或绕过用户确认。本地环回 HTTP 服务（`dive-governance` 与 `dive-mcp`）同时强制校验 `Host`、`Origin` 与 `Sec-Fetch-Site` 跨站请求头及 CSPRNG Bearer Token。

@@ -20,8 +20,8 @@ Cada paso sigue **Observe → Understand → Act → Verify**, con compuertas de
 ## Tres canales de ejecución
 
 1. **Canal 1 — Comandos instantáneos locales (`dive-runtime::instant`)**: Gramática determinista sin LLM en 5 idiomas (`en`, `zh-CN`, `ja`, `es`, `ko`) con plegado Unicode. Objetivo `<= 25ms` p50.
-2. **Canal 2 — Sesión multimodal Live (`dive-live`)**: `OpenAI Realtime` y `Gemini Live` en dúplex completo con fotogramas delta-box adaptativos, interrupción instantánea y 9 herramientas protegidas por seguridad.
-3. **Canal 3 — Arnés de agente en streaming (`dive-runtime::harness`)**: Bucle visión-acción multiturno con `StreamGuard`, ejecución especulativa, `SteeringQueue`, `RepeatGuard`, `ProgressGuard` y `BudgetGuard`.
+2. **Canal 2 — Sesión multimodal Live (`dive-live`)**: `OpenAI Realtime` y `Gemini Live` en dúplex completo con fotogramas delta-box adaptativos, interrupción instantánea, mantenimiento de sesión larga (`contextWindowCompression` + `sessionResumption`) y 9 herramientas protegidas por seguridad.
+3. **Canal 3 — Arnés de agente en streaming (`dive-runtime::harness`)**: Bucle visión-acción multiturno con `StreamGuard`, ejecución especulativa, `SteeringQueue`, `RepeatGuard`, `ProgressGuard`, `BudgetGuard`, `ContextMemory` solo-anexar amigable con KV-cache (compactación por histéresis) y autoverificación visual en memoria (`dive-capture::annotate` retícula roja + superposiciones reflejadas).
 
 ## Matriz de soporte de plataformas
 
