@@ -619,8 +619,8 @@ export function OverlayStage() {
             ann.rect.y,
             ann.text ? 200 : 56,
             32,
-            window.innerWidth,
-            window.innerHeight,
+            viewport.w,
+            viewport.h,
             0,
             0,
           );
@@ -673,8 +673,8 @@ export function OverlayStage() {
             ann.rect.y,
             340,
             120,
-            window.innerWidth,
-            window.innerHeight,
+            viewport.w,
+            viewport.h,
             0,
             0,
           );
@@ -714,10 +714,10 @@ export function OverlayStage() {
         const annPos = clampOverlayPill(
           ann.rect.x,
           ann.rect.y - 24,
-          180,
+          260,
           22,
-          window.innerWidth,
-          window.innerHeight,
+          viewport.w,
+          viewport.h,
           0,
           0,
         );
@@ -727,13 +727,13 @@ export function OverlayStage() {
             data-overlay-interactive="true"
             onMouseEnter={() => enterInteractive(ann.id)}
             onMouseLeave={() => leaveInteractive(ann.id)}
-            className="pointer-events-auto fixed flex items-center gap-1.5 rounded-md border border-slate-700/80 bg-slate-950/90 px-2 py-0.5 text-[11px] font-medium text-slate-100 shadow"
+            className="pointer-events-auto fixed flex max-w-[260px] items-center gap-1.5 rounded-md border border-slate-700/80 bg-slate-950/90 px-2 py-0.5 text-[11px] font-medium text-slate-100 shadow"
             style={{ left: annPos.x, top: annPos.y, opacity }}
           >
-            <span className="flex h-3.5 w-3.5 items-center justify-center rounded-sm bg-sky-500 text-[9px] font-bold text-slate-950">
+            <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-sm bg-sky-500 text-[9px] font-bold text-slate-950">
               M
             </span>
-            <span>{ann.text}</span>
+            <span className="truncate">{ann.text}</span>
             <button
               type="button"
               aria-label={t('confirm.cancel')}
@@ -743,7 +743,7 @@ export function OverlayStage() {
                 }
                 leaveInteractive(ann.id);
               }}
-              className="ml-0.5 rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+              className="ml-0.5 shrink-0 rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-white"
             >
               <X className="h-3 w-3" />
             </button>

@@ -1333,13 +1333,32 @@ async fn run_agent_prompt(
         );
     })
     .await;
+    let reply_text = extract_reply_text(&rep.records, &extra_secrets);
+    if matches!(rep.status, RunStatus::Completed)
+        && !state.session.kill_switch.is_killed()
+        && !state.session.is_interrupted()
+        && !state.live.is_active()
+        && let Some(done_text) = rep.records.iter().rev().find_map(|r| {
+            if r.executed
+                && matches!(r.verdict, dive_safety::Verdict::Allow)
+                && let dive_protocol::Command::Done { ref summary } = r.command
+            {
+                let safe = dive_safety::redact(summary, &extra_secrets);
+                (!safe.trim().is_empty()).then_some(safe)
+            } else {
+                None
+            }
+        })
+    {
+        state.overlay.show_subtitle(&done_text, true);
+    }
     Ok(AgentRunResult {
         status: status_str,
         mode: hist_mode.as_str().to_string(),
         used_instant_channel: rep.used_instant_channel,
         turns: rep.turns,
         summary_lines,
-        reply_text: extract_reply_text(&rep.records, &extra_secrets),
+        reply_text,
     })
 }
 

@@ -41,11 +41,11 @@ curl -fsSL https://raw.githubusercontent.com/mateaix/matedive/main/scripts/insta
 ## 製品プレビュー
 
 <p align="center">
-  <img src="assets/demo/matedive-demo.gif" alt="MateDive + Codex CLI の 15 秒 macOS 実機ハイライト：Anthropic 文書の直接枠囲み、2048 プレイ、自転車に乗る鳥の描画、即時引き継ぎ" width="720" />
+  <img src="assets/demo/matedive-demo.gif" alt="MateDive + Codex CLI の 16 秒 macOS 実機ハイライト：Transformer 論文の図 1 の指し示し・囲み、2048 プレイ、自転車に乗る鳥の描画、即時引き継ぎ" width="720" />
 </p>
 
 <p align="center">
-  <sub>Codex CLI を接続した MateDive デスクトップアプリの macOS 実機録画（15 秒ハイライト・待機時間短縮）。Anthropic「Building effective agents」の画面上枠囲み、2048 戦略プレイ、7 ターンの自転車に乗る鳥の描画、クリックによる即時一時停止を収録。<a href="docs/public/media/matedive-demo.mp4">フル 60 秒 720p MP4 を見る</a>（<a href="docs/README.md">オンラインドキュメント</a>では MP4 を直接再生できます）。</sub>
+  <sub>Codex CLI を接続した MateDive デスクトップアプリの macOS 実機録画（16 秒ハイライト・待機時間短縮）。「Attention Is All You Need」の 3 ターン読解（図 1 の表示、矢印とタイトな枠囲み、旧マーク消去後の Encoder-Decoder 段落の囲み）、2048 戦略プレイ、7 ターンの自転車に乗る鳥の描画、クリックによる即時一時停止を収録。<a href="docs/public/media/matedive-demo.mp4">フル 66 秒 720p MP4 を見る</a>（<a href="docs/README.md">オンラインドキュメント</a>では MP4 を直接再生できます）。</sub>
 </p>
 
 <details>

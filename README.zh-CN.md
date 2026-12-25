@@ -41,11 +41,11 @@ curl -fsSL https://raw.githubusercontent.com/mateaix/matedive/main/scripts/insta
 ## 产品预览
 
 <p align="center">
-  <img src="assets/demo/matedive-demo.gif" alt="MateDive + Codex CLI 15 秒实机精华：网页直接圈选 Anthropic 文档、策略游玩 2048、绘制骑行小鸟与点击即刻接管" width="720" />
+  <img src="assets/demo/matedive-demo.gif" alt="MateDive + Codex CLI 16 秒实机精华：多轮阅读 Transformer 论文指出图 1 并圈出重点段落、策略游玩 2048、绘制骑行小鸟与点击即刻接管" width="720" />
 </p>
 
 <p align="center">
-  <sub>基于 MateDive 桌面端接入 Codex CLI 在 macOS 纯色背景下的真实录屏剪辑（15 秒精华版，裁剪模型等待耗时）。完整呈现 4 项真实任务：直接在 Anthropic《Building effective agents》网页上框选 Workflows / Agents、策略游玩 2048、7 轮绘制骑行小鸟，以及点击屏幕即刻暂停接管。<a href="docs/public/media/matedive-demo.mp4">查看完整 60 秒 720p MP4 视频</a>（<a href="docs/README.md">在线文档站</a>已直接内嵌 MP4 播放）。</sub>
+  <sub>基于 MateDive 桌面端接入 Codex CLI 在 macOS 纯色背景下的真实录屏剪辑（16 秒精华版，裁剪模型等待耗时）。完整呈现 4 项真实任务：3 轮交互阅读《Attention Is All You Need》论文（定位图 1、箭头指向并紧贴框选架构图、清屏并圈出编码器-解码器说明段落）、策略游玩 2048、7 轮绘制骑行小鸟，以及点击屏幕即刻暂停接管。<a href="docs/public/media/matedive-demo.mp4">查看完整 66 秒 720p MP4 视频</a>（<a href="docs/README.md">在线文档站</a>已直接内嵌 MP4 播放）。</sub>
 </p>
 
 <details>

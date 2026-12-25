@@ -2704,3 +2704,28 @@ Independent reviewer subagent (`R57 Grand Final Adversarial Reviewer`) initially
 - **6-Language Root README Upgrade**:
   - Sharpened above-the-fold positioning, direct macOS DMG download button, 1-line `install.sh` command, and trust strip (`Developer ID`, `SHA256SUMS`, password-manager masking, `Esc ×2`) across `README.md`, `README.zh-CN.md`, `README.zh-TW.md`, `README.ja.md`, `README.es.md`, and `README.ko.md` (exact 295-line parity).
 - **Independent Adversarial Review (`be6b7fb3-7027-440f-9bf8-1f5c06895e1d`)**: Round 1 returned `GO` for READMEs/templates/GIF and `NO-GO` for `scripts/install.sh` (4 P1s: weak/fail-open `codesign`, `MATEDIVE_VERSION` newline bypass, trailing-slash symlink bypass, non-terminating signal trap/missing rollback); all 4 P1s + P2s fixed (incl. `awk` `conflict` flag) and Round 2 returned **`GO`**.
+
+### Annotation Precision, HUD Auto-Expand Fix & Multi-Turn 5K Transformer Demo
+- **4 Root-Cause Fixes**:
+  1. `crates/dive-protocol/src/command.rs`: Scaled `w`/`h` in `Norm1000` for `Box`/`Highlight`/`Circle`/`Ellipse` with zero-frame and post-multiply finiteness guards (`sw.max(1.0), sh.max(1.0)`) and edge-case unit tests.
+  2. `crates/dive-runtime/src/prompt.rs`: Expanded draw grammar (`box`, `highlight`, `ellipse`, `circle cx cy r`, `arrow`, `answer`, `clear`, `#N`, `keep`) and added annotation precision + draw-before-`done` self-check guidance.
+  3. `apps/desktop/src/components/OverlayStage.tsx`: Switched remaining 3 `clampOverlayPill` calls to `viewport.w`/`viewport.h`; bounded annotation label chips (`max-w-[260px]`, `shrink-0` badge/close, `truncate`).
+  4. `apps/desktop/src-tauri/src/lib.rs` & `apps/desktop/src/components/FloatingAssistant.tsx`: Rendered the last allowed/executed `Command::Done { summary }` (redacted with `extra_secrets`) in the Dock-safe bottom `SubtitlePlatter` on `Completed` (guarded by `!kill_switch.is_killed() && !is_interrupted() && !live.is_active()`); kept the top pill compact on single-line short `Completed` replies (`<= 160` chars, no `\n`).
+- **Independent Adversarial Review (`5ca56944-7a86-4ef0-80d6-19f68d78cd49`)**: Round 1 `NO-GO` (3 P1s + 5 P2s) → fixed all P1s + P2-1/P2-2/P2-4 → Round 2 **`GO`**.
+- **Signed Install**: `/Applications/MateDive.app` (`Developer ID Application`, `TeamIdentifier=5C8T5KLB8W`, `SHA-256: d8ff009d46f808b06bcdca48d49fbf5ce45fb8ab2f51b3f2c1c01a93084527f1`).
+- **Real 3-Turn 5K Transformer Demo & Media Sync**:
+  - Captured `video-studio/raw/scene_transformer.mp4` (`5120×2880`, 104.56s, gitignored, Codex CLI) reading *Attention Is All You Need* across 3 turns (Turn 1 frame Figure 1, Turn 2 tight `Box` + `Arrow`, Turn 3 `Clear` + scroll + live self-corrected `Ellipse` on the Encoder-Decoder paragraph); visually verified Dock-safe `SubtitlePlatter` above the macOS Dock.
+  - Exported `docs/public/media/matedive-demo.mp4` (66.17s, 641 KB / 0.63 MB), `docs/public/media/matedive-demo-poster.jpg` (68 KB / 0.07 MB), and `assets/demo/matedive-demo.gif` (706 KB / 0.69 MB <= 1.2 MB, 15.88s hook cut; `video-studio/out/matedive-hook-15s-1080p.mp4` 568 KB gitignored). Top-left Scene 1 badge avoids colliding with the bottom `SubtitlePlatter`.
+  - Synced demo `alt`/captions across all 6 root `README*.md` files (exact 295-line parity) and all 5 locales in `docs/src/home-content.js`.
+- **Verification**:
+  - `python3 docs/check.py` (55 articles / 5 languages) + `node --test docs/src/search.test.js` (4/4) + `npm --prefix docs run build` (56 HTML pages): **PASS**.
+  - `cd apps/desktop && npm test && npm run build`: **10 files / 57 passed**, Vite build OK.
+  - `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`: **23 non-empty suites (48 runners), 418 passed, 0 failed, 0 ignored**.
+  - `cargo run -p dive-runtime --bin matedive-cli -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+- **Next-Round Adversarial Backlog (Observed on Real 5K Captures)**:
+  1. Non-`keep` annotation TTL (`8.0s` in `crates/dive-overlay/src/board.rs`) expires mid-task/before `Completed` review; pause or reset TTL on `Completed`.
+  2. `extract_reply_text` joins `Say` + `Done` with `\n`, triggering `FloatingAssistant.tsx` drawer auto-expand on multi-step turns even when `Done` fits inside `SubtitlePlatter`.
+  3. Screen-space geometric annotations (`Box`/`Arrow`/`Ellipse`/`Circle`/`Highlight`) stay pinned to display coordinates across `Scroll`/`Open` unless explicitly cleared.
+  4. `Scroll` settle delay (`120ms`) is short for smooth browser scrolling, causing occasional overshoot and redundant `say("send screenshot")` turns.
+  5. AI overlay icon and real OS mouse cursor trajectories diverge (post-dispatch `overlay.fly_to` vs. synchronous `CGEvent::post`, Bézier `Flight` vs. linear 8-step `Drag`/instant `Move`, `Draw` leaves OS pointer stationary, `(3, 3)` icon hotspot offset in `OverlayStage.tsx`).
+  6. Arrow label chip placement near `to`/adjacent box and `Stopped` branch auto-expand parity.

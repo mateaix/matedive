@@ -823,11 +823,14 @@ export function FloatingAssistant() {
         setOutputTone(outcome.tone);
         setOutput(outcome.text);
         setOutputAction(outcome.action);
+        const trimmedReply = res.reply_text?.trim() ?? '';
+        const needsExpandedReply =
+          trimmedReply.length > 160 || trimmedReply.includes('\n');
         if (
           isFailure ||
           res.status === 'NeedsConfirm' ||
-          (res.reply_text?.trim().length ?? 0) > 0 ||
-          !isDriveMode
+          needsExpandedReply ||
+          statusRef.current?.mode === 'dry-run'
         ) {
           setExpanded(true);
           setDeckTab('session');

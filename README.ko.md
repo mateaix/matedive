@@ -41,11 +41,11 @@ curl -fsSL https://raw.githubusercontent.com/mateaix/matedive/main/scripts/insta
 ## 제품 미리 보기
 
 <p align="center">
-  <img src="assets/demo/matedive-demo.gif" alt="MateDive + Codex CLI 15초 macOS 실기 하이라이트: Anthropic 문서 직접 박스 표시, 2048 플레이, 자전거 타는 새 그리기, 즉시 제어권 회수" width="720" />
+  <img src="assets/demo/matedive-demo.gif" alt="MateDive + Codex CLI 16초 macOS 실기 하이라이트: 멀티턴 Transformer 논문 그림 1 가리키기 및 핵심 문단 동그라미 표시, 2048 플레이, 자전거 타는 새 그리기, 즉시 제어권 회수" width="720" />
 </p>
 
 <p align="center">
-  <sub>Codex CLI에 연결한 MateDive macOS 데스크톱 앱의 15초 하이라이트 편집본(모델 대기 시간 생략)입니다. Anthropic <em>Building effective agents</em> 문서 위 Workflows / Agents 오버레이 박스 표시, 2048 전략 플레이, 7턴 자전거 타는 새 그리기, 클릭 시 즉시 일시정지를 담았습니다. <a href="docs/public/media/matedive-demo.mp4">전체 60초 720p MP4 보기</a>(<a href="docs/README.md">온라인 문서 사이트</a>에서 MP4를 바로 재생합니다).</sub>
+  <sub>Codex CLI에 연결한 MateDive macOS 데스크톱 앱의 16초 하이라이트 편집본(모델 대기 시간 생략)입니다. <em>Attention Is All You Need</em> 논문 3턴 읽기(그림 1 맞추기, 화살표 및 타이트한 박스 표시, 이전 표시 삭제 후 Encoder-Decoder 설명 문단 동그라미 표시), 2048 전략 플레이, 7턴 자전거 타는 새 그리기, 클릭 시 즉시 일시정지를 담았습니다. <a href="docs/public/media/matedive-demo.mp4">전체 66초 720p MP4 보기</a>(<a href="docs/README.md">온라인 문서 사이트</a>에서 MP4를 바로 재생합니다).</sub>
 </p>
 
 <details>

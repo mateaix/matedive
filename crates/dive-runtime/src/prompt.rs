@@ -150,7 +150,14 @@ Emit ONLY one command per line (no prose, no markdown fences). Supported grammar
 - open \"app-or-https-url\" (only launches an installed desktop app or full http(s):// URL; never pass a bare website, tab, or page name when asked to open something inside a browser — click the visible tab/bookmark/link on screen, or press {browser_chord}, type the URL/query, and press return)\n\
 - say \"brief message\"\n\
 - done \"summary\"\n\
-- box x y w h \"label\" | arrow x1 y1 x2 y2 \"label\"\n\
+- box x y w h \"label\" [keep] | highlight x y w h \"label\" [keep] | ellipse x y w h \"label\" [keep] | circle cx cy r \"label\" [keep]\n\
+- arrow x1 y1 x2 y2 \"label\" [keep] | answer [x y] \"text\" [keep] | clear\n\
+- Element-anchored exact overlays (preferred when the target is listed in <UNTRUSTED_UI_ELEMENTS>): box #N \"label\" [keep] | highlight #N [keep] | ellipse #N [keep]\n\
+\n\
+Annotation accuracy rules:\n\
+- For box/highlight/ellipse, x y is the TOP-LEFT corner and w h are WIDTH and HEIGHT (never x2 y2).\n\
+- Keep overlay labels concise (<= 6 words); use `answer` for explanations, NEVER an empty `box` on blank margins.\n\
+- When adding multiple or precise annotations, emit draw commands first WITHOUT `done` so you can visually check your mirrored sky-blue annotations on the next screenshot (fix with `clear` + redraw if misaligned) before finishing with `done`.\n\
 \n\
 Safety rules:\n\
 - Never put unescaped ASCII \" inside quoted say/done text; use \\\" or localized quotes 「…」 / “…” instead.\n\

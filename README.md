@@ -41,11 +41,11 @@ curl -fsSL https://raw.githubusercontent.com/mateaix/matedive/main/scripts/insta
 ## Product Preview
 
 <p align="center">
-  <img src="assets/demo/matedive-demo.gif" alt="MateDive 15s real macOS showcase with Codex CLI: boxing concepts on Anthropic's Building effective agents, 2048 gameplay, bicycle-riding bird sketch, and instant click takeover" width="720" />
+  <img src="assets/demo/matedive-demo.gif" alt="MateDive 16s real macOS showcase with Codex CLI: multi-turn Transformer paper Figure 1 pointing and Encoder-Decoder circling, 2048 gameplay, bicycle-riding bird sketch, and instant click takeover" width="720" />
 </p>
 
 <p align="center">
-  <sub>15-second highlight cut from real macOS recordings of MateDive + Codex CLI (idle model waits trimmed). Four live tasks: boxing Workflows / Agents directly on Anthropic's <em>Building effective agents</em>, strategic 2048 gameplay, a 7-turn bicycle-riding bird sketch, and instant pause when you click. <a href="docs/public/media/matedive-demo.mp4">Watch the full 60s 720p MP4</a> (embedded natively in the <a href="docs/README.md">online docs site</a>).</sub>
+  <sub>16-second highlight cut from real macOS recordings of MateDive + Codex CLI (idle model waits trimmed). Four live tasks: 3-turn reading of <em>Attention Is All You Need</em> (framing Figure 1, pointing &amp; boxing the architecture diagram, clearing &amp; circling the Encoder-Decoder paragraph), strategic 2048 gameplay, a 7-turn bicycle-riding bird sketch, and instant pause when you click. <a href="docs/public/media/matedive-demo.mp4">Watch the full 66s 720p MP4</a> (embedded natively in the <a href="docs/README.md">online docs site</a>).</sub>
 </p>
 
 <details>

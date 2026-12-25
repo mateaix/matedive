@@ -41,11 +41,11 @@ curl -fsSL https://raw.githubusercontent.com/mateaix/matedive/main/scripts/insta
 ## Vista del producto
 
 <p align="center">
-  <img src="assets/demo/matedive-demo.gif" alt="Resumen real de 15 s en macOS de MateDive con Codex CLI: recuadros sobre Building effective agents de Anthropic, partida de 2048, dibujo de pájaro en bicicleta y toma de control instantánea" width="720" />
+  <img src="assets/demo/matedive-demo.gif" alt="Resumen real de 16 s en macOS de MateDive con Codex CLI: lectura multiturno del artículo Transformer señalando la Figura 1 y rodeando texto clave, 2048, pájaro en bicicleta y toma de control instantánea" width="720" />
 </p>
 
 <p align="center">
-  <sub>Resumen de 15 segundos de grabaciones reales en macOS de MateDive + Codex CLI (esperas del modelo recortadas). Cuatro tareas reales: recuadros sobre Workflows / Agents en <em>Building effective agents</em> de Anthropic, partida estratégica de 2048, dibujo de un pájaro en bicicleta en 7 turnos y pausa instantánea al hacer clic. <a href="docs/public/media/matedive-demo.mp4">Ver el MP4 completo de 60 s en 720p</a> (reproducido de forma nativa en el <a href="docs/README.md">sitio de documentación</a>).</sub>
+  <sub>Resumen de 16 segundos de grabaciones reales en macOS de MateDive + Codex CLI (esperas del modelo recortadas). Cuatro tareas reales: lectura en 3 turnos de <em>Attention Is All You Need</em> (encuadrar la Figura 1, señalar y rodear con recuadro el diagrama, limpiar marcas y rodear el párrafo Encoder-Decoder), partida estratégica de 2048, dibujo de un pájaro en bicicleta en 7 turnos y pausa instantánea al hacer clic. <a href="docs/public/media/matedive-demo.mp4">Ver el MP4 completo de 66 s en 720p</a> (reproducido de forma nativa en el <a href="docs/README.md">sitio de documentación</a>).</sub>
 </p>
 
 <details>

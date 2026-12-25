@@ -1186,14 +1186,36 @@ fn parse_draw_line(raw: &str, ctx: &ParseContext<'_>) -> Result<Command, LineErr
             {
                 let (x, y) =
                     ctx.scale_xy(parse_f64(Some(toks[0]), &v)?, parse_f64(Some(toks[1]), &v)?)?;
-                let w = parse_f64(Some(toks[2]), &v)?;
-                let h = parse_f64(Some(toks[3]), &v)?;
-                if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+                let raw_w = parse_f64(Some(toks[2]), &v)?;
+                let raw_h = parse_f64(Some(toks[3]), &v)?;
+                if !raw_w.is_finite() || !raw_h.is_finite() || raw_w <= 0.0 || raw_h <= 0.0 {
                     return Err(LineError::InvalidArgs {
                         verb: v,
                         reason: "draw dimensions must be finite and positive".to_string(),
                     });
                 }
+                let (w, h) = match ctx.space {
+                    CoordinateSpace::Pixel => (raw_w, raw_h),
+                    CoordinateSpace::Norm1000 => {
+                        if ctx.frame_width == 0 || ctx.frame_height == 0 {
+                            return Err(LineError::InvalidArgs {
+                                verb: v,
+                                reason: "cannot scale norm1000 dimensions without frame size"
+                                    .to_string(),
+                            });
+                        }
+                        let sw = raw_w * ctx.frame_width as f64 / 1000.0;
+                        let sh = raw_h * ctx.frame_height as f64 / 1000.0;
+                        if !sw.is_finite() || !sh.is_finite() || sw <= 0.0 || sh <= 0.0 {
+                            return Err(LineError::InvalidArgs {
+                                verb: v,
+                                reason: "scaled draw dimensions must be finite and positive"
+                                    .to_string(),
+                            });
+                        }
+                        (sw.max(1.0), sh.max(1.0))
+                    }
+                };
                 target_rect = Some(Rect::new(x, y, w, h));
             } else if matches!(
                 shape,
@@ -1328,6 +1350,43 @@ mod tests {
             label,
             Command::Draw(d) if d.shape == DrawShape::Label && d.text.as_deref() == Some("Start")
         ));
+
+        // Norm1000 must scale w and h as well as x and y.
+        let norm_ctx = ParseContext {
+            space: CoordinateSpace::Norm1000,
+            frame_width: 1920,
+            frame_height: 1080,
+            ..ctx
+        };
+        let norm_box = parse_line("box 200 300 400 200 \"Figure 1\" keep", &norm_ctx).unwrap();
+        match norm_box {
+            Command::Draw(d) => {
+                assert_eq!(d.shape, DrawShape::Box);
+                assert!(d.keep);
+                let r = d.target_rect.expect("rect");
+                assert!((r.x - 384.0).abs() < 0.01, "x={}", r.x);
+                assert!((r.y - 324.0).abs() < 0.01, "y={}", r.y);
+                assert!((r.w - 768.0).abs() < 0.01, "w={}", r.w);
+                assert!((r.h - 216.0).abs() < 0.01, "h={}", r.h);
+            }
+            other => panic!("expected Draw, got {other:?}"),
+        }
+        let norm_el = parse_line("ellipse 100 200 500 250 \"Encoder\" keep", &norm_ctx).unwrap();
+        match norm_el {
+            Command::Draw(d) => {
+                assert_eq!(d.shape, DrawShape::Ellipse);
+                assert!(d.keep);
+                let r = d.target_rect.expect("rect");
+                assert!((r.w - 960.0).abs() < 0.01, "w={}", r.w);
+                assert!((r.h - 270.0).abs() < 0.01, "h={}", r.h);
+            }
+            other => panic!("expected Draw, got {other:?}"),
+        }
+        // Reject zero-frame Norm1000 and post-multiply overflow.
+        let zero_ctx = ParseContext { frame_width: 0, frame_height: 0, ..norm_ctx };
+        assert!(parse_line("box 10 20 100 100", &zero_ctx).is_err());
+        assert!(parse_line("box 10 20 1e308 100", &norm_ctx).is_err());
+        assert!(parse_line("box 10 20 -50 100", &norm_ctx).is_err());
     }
 
     #[test]
