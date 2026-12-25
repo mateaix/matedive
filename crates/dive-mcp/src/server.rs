@@ -277,8 +277,55 @@ pub async fn handle_jsonrpc_line(handler: &dyn McpHandler, line: &str) -> Option
     handle_jsonrpc(handler, req).await.map(|v| v.to_string())
 }
 
-async fn healthz() -> Json<Value> {
-    Json(json!({ "status": "ok", "protocol": "mcp-jsonrpc-2.0" }))
+fn is_allowed_fetch_site(raw: &str) -> bool {
+    if raw.is_empty() || raw != raw.trim() || raw.chars().any(char::is_control) {
+        return false;
+    }
+    raw.eq_ignore_ascii_case("same-origin") || raw.eq_ignore_ascii_case("none")
+}
+
+fn check_browser_headers(
+    headers: &HeaderMap,
+    require_host: bool,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    match single_header_str(headers, axum::http::header::HOST.as_str()) {
+        Ok(None) if !require_host => {}
+        Ok(Some(host)) if is_loopback_host(host) => {}
+        _ => {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "invalid or non-loopback Host header" })),
+            ));
+        }
+    }
+    match single_header_str(headers, axum::http::header::ORIGIN.as_str()) {
+        Ok(None) => {}
+        Ok(Some(origin)) if is_loopback_origin(origin) => {}
+        _ => {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "cross-origin request blocked" })),
+            ));
+        }
+    }
+    match single_header_str(headers, "sec-fetch-site") {
+        Ok(None) => {}
+        Ok(Some(site)) if is_allowed_fetch_site(site) => {}
+        _ => {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "cross-site request blocked" })),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn healthz(headers: HeaderMap) -> (StatusCode, Json<Value>) {
+    if let Err(err) = check_browser_headers(&headers, false) {
+        return err;
+    }
+    (StatusCode::OK, Json(json!({ "status": "ok", "protocol": "mcp-jsonrpc-2.0" })))
 }
 
 async fn mcp_post(
@@ -286,24 +333,8 @@ async fn mcp_post(
     headers: HeaderMap,
     body: Bytes,
 ) -> (StatusCode, Json<Value>) {
-    match single_header_str(&headers, axum::http::header::HOST.as_str()) {
-        Ok(Some(host)) if is_loopback_host(host) => {}
-        _ => {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({ "error": "invalid or non-loopback Host header" })),
-            );
-        }
-    }
-    match single_header_str(&headers, axum::http::header::ORIGIN.as_str()) {
-        Ok(None) => {}
-        Ok(Some(origin)) if is_loopback_origin(origin) => {}
-        _ => {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({ "error": "cross-origin request blocked" })),
-            );
-        }
+    if let Err(err) = check_browser_headers(&headers, true) {
+        return err;
     }
     let Some(tok) = extract_bearer(&headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "missing bearer token" })));

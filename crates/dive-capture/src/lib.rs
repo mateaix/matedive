@@ -1,8 +1,13 @@
 //! Capture traits, frame ring buffer, 256x160 BT.601 luma change gate,
 //! password-field & password-manager window BGRA redaction, and JPEG encoding.
 
+pub mod annotate;
 pub mod privacy;
 
+pub use annotate::{
+    FrameFeedback, MirroredOverlay, MirroredShape, PointerMarker, annotate_jpeg_for_model,
+    parse_overlay_color,
+};
 pub use privacy::{WindowLayer, is_password_manager_window, visible_parts, visible_vault_rects};
 
 use bytes::Bytes;

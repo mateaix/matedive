@@ -61,6 +61,7 @@ pub struct LiveConfig {
     pub api_key: Option<LiveSecret>,
     pub voice: Option<String>,
     pub system_instruction: Option<String>,
+    pub resumption_handle: Option<LiveSecret>,
 }
 
 impl LiveConfig {
@@ -72,6 +73,7 @@ impl LiveConfig {
             api_key: None,
             voice: None,
             system_instruction: None,
+            resumption_handle: None,
         }
     }
 

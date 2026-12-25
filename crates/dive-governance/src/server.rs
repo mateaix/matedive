@@ -174,8 +174,19 @@ pub fn verify_hmac_signature(
     constant_time_eq_sha256(&expected, &sig_hex.to_ascii_lowercase())
 }
 
-fn authorize(state: &GovState, headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
+fn is_allowed_fetch_site(raw: &str) -> bool {
+    if raw.is_empty() || raw != raw.trim() || raw.chars().any(char::is_control) {
+        return false;
+    }
+    raw.eq_ignore_ascii_case("same-origin") || raw.eq_ignore_ascii_case("none")
+}
+
+fn check_browser_headers(
+    headers: &HeaderMap,
+    require_host: bool,
+) -> Result<(), (StatusCode, Json<Value>)> {
     match single_header_str(headers, axum::http::header::HOST.as_str()) {
+        Ok(None) if !require_host => {}
         Ok(Some(host)) if is_loopback_host(host) => {}
         _ => {
             return Err((
@@ -194,6 +205,21 @@ fn authorize(state: &GovState, headers: &HeaderMap) -> Result<(), (StatusCode, J
             ));
         }
     }
+    match single_header_str(headers, "sec-fetch-site") {
+        Ok(None) => {}
+        Ok(Some(site)) if is_allowed_fetch_site(site) => {}
+        _ => {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "cross-site request blocked" })),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn authorize(state: &GovState, headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
+    check_browser_headers(headers, true)?;
     let Ok(Some(raw)) = single_header_str(headers, axum::http::header::AUTHORIZATION.as_str())
     else {
         return Err((
@@ -269,12 +295,16 @@ fn verify_mutation_hmac(
     Ok(())
 }
 
-async fn health(State(state): State<Arc<GovState>>) -> Json<Value> {
-    Json(json!({
+async fn health(
+    State(state): State<Arc<GovState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_browser_headers(&headers, false)?;
+    Ok(Json(json!({
         "status": "ok",
         "protocol_version": "1.0",
         "device_id": state.gov.device_id()
-    }))
+    })))
 }
 
 async fn get_device(

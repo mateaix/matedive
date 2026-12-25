@@ -3,6 +3,7 @@
 
 pub mod approval;
 pub mod connect;
+pub mod context;
 pub mod diagnostics;
 pub mod guards;
 pub mod harness;
@@ -17,6 +18,7 @@ pub mod tasks;
 
 pub use approval::{ApprovalError, ApprovalStore, PendingApproval, PendingApprovalView};
 pub use connect::{AgentHost, ConnectOutcome, ConnectReport, connect_host};
+pub use context::{ContextMemory, ContextStats};
 pub use diagnostics::{
     DiagnosticCheck, DiagnosticReport, DiagnosticStatus, format_diagnostic_text,
     run_core_diagnostics,

@@ -34,6 +34,8 @@ pub enum LiveEvent {
     Interrupted,
     Activity { active: bool },
     TurnComplete,
+    SessionResumption { handle: LiveSecret, resumable: bool },
+    GoAway { time_left_ms: Option<u64> },
     Usage(Usage),
     Error(String),
     Closed,
@@ -856,6 +858,8 @@ mod tests {
         assert!(!uri.contains("goog-live-7777"));
         assert!(received[0].contains("\"setup\""));
         assert!(received[0].contains("functionDeclarations"));
+        assert!(received[0].contains("\"contextWindowCompression\""));
+        assert!(received[0].contains("\"sessionResumption\""));
         for tool in [
             "matedive_observe",
             "matedive_act",
@@ -953,5 +957,64 @@ mod tests {
         let res_tcp = probe_live_ws(cfg_tcp).await;
         assert!(!res_tcp.ok);
         assert_eq!(res_tcp.stage, "tcp");
+    }
+
+    #[tokio::test]
+    async fn gemini_live_resumption_handle_and_go_away_events() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = accept_async(stream).await.unwrap();
+            let (mut tx, mut rx) = ws.split();
+            let setup_msg = match rx.next().await {
+                Some(Ok(Message::Text(t))) => t.to_string(),
+                other => panic!("expected setup text, got {other:?}"),
+            };
+            tx.send(Message::Text(
+                r#"{"sessionResumptionUpdate":{"newHandle":"secret-resume-handle-999","resumable":true}}"#.into(),
+            ))
+            .await
+            .unwrap();
+            tx.send(Message::Text(r#"{"goAway":{"timeLeft":"30s"}}"#.into())).await.unwrap();
+            tx.send(Message::Text(r#"{"goAway":{"timeLeft":"250ms"}}"#.into())).await.unwrap();
+            setup_msg
+        });
+
+        let mut cfg = LiveConfig::new(LiveKind::GeminiLive, "gemini-2.5-flash");
+        cfg.url = Some(format!("ws://{addr}/ws"));
+        cfg.resumption_handle = Some(LiveSecret::new("prior-handle-xyz"));
+        let backend = GeminiLiveBackend::connect(cfg).await.unwrap();
+        let mut events = backend.take_events().unwrap();
+
+        let ev_resume = events.recv().await.unwrap();
+        let dbg = format!("{ev_resume:?}");
+        assert!(!dbg.contains("secret-resume-handle-999"), "handle leaked in Debug: {dbg}");
+        match ev_resume {
+            LiveEvent::SessionResumption { handle, resumable } => {
+                assert_eq!(handle.expose(), "secret-resume-handle-999");
+                assert!(resumable);
+            }
+            other => panic!("expected SessionResumption, got {other:?}"),
+        }
+        assert_eq!(events.recv().await.unwrap(), LiveEvent::GoAway { time_left_ms: Some(30_000) });
+        assert_eq!(events.recv().await.unwrap(), LiveEvent::GoAway { time_left_ms: Some(250) });
+
+        backend.close().await.unwrap();
+        let setup_raw = srv.await.unwrap();
+        let setup_json: serde_json::Value = serde_json::from_str(&setup_raw).unwrap();
+        assert_eq!(
+            setup_json["setup"]["contextWindowCompression"],
+            serde_json::json!({ "slidingWindow": {} })
+        );
+        assert_eq!(
+            setup_json["setup"]["sessionResumption"],
+            serde_json::json!({ "handle": "prior-handle-xyz" })
+        );
     }
 }

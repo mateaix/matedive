@@ -4,15 +4,14 @@ use crate::session::{DispatchRecord, Session};
 use dive_governance::PolicyEngine;
 use dive_grounding::{ElementTable, GroundingError, Resolver};
 use dive_model::{
-    AnswerValue, Decider, DeciderError, Message, Provider, ProviderError, Question, QuestionKind,
-    Role, StreamGuard, StreamRequest,
+    AnswerValue, Decider, DeciderError, Provider, ProviderError, Question, QuestionKind,
+    StreamGuard, StreamRequest,
 };
 use dive_protocol::{
     Command, CoordinateSpace, LineParser, Mode, MouseButton, Point, TaskOp, command::ParseContext,
 };
 use dive_safety::{Verdict, risk_score};
 use futures_util::StreamExt;
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -35,7 +34,6 @@ impl Drop for BusyGuard {
     }
 }
 
-const MAX_HISTORY_MESSAGES: usize = 17; // 1 goal + 8 (assistant, user) pairs
 const MAX_TRANSIENT_RETRIES: u32 = 2;
 const MAX_STALL_TURNS: u32 = 3;
 const MAX_GROUNDING_RECOVERIES: u32 = 2;
@@ -190,6 +188,165 @@ struct TurnExecState<'a> {
     retype_refused: &'a mut bool,
     any_open: &'a mut bool,
     can_defer_turn: bool,
+    last_turn_pointer: &'a mut Option<dive_capture::PointerMarker>,
+    active_overlays: &'a mut Vec<dive_capture::MirroredOverlay>,
+}
+
+const MAX_ACTIVE_OVERLAYS: usize = 32;
+
+fn normalize_rect(
+    rect: dive_protocol::Rect,
+    frame_w: f64,
+    frame_h: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    if frame_w <= 0.0 || frame_h <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 {
+        return None;
+    }
+    Some((rect.x / frame_w, rect.y / frame_h, rect.w / frame_w, rect.h / frame_h))
+}
+
+fn map_global_to_shot(
+    pt: Point,
+    frame: &dive_capture::Frame,
+    table: Option<&ElementTable>,
+) -> Point {
+    if let Some(disp) = frame.display.as_ref().or_else(|| table.and_then(|t| t.display.as_ref()))
+        && let Some(mapping) = dive_protocol::Mapping::new(disp.clone(), frame.width, frame.height)
+    {
+        return mapping.to_shot(pt.x, pt.y);
+    }
+    pt
+}
+
+fn record_visual_feedback(
+    cmd: &Command,
+    frame: Option<&dive_capture::Frame>,
+    table: Option<&ElementTable>,
+    pointer: &mut Option<dive_capture::PointerMarker>,
+    overlays: &mut Vec<dive_capture::MirroredOverlay>,
+) {
+    let Some(frame) = frame else {
+        return;
+    };
+    let fw = frame.width as f64;
+    let fh = frame.height as f64;
+    if fw <= 0.0 || fh <= 0.0 {
+        return;
+    }
+    match cmd {
+        Command::Click { x, y, .. }
+        | Command::DoubleClick { x, y }
+        | Command::Move { x, y }
+        | Command::Scroll { x, y, .. } => {
+            *pointer =
+                Some(dive_capture::PointerMarker { x: *x / fw, y: *y / fh, drag_from: None });
+        }
+        Command::Drag { x1, y1, x2, y2 } => {
+            *pointer = Some(dive_capture::PointerMarker {
+                x: *x2 / fw,
+                y: *y2 / fh,
+                drag_from: Some((*x1 / fw, *y1 / fh)),
+            });
+        }
+        Command::Point { x, y, element } => {
+            let pt = if element.is_some() {
+                if let Some(n) = element
+                    && let Some(t) = table
+                    && let Some(el) = t.elements.iter().find(|e| e.n == *n)
+                {
+                    let c = map_global_to_shot(el.frame.center(), frame, table);
+                    Some((c.x, c.y))
+                } else {
+                    let c = map_global_to_shot(Point::new(*x, *y), frame, table);
+                    Some((c.x, c.y))
+                }
+            } else {
+                Some((*x, *y))
+            };
+            if let Some((px, py)) = pt {
+                *pointer =
+                    Some(dive_capture::PointerMarker { x: px / fw, y: py / fh, drag_from: None });
+            }
+        }
+        Command::Draw(d) => {
+            use dive_protocol::DrawShape;
+            match d.shape {
+                DrawShape::Clear | DrawShape::Erase => {
+                    overlays.clear();
+                    return;
+                }
+                _ => {}
+            }
+            let color = dive_capture::parse_overlay_color(d.color.as_deref(), [56, 189, 248]);
+            // When `d.element` is set, both `d.target_rect` (populated by `command.rs`) and
+            // `el.frame` are in global OS logical points and must be projected to shot pixels.
+            let resolved_rect = if let Some(n) = d.element {
+                let global_rect = d
+                    .target_rect
+                    .or_else(|| table?.elements.iter().find(|e| e.n == n).map(|el| el.frame));
+                global_rect.map(|r| {
+                    let tl = map_global_to_shot(Point::new(r.x, r.y), frame, table);
+                    let br = map_global_to_shot(Point::new(r.x + r.w, r.y + r.h), frame, table);
+                    dive_protocol::Rect::new(
+                        tl.x.min(br.x),
+                        tl.y.min(br.y),
+                        (br.x - tl.x).abs(),
+                        (br.y - tl.y).abs(),
+                    )
+                })
+            } else {
+                d.target_rect
+            };
+            let shape = match d.shape {
+                DrawShape::Box
+                | DrawShape::Highlight
+                | DrawShape::Step
+                | DrawShape::Label
+                | DrawShape::Card
+                | DrawShape::Answer
+                | DrawShape::Text => resolved_rect
+                    .and_then(|r| normalize_rect(r, fw, fh))
+                    .map(|(x, y, w, h)| dive_capture::MirroredShape::Rect { x, y, w, h }),
+                DrawShape::Circle | DrawShape::Ellipse => resolved_rect
+                    .and_then(|r| normalize_rect(r, fw, fh))
+                    .map(|(x, y, w, h)| dive_capture::MirroredShape::Ellipse { x, y, w, h }),
+                DrawShape::Line | DrawShape::Arrow => {
+                    let arrow = matches!(d.shape, DrawShape::Arrow);
+                    if let (Some(from), Some(to)) = (d.from, d.to) {
+                        Some(dive_capture::MirroredShape::Line {
+                            x1: from.x / fw,
+                            y1: from.y / fh,
+                            x2: to.x / fw,
+                            y2: to.y / fh,
+                            arrow,
+                        })
+                    } else {
+                        resolved_rect.and_then(|r| normalize_rect(r, fw, fh)).map(|(x, y, w, h)| {
+                            dive_capture::MirroredShape::Line {
+                                x1: x,
+                                y1: y,
+                                x2: x + w,
+                                y2: y + h,
+                                arrow,
+                            }
+                        })
+                    }
+                }
+                DrawShape::Clear | DrawShape::Erase => None,
+            };
+            if let Some(shape) = shape {
+                if overlays.len() >= MAX_ACTIVE_OVERLAYS {
+                    if let Some(pos) = overlays.iter().position(|o| !o.keep) {
+                        overlays.remove(pos);
+                    } else {
+                        overlays.remove(0);
+                    }
+                }
+                overlays.push(dive_capture::MirroredOverlay { shape, color, keep: d.keep });
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Maps raw `Pixel`-space command coordinates from a downscaled `send_frame` back into
@@ -1257,6 +1414,13 @@ impl Brain {
             if rec.command.is_mutating() {
                 state.turn_mutating_cmds.push(rec.command.clone());
             }
+            record_visual_feedback(
+                &rec.command,
+                state.frame,
+                state.latest_table,
+                state.last_turn_pointer,
+                state.active_overlays,
+            );
             match &rec.command {
                 Command::Draw(d) => {
                     *state.any_draw = true;
@@ -1671,14 +1835,16 @@ impl Brain {
             });
         }
 
-        // Channel 3: streaming multimodal planner loop with history, verification & stall detection.
+        // Channel 3: streaming multimodal planner loop with KV-cache-friendly memory,
+        // closed-loop visual feedback, verification & stall detection.
         let mut records = Vec::new();
-        let mut history: VecDeque<Message> = VecDeque::new();
         let initial_content = match self.session.take_approved_clipboard_note() {
             Some(note) => format!("{prompt}\n\n{note}"),
             None => prompt.to_string(),
         };
-        history.push_back(Message { role: Role::User, content: initial_content });
+        let mut context = crate::context::ContextMemory::new(initial_content);
+        let mut last_turn_pointer: Option<dive_capture::PointerMarker> = None;
+        let mut active_overlays: Vec<dive_capture::MirroredOverlay> = Vec::new();
 
         let mut turns = 0u32;
         let mut stall_streak = 0u32;
@@ -1817,6 +1983,38 @@ impl Brain {
             let latest_table =
                 if screen_unavailable { None } else { self.session.elements.latest() };
             let els = latest_table.as_ref().map(|t| t.elements.clone()).unwrap_or_default();
+            let send_frame_opt = if let Some(sf) = send_frame_opt {
+                let feedback = dive_capture::FrameFeedback {
+                    pointer: last_turn_pointer,
+                    overlays: active_overlays.clone(),
+                };
+                if !feedback.is_empty() {
+                    let raw_jpeg = sf.jpeg.clone();
+                    let annotated = tokio::task::spawn_blocking(move || {
+                        dive_capture::annotate_jpeg_for_model(&raw_jpeg, &feedback, 78)
+                    })
+                    .await;
+                    if let Ok(Ok(Some(marked_jpeg))) = annotated {
+                        active_overlays.retain(|o| o.keep);
+                        Some(dive_capture::Frame {
+                            seq: sf.seq,
+                            width: sf.width,
+                            height: sf.height,
+                            captured_at: sf.captured_at,
+                            display: sf.display.clone(),
+                            changed: sf.changed,
+                            changed_rect: sf.changed_rect,
+                            jpeg: marked_jpeg,
+                        })
+                    } else {
+                        Some(sf)
+                    }
+                } else {
+                    Some(sf)
+                }
+            } else {
+                None
+            };
             let frame_map = send_frame_opt.as_ref().and_then(|sf| {
                 sf.display
                     .as_ref()
@@ -1844,9 +2042,12 @@ impl Brain {
                 sys_prompt.push_str("\n\n");
                 sys_prompt.push_str(&custom_block);
             }
-            let mut messages = Vec::with_capacity(history.len() + 1);
-            messages.push(Message { role: Role::System, content: sys_prompt });
-            messages.extend(history.iter().cloned());
+            // Static visual-feedback legend in system prompt keeps the KV-cache prefix invariant
+            // across turns even when markers toggle on and off.
+            sys_prompt.push_str(
+                "\n\nVisual feedback legend (when drawn on a screenshot): red dual-ring crosshair = previous turn's pointer target (dashed line = drag origin); colored outlines = active screen overlays excluded from OS capture.",
+            );
+            let messages = context.messages_with_system(sys_prompt);
 
             let mut images = Vec::new();
             if let Some(send_frame) = send_frame_opt.as_ref() {
@@ -1913,6 +2114,7 @@ impl Brain {
             let mut preamble_saw_display_ok = false;
             let mut done = false;
             let mut any_mutating = false;
+            last_turn_pointer = None;
             let mut any_draw = false;
             let mut any_say = false;
             let mut any_open = false;
@@ -2129,6 +2331,8 @@ impl Brain {
                                 retype_refused: &mut retype_refused,
                                 any_open: &mut any_open,
                                 can_defer_turn,
+                                last_turn_pointer: &mut last_turn_pointer,
+                                active_overlays: &mut active_overlays,
                             };
                             match self.execute_single_command(cmd, gn, &mut exec_state).await? {
                                 CommandOutcome::Continue { executed, mutating, done: is_done } => {
@@ -2441,6 +2645,8 @@ impl Brain {
                                 retype_refused: &mut retype_refused,
                                 any_open: &mut any_open,
                                 can_defer_turn,
+                                last_turn_pointer: &mut last_turn_pointer,
+                                active_overlays: &mut active_overlays,
                             };
                             match self
                                 .execute_single_command(cmd, grounded_el, &mut exec_state)
@@ -2567,7 +2773,7 @@ impl Brain {
                             turn_notes.join(" ")
                         )
                     };
-                    history.push_back(Message { role: Role::User, content });
+                    context.push_turn_pair("(no valid command emitted)".to_string(), content);
                     continue;
                 }
                 self.emit(HarnessEvent::Finished { status: RunStatus::Stuck, turns });
@@ -2681,14 +2887,13 @@ impl Brain {
                 } else {
                     turn_summaries.join("\n")
                 };
-                history.push_back(Message { role: Role::Assistant, content: assistant_msg });
-                history.push_back(Message {
-                    role: Role::User,
-                    content: format!(
+                context.push_turn_pair(
+                    assistant_msg,
+                    format!(
                         "Observation after turn {turns}: executed={executed_count}, screen_changed={changed}, elements={el_count}.{extra_note}\nUser steering update:\n{}",
                         steer_msgs.join("\n")
                     ),
-                });
+                );
             } else {
                 let sig = turn_summaries.join(";");
                 if pending_inspect.is_some() && last_sig.as_deref() != Some(sig.as_str()) {
@@ -2725,19 +2930,12 @@ impl Brain {
                 } else {
                     turn_summaries.join("\n")
                 };
-                history.push_back(Message { role: Role::Assistant, content: assistant_msg });
-                history.push_back(Message {
-                    role: Role::User,
-                    content: format!(
+                context.push_turn_pair(
+                    assistant_msg,
+                    format!(
                         "Observation after turn {turns}: executed={executed_count}, screen_changed={changed}, elements={el_count}.{extra_note} Continue or emit done \"summary\"."
                     ),
-                });
-            }
-            while history.len() > MAX_HISTORY_MESSAGES && history.len() >= 3 {
-                // Keep original user goal at index 0 and evict (assistant, user) pairs
-                // together so strict user/assistant alternation is always preserved.
-                let _ = history.remove(1);
-                let _ = history.remove(1);
+                );
             }
         }
 
@@ -2758,6 +2956,7 @@ mod tests {
     use dive_action::fake_backends;
     use dive_capture::{CaptureScope, TargetBinding};
     use dive_governance::LocalGovernance;
+    use dive_model::Role;
     use dive_model::{FakeProvider, ProviderStream, StreamChunk};
     use dive_protocol::{AxElement, Mode, Rect};
     use std::sync::atomic::{AtomicU32, Ordering};

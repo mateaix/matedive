@@ -248,6 +248,52 @@ mod tests {
             .unwrap();
         assert_eq!(bad_origin.status(), reqwest::StatusCode::FORBIDDEN);
 
+        // Sec-Fetch-Site defense-in-depth on both /mcp and /healthz
+        let health_url = format!("http://{addr}/healthz");
+        for site in ["cross-site", "same-site"] {
+            assert_eq!(
+                client
+                    .post(&url)
+                    .bearer_auth(&token)
+                    .header("Sec-Fetch-Site", site)
+                    .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                reqwest::StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                client
+                    .get(&health_url)
+                    .header("Sec-Fetch-Site", site)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                reqwest::StatusCode::FORBIDDEN
+            );
+        }
+        assert_eq!(
+            client
+                .post(&url)
+                .bearer_auth(&token)
+                .header("Sec-Fetch-Site", "same-origin")
+                .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        let mut dup_headers = reqwest::header::HeaderMap::new();
+        dup_headers.append("sec-fetch-site", "none".parse().unwrap());
+        dup_headers.append("sec-fetch-site", "cross-site".parse().unwrap());
+        assert_eq!(
+            client.get(&health_url).headers(dup_headers).send().await.unwrap().status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+
         // initialize + tools/list + tools/call + unknown tool
         let init: Value = client
             .post(&url)

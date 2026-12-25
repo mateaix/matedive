@@ -374,5 +374,58 @@ async fn governance_http_enforces_auth_origin_hmac_and_monotonic_policy() {
         client.get(format!("{base}/audits?limit=10")).bearer_auth(&token).send().await.unwrap();
     assert_eq!(audits_resp.status(), reqwest::StatusCode::OK);
 
+    // Sec-Fetch-Site defense-in-depth on both API and /health
+    for site in ["cross-site", "same-site"] {
+        assert_eq!(
+            client
+                .get(format!("{base}/device"))
+                .bearer_auth(&token)
+                .header("Sec-Fetch-Site", site)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/health"))
+                .header("Sec-Fetch-Site", site)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+    }
+    for site in ["same-origin", "none"] {
+        assert_eq!(
+            client
+                .get(format!("{base}/device"))
+                .bearer_auth(&token)
+                .header("Sec-Fetch-Site", site)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+    }
+    // Duplicate Sec-Fetch-Site header -> 403
+    let mut dup_headers = reqwest::header::HeaderMap::new();
+    dup_headers.append("sec-fetch-site", "same-origin".parse().unwrap());
+    dup_headers.append("sec-fetch-site", "cross-site".parse().unwrap());
+    assert_eq!(
+        client
+            .get(format!("{base}/device"))
+            .bearer_auth(&token)
+            .headers(dup_headers)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
+
     handle.abort();
 }

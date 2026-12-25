@@ -579,6 +579,7 @@ fn prepare_routes(
                 api_key: secret.clone().map(LiveSecret::new),
                 voice: None,
                 system_instruction: None,
+                resumption_handle: None,
             };
             live_check.validate_model_name().map_err(|e| e.to_string())?;
             live_check.validate_ws_url().map_err(|e| e.to_string())?;
@@ -986,6 +987,7 @@ pub async fn upsert_provider_profile(
             api_key: None,
             voice: None,
             system_instruction: None,
+            resumption_handle: None,
         };
         check_live.validate_ws_url().map_err(|e| e.to_string())?;
     } else {
@@ -1379,6 +1381,7 @@ pub async fn probe_live_route(
         api_key: secret.map(LiveSecret::new),
         voice: None,
         system_instruction: None,
+        resumption_handle: None,
     };
     Ok(dive_live::probe_live_ws(cfg).await)
 }
@@ -1499,6 +1502,7 @@ fn parse_and_validate_import(
                 api_key: None,
                 voice: None,
                 system_instruction: None,
+                resumption_handle: None,
             };
             check_live.validate_ws_url().map_err(|e| e.to_string())?;
         } else {

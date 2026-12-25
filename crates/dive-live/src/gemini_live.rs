@@ -122,6 +122,14 @@ impl GeminiLiveBackend {
         });
 
         let tools = crate::live_tool_declarations();
+        let resumption = match cfg
+            .resumption_handle
+            .as_ref()
+            .filter(|h| !h.is_empty() && h.expose().trim().len() <= MAX_RESUMPTION_HANDLE_BYTES)
+        {
+            Some(handle) => json!({ "handle": handle.expose().trim() }),
+            None => json!({}),
+        };
         let setup = json!({
             "setup": {
                 "model": format!("models/{model}"),
@@ -138,6 +146,10 @@ impl GeminiLiveBackend {
                 "systemInstruction": {
                     "parts": [{ "text": cfg.system_instruction.unwrap_or_else(|| "You are MateDive, a concise Computer Use Agent.".into()) }]
                 },
+                "contextWindowCompression": {
+                    "slidingWindow": {}
+                },
+                "sessionResumption": resumption,
                 "tools": [{ "functionDeclarations": tools }]
             }
         });
@@ -186,6 +198,31 @@ impl GeminiLiveBackend {
             LiveError::Backend(scrub_live_secret("live send closed", self.api_key.as_deref()))
         })
     }
+}
+
+const MAX_RESUMPTION_HANDLE_BYTES: usize = 4096;
+
+/// Parses protobuf-style JSON durations (`"30s"`, `"1.5s"`, `"500ms"`) into milliseconds.
+fn parse_protobuf_duration_ms(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.starts_with('+') || s.starts_with('-') {
+        return None;
+    }
+    if let Some(ms_str) = s.strip_suffix("ms") {
+        if ms_str.is_empty() || ms_str != ms_str.trim() {
+            return None;
+        }
+        let v: f64 = ms_str.parse().ok()?;
+        return (v.is_finite() && v >= 0.0).then(|| v.min(86_400_000.0).round() as u64);
+    }
+    if let Some(sec_str) = s.strip_suffix('s') {
+        if sec_str.is_empty() || sec_str != sec_str.trim() {
+            return None;
+        }
+        let v: f64 = sec_str.parse().ok()?;
+        return (v.is_finite() && v >= 0.0).then(|| (v.min(86_400.0) * 1000.0).round() as u64);
+    }
+    None
 }
 
 fn parse_gemini_events(raw: &str, secret: Option<&str>) -> Vec<LiveEvent> {
@@ -247,6 +284,25 @@ fn parse_gemini_events(raw: &str, secret: Option<&str>) -> Vec<LiveEvent> {
         if !parsed.is_empty() {
             out.push(LiveEvent::ToolCancel { ids: parsed });
         }
+    }
+    if let Some(update) = v.get("sessionResumptionUpdate")
+        && let Some(handle) = update.get("newHandle").and_then(Value::as_str)
+        && !handle.trim().is_empty()
+        && handle.len() <= MAX_RESUMPTION_HANDLE_BYTES
+    {
+        let resumable = update.get("resumable").and_then(Value::as_bool).unwrap_or(false);
+        out.push(LiveEvent::SessionResumption {
+            handle: crate::LiveSecret::new(handle.to_string()),
+            resumable,
+        });
+    }
+    if let Some(go_away) = v.get("goAway") {
+        let time_left_ms = go_away.get("timeLeft").and_then(|tl| {
+            tl.as_str()
+                .and_then(parse_protobuf_duration_ms)
+                .or_else(|| tl.as_u64().map(|s| s.min(86_400).saturating_mul(1000)))
+        });
+        out.push(LiveEvent::GoAway { time_left_ms });
     }
     out
 }

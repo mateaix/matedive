@@ -2011,6 +2011,7 @@ fn r78_live_session_config_and_turn_events() {
         api_key: Some(dive_live::LiveSecret::new("sk-live-secret-123456")),
         voice: None,
         system_instruction: Some("test".into()),
+        resumption_handle: None,
     };
     let dbg = format!("{cfg:?}");
     assert!(!dbg.contains("sk-live-secret-123456"));

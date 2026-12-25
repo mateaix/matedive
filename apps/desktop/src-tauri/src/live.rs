@@ -500,6 +500,7 @@ impl LiveController {
             api_key,
             voice: input.voice.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()),
             system_instruction: None,
+            resumption_handle: None,
         };
         let valid_model = cfg.validate_model_name().map_err(|e| e.to_string())?;
         let valid_url = cfg.validate_ws_url().map_err(|e| e.to_string())?;
@@ -938,6 +939,9 @@ impl LiveController {
                         }
                         LiveEvent::TurnComplete => {
                             ov.set_state(BuddyVisualState::Idle, None);
+                        }
+                        LiveEvent::SessionResumption { .. } | LiveEvent::GoAway { .. } => {
+                            // Never log or forward session resumption handles to the frontend.
                         }
                         LiveEvent::Usage(u) => {
                             let snap = {
