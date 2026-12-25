@@ -2722,18 +2722,6 @@ Independent reviewer subagent (`R57 Grand Final Adversarial Reviewer`) initially
   - `cd apps/desktop && npm test && npm run build`: **10 files / 57 passed**, Vite build OK.
   - `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`: **23 non-empty suites (48 runners), 418 passed, 0 failed, 0 ignored**.
   - `cargo run -p dive-runtime --bin matedive-cli -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
-
-### Post-Audit Polish — Prompt Locale Header & CJK-Aware Annotation Chip Width
-- **Audit of `main` (`c560258`)**: Clean working tree, synced with `origin/main`, 295-line parity across all 6 READMEs, valid Developer ID signed `/Applications/MateDive.app` (`e86ae5be...`). Found & resolved 3 minor inconsistencies:
-  1. `crates/dive-runtime/src/prompt.rs`: Replaced contradictory `User language locale: ... — write say/done text in this language.` with `App UI locale: {locale_code} ({locale_name}) — default to the language of the user's current request ... (fall back to {locale_name} only if the request language is unclear).` + unit test assertions.
-  2. `apps/desktop/src/lib/overlayMath.ts`, `overlayMath.test.ts`, & `OverlayStage.tsx`: Added CJK-aware `estimateAnnotationChipWidth(text, maxW = 260)` (non-ASCII `12px`, ASCII `7.5px`, `44px` chrome padding, Unicode code-point iteration, clamped `[64, maxW]`) + unit tests.
-  3. Rebuilt local `docs/dist/` (gitignored) against `c560258` media and updated `launch_kit.md` asset stats (`15.80s / 0.58 MB` hook MP4, `65.97s / 0.61 MB` showcase MP4, `0.64 MB` GIF).
-- **Independent Review (`f93063d1-4ff5-448d-b99d-b5b0d02a0ba0`)**: **`GO`** (0 P0/P1; non-blocking nits on `maxW in (0, 64)` fallback, `44px` vs `~62px` chrome width, and extra edge-case assertions).
-- **Verification**:
-  - `python3 docs/check.py` (55 articles / 5 languages) + `node --test docs/src/search.test.js` (4/4) + `npm --prefix docs run build` (56 HTML pages): **PASS**.
-  - `cd apps/desktop && npm test && npm run build`: **10 files / 58 passed**, `tsc --noEmit && vite build` OK.
-  - `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`: **23 non-empty suites (48 runners), 422 passed, 0 failed, 0 ignored**.
-  - `cargo run -p dive-runtime --bin matedive-cli -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
 - **Next-Round Adversarial Backlog (Observed on Real 5K Captures)**:
   1. Non-`keep` annotation TTL (`8.0s` in `crates/dive-overlay/src/board.rs`) expires mid-task/before `Completed` review; pause or reset TTL on `Completed`.
   2. `extract_reply_text` joins `Say` + `Done` with `\n`, triggering `FloatingAssistant.tsx` drawer auto-expand on multi-step turns even when `Done` fits inside `SubtitlePlatter`.
