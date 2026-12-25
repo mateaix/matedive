@@ -6,7 +6,13 @@ MateDive works with the models you already have — local CLIs, localhost engine
 
 ## Local CLIs & sandbox isolation
 
-Detected logins for `Codex CLI`, `Claude Code CLI`, and `Gemini CLI` appear automatically at the top of **Settings → Models**:
+**Zero extra API keys** — reuse the coding CLIs you are already logged into:
+
+1. Authenticate `codex`, `claude`, or `gemini` once in your terminal.
+2. Open **Settings → Models** in MateDive — detected CLIs appear automatically at the top.
+3. Click once to activate as your Brain provider; no separate API key or proxy needed.
+
+Sandbox & privacy guarantees:
 
 - Executed inside fresh `0o700` read-only / tool-disabled temporary directories.
 - Temporary `0o600` JPEG screenshots are deleted immediately after each call.

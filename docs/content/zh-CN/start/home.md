@@ -1,6 +1,6 @@
 # MateDive 文档中心
 
-一个基于 Rust 的本地优先桌面智能体：理解屏幕、操作真实应用，并始终把控制权留在你手里。
+纯 Rust 桌面智能体：零 Python / JVM，常见操作走本地即时通道（目标 `<= 25ms` p50），直接复用已登录的 `Claude Code`、`Codex`、`Gemini` CLI，无需额外 API Key。
 
 ## 从这里开始
 

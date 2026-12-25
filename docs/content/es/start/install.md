@@ -2,6 +2,16 @@
 
 Descarga instaladores precompilados de `v0.1.0` desde GitHub Releases o compila desde el código fuente con Rust y Node.js.
 
+## Instalación rápida (macOS, 1 línea)
+
+Instala la compilación firmada `v0.1.0` de macOS (Apple Silicon) sin `sudo` (define `MATEDIVE_VERSION=latest` para seguir la versión más reciente):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mateaix/matedive/main/scripts/install.sh | sh
+```
+
+El instalador exige HTTPS (TLS 1.2+), rechaza entradas duplicadas en conflicto en `SHA256SUMS`, ejecuta `codesign --verify --deep --strict` con `TeamIdentifier=5C8T5KLB8W` fijado, valida con `spctl` y reemplaza mediante copia de seguridad y `mv` con reversión ante `INT`/`TERM`.
+
 ## Descargar v0.1.0
 
 Obtén los instaladores en [v0.1.0 GitHub Release](https://github.com/mateaix/matedive/releases/tag/v0.1.0) y verifica su integridad con `SHA256SUMS`.

@@ -2,6 +2,16 @@
 
 直接从 GitHub Releases 下载 `v0.1.0` 预编译安装包，或使用 Rust 与 Node.js 从源码构建。
 
+## 快速安装（macOS，一行命令）
+
+无需 `sudo`，一键安装正式签名的 macOS Apple Silicon `v0.1.0` 版本（如需跟随最新版本，可设置 `MATEDIVE_VERSION=latest`）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mateaix/matedive/main/scripts/install.sh | sh
+```
+
+脚本强制使用 HTTPS（TLS 1.2+），拒绝冲突的重复 `SHA256SUMS` 条目，执行 `codesign --verify --deep --strict` 并固定校验 `TeamIdentifier=5C8T5KLB8W` 与 `spctl`，通过暂存目录备份并 `mv` 替换，在收到 `INT`/`TERM` 时自动回滚。
+
 ## 下载 v0.1.0
 
 前往 [v0.1.0 GitHub Release](https://github.com/mateaix/matedive/releases/tag/v0.1.0) 获取安装包，并使用 `SHA256SUMS` 校验完整性。

@@ -1,6 +1,6 @@
 # MateDive Docs
 
-A Rust-native, local-first desktop agent that understands your screen, operates real apps, and leaves you in control.
+A pure Rust desktop agent with zero Python/JVM, local instant commands (`<= 25ms` p50 target), and direct reuse of your existing `Claude Code`, `Codex`, and `Gemini` CLI logins — no extra API key required.
 
 ## Start here
 

@@ -14,17 +14,22 @@ function summarizeLead(lead) {
   return clean.length > 96 ? clean.slice(0, 95).trimEnd() + '…' : clean;
 }
 
+const HERO_INSTALL_CMD =
+  'curl -fsSL https://raw.githubusercontent.com/mateaix/matedive/main/scripts/install.sh | sh';
+
 export function Home({ lang, pages }) {
   const copy = homeCopy[lang] || homeCopy.en;
   const copyFailLabel = (labels[lang] || labels.en).split('|')[21];
   const [modeIdx, setModeIdx] = useState(3);
   const [installIdx, setInstallIdx] = useState(0);
   const [copyState, setCopyState] = useState('idle');
+  const [copyTarget, setCopyTarget] = useState(null);
   const timerRef = useRef(null);
 
   useEffect(() => () => clearTimeout(timerRef.current), []);
 
-  const handleCopy = async (text) => {
+  const handleCopy = async (text, target) => {
+    setCopyTarget(target);
     try {
       await navigator.clipboard.writeText(text);
       setCopyState('ok');
@@ -32,7 +37,10 @@ export function Home({ lang, pages }) {
       setCopyState('fail');
     }
     clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(() => setCopyState('idle'), 1600);
+    timerRef.current = setTimeout(() => {
+      setCopyState('idle');
+      setCopyTarget(null);
+    }, 1600);
   };
 
   return (
@@ -56,6 +64,25 @@ export function Home({ lang, pages }) {
             <ArrowRight />
           </a>
         </div>
+        <div className="home-code hero-install-cmd" role="group" aria-label={copy.heroInstallLabel}>
+          <code tabIndex={0}>{HERO_INSTALL_CMD}</code>
+          <button
+            type="button"
+            data-copy={HERO_INSTALL_CMD}
+            data-copy-label={copy.copyLabel}
+            data-copied-label={copy.copiedLabel}
+            aria-live="polite"
+            onClick={() => handleCopy(HERO_INSTALL_CMD, 'hero')}
+          >
+            <Copy />
+            {copyTarget === 'hero' && copyState === 'ok'
+              ? copy.copiedLabel
+              : copyTarget === 'hero' && copyState === 'fail'
+                ? copyFailLabel
+                : copy.copyLabel}
+          </button>
+        </div>
+        <p className="hero-trust">{copy.heroTrust}</p>
       </section>
 
       <figure className="demo-frame">
@@ -85,6 +112,38 @@ export function Home({ lang, pages }) {
               <p>{body}</p>
             </div>
           ))}
+        </div>
+      </section>
+
+      <section className="home-section" aria-labelledby="compare-heading">
+        <h2 id="compare-heading">{copy.compareTitle}</h2>
+        <p className="section-sub">{copy.compareSub}</p>
+        <div className="compare-shell" tabIndex={0} role="region" aria-label={copy.compareTitle}>
+          <table className="compare-table">
+            <thead>
+              <tr>
+                {copy.compareCols.map((col, idx) => (
+                  <th
+                    key={col}
+                    scope="col"
+                    className={idx === 1 ? 'is-featured' : undefined}
+                  >
+                    {col}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {copy.compareRows.map(([dim, matedive, skydive, freefall]) => (
+                <tr key={dim}>
+                  <th scope="row">{dim}</th>
+                  <td className="is-featured">{matedive}</td>
+                  <td>{skydive}</td>
+                  <td>{freefall}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       </section>
 
@@ -147,6 +206,7 @@ export function Home({ lang, pages }) {
                   setInstallIdx(i);
                   clearTimeout(timerRef.current);
                   setCopyState('idle');
+                  setCopyTarget(null);
                 }}
               >
                 {label}
@@ -172,12 +232,12 @@ export function Home({ lang, pages }) {
                   data-copy-label={copy.copyLabel}
                   data-copied-label={copy.copiedLabel}
                   aria-live="polite"
-                  onClick={() => handleCopy(cmd)}
+                  onClick={() => handleCopy(cmd, 'tab')}
                 >
                   <Copy />
-                  {installIdx === i && copyState === 'ok'
+                  {copyTarget === 'tab' && installIdx === i && copyState === 'ok'
                     ? copy.copiedLabel
-                    : installIdx === i && copyState === 'fail'
+                    : copyTarget === 'tab' && installIdx === i && copyState === 'fail'
                       ? copyFailLabel
                       : copy.copyLabel}
                 </button>

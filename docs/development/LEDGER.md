@@ -2761,3 +2761,17 @@ Independent reviewer subagent (`R57 Grand Final Adversarial Reviewer`) initially
   - `cd apps/desktop && npm test && npm run build`: **10 files / 58 passed**, `tsc --noEmit && vite build` OK.
   - `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`: **23 non-empty suites (48 runners), 422 passed, 0 failed, 0 ignored**.
   - `cargo run -p dive-runtime --bin matedive-cli -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+
+### Growth-Lever Online Docs Upgrade (`docs/`)
+- **Homepage (`docs/src/Home.jsx`, `home.css`, `home-content.js`)**:
+  - Sharpened 5-language Hero positioning around the 3 core differentiation levers (pure Rust zero Python/JVM, `<= 25ms` p50 local instant channel, direct reuse of logged-in `Claude Code` / `Codex` / `Gemini` CLIs with zero extra API keys).
+  - Added copyable 1-line `install.sh` bar (`880px` wide, `role="group"`, unclipped `| sh`) + restrained trust strip (`Developer ID`, `SHA256SUMS`, no `sudo`, password masking, `Esc ×2`).
+  - Added accessible factual comparison table (`MateDive v0.1.0` vs `OpenAI Skydive` vs `Freefall v0.3.0`; `tabIndex={0} role="region"`, WCAG contrast `6.88:1` light / `10.86:1` dark).
+  - Updated macOS install tab (`920px` wide) to the 1-line verified `install.sh` command.
+- **5-Language Guides (`start/install.md`, `guide/models.md`, `start/home.md`)**:
+  - Added `Quick install (macOS, 1 line)` section across all 5 locales documenting strict HTTPS TLS 1.2+, conflicting duplicate `SHA256SUMS` rejection, pinned `TeamIdentifier=5C8T5KLB8W`, `spctl`, default `v0.1.0` (override `MATEDIVE_VERSION=latest`), and backup/`mv` rollback on `INT`/`TERM`.
+  - Deepened `Local CLIs & sandbox isolation` with the 3-step zero-extra-API-key reuse flow and `0o700`/`0o600` sandbox + `keep_local` guarantees.
+  - Sharpened `start/home.md` lead copy with `<= 25ms` p50 target nuance.
+- **Independent Adversarial Review (`08cbb901-9510-4c07-bb0d-bd1c8a6f2963`)**: Round 1 `NO-GO` (5 P1 + 6 P2: `SHA256SUMS` wording, default `v0.1.0` pin, Freefall `v0.3.0` password-field wording, light-mode header contrast 4.26:1 → 6.88:1, `es` `objetivo` drift, ARIA & responsive polish) → fixed all → Round 2 **`GO`**.
+- **Visual Verification (`774f44eb-98d0-41f9-a29a-c987abd94ab8`)**: Verified `zh-CN-home.html`, `en-home.html` (light/dark), and `zh-CN-install.html` at `1280×800` — zero JS errors, zero page overflow, full `install.sh | sh` unclipped, crisp comparison table contrast (`final_step_159.png`).
+- **Checks**: `python3 docs/check.py` (55 articles / 5 languages), `node --test docs/src/search.test.js` (4/4), `npm --prefix docs run build` (56 HTML pages): **PASS**.

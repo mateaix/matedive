@@ -6,7 +6,13 @@ MateDive funciona con los modelos que ya tienes — CLIs locales, motores en loc
 
 ## CLIs locales y aislamiento en sandbox
 
-Los inicios de sesión detectados para `Codex CLI`, `Claude Code CLI` y `Gemini CLI` aparecen automáticamente en la parte superior de **Configuración → Modelos**:
+**Sin claves API extra** — reutiliza en 3 pasos las CLIs en las que ya iniciaste sesión:
+
+1. Inicia sesión una vez en tu terminal con `codex`, `claude` o `gemini`.
+2. Abre **Configuración → Modelos** en MateDive: las CLIs detectadas aparecen automáticamente arriba.
+3. Actívala con un clic como proveedor principal sin comprar otra clave API.
+
+Garantías de sandbox y privacidad:
 
 - Se ejecutan dentro de directorios temporales nuevos `0o700` de solo lectura y con herramientas deshabilitadas.
 - Las capturas JPEG temporales `0o600` se eliminan inmediatamente después de cada llamada.

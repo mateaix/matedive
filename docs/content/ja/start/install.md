@@ -2,6 +2,16 @@
 
 GitHub Releases から `v0.1.0` ビルド済みインストーラーを入手するか、Rust と Node.js でソースからビルドできます。
 
+## クイックインストール（macOS・1 行）
+
+`sudo` 不要で、正式署名済み macOS Apple Silicon `v0.1.0` 版を導入できます（最新版を追う場合は `MATEDIVE_VERSION=latest` を指定）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mateaix/matedive/main/scripts/install.sh | sh
+```
+
+スクリプトは HTTPS（TLS 1.2+）を強制し、競合する重複 `SHA256SUMS` 行を拒否、`codesign --verify --deep --strict` と固定 `TeamIdentifier=5C8T5KLB8W` および `spctl` を検証したうえで、一時ステージングのバックアップと `mv` で置換（`INT`/`TERM` 時は自動ロールバック）します。
+
 ## v0.1.0 をダウンロード
 
 [v0.1.0 GitHub Release](https://github.com/mateaix/matedive/releases/tag/v0.1.0) から取得し、`SHA256SUMS` で検証してください。

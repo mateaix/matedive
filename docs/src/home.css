@@ -47,6 +47,23 @@ main.is-home {
   justify-content: center;
   gap: 12px;
 }
+.hero-install-cmd {
+  max-width: 880px;
+  margin: 20px auto 0;
+  text-align: left;
+  box-shadow: 0 6px 24px rgba(15, 23, 42, 0.06);
+}
+:root[data-theme='dark'] .hero-install-cmd {
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.28);
+}
+.hero-trust {
+  max-width: 860px;
+  margin: 12px auto 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--muted);
+  text-wrap: balance;
+}
 .btn-primary,
 .btn-secondary {
   display: inline-flex;
@@ -156,8 +173,62 @@ main.is-home {
   line-height: 1.65;
   color: var(--muted);
 }
+.compare-shell {
+  max-width: 980px;
+  margin: 0 auto;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: var(--panel);
+  overflow-x: auto;
+}
+.compare-table {
+  width: 100%;
+  min-width: 700px;
+  border-collapse: collapse;
+  font-size: 13.5px;
+  line-height: 1.55;
+}
+.compare-table th,
+.compare-table td {
+  padding: 14px 16px;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--line);
+}
+.compare-table thead th {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--text);
+  background: var(--side);
+  white-space: nowrap;
+}
+.compare-table tbody th {
+  font-weight: 600;
+  color: var(--text);
+  width: 20%;
+}
+.compare-table td {
+  color: var(--muted);
+  width: 26.6%;
+}
+.compare-table tbody tr:last-child th,
+.compare-table tbody tr:last-child td {
+  border-bottom: none;
+}
+.compare-table .is-featured {
+  background: color-mix(in srgb, var(--accent) 7%, var(--panel));
+  color: var(--text);
+}
+.compare-table thead th.is-featured {
+  background: color-mix(in srgb, var(--accent) 10%, var(--side));
+  color: var(--accent);
+}
+:root[data-theme='light'] .compare-table thead th.is-featured {
+  background: color-mix(in srgb, var(--accent) 7%, var(--side));
+  color: #0a5852;
+}
 .tabs-shell {
-  max-width: 860px;
+  max-width: 920px;
   margin: 0 auto;
   border: 1px solid var(--line);
   border-radius: 18px;
@@ -224,7 +295,7 @@ main.is-home {
   background: none;
   padding: 0;
   font:
-    13px/1.6 ui-monospace,
+    12.5px/1.6 ui-monospace,
     'SF Mono',
     Menlo,
     monospace;
@@ -337,6 +408,9 @@ main.is-home {
   .home-code {
     flex-direction: column;
     align-items: stretch;
+  }
+  .home-code button {
+    justify-content: center;
   }
   .home-code code {
     white-space: pre-wrap;

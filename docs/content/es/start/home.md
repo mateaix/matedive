@@ -1,6 +1,6 @@
 # Documentación de MateDive
 
-Un agente de escritorio nativo en Rust y local-first que comprende tu pantalla, opera aplicaciones reales y mantiene el control en tus manos.
+Un agente de escritorio en Rust puro sin Python ni JVM, comandos locales instantáneos (objetivo `<= 25ms` p50) y reutilización directa de tus sesiones de `Claude Code`, `Codex` y `Gemini` CLI sin claves API adicionales.
 
 ## Empieza aquí
 
