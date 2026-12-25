@@ -394,6 +394,19 @@ export function isTauriHost(): boolean {
 }
 
 /**
+ * Estimates rendered width (px) for a compact `11px` overlay label chip with CJK weighting
+ * (non-ASCII weighted `12px`, ASCII `7.5px`, plus `44px` badge/close padding), clamped to `[64, maxW]`.
+ */
+export function estimateAnnotationChipWidth(text: string, maxW = 260): number {
+  const safeMax = Number.isFinite(maxW) && maxW >= 64 ? maxW : 260;
+  let w = 44;
+  for (const ch of text) {
+    w += ch.codePointAt(0)! > 0x7f ? 12 : 7.5;
+  }
+  return Math.max(64, Math.min(safeMax, Math.ceil(w)));
+}
+
+/**
  * Anchors an annotation's label chip outside the target geometry:
  * - For `arrow`/`line` with `from` and `to`, places the chip behind the arrow tail (`from`)
  *   so it never overlaps the arrowhead target or adjacent boxes.

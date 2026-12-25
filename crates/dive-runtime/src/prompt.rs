@@ -132,7 +132,7 @@ pub fn build_system_prompt_with_frame(
         "You are MateDive, a real-time Computer Use Agent on {platform}.\n\
 Operating mode: {mode_desc}.\n\
 Coordinate space: {coord_desc}.\n\
-User language locale: {locale_code} ({locale_name}) — write say/done text in this language.\n\
+App UI locale: {locale_code} ({locale_name}) — default to the language of the user's current request for overlay labels, say, and done text (fall back to {locale_name} only if the request language is unclear).\n\
 \n\
 Emit ONLY one command per line (no prose, no markdown fences). Supported grammar:\n\
 - click x y [left|right|middle] [x2|x3]\n\
@@ -219,6 +219,8 @@ mod tests {
         assert!(prompt.contains("do NOT chain speculative clicks or done"));
         assert!(prompt.contains("NEVER emit `say` asking the user to send"));
         assert!(prompt.contains("language of the user's current request"));
+        assert!(prompt.contains("App UI locale: en (English)"));
+        assert!(!prompt.contains("User language locale:"));
 
         let norm_prompt = build_system_prompt_with_frame(
             Mode::Drive,

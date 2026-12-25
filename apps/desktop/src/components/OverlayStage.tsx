@@ -11,6 +11,7 @@ import {
   computeStopPillPosition,
   computeSubtitleBottomOffset,
   cubicEaseOut,
+  estimateAnnotationChipWidth,
   isTauriHost,
   measureBottomDockInset,
   shouldDrawBuddyCursor,
@@ -712,7 +713,7 @@ export function OverlayStage() {
         }
 
         if (!ann.text) return null;
-        const estChipW = Math.min(260, Math.max(64, ann.text.length * 8 + 42));
+        const estChipW = estimateAnnotationChipWidth(ann.text, 260);
         const annPos = computeAnnotationChipPosition(ann, viewport.w, viewport.h, estChipW, 22);
         return (
           <div

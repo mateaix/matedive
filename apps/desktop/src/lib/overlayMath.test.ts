@@ -8,6 +8,7 @@ import {
   computeStopPillPosition,
   computeSubtitleBottomOffset,
   cubicEaseOut,
+  estimateAnnotationChipWidth,
   measureBottomDockInset,
   shouldDrawBuddyCursor,
   smoothCatmullRom,
@@ -356,5 +357,13 @@ describe('overlay math helpers', () => {
       22,
     );
     expect(verticalArrow.y).toBeGreaterThan(395);
+
+    // CJK-aware chip width estimator handles empty, ASCII, CJK, and long text.
+    expect(estimateAnnotationChipWidth('')).toBe(64);
+    expect(estimateAnnotationChipWidth('Fig 1')).toBeGreaterThanOrEqual(64);
+    expect(estimateAnnotationChipWidth('编码器说明')).toBeGreaterThan(
+      estimateAnnotationChipWidth('abcde'),
+    );
+    expect(estimateAnnotationChipWidth('长'.repeat(40))).toBe(260);
   });
 });
