@@ -100,26 +100,101 @@ pub(crate) fn extract_reply_text(
     records: &[dive_runtime::session::DispatchRecord],
     extra_secrets: &[String],
 ) -> Option<String> {
-    let mut parts: Vec<String> = Vec::new();
+    let mut say_parts: Vec<String> = Vec::new();
+    let mut last_done: Option<String> = None;
     for rec in records {
         if !rec.executed || !matches!(rec.verdict, dive_safety::Verdict::Allow) {
             continue;
         }
-        let raw = match &rec.command {
-            dive_protocol::Command::Say { text } => text,
-            dive_protocol::Command::Done { summary } => summary,
-            _ => continue,
-        };
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let redacted = dive_safety::redact(trimmed, extra_secrets);
-        if parts.last().map(String::as_str) != Some(redacted.as_str()) {
-            parts.push(redacted);
+        match &rec.command {
+            dive_protocol::Command::Done { summary } => {
+                let trimmed = summary.trim();
+                if !trimmed.is_empty() {
+                    last_done = Some(dive_safety::redact(trimmed, extra_secrets));
+                }
+            }
+            dive_protocol::Command::Say { text } => {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    let redacted = dive_safety::redact(trimmed, extra_secrets);
+                    if say_parts.last().map(String::as_str) != Some(redacted.as_str()) {
+                        say_parts.push(redacted);
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    if parts.is_empty() { None } else { Some(parts.join("\n")) }
+    if last_done.is_some() {
+        last_done
+    } else if say_parts.is_empty() {
+        None
+    } else {
+        Some(say_parts.join("\n"))
+    }
+}
+
+fn is_physical_pointer_summary(summary: &str) -> bool {
+    summary.starts_with("click(")
+        || summary.starts_with("double_click(")
+        || summary.starts_with("move(")
+        || summary.starts_with("drag(")
+        || summary.starts_with("scroll(")
+}
+
+fn is_viewport_shift_command(cmd: &dive_protocol::Command) -> bool {
+    match cmd {
+        dive_protocol::Command::Open { .. } => true,
+        dive_protocol::Command::Scroll { dx, dy, .. } => {
+            dx.is_finite() && dy.is_finite() && (dx.abs() >= 24.0 || dy.abs() >= 24.0)
+        }
+        _ => false,
+    }
+}
+
+/// Computes an outer-margin parking coordinate so post-`draw` cursor feedback never
+/// obscures circled paragraphs or boxed diagrams.
+fn post_draw_park_point(
+    cmd: &dive_protocol::DrawCommand,
+    display: &dive_protocol::DisplayGeometry,
+) -> Option<dive_protocol::Point> {
+    let raw = if let (Some(a), Some(b)) = (cmd.from, cmd.to) {
+        let dx = a.x - b.x;
+        let dy = a.y - b.y;
+        let len = (dx * dx + dy * dy).sqrt();
+        if len > 1e-3 && len.is_finite() {
+            dive_protocol::Point::new(a.x + (dx / len) * 20.0, a.y + (dy / len) * 20.0)
+        } else {
+            dive_protocol::Point::new(a.x + 20.0, a.y + 12.0)
+        }
+    } else if let Some(r) = cmd.target_rect {
+        dive_protocol::Point::new(r.x + r.w + 18.0, r.y + r.h + 10.0)
+    } else {
+        return None;
+    };
+    if !raw.x.is_finite() || !raw.y.is_finite() {
+        return None;
+    }
+    let max_x = (display.width_pt - 28.0).max(16.0);
+    let max_y = (display.height_pt - 160.0).max(16.0);
+    Some(dive_protocol::Point::new(raw.x.clamp(16.0, max_x), raw.y.clamp(16.0, max_y)))
+}
+
+struct AnnotationTtlGuard {
+    overlay: Arc<OverlayController>,
+}
+
+impl AnnotationTtlGuard {
+    fn acquire(overlay: Arc<OverlayController>) -> Self {
+        overlay.set_annotation_ttl_paused(true);
+        Self { overlay }
+    }
+}
+
+impl Drop for AnnotationTtlGuard {
+    fn drop(&mut self) {
+        self.overlay.set_annotation_ttl_paused(false);
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -920,8 +995,29 @@ async fn run_agent_prompt(
         let summary = safe_command_summary(&cmd);
         let target = cmd.target_point();
         let hist_mode = state.session.mode();
+        let skip_fly = cfg!(target_os = "macos")
+            && hist_mode == Mode::Drive
+            && is_physical_pointer_summary(&summary);
+        if skip_fly
+            && let Some(frame) = latest_frame.as_ref()
+            && let Some(disp) = &frame.display
+            && let Some(host_disp) = overlay::resolve_host_display(disp)
+        {
+            overlay::sync_overlay_display(window.app_handle(), &state.overlay, host_disp);
+        }
+        let should_fly = target.is_some() && !skip_fly;
         let rec = state.session.dispatch(cmd, Some("desktop-instant".to_string())).await;
-        if let Some(pt) = target {
+        if rec.executed
+            && matches!(rec.verdict, dive_safety::Verdict::Allow)
+            && !matches!(
+                rec.via,
+                Some(dive_protocol::ObservedVia::DryRun | dive_protocol::ObservedVia::Overlay)
+            )
+            && is_viewport_shift_command(&rec.command)
+        {
+            state.overlay.clear_viewport_geometry();
+        }
+        if should_fly && let Some(pt) = target {
             let mapped = if let Some(frame) = latest_frame.as_ref() {
                 overlay::project_shot_point_for_overlay(
                     window.app_handle(),
@@ -996,7 +1092,13 @@ async fn run_agent_prompt(
             overlay.set_state(BuddyVisualState::Working, bubble);
         }
         HarnessEvent::CommandEvaluated { summary, verdict, executed, target } => {
-            if let Some(pt) = target {
+            let skip_fly = summary.starts_with("draw(")
+                || (cfg!(target_os = "macos")
+                    && executed
+                    && matches!(verdict, dive_safety::Verdict::Allow)
+                    && obs_session.mode() == Mode::Drive
+                    && is_physical_pointer_summary(&summary));
+            if !skip_fly && let Some(pt) = target {
                 let mapped = if let Some(frame) = obs_session.frames.latest() {
                     overlay::project_shot_point_for_overlay(
                         &obs_app,
@@ -1074,8 +1176,15 @@ async fn run_agent_prompt(
                     .iter()
                     .map(|r| Rect::new(r.x - disp_origin.x, r.y - disp_origin.y, r.w, r.h))
                     .collect();
-                let _ = overlay.add_annotation(mapped_cmd, &sec);
+                if overlay.add_annotation(mapped_cmd.clone(), &sec).is_ok()
+                    && let Some(park) = post_draw_park_point(&mapped_cmd, &overlay.active_display())
+                {
+                    overlay.fly_to(park, true);
+                }
             }
+        }
+        HarnessEvent::ViewportShifted => {
+            overlay.clear_viewport_geometry();
         }
         HarnessEvent::SpeakRequested { text } => {
             if !obs_session.kill_switch.is_killed()
@@ -1132,6 +1241,7 @@ async fn run_agent_prompt(
         return Err("Cannot start a task while an update is being installed.".to_string());
     }
     let busy = dive_runtime::BusyGuard::try_acquire(state.session.agent_busy.clone())?;
+    let _ttl_guard = AnnotationTtlGuard::acquire(state.overlay.clone());
     if !state.session.kill_switch.is_killed() && state.session.is_interrupted() {
         state.session.clear_interrupt();
     }
@@ -1334,6 +1444,15 @@ async fn run_agent_prompt(
     })
     .await;
     let reply_text = extract_reply_text(&rep.records, &extra_secrets);
+    if matches!(rep.status, RunStatus::Completed)
+        && !state.session.kill_switch.is_killed()
+        && !state.session.is_interrupted()
+    {
+        state
+            .overlay
+            .refresh_ephemeral_annotation_ttls(dive_overlay::POST_COMPLETION_ANNOTATION_TTL_S);
+    }
+    drop(_ttl_guard);
     if matches!(rep.status, RunStatus::Completed)
         && !state.session.kill_switch.is_killed()
         && !state.session.is_interrupted()
@@ -1700,7 +1819,18 @@ async fn run_instant_command(
             .to_string()
     })?;
     let summary = safe_command_summary(&cmd);
-    if let Some(pt) = cmd.target_point() {
+    let mode_now = state.session.mode();
+    let skip_fly = cfg!(target_os = "macos")
+        && mode_now == Mode::Drive
+        && is_physical_pointer_summary(&summary);
+    if skip_fly
+        && let Some(frame) = latest_frame.as_ref()
+        && let Some(disp) = &frame.display
+        && let Some(host_disp) = overlay::resolve_host_display(disp)
+    {
+        overlay::sync_overlay_display(window.app_handle(), &state.overlay, host_disp);
+    }
+    if !skip_fly && let Some(pt) = cmd.target_point() {
         let mapped = if let Some(frame) = latest_frame.as_ref() {
             overlay::project_shot_point_for_overlay(
                 window.app_handle(),
@@ -1714,10 +1844,20 @@ async fn run_instant_command(
             pt
         };
         state.overlay.fly_to(mapped, false);
-    } else {
+    } else if !skip_fly {
         state.overlay.set_state(BuddyVisualState::Working, None);
     }
     let rec = state.session.dispatch(cmd, Some("desktop-instant".to_string())).await;
+    if rec.executed
+        && matches!(rec.verdict, dive_safety::Verdict::Allow)
+        && !matches!(
+            rec.via,
+            Some(dive_protocol::ObservedVia::DryRun | dive_protocol::ObservedVia::Overlay)
+        )
+        && is_viewport_shift_command(&rec.command)
+    {
+        state.overlay.clear_viewport_geometry();
+    }
     match &rec.verdict {
         dive_safety::Verdict::Allow => {
             state.overlay.set_state(BuddyVisualState::Done, Some(summary));
@@ -2794,8 +2934,29 @@ pub fn run() {
     if persisted.migrate_legacy_if_needed() {
         let _ = storage::save_settings(&persisted);
     }
+    let overlay = Arc::new(OverlayController::new());
+    let pointer_sync_enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pointer_session_slot: Arc<std::sync::OnceLock<Arc<Session>>> =
+        Arc::new(std::sync::OnceLock::new());
     #[cfg(target_os = "macos")]
-    let (backends, secure_rects) = dive_macos::mac_backends();
+    let (backends, secure_rects) = {
+        let obs_overlay = overlay.clone();
+        let obs_enabled = pointer_sync_enabled.clone();
+        let obs_session = pointer_session_slot.clone();
+        let obs: dive_macos::PointerObserver = Arc::new(move |pt, is_click| {
+            if !obs_enabled.load(std::sync::atomic::Ordering::Acquire) {
+                return true;
+            }
+            if let Some(sess) = obs_session.get()
+                && (sess.kill_switch.is_killed() || sess.is_interrupted())
+            {
+                return false;
+            }
+            obs_overlay.sync_pointer_global(pt, is_click);
+            true
+        });
+        dive_macos::mac_backends_with_pointer_observer(Some(obs))
+    };
     #[cfg(target_os = "windows")]
     let win_hook_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
     #[cfg(target_os = "windows")]
@@ -2808,6 +2969,7 @@ pub fn run() {
     let (backends, secure_rects) = (dive_action::fake_backends(), Arc::new(Mutex::new(Vec::new())));
 
     let session = Arc::new(Session::new(backends, governance));
+    let _ = pointer_session_slot.set(session.clone());
     if let Some(journal_dir) = storage::held_journal_dir()
         && let Some(journal) = dive_runtime::HeldJournal::for_current_process(
             journal_dir,
@@ -2830,6 +2992,7 @@ pub fn run() {
             );
         }
     }
+    pointer_sync_enabled.store(true, std::sync::atomic::Ordering::Release);
     if let Some(notes_path) = storage::app_notes_path() {
         session.notes.attach_file(notes_path);
     }
@@ -2843,7 +3006,6 @@ pub fn run() {
     session.set_budget_limit_micro_usd(persisted.max_budget_micro_usd);
     tauri::async_runtime::block_on(init_desktop_default_mode(&session));
 
-    let overlay = Arc::new(OverlayController::new());
     let voice = Arc::new(VoiceController::new());
     let live = Arc::new(LiveController::new());
     let (init_cfg, init_prov_arc, init_live_in, init_stt_in) = if !persisted.providers.is_empty() {
@@ -3431,7 +3593,18 @@ mod tests {
 
         assert_eq!(
             super::extract_reply_text(&records, &extras).as_deref(),
-            Some("我是 MateDive\nKey [redacted] and [redacted] checked")
+            Some("Key [redacted] and [redacted] checked")
+        );
+
+        let say_only = vec![
+            mk(Command::Say { text: "  我是 MateDive  ".into() }, Verdict::Allow, true),
+            mk(Command::Say { text: "我是 MateDive".into() }, Verdict::Allow, true),
+            mk(Command::Say { text: format!("Token {custom_key}") }, Verdict::Allow, true),
+            mk(Command::Done { summary: "unexecuted done".into() }, Verdict::Allow, false),
+        ];
+        assert_eq!(
+            super::extract_reply_text(&say_only, &extras).as_deref(),
+            Some("我是 MateDive\nToken [redacted]")
         );
 
         let only_type = vec![
@@ -3440,6 +3613,82 @@ mod tests {
         ];
         assert_eq!(super::extract_reply_text(&only_type, &extras), None);
         assert_eq!(super::extract_reply_text(&[], &extras), None);
+    }
+
+    #[test]
+    fn viewport_shift_and_post_draw_park_point_behave_safely() {
+        use dive_protocol::{Command, DisplayGeometry, DrawCommand, DrawShape, Point, Rect};
+
+        assert!(super::is_viewport_shift_command(&Command::Open {
+            target: "https://example.com".into()
+        }));
+        assert!(super::is_viewport_shift_command(&Command::Scroll {
+            x: 100.0,
+            y: 100.0,
+            dx: 0.0,
+            dy: 24.0
+        }));
+        assert!(!super::is_viewport_shift_command(&Command::Scroll {
+            x: 100.0,
+            y: 100.0,
+            dx: 10.0,
+            dy: -12.0
+        }));
+        assert!(!super::is_viewport_shift_command(&Command::Scroll {
+            x: 100.0,
+            y: 100.0,
+            dx: f64::NAN,
+            dy: 0.0
+        }));
+
+        let disp = DisplayGeometry {
+            id: 1,
+            width_pt: 1280.0,
+            height_pt: 800.0,
+            scale: 2.0,
+            origin: Point::new(0.0, 0.0),
+        };
+        let box_draw = DrawCommand {
+            shape: DrawShape::Box,
+            target_rect: Some(Rect::new(200.0, 150.0, 300.0, 200.0)),
+            from: None,
+            to: None,
+            element: None,
+            step_number: None,
+            text: None,
+            color: None,
+            keep: false,
+        };
+        assert_eq!(super::post_draw_park_point(&box_draw, &disp), Some(Point::new(518.0, 360.0)));
+
+        let arrow_draw = DrawCommand {
+            shape: DrawShape::Arrow,
+            target_rect: None,
+            from: Some(Point::new(600.0, 300.0)),
+            to: Some(Point::new(400.0, 300.0)),
+            element: None,
+            step_number: None,
+            text: None,
+            color: None,
+            keep: false,
+        };
+        assert_eq!(super::post_draw_park_point(&arrow_draw, &disp), Some(Point::new(620.0, 300.0)));
+
+        let bottom_edge_draw = DrawCommand {
+            shape: DrawShape::Ellipse,
+            target_rect: Some(Rect::new(1250.0, 760.0, 100.0, 100.0)),
+            from: None,
+            to: None,
+            element: None,
+            step_number: None,
+            text: None,
+            color: None,
+            keep: false,
+        };
+        assert_eq!(
+            super::post_draw_park_point(&bottom_edge_draw, &disp),
+            Some(Point::new(1252.0, 640.0))
+        );
     }
 
     #[tokio::test]

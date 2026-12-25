@@ -24,7 +24,7 @@ pub use clipboard::{
     MAX_CLIPBOARD_BYTES, is_concealed_pasteboard_type, read_pasteboard_text_macos,
     truncate_utf8_bytes,
 };
-pub use input::MacInput;
+pub use input::{MacInput, PointerObserver};
 pub use permissions::{
     MacPermissions, MicAuthStatus, app_bundle_from_exe, begin_app_bundle_drag, check_permissions,
     current_app_bundle_path, microphone_auth_status, privacy_pane_url, request_permission_for_pane,
@@ -62,10 +62,21 @@ pub fn platform() -> Platform {
 /// Constructs a complete macOS native `Backends` bundle sharing a live `secure_rects` table
 /// between `MacAccessibility` and `MacCapture` so password fields are masked before JPEG encoding.
 pub fn mac_backends() -> (Backends, Arc<Mutex<Vec<Rect>>>) {
+    mac_backends_with_pointer_observer(None)
+}
+
+/// Constructs macOS native `Backends` with an optional live HID `PointerObserver`
+/// so the overlay AI cursor stays lockstep-aligned with physical mouse motion.
+pub fn mac_backends_with_pointer_observer(
+    pointer_observer: Option<PointerObserver>,
+) -> (Backends, Arc<Mutex<Vec<Rect>>>) {
     let secure_rects = Arc::new(Mutex::new(Vec::new()));
     let capture = MacCapture::new(secure_rects.clone());
     let ax = Arc::new(MacAccessibility::new(secure_rects.clone()));
-    let input = MacInput::new(ax.clone());
+    let mut input = MacInput::new(ax.clone());
+    if let Some(obs) = pointer_observer {
+        input = input.with_pointer_observer(obs);
+    }
 
     struct SharedAx(Arc<MacAccessibility>);
     impl dive_action::AccessibilityBackend for SharedAx {

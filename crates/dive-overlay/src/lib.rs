@@ -12,7 +12,7 @@ pub mod toast;
 pub use board::{
     ANNOTATION_FADE_OUT_S, ANSWER_ANNOTATION_TTL_S, AnnotationItem, DEFAULT_ANNOTATION_TTL_S,
     DrawBoard, DrawBoardError, DrawBudget, HIT_STROKE_BAND_PT, MAX_ACTIVE_ANNOTATIONS,
-    MAX_KEPT_ANNOTATIONS, asks_for_secret, strip_links,
+    MAX_KEPT_ANNOTATIONS, POST_COMPLETION_ANNOTATION_TTL_S, asks_for_secret, strip_links,
 };
 pub use confirm::{ConfirmGuard, ConfirmSnapshot};
 pub use cursor::{
@@ -409,5 +409,147 @@ mod tests {
         assert_eq!(b.flight_speed(), 2.5);
         b.set_flight_speed(0.01);
         assert_eq!(b.flight_speed(), 0.4);
+    }
+
+    #[test]
+    fn draw_board_pauses_ttl_and_refreshes_on_completion() {
+        let mut board = DrawBoard::new();
+        let id = board
+            .add(
+                DrawCommand {
+                    shape: DrawShape::Ellipse,
+                    target_rect: Some(Rect::new(100.0, 100.0, 180.0, 80.0)),
+                    from: None,
+                    to: None,
+                    element: None,
+                    step_number: None,
+                    text: Some("Key paragraph".into()),
+                    color: None,
+                    keep: false,
+                },
+                &[],
+            )
+            .unwrap();
+        board.set_ttl_paused(true);
+        assert!(board.is_ttl_paused());
+        // Simulate 20s while paused: stroke-in finishes and item stays at opacity 1.0.
+        for _ in 0..400 {
+            let _ = board.step_with_dirty(0.05);
+        }
+        let item = board.items().iter().find(|i| i.id == id).unwrap();
+        assert_eq!(item.progress, 1.0);
+        assert_eq!(item.opacity, 1.0);
+        assert_eq!(item.ttl_remaining_s, Some(DEFAULT_ANNOTATION_TTL_S));
+
+        // Unpause and grant 15s reading window on completion.
+        board.set_ttl_paused(false);
+        assert!(board.refresh_ephemeral_ttls(POST_COMPLETION_ANNOTATION_TTL_S));
+        // After 10s, still visible at opacity 1.0.
+        for _ in 0..200 {
+            let _ = board.step_with_dirty(0.05);
+        }
+        assert_eq!(board.items().iter().find(|i| i.id == id).unwrap().opacity, 1.0);
+        // After 6 more seconds (16s total > 15s), item expires cleanly.
+        for _ in 0..120 {
+            let _ = board.step_with_dirty(0.05);
+        }
+        assert!(board.items().is_empty());
+    }
+
+    #[test]
+    fn draw_board_clear_viewport_geometry_keeps_answer_cards_and_frees_kept_slots() {
+        let mut board = DrawBoard::new();
+        board
+            .add(
+                DrawCommand {
+                    shape: DrawShape::Box,
+                    target_rect: Some(Rect::new(10.0, 10.0, 100.0, 100.0)),
+                    from: None,
+                    to: None,
+                    element: None,
+                    step_number: None,
+                    text: Some("diagram".into()),
+                    color: None,
+                    keep: true,
+                },
+                &[],
+            )
+            .unwrap();
+        board
+            .add(
+                DrawCommand {
+                    shape: DrawShape::Arrow,
+                    target_rect: None,
+                    from: Some(Point::new(200.0, 200.0)),
+                    to: Some(Point::new(110.0, 110.0)),
+                    element: None,
+                    step_number: None,
+                    text: Some("fig 1".into()),
+                    color: None,
+                    keep: true,
+                },
+                &[],
+            )
+            .unwrap();
+        let ans_id = board
+            .add(
+                DrawCommand {
+                    shape: DrawShape::Answer,
+                    target_rect: Some(Rect::new(40.0, 40.0, 240.0, 80.0)),
+                    from: None,
+                    to: None,
+                    element: None,
+                    step_number: None,
+                    text: Some("summary".into()),
+                    color: None,
+                    keep: true,
+                },
+                &[],
+            )
+            .unwrap();
+        assert!(board.clear_viewport_geometry());
+        assert_eq!(board.items().len(), 1);
+        assert_eq!(board.items()[0].id, ans_id);
+        assert!(!board.clear_viewport_geometry());
+        // Freed kept slots must allow filling back up to MAX_KEPT_ANNOTATIONS - 1.
+        for i in 0..(MAX_KEPT_ANNOTATIONS - 1) {
+            board.new_turn();
+            board
+                .add(
+                    DrawCommand {
+                        shape: DrawShape::Ellipse,
+                        target_rect: Some(Rect::new(i as f64 * 10.0, 20.0, 30.0, 20.0)),
+                        from: None,
+                        to: None,
+                        element: None,
+                        step_number: None,
+                        text: None,
+                        color: None,
+                        keep: true,
+                    },
+                    &[],
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn buddy_snap_to_cancels_flight_and_respects_reduced_motion() {
+        let mut b = BuddyAnimator::new(Point::new(0.0, 0.0));
+        b.fly_to(Point::new(800.0, 600.0), false);
+        let mid = b.step(0.1, None);
+        assert!(mid.active_anim);
+        b.snap_to(Point::new(250.0, 180.0), true);
+        let snapped = b.step(0.016, None);
+        assert_eq!(snapped.pos, Point::new(250.0, 180.0));
+        assert_eq!(snapped.tilt_deg, 0.0);
+        assert_eq!(snapped.scale, 1.0);
+        assert!(snapped.ripple.is_some());
+        assert!(snapped.trail.is_empty());
+
+        let mut rm = BuddyAnimator::new(Point::new(0.0, 0.0));
+        rm.reduced_motion = true;
+        rm.snap_to(Point::new(120.0, 90.0), true);
+        assert!(rm.step(0.016, None).ripple.is_none());
     }
 }

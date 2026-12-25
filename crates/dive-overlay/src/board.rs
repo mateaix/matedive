@@ -6,6 +6,7 @@ pub const MAX_ACTIVE_ANNOTATIONS: usize = 24;
 pub const MAX_KEPT_ANNOTATIONS: usize = 8;
 pub const HIT_STROKE_BAND_PT: f64 = 12.0;
 pub const DEFAULT_ANNOTATION_TTL_S: f64 = 8.0;
+pub const POST_COMPLETION_ANNOTATION_TTL_S: f64 = 15.0;
 pub const ANSWER_ANNOTATION_TTL_S: f64 = 14.0;
 pub const ANNOTATION_FADE_OUT_S: f64 = 0.6;
 
@@ -289,6 +290,7 @@ pub struct DrawBoard {
     items: Vec<AnnotationItem>,
     budget: DrawBudget,
     next_id: u64,
+    ttl_paused: bool,
 }
 
 impl DrawBoard {
@@ -302,6 +304,48 @@ impl DrawBoard {
 
     pub fn new_turn(&mut self) {
         self.budget.new_turn();
+    }
+
+    /// Pauses or resumes TTL countdown on ephemeral (non-`keep`) annotations.
+    /// Stroke-in animations still play while paused so drawings appear immediately.
+    pub fn set_ttl_paused(&mut self, paused: bool) {
+        self.ttl_paused = paused;
+    }
+
+    pub fn is_ttl_paused(&self) -> bool {
+        self.ttl_paused
+    }
+
+    /// Extends every non-`keep` annotation's remaining TTL to at least `min_ttl_s`
+    /// and restores full opacity so users have a comfortable reading window on completion.
+    pub fn refresh_ephemeral_ttls(&mut self, min_ttl_s: f64) -> bool {
+        let floor = if min_ttl_s.is_finite() { min_ttl_s.max(0.0) } else { 0.0 };
+        let mut changed = false;
+        for item in &mut self.items {
+            if let Some(rem) = item.ttl_remaining_s.as_mut() {
+                let next = (*rem).max(floor);
+                if (next - *rem).abs() > f64::EPSILON || item.opacity < 1.0 {
+                    *rem = next;
+                    item.opacity = 1.0;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Removes screen-space geometric annotations (`Box`/`Arrow`/`Ellipse`/`Circle`/`Highlight`/`Line`/`Step`/`Label`/`Text`)
+    /// after viewport shifts (`Scroll`/`Open`) while preserving pure text `Card`/`Answer` overlays.
+    /// Recalculates `kept_used` so freed `keep` slots become immediately reusable.
+    pub fn clear_viewport_geometry(&mut self) -> bool {
+        let before = self.items.len();
+        self.items.retain(|i| matches!(i.shape, DrawShape::Card | DrawShape::Answer));
+        if self.items.len() != before {
+            self.budget.kept_used = self.items.iter().filter(|i| i.keep).count();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn add(
@@ -426,7 +470,9 @@ impl DrawBoard {
                 animating = true;
                 visual_changed = true;
             }
-            if let Some(rem) = item.ttl_remaining_s.as_mut() {
+            if !self.ttl_paused
+                && let Some(rem) = item.ttl_remaining_s.as_mut()
+            {
                 *rem = (*rem - clamped_dt).max(0.0);
                 if *rem <= 0.0 {
                     item.opacity = 0.0;

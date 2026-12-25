@@ -8,12 +8,16 @@ use dive_action::{
 use dive_capture::{CaptureScope, TargetBinding};
 #[cfg(any(target_os = "macos", test))]
 use dive_protocol::MouseButton;
-#[cfg(target_os = "macos")]
 use dive_protocol::Point;
 use dive_protocol::{Mode, ObservedVia, Platform};
 use dive_safety::EVENT_TAG;
 use parking_lot::Mutex;
 use std::sync::Arc;
+
+/// Optional callback invoked with global Quartz logical coordinates and `is_click_down`
+/// during live `Mode::Drive` HID pointer events so the AI cursor tracks OS motion in lockstep.
+/// Returning `false` aborts any remaining `Move` glide steps immediately (e.g. kill-switch or takeover).
+pub type PointerObserver = Arc<dyn Fn(Point, bool) -> bool + Send + Sync>;
 
 /// Native macOS input executor supporting:
 /// - `DryRun` (no OS calls)
@@ -24,6 +28,7 @@ pub struct MacInput {
     ax: Arc<MacAccessibility>,
     target: Mutex<CaptureScope>,
     last_mouse_down_mode: Mutex<Option<(Mode, Option<TargetBinding>)>>,
+    pointer_observer: Option<PointerObserver>,
 }
 
 impl MacInput {
@@ -32,7 +37,13 @@ impl MacInput {
             ax,
             target: Mutex::new(CaptureScope::FullScreen),
             last_mouse_down_mode: Mutex::new(None),
+            pointer_observer: None,
         }
+    }
+
+    pub fn with_pointer_observer(mut self, observer: PointerObserver) -> Self {
+        self.pointer_observer = Some(observer);
+        self
     }
 }
 
@@ -115,6 +126,8 @@ impl InputBackend for MacInput {
                                     next_is_mouse_down,
                                     false,
                                     false,
+                                    false,
+                                    None,
                                 )?;
                                 match other {
                                     PlannedEvent::MouseDown { .. } => {
@@ -175,6 +188,8 @@ impl InputBackend for MacInput {
                                     next_is_mouse_down,
                                     matches!(scope, CaptureScope::FullScreen),
                                     false,
+                                    matches!(scope, CaptureScope::FullScreen),
+                                    self.pointer_observer.as_ref(),
                                 )?;
                                 match other {
                                     PlannedEvent::MouseDown { .. } => {
@@ -241,8 +256,16 @@ impl InputBackend for MacInput {
                 Vec::new()
             };
             for (ev, pid_opt) in &plan {
-                let _ =
-                    post_cg_event(ev, pid_opt.map(|p| (p, wins.as_slice())), 0, false, false, true);
+                let _ = post_cg_event(
+                    ev,
+                    pid_opt.map(|p| (p, wins.as_slice())),
+                    0,
+                    false,
+                    false,
+                    true,
+                    false,
+                    None,
+                );
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -424,6 +447,7 @@ pub(crate) fn compute_click_states(events: &[PlannedEvent]) -> Vec<i64> {
 }
 
 #[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
 fn post_cg_event(
     ev: &PlannedEvent,
     pid_target: Option<(u32, &[crate::windows::WindowInfo])>,
@@ -431,6 +455,8 @@ fn post_cg_event(
     next_is_mouse_down: bool,
     activate_foreground: bool,
     is_cleanup: bool,
+    allow_glide: bool,
+    pointer_observer: Option<&PointerObserver>,
 ) -> Result<(), String> {
     match ev {
         PlannedEvent::WaitMs { ms } => {
@@ -527,15 +553,60 @@ fn post_cg_event(
         ),
     };
 
+    let sync_obs = if pid_target.is_none() && !is_cleanup { pointer_observer } else { None };
     match ev {
         PlannedEvent::Move { x, y } => {
-            if let Some(e) = CGEvent::new_mouse_event(
-                Some(&src),
-                CGEventType::MouseMoved,
-                CGPoint::new(*x, *y),
-                CGMouseButton::Left,
-            ) {
+            let mut glided = false;
+            if allow_glide
+                && let Some(obs) = sync_obs
+                && let Some(cur) = crate::window::current_mouse_location_quartz()
+                && cur.x.is_finite()
+                && cur.y.is_finite()
+                && x.is_finite()
+                && y.is_finite()
+            {
+                let d = ((x - cur.x).powi(2) + (y - cur.y).powi(2)).sqrt();
+                if d > 12.0 {
+                    glided = true;
+                    const STEPS: usize = 6;
+                    for i in 1..=STEPS {
+                        let t = i as f64 / STEPS as f64;
+                        let ease = 1.0 - (1.0 - t).powi(3);
+                        let px = cur.x + (x - cur.x) * ease;
+                        let py = cur.y + (y - cur.y) * ease;
+                        let pt = Point::new(px, py);
+                        if !obs(pt, false) {
+                            return Err("interrupted during pointer glide".to_string());
+                        }
+                        if let Some(e) = CGEvent::new_mouse_event(
+                            Some(&src),
+                            CGEventType::MouseMoved,
+                            CGPoint::new(px, py),
+                            CGMouseButton::Left,
+                        ) {
+                            send(&e, Some(pt))?;
+                        }
+                        if i < STEPS {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                    }
+                    if next_is_mouse_down {
+                        std::thread::sleep(std::time::Duration::from_millis(8));
+                    }
+                }
+            }
+            if !glided
+                && let Some(e) = CGEvent::new_mouse_event(
+                    Some(&src),
+                    CGEventType::MouseMoved,
+                    CGPoint::new(*x, *y),
+                    CGMouseButton::Left,
+                )
+            {
                 send(&e, Some(Point::new(*x, *y)))?;
+                if let Some(obs) = sync_obs {
+                    let _ = obs(Point::new(*x, *y), false);
+                }
                 if next_is_mouse_down {
                     std::thread::sleep(std::time::Duration::from_millis(8));
                 }
@@ -552,6 +623,9 @@ fn post_cg_event(
                     );
                 }
                 send(&e, Some(Point::new(*x, *y)))?;
+                if let Some(obs) = sync_obs {
+                    let _ = obs(Point::new(*x, *y), true);
+                }
                 std::thread::sleep(std::time::Duration::from_millis(12));
             }
         }
@@ -559,6 +633,9 @@ fn post_cg_event(
             let (mb, _, drag, _) = map_btn(*button);
             if let Some(e) = CGEvent::new_mouse_event(Some(&src), drag, CGPoint::new(*x, *y), mb) {
                 send(&e, Some(Point::new(*x, *y)))?;
+                if let Some(obs) = sync_obs {
+                    let _ = obs(Point::new(*x, *y), false);
+                }
                 std::thread::sleep(std::time::Duration::from_millis(12));
             }
         }
@@ -580,6 +657,9 @@ fn post_cg_event(
                     );
                 }
                 send(&e, Some(Point::new(target_pt.x, target_pt.y)))?;
+                if let Some(obs) = sync_obs {
+                    let _ = obs(Point::new(target_pt.x, target_pt.y), false);
+                }
                 if !is_cleanup {
                     std::thread::sleep(std::time::Duration::from_millis(18));
                 }
@@ -597,6 +677,9 @@ fn post_cg_event(
             ) {
                 CGEvent::set_location(Some(&e), CGPoint::new(*x, *y));
                 send(&e, Some(Point::new(*x, *y)))?;
+                if let Some(obs) = sync_obs {
+                    let _ = obs(Point::new(*x, *y), false);
+                }
             }
         }
         PlannedEvent::TypeChunk { text, .. } => {

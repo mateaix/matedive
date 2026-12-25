@@ -294,6 +294,24 @@ impl BuddyAnimator {
         self.flight = Some((Flight::new(start, target, self.flight_speed), 0.0));
     }
 
+    /// Snaps the cursor directly to a live OS pointer sample without queuing a separate
+    /// Bezier flight animation, keeping the AI drop icon lockstep-aligned with physical motion.
+    pub fn snap_to(&mut self, target: Point, emit_ripple: bool) {
+        if !is_finite_point(target) {
+            return;
+        }
+        self.spring.pos = target;
+        self.spring.vel = Point::new(0.0, 0.0);
+        self.home = target;
+        self.flight = None;
+        self.is_preview = false;
+        self.tilt_deg = 0.0;
+        self.scale = 1.0;
+        if emit_ripple && !self.reduced_motion {
+            self.ripple_state = Some((target, 0.0));
+        }
+    }
+
     pub fn cancel_preview(&mut self) {
         if self.is_preview {
             self.is_preview = false;

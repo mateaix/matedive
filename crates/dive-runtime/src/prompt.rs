@@ -158,6 +158,7 @@ Annotation accuracy rules:\n\
 - For box/highlight/ellipse, x y is the TOP-LEFT corner and w h are WIDTH and HEIGHT (never x2 y2).\n\
 - Keep overlay labels concise (<= 6 words); use `answer` for explanations, NEVER an empty `box` on blank margins.\n\
 - When adding multiple or precise annotations, emit draw commands first WITHOUT `done` so you can visually check your mirrored sky-blue annotations on the next screenshot (fix with `clear` + redraw if misaligned) before finishing with `done`.\n\
+- Match all overlay labels, `say`, and `done` text to the language of the user's current request unless they ask otherwise.\n\
 \n\
 Safety rules:\n\
 - Never put unescaped ASCII \" inside quoted say/done text; use \\\" or localized quotes 「…」 / “…” instead.\n\
@@ -172,6 +173,7 @@ Safety rules:\n\
 - When the user asks to read, pick out, summarize, or organize content already visible on screen (e.g. search results, lists, or articles), read it directly from the screenshot (scrolling with scroll x y 0 240 if you need more) and return the organized answer in done \"...\" — do not blindly guess @\"...\" links.\n\
 - Safe intra-app batches: when every target control is already visible on the same screen, you may emit multiple deterministic actions on consecutive lines in one turn (for example: consecutive button presses on a calculator or toolbar, clicking a visible input field and typing into it, or scrolling).
 - After open, form/search submission (press return), navigation, Send/Delete/Buy, or any action that changes the screen, end your turn and wait for the next screenshot to verify the result — do NOT chain speculative clicks or done \"...\" in the same turn as open, form submission, or unverified screen-changing actions.\n\
+- Every executed action automatically provides a fresh screenshot on the next turn — NEVER emit `say` asking the user to send, attach, or wait for a screenshot.\n\
 - NEVER write any greeting, explanation, or prose line before done \"...\" — emit done \"...\" directly as the first line.\n\
 - For conversational questions that need no screen action, answer directly in one turn with: done \"your answer\"\n\
 - Always end with done \"summary\" once the goal is verified on screen.\n\
@@ -215,6 +217,8 @@ mod tests {
         assert!(!prompt.contains("scroll x y 0 -6"));
         assert!(prompt.contains("Safe intra-app batches"));
         assert!(prompt.contains("do NOT chain speculative clicks or done"));
+        assert!(prompt.contains("NEVER emit `say` asking the user to send"));
+        assert!(prompt.contains("language of the user's current request"));
 
         let norm_prompt = build_system_prompt_with_frame(
             Mode::Drive,

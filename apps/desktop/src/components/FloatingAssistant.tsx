@@ -98,6 +98,11 @@ const MODES: Array<{ id: string; labelKey: string }> = [
   { id: 'drive', labelKey: 'mode.drive' },
 ];
 
+function shouldExpandReply(replyText?: string | null): boolean {
+  const trimmed = replyText?.trim() ?? '';
+  return trimmed.length > 160 || trimmed.includes('\n');
+}
+
 export function FloatingAssistant() {
   const { locale, setLocale, t, locales } = useI18n();
   const [status, setStatus] = useState<RuntimeStatus | null>(null);
@@ -809,7 +814,7 @@ export function FloatingAssistant() {
           if (
             outcome.tone === 'error' ||
             outcome.action !== null ||
-            (res.reply_text?.trim().length ?? 0) > 0 ||
+            shouldExpandReply(res.reply_text) ||
             !isDriveMode
           ) {
             setExpanded(true);
@@ -823,13 +828,10 @@ export function FloatingAssistant() {
         setOutputTone(outcome.tone);
         setOutput(outcome.text);
         setOutputAction(outcome.action);
-        const trimmedReply = res.reply_text?.trim() ?? '';
-        const needsExpandedReply =
-          trimmedReply.length > 160 || trimmedReply.includes('\n');
         if (
           isFailure ||
           res.status === 'NeedsConfirm' ||
-          needsExpandedReply ||
+          shouldExpandReply(res.reply_text) ||
           statusRef.current?.mode === 'dry-run'
         ) {
           setExpanded(true);
@@ -1529,7 +1531,7 @@ export function FloatingAssistant() {
           if (
             outcome.tone === 'error' ||
             outcome.action !== null ||
-            (res.reply_text?.trim().length ?? 0) > 0
+            shouldExpandReply(res.reply_text)
           ) {
             setExpanded(true);
             setDeckTab('session');

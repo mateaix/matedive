@@ -131,6 +131,9 @@ pub enum HarnessEvent {
     DrawRequested {
         cmd: dive_protocol::DrawCommand,
     },
+    /// Emitted after an executed `Open` or significant `Scroll` (`>= 24px`) so hosts clear
+    /// stale screen-space geometric annotations before they drift across new content.
+    ViewportShifted,
     SpeakRequested {
         text: String,
     },
@@ -199,6 +202,7 @@ struct TurnExecState<'a> {
     draw_only_refused: &'a mut bool,
     retype_refused: &'a mut bool,
     any_open: &'a mut bool,
+    any_scroll: &'a mut bool,
     can_defer_turn: bool,
     last_turn_pointer: &'a mut Option<dive_capture::PointerMarker>,
     active_overlays: &'a mut Vec<dive_capture::MirroredOverlay>,
@@ -1436,6 +1440,25 @@ impl Brain {
             if rec.command.is_mutating() {
                 state.turn_mutating_cmds.push(rec.command.clone());
             }
+            let is_real_effect = !matches!(
+                rec.via,
+                Some(dive_protocol::ObservedVia::DryRun | dive_protocol::ObservedVia::Overlay)
+            );
+            let viewport_shifted = is_real_effect
+                && match &rec.command {
+                    Command::Open { .. } => true,
+                    Command::Scroll { dx, dy, .. } => {
+                        dx.is_finite() && dy.is_finite() && (dx.abs() >= 24.0 || dy.abs() >= 24.0)
+                    }
+                    _ => false,
+                };
+            if viewport_shifted {
+                state.active_overlays.clear();
+                self.emit(HarnessEvent::ViewportShifted);
+                if matches!(rec.command, Command::Scroll { .. }) {
+                    *state.any_scroll = true;
+                }
+            }
             record_visual_feedback(
                 &rec.command,
                 state.frame,
@@ -1701,6 +1724,30 @@ impl Brain {
                                 }
                                 if is_mut {
                                     state.turn_mutating_cmds.push(resolved.command.clone());
+                                }
+                                let is_real_effect = !matches!(
+                                    resolved.via,
+                                    Some(
+                                        dive_protocol::ObservedVia::DryRun
+                                            | dive_protocol::ObservedVia::Overlay
+                                    )
+                                );
+                                let viewport_shifted = is_real_effect
+                                    && match &resolved.command {
+                                        Command::Open { .. } => true,
+                                        Command::Scroll { dx, dy, .. } => {
+                                            dx.is_finite()
+                                                && dy.is_finite()
+                                                && (dx.abs() >= 24.0 || dy.abs() >= 24.0)
+                                        }
+                                        _ => false,
+                                    };
+                                if viewport_shifted {
+                                    state.active_overlays.clear();
+                                    self.emit(HarnessEvent::ViewportShifted);
+                                    if matches!(resolved.command, Command::Scroll { .. }) {
+                                        *state.any_scroll = true;
+                                    }
                                 }
                                 record_visual_feedback(
                                     &resolved.command,
@@ -2271,6 +2318,7 @@ impl Brain {
             let mut any_draw = false;
             let mut any_say = false;
             let mut any_open = false;
+            let mut any_scroll = false;
             let mut executed_count = 0usize;
             let mut turn_mutating_cmds = Vec::new();
             let can_defer_turn = self.verify_after_mutation
@@ -2483,6 +2531,7 @@ impl Brain {
                                 draw_only_refused: &mut draw_only_refused,
                                 retype_refused: &mut retype_refused,
                                 any_open: &mut any_open,
+                                any_scroll: &mut any_scroll,
                                 can_defer_turn,
                                 last_turn_pointer: &mut last_turn_pointer,
                                 active_overlays: &mut active_overlays,
@@ -2797,6 +2846,7 @@ impl Brain {
                                 draw_only_refused: &mut draw_only_refused,
                                 retype_refused: &mut retype_refused,
                                 any_open: &mut any_open,
+                                any_scroll: &mut any_scroll,
                                 can_defer_turn,
                                 last_turn_pointer: &mut last_turn_pointer,
                                 active_overlays: &mut active_overlays,
@@ -2947,6 +2997,8 @@ impl Brain {
             {
                 let effective_settle = if any_open {
                     self.settle_delay.max(Duration::from_millis(700))
+                } else if any_scroll {
+                    self.settle_delay.max(Duration::from_millis(350))
                 } else {
                     self.settle_delay
                 };

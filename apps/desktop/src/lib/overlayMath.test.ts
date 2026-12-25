@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   BOTTOM_DOCK_SAFE_CLEARANCE_PX,
   clampOverlayPill,
+  computeAnnotationChipPosition,
   computeChordToastPosition,
   computeHudLayoutMode,
   computeStopPillPosition,
@@ -274,5 +275,86 @@ describe('overlay math helpers', () => {
         },
       }),
     ).toBe(true);
+  });
+
+  it('anchors arrow label chips behind the arrow tail and boxes above top-left', () => {
+    // Arrow pointing left from (600, 300) toward (400, 300): tail extends right.
+    const arrowRight = computeAnnotationChipPosition(
+      {
+        shape: 'arrow',
+        rect: { x: 400, y: 299, w: 200, h: 2 },
+        from: { x: 600, y: 300 },
+        to: { x: 400, y: 300 },
+      },
+      1280,
+      800,
+    );
+    expect(arrowRight.x).toBeGreaterThan(600);
+    expect(arrowRight.y).toBeCloseTo(289, 3);
+
+    // Arrow pointing right from (300, 300) toward (500, 300): chip stays to the left of tail.
+    const arrowLeft = computeAnnotationChipPosition(
+      {
+        shape: 'arrow',
+        rect: { x: 300, y: 299, w: 200, h: 2 },
+        from: { x: 300, y: 300 },
+        to: { x: 500, y: 300 },
+      },
+      1280,
+      800,
+    );
+    expect(arrowLeft.x + 260).toBeLessThan(300);
+
+    // Box places chip above top-left corner and clamps inside viewport.
+    const boxPos = computeAnnotationChipPosition(
+      { shape: 'box', rect: { x: 100, y: 200, w: 300, h: 200 }, from: null, to: null },
+      1280,
+      800,
+    );
+    expect(boxPos).toEqual({ x: 100, y: 174 });
+
+    // Degenerate zero-length arrow, NaN coords, tall chip, and narrow viewport stay finite and bounded.
+    const zeroArrow = computeAnnotationChipPosition(
+      {
+        shape: 'arrow',
+        rect: null,
+        from: { x: 200, y: 790 },
+        to: { x: 200, y: 790 },
+      },
+      1280,
+      800,
+      120,
+      40,
+    );
+    expect(zeroArrow.y).toBe(800 - 40 - 8);
+    expect(Number.isFinite(zeroArrow.x)).toBe(true);
+
+    const nanArrow = computeAnnotationChipPosition(
+      {
+        shape: 'arrow',
+        rect: null,
+        from: { x: Number.NaN, y: 100 },
+        to: { x: 100, y: 100 },
+      },
+      200,
+      150,
+    );
+    expect(Number.isFinite(nanArrow.x) && Number.isFinite(nanArrow.y)).toBe(true);
+    expect(nanArrow.x).toBeGreaterThanOrEqual(8);
+    expect(nanArrow.y).toBeGreaterThanOrEqual(8);
+
+    const verticalArrow = computeAnnotationChipPosition(
+      {
+        shape: 'arrow',
+        rect: null,
+        from: { x: 100, y: 400 },
+        to: { x: 100, y: 200 },
+      },
+      1280,
+      800,
+      100,
+      22,
+    );
+    expect(verticalArrow.y).toBeGreaterThan(395);
   });
 });

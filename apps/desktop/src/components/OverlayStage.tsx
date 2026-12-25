@@ -6,6 +6,7 @@ import { useI18n } from '../i18n';
 import { DIVE_MARK_PATH } from '../lib/brandGeometry';
 import {
   clampOverlayPill,
+  computeAnnotationChipPosition,
   computeChordToastPosition,
   computeStopPillPosition,
   computeSubtitleBottomOffset,
@@ -104,15 +105,16 @@ function drawDiveCursor(
         ctx.strokeStyle = color;
         ctx.lineWidth = 2;
         ctx.beginPath();
-        ctx.arc(snap.pos.x + 3, snap.pos.y - 7, r, 0, Math.PI * 2);
+        ctx.arc(snap.pos.x, snap.pos.y - 10, r, 0, Math.PI * 2);
         ctx.stroke();
         ctx.restore();
       }
     }
   }
 
-  const breathScale = reducedMotion ? 1 : 1 + snap.breath_phase * 0.035;
-  const breathLift = reducedMotion ? 0 : -1.5 * snap.breath_phase;
+  const lockPointerTip = snap.state === 'working' || snap.state === 'holding';
+  const breathScale = reducedMotion || lockPointerTip ? 1 : 1 + snap.breath_phase * 0.035;
+  const breathLift = reducedMotion || lockPointerTip ? 0 : -1.5 * snap.breath_phase;
   const shakeX = reducedMotion ? 0 : snap.shake_x;
   const totalScale = snap.scale * breathScale;
 
@@ -125,9 +127,8 @@ function drawDiveCursor(
   // Blur must stay zero even while working, listening, or animating.
   ctx.shadowBlur = 0;
   ctx.save();
-  // Put the new downward tip at the old companion's (3, 3) hotspot, so the
-  // brand change cannot make the indicated target drift from the action point.
-  ctx.translate(3, 3);
+  // Align the downward tip directly onto (0, 0) so the AI drop matches the exact
+  // OS pointer hotspot without a visual offset.
   ctx.scale(28 / 120, 28 / 120);
   ctx.translate(-96, -140);
   const fill = ctx.createLinearGradient(47, 54, 106, 140);
@@ -149,7 +150,7 @@ function drawDiveCursor(
     ctx.strokeStyle = '#d5ffff';
     ctx.lineWidth = 1.5;
     ctx.beginPath();
-    ctx.arc(3, -7, 5, phase * Math.PI * 2, phase * Math.PI * 2 + 1.4);
+    ctx.arc(0, -10, 5, phase * Math.PI * 2, phase * Math.PI * 2 + 1.4);
     ctx.stroke();
   }
 
@@ -711,16 +712,8 @@ export function OverlayStage() {
         }
 
         if (!ann.text) return null;
-        const annPos = clampOverlayPill(
-          ann.rect.x,
-          ann.rect.y - 24,
-          260,
-          22,
-          viewport.w,
-          viewport.h,
-          0,
-          0,
-        );
+        const estChipW = Math.min(260, Math.max(64, ann.text.length * 8 + 42));
+        const annPos = computeAnnotationChipPosition(ann, viewport.w, viewport.h, estChipW, 22);
         return (
           <div
             key={ann.id}

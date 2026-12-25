@@ -379,6 +379,29 @@ impl OverlayController {
         self.snapshot()
     }
 
+    /// Snaps the overlay AI cursor directly to a live OS Quartz pointer location
+    /// so physical mouse moves/drags/clicks and the overlay drop stay lockstep-aligned.
+    pub fn sync_pointer_global(&self, global_pt: Point, emit_ripple: bool) {
+        if !global_pt.x.is_finite() || !global_pt.y.is_finite() {
+            return;
+        }
+        let updated = {
+            let mut s = self.inner.lock();
+            if matches!(s.buddy.state(), BuddyVisualState::Error | BuddyVisualState::Holding) {
+                return;
+            }
+            let local = global_to_local_pt(&s.active_display, global_pt);
+            s.spatial_active = true;
+            s.state_dirty = true;
+            s.buddy.set_state(BuddyVisualState::Working);
+            s.buddy.snap_to(local, emit_ripple);
+            true
+        };
+        if updated {
+            self.wake_loop();
+        }
+    }
+
     pub fn set_state(&self, state: BuddyVisualState, bubble: Option<String>) -> OverlaySnapshot {
         {
             let mut s = self.inner.lock();
@@ -495,6 +518,51 @@ impl OverlayController {
         s.state_dirty = true;
         drop(s);
         self.wake_loop();
+    }
+
+    pub fn clear_viewport_geometry(&self) {
+        let changed = {
+            let mut s = self.inner.lock();
+            let removed = s.board.clear_viewport_geometry();
+            if removed {
+                s.state_dirty = true;
+            }
+            removed
+        };
+        if changed {
+            self.wake_loop();
+        }
+    }
+
+    pub fn set_annotation_ttl_paused(&self, paused: bool) {
+        let changed = {
+            let mut s = self.inner.lock();
+            let prev = s.board.is_ttl_paused();
+            s.board.set_ttl_paused(paused);
+            if prev != paused {
+                s.state_dirty = true;
+                true
+            } else {
+                false
+            }
+        };
+        if changed && !paused {
+            self.wake_loop();
+        }
+    }
+
+    pub fn refresh_ephemeral_annotation_ttls(&self, min_ttl_s: f64) {
+        let changed = {
+            let mut s = self.inner.lock();
+            let ok = s.board.refresh_ephemeral_ttls(min_ttl_s);
+            if ok {
+                s.state_dirty = true;
+            }
+            ok
+        };
+        if changed {
+            self.wake_loop();
+        }
     }
 
     pub fn cancel_confirm(&self, reason: &str) {

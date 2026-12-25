@@ -392,3 +392,46 @@ export function shouldDrawBuddyCursor(snap: OverlaySnapshot): boolean {
 export function isTauriHost(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
+
+/**
+ * Anchors an annotation's label chip outside the target geometry:
+ * - For `arrow`/`line` with `from` and `to`, places the chip behind the arrow tail (`from`)
+ *   so it never overlaps the arrowhead target or adjacent boxes.
+ * - For other shapes (`box`/`highlight`/`circle`/`ellipse`), places it above top-left.
+ */
+export function computeAnnotationChipPosition(
+  ann: Pick<AnnotationItem, 'shape' | 'rect' | 'from' | 'to'>,
+  viewportW: number,
+  viewportH: number,
+  chipW = 260,
+  chipH = 22,
+): Point {
+  const safeW = Number.isFinite(viewportW) && viewportW > 0 ? viewportW : 1280;
+  const safeH = Number.isFinite(viewportH) && viewportH > 0 ? viewportH : 800;
+  if (
+    (ann.shape === 'arrow' || ann.shape === 'line') &&
+    ann.from &&
+    ann.to &&
+    Number.isFinite(ann.from.x) &&
+    Number.isFinite(ann.from.y) &&
+    Number.isFinite(ann.to.x) &&
+    Number.isFinite(ann.to.y)
+  ) {
+    const dx = ann.from.x - ann.to.x;
+    const dy = ann.from.y - ann.to.y;
+    const len = Math.hypot(dx, dy);
+    const ux = len > 1e-3 ? dx / len : 1;
+    const uy = len > 1e-3 ? dy / len : 0;
+    const tailX = ann.from.x + ux * 12;
+    const tailY = ann.from.y + uy * 12;
+    const desiredX = ux < -0.15 ? tailX - chipW : tailX;
+    const desiredY = tailY - chipH / 2;
+    return {
+      x: Math.max(8, Math.min(Math.max(8, safeW - chipW - 8), desiredX)),
+      y: Math.max(8, Math.min(Math.max(8, safeH - chipH - 8), desiredY)),
+    };
+  }
+  const rx = ann.rect?.x ?? 0;
+  const ry = ann.rect?.y ?? 0;
+  return clampOverlayPill(rx, ry - 26, chipW, chipH, safeW, safeH, 0, 0);
+}
