@@ -6578,4 +6578,127 @@ mod tests {
         assert_eq!(rep_retype.status, RunStatus::Completed);
         assert_eq!(rep_retype.turns, 3);
     }
+
+    #[tokio::test]
+    async fn closed_loop_visual_feedback_annotates_next_turn_without_mutating_frame_ring() {
+        struct SolidJpegCapture {
+            jpeg: bytes::Bytes,
+        }
+        impl dive_capture::CaptureBackend for SolidJpegCapture {
+            fn displays(&self) -> Vec<dive_protocol::DisplayGeometry> {
+                vec![dive_protocol::DisplayGeometry {
+                    id: 1,
+                    width_pt: 320.0,
+                    height_pt: 200.0,
+                    scale: 1.0,
+                    origin: Point::new(0.0, 0.0),
+                }]
+            }
+            fn grab(
+                &self,
+                _scope: dive_capture::CaptureScope,
+            ) -> Result<dive_capture::Frame, String> {
+                Ok(dive_capture::Frame {
+                    seq: 1,
+                    width: 320,
+                    height: 200,
+                    captured_at: std::time::Instant::now(),
+                    display: Some(self.displays()[0].clone()),
+                    changed: true,
+                    changed_rect: None,
+                    jpeg: self.jpeg.clone(),
+                })
+            }
+        }
+        struct VisualCaptureProvider {
+            step: std::sync::atomic::AtomicUsize,
+            captured: parking_lot::Mutex<Vec<(String, bytes::Bytes)>>,
+        }
+        #[async_trait::async_trait]
+        impl Provider for VisualCaptureProvider {
+            fn name(&self) -> &str {
+                "visual-capture-fake"
+            }
+            fn is_offline(&self) -> bool {
+                true
+            }
+            fn coordinate_space(&self) -> CoordinateSpace {
+                CoordinateSpace::Pixel
+            }
+            async fn stream(&self, req: StreamRequest) -> Result<ProviderStream, ProviderError> {
+                let sys = req.messages[0].content.clone();
+                let img = req.images[0].jpeg.clone();
+                self.captured.lock().push((sys, img));
+                let idx = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let reply = if idx == 0 {
+                    "click 160 100\nbox 32 20 80 60 keep\n".to_string()
+                } else {
+                    "done \"verified\"\n".to_string()
+                };
+                Ok(Box::pin(futures_util::stream::iter(vec![
+                    Ok(StreamChunk::Plain(reply)),
+                    Ok(StreamChunk::Done { truncated: false }),
+                ])))
+            }
+        }
+
+        let rgb = vec![240u8; 320 * 200 * 3];
+        let mut raw_vec = Vec::new();
+        jpeg_encoder::Encoder::new(&mut raw_vec, 90)
+            .encode(&rgb, 320, 200, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+        let raw_jpeg = bytes::Bytes::from(raw_vec);
+
+        let mut backends = fake_backends();
+        backends.capture = Box::new(SolidJpegCapture { jpeg: raw_jpeg.clone() });
+        let gov = Arc::new(LocalGovernance::new(None));
+        let session = Arc::new(Session::new(backends, gov));
+        session.set_mode_with_consent(Mode::Drive, true).await.unwrap();
+        let provider = Arc::new(VisualCaptureProvider {
+            step: std::sync::atomic::AtomicUsize::new(0),
+            captured: parking_lot::Mutex::new(Vec::new()),
+        });
+
+        let rep = Brain::new(session.clone(), provider.clone(), 4)
+            .with_verify_after_mutation(false)
+            .with_settle_delay(Duration::ZERO)
+            .run("click center and highlight box")
+            .await
+            .unwrap();
+        assert_eq!(rep.status, RunStatus::Completed);
+        assert_eq!(rep.turns, 2);
+
+        let seen = provider.captured.lock();
+        assert_eq!(seen.len(), 2);
+        // Static visual-feedback legend present on both turns (KV-cache prefix stays invariant).
+        assert!(seen[0].0.contains("Visual feedback legend"));
+        assert!(seen[1].0.contains("Visual feedback legend"));
+        // Turn 1 sees raw frame; Turn 2 sees exact crosshair + mirrored sky-blue box JPEG.
+        assert_eq!(seen[0].1, raw_jpeg);
+        let expected_feedback = dive_capture::FrameFeedback {
+            pointer: Some(dive_capture::PointerMarker {
+                x: 160.0 / 320.0,
+                y: 100.0 / 200.0,
+                drag_from: None,
+            }),
+            overlays: vec![dive_capture::MirroredOverlay {
+                shape: dive_capture::MirroredShape::Rect {
+                    x: 32.0 / 320.0,
+                    y: 20.0 / 200.0,
+                    w: 80.0 / 320.0,
+                    h: 60.0 / 200.0,
+                },
+                color: [56, 189, 248],
+                keep: true,
+            }],
+        };
+        let expected_jpeg =
+            dive_capture::annotate_jpeg_for_model(&raw_jpeg, &expected_feedback, 78)
+                .unwrap()
+                .unwrap();
+        assert_ne!(seen[1].1, raw_jpeg);
+        assert_eq!(seen[1].1, expected_jpeg);
+        // Raw FrameRing buffer remains pristine and unmutated.
+        assert_eq!(session.frames.latest().unwrap().jpeg, raw_jpeg);
+    }
 }

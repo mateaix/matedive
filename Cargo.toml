@@ -87,7 +87,7 @@ jsonschema = "0.66.1"
 objc2 = "0.6.5"
 block2 = "0.6.2"
 dispatch2 = { version = "0.3.1", default-features = false, features = ["alloc", "objc2"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSGeometry", "NSArray", "NSString"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSGeometry", "NSArray", "NSEnumerator", "NSString"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSWindow", "NSScreen", "NSColor", "NSView", "NSResponder", "NSWorkspace", "NSRunningApplication", "NSPasteboard", "NSPasteboardItem", "objc2-core-foundation"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFBase", "CFString", "CFArray", "CFDictionary", "CFNumber", "CFData", "CFRunLoop", "CFCGTypes"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGImage", "CGDataProvider", "CGDirectDisplay", "CGWindow", "CGWindowLevel", "CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation", "CGColorSpace"] }
