@@ -1,0 +1,34 @@
+name: Feature Request
+description: Propose an improvement, new CLI/model preset, platform fix, or MCP workflow.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Motivation
+      description: What workflow is slow, broken, or missing today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: How should it work from a user perspective while keeping local-first safety intact?
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Desktop HUD / Overlay / Voice
+        - Model / Local CLI Integrations
+        - macOS Native Backend
+        - Windows Native Backend
+        - Linux Native Backend
+        - Safety & Governance
+        - MCP / Plugin / CLI
+        - Docs / Translations
+    validations:
+      required: false

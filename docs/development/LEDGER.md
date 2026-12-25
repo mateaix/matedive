@@ -2690,3 +2690,17 @@ Independent reviewer subagent (`R57 Grand Final Adversarial Reviewer`) initially
   - `cargo run -p dive-runtime --bin matedive-cli -- smoke`: **PASS**.
   - Signed & installed `/Applications/MateDive.app`: `TeamIdentifier=5C8T5KLB8W`, `SHA-256: 604361948995421c94197f92b50d25680af17d44da3e2c90c095861662401f8d`.
   - **Live macOS CU re-test** (`codex-cli`, exact prompt `"打开浏览器搜索今天最值得关注的AI大事记"`): `Completed` in `35.34s` / 3 turns, `saw_confirm=False` (`open(https://www.google.com/search)` → `wait(1500ms)` → `done(56 chars)`), visually verified live Google search results (`2026年12月25日 今日最值得关注的AI大事记 人工智能新闻`) in `search_retest_done.png`.
+
+### Growth, Positioning, Checksum-Verified Installer & 15s Social Hook Pass
+- **GitHub Metadata & Community Entry Points**:
+  - Updated `mateaix/matedive` repository description (positioning around pure Rust, zero Python/JVM, `<= 25ms` instant commands, Claude Code / Codex / Gemini CLI reuse, MCP), homepage (`v0.1.0` release), and 18 high-signal search topics (`rust`, `desktop-agent`, `computer-use`, `skydive`, `freefall`, `claude-code`, `codex`, `gemini-cli`, `mcp`, `tauri`, `local-first`, `voice-agent`, `ollama`, `ai-agent`, `macos`, `automation`, `open-source`, `privacy`).
+  - Added `.github/ISSUE_TEMPLATE/{bug_report.yml,feature_request.yml,config.yml}` (including private Security Advisories link).
+  - Opened community `help wanted` issues `#1` (Windows/Linux testing) and `#2` (macOS Intel build & local model matrix).
+- **1-Line Checksum-Verified Installer (`scripts/install.sh`)**:
+  - POSIX `/bin/sh`, no `sudo`, strict HTTPS (`--proto '=https' --tlsv1.2`), strict `MATEDIVE_VERSION` char/SemVer validation (rejects newline injection, consecutive dots, leading zeros), trailing-slash-stripped symlink checks, duplicate/conflicting `SHA256SUMS` detection (`conflict` flag in `awk` `END`), macOS `codesign --verify --deep --strict` + `Authority=Developer ID Application:` + pinned `TeamIdentifier=5C8T5KLB8W` + `/usr/sbin/spctl --assess --type exec`, `mktemp -d` staging/backup with terminating `INT`/`TERM` traps and atomic rollback.
+- **15s Social Hook Video & Refreshed GIF**:
+  - Rendered `video-studio/out/matedive-hook-15s-1080p.mp4` (0.58 MB, 15.00s, gitignored) via `video-studio/edit_hook_15s.py` from 100% real 4K captures (6 keyframes inspected).
+  - Updated `assets/demo/matedive-demo.gif` (`900,228` → `725,798` bytes, 720×405, 149 frames, ~15s).
+- **6-Language Root README Upgrade**:
+  - Sharpened above-the-fold positioning, direct macOS DMG download button, 1-line `install.sh` command, and trust strip (`Developer ID`, `SHA256SUMS`, password-manager masking, `Esc ×2`) across `README.md`, `README.zh-CN.md`, `README.zh-TW.md`, `README.ja.md`, `README.es.md`, and `README.ko.md` (exact 295-line parity).
+- **Independent Adversarial Review (`be6b7fb3-7027-440f-9bf8-1f5c06895e1d`)**: Round 1 returned `GO` for READMEs/templates/GIF and `NO-GO` for `scripts/install.sh` (4 P1s: weak/fail-open `codesign`, `MATEDIVE_VERSION` newline bypass, trailing-slash symlink bypass, non-terminating signal trap/missing rollback); all 4 P1s + P2s fixed (incl. `awk` `conflict` flag) and Round 2 returned **`GO`**.

@@ -14,17 +14,26 @@
 <h2 align="center">의도가, 움직임으로.</h2>
 
 <p align="center">
-  화면을 이해하고, 실제 앱 안에서 동작하며,<br />
-  통제권은 언제나 당신에게 남기는 Rust 기반 로컬 우선 데스크톱 에이전트.
+  <strong>순수 Rust, Python / JVM 없음.</strong> 자주 쓰는 명령은 모델 없이 목표 <code>&lt;= 25ms</code> p50.<br />
+  로그인된 <strong>Claude Code</strong>, <strong>Codex</strong>, <strong>Gemini CLI</strong>를 추가 API 키 없이 그대로 재사용.<br />
+  <strong>Ollama</strong> / <strong>LM Studio</strong>로 100% 오프라인 실행도 지원합니다.
 </p>
 
 <p align="center">
-  <a href="https://github.com/mateaix/matedive/releases/tag/v0.1.0"><strong>v0.1.0 다운로드</strong></a> ·
+  <a href="https://github.com/mateaix/matedive/releases/download/v0.1.0/MateDive_0.1.0_aarch64.dmg"><strong>macOS용 다운로드 (DMG)</strong></a> ·
+  <a href="https://github.com/mateaix/matedive/releases/tag/v0.1.0">Windows &amp; Linux</a> ·
   <a href="#빠른-시작">빠른 시작</a> ·
   <a href="#아키텍처">아키텍처</a> ·
   <a href="#안전과-제어">안전</a> ·
-  <a href="#모델-연동">모델</a> ·
   <a href="#라이선스">MIT 라이선스</a>
+</p>
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mateaix/matedive/main/scripts/install.sh | sh
+```
+
+<p align="center">
+  <sub>Developer ID 서명·공증 완료 (macOS arm64) · <a href="https://github.com/mateaix/matedive/releases/download/v0.1.0/SHA256SUMS"><code>SHA256SUMS</code></a> 검증 · <code>sudo</code> 불필요 · 캡처 전 비밀번호 관리자 마스킹 · 마우스 이동 또는 <code>Esc ×2</code>로 즉시 제어권 회수</sub>
 </p>
 
 ---
@@ -32,11 +41,11 @@
 ## 제품 미리 보기
 
 <p align="center">
-  <img src="assets/demo/matedive-demo.gif" alt="MateDive + Codex CLI macOS 실기 데모: Anthropic Building effective agents 탐색 및 화면 직접 박스 표시, 7턴 자전거 타는 새 그리기, 2048 전략 플레이(0 → 52), 클릭 시 즉시 제어권 회수" width="720" />
+  <img src="assets/demo/matedive-demo.gif" alt="MateDive + Codex CLI 15초 macOS 실기 하이라이트: Anthropic 문서 직접 박스 표시, 2048 플레이, 자전거 타는 새 그리기, 즉시 제어권 회수" width="720" />
 </p>
 
 <p align="center">
-  <sub>Codex CLI에 연결한 MateDive macOS 데스크톱 앱의 실제 녹화 편집본(모델 대기 시간 생략)입니다. Anthropic <em>Building effective agents</em> 문서를 스크롤하며 Workflows / Agents 핵심 개념에 화면 오버레이 박스를 표시하고, 7턴 동안 자전거 타는 새를 그린 뒤, 2048을 전략적으로 플레이(0 → 52)하며 클릭 시 즉시 일시정지되는 과정을 담았습니다. <a href="docs/public/media/matedive-demo.mp4">전체 60초 720p MP4 보기</a>(<a href="docs/README.md">온라인 문서 사이트</a>에서 MP4를 바로 재생합니다).</sub>
+  <sub>Codex CLI에 연결한 MateDive macOS 데스크톱 앱의 15초 하이라이트 편집본(모델 대기 시간 생략)입니다. Anthropic <em>Building effective agents</em> 문서 위 Workflows / Agents 오버레이 박스 표시, 2048 전략 플레이, 7턴 자전거 타는 새 그리기, 클릭 시 즉시 일시정지를 담았습니다. <a href="docs/public/media/matedive-demo.mp4">전체 60초 720p MP4 보기</a>(<a href="docs/README.md">온라인 문서 사이트</a>에서 MP4를 바로 재생합니다).</sub>
 </p>
 
 <details>

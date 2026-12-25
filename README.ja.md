@@ -14,17 +14,26 @@
 <h2 align="center">意図を、動きに。</h2>
 
 <p align="center">
-  画面を理解し、実際のアプリを操作し、<br />
-  主導権を常にあなたの手元に残す Rust 製・ローカルファーストのデスクトップエージェント。
+  <strong>純 Rust 製、Python / JVM 不要。</strong>定番コマンドはモデルを介さず目標 <code>&lt;= 25ms</code> p50。<br />
+  ログイン済みの <strong>Claude Code</strong>・<strong>Codex</strong>・<strong>Gemini CLI</strong> を追加 API キーなしで再利用。<br />
+  <strong>Ollama</strong> / <strong>LM Studio</strong> による完全オフライン運用にも対応。
 </p>
 
 <p align="center">
-  <a href="https://github.com/mateaix/matedive/releases/tag/v0.1.0"><strong>v0.1.0 をダウンロード</strong></a> ·
+  <a href="https://github.com/mateaix/matedive/releases/download/v0.1.0/MateDive_0.1.0_aarch64.dmg"><strong>macOS 版をダウンロード (DMG)</strong></a> ·
+  <a href="https://github.com/mateaix/matedive/releases/tag/v0.1.0">Windows &amp; Linux</a> ·
   <a href="#クイックスタート">クイックスタート</a> ·
   <a href="#アーキテクチャ">アーキテクチャ</a> ·
   <a href="#安全性と制御">安全性</a> ·
-  <a href="#モデル連携">モデル</a> ·
   <a href="#ライセンス">MIT ライセンス</a>
+</p>
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mateaix/matedive/main/scripts/install.sh | sh
+```
+
+<p align="center">
+  <sub>macOS arm64 Developer ID 署名・公証済み · <a href="https://github.com/mateaix/matedive/releases/download/v0.1.0/SHA256SUMS"><code>SHA256SUMS</code></a> 検証 · <code>sudo</code> 不要 · パスワード管理アプリを撮影前マスク · マウス操作または <code>Esc ×2</code> で即時引き継ぎ</sub>
 </p>
 
 ---
@@ -32,11 +41,11 @@
 ## 製品プレビュー
 
 <p align="center">
-  <img src="assets/demo/matedive-demo.gif" alt="MateDive + Codex CLI の macOS 実機デモ：Anthropic「Building effective agents」の閲覧と画面上の直接枠囲み、7 ターンでの自転車に乗る鳥の描画、2048 の戦略プレイ（0 → 52）、クリックによる即時引き継ぎ" width="720" />
+  <img src="assets/demo/matedive-demo.gif" alt="MateDive + Codex CLI の 15 秒 macOS 実機ハイライト：Anthropic 文書の直接枠囲み、2048 プレイ、自転車に乗る鳥の描画、即時引き継ぎ" width="720" />
 </p>
 
 <p align="center">
-  <sub>Codex CLI を接続した MateDive デスクトップアプリの macOS 実機録画（モデル待機時間を短縮）。Anthropic「Building effective agents」のスクロールと Workflows / Agents の画面上オーバーレイ枠囲み、7 ターンの多色ドローイング（自転車に乗る鳥）、2048 の戦略プレイ（0 → 52）、クリックでの即時一時停止を収録。<a href="docs/public/media/matedive-demo.mp4">フル 60 秒 720p MP4 を見る</a>（<a href="docs/README.md">オンラインドキュメント</a>では MP4 を直接再生できます）。</sub>
+  <sub>Codex CLI を接続した MateDive デスクトップアプリの macOS 実機録画（15 秒ハイライト・待機時間短縮）。Anthropic「Building effective agents」の画面上枠囲み、2048 戦略プレイ、7 ターンの自転車に乗る鳥の描画、クリックによる即時一時停止を収録。<a href="docs/public/media/matedive-demo.mp4">フル 60 秒 720p MP4 を見る</a>（<a href="docs/README.md">オンラインドキュメント</a>では MP4 を直接再生できます）。</sub>
 </p>
 
 <details>

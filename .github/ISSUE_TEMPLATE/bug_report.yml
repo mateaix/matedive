@@ -1,0 +1,57 @@
+name: Bug Report
+description: Report a crash, wrong action, permission issue, or unexpected behavior in MateDive.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please redact API keys, passwords, tokens, and personal screenshots before submitting.
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Operating System
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Windows (x64)
+        - Linux (X11)
+        - Linux (Wayland)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: MateDive Version
+      placeholder: v0.1.0
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model / CLI Backend
+      placeholder: e.g. Codex CLI, Claude Code CLI, Gemini CLI, Ollama (qwen2.5-vl), OpenAI API
+    validations:
+      required: false
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Set mode to Drive / Background / Guide / Dry-run
+        2. Run prompt "..."
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Behavior
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Redacted Doctor Output (optional)
+      description: Output of `matedive-cli doctor` (do not paste raw secrets or logs).
+      render: text

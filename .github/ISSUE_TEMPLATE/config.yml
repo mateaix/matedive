@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Releases & SHA256SUMS
+    url: https://github.com/mateaix/matedive/releases/tag/v0.1.0
+    about: Download v0.1.0 installers and verify SHA-256 checksums.
+  - name: Architecture Overview
+    url: https://github.com/mateaix/matedive/blob/main/docs/architecture/overview.md
+    about: Explore the 16-crate Rust workspace and safety boundaries.
+  - name: Report a Security Vulnerability
+    url: https://github.com/mateaix/matedive/security/advisories/new
+    about: Privately report security issues instead of opening a public issue.

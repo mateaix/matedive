@@ -14,17 +14,26 @@
 <h2 align="center">Tu intención, en marcha.</h2>
 
 <p align="center">
-  Un agente de escritorio nativo en Rust y local por defecto<br />
-  que entiende tu pantalla, actúa en apps reales y deja el control en tus manos.
+  <strong>Rust puro, sin Python ni JVM.</strong> Comandos locales instantáneos (objetivo <code>&lt;= 25ms</code> p50).<br />
+  Reutiliza tus sesiones de <strong>Claude Code</strong>, <strong>Codex</strong> o <strong>Gemini CLI</strong> sin claves API extra.<br />
+  O trabaja 100 % offline con <strong>Ollama</strong> / <strong>LM Studio</strong>.
 </p>
 
 <p align="center">
-  <a href="https://github.com/mateaix/matedive/releases/tag/v0.1.0"><strong>Descargar v0.1.0</strong></a> ·
+  <a href="https://github.com/mateaix/matedive/releases/download/v0.1.0/MateDive_0.1.0_aarch64.dmg"><strong>Descargar para macOS (DMG)</strong></a> ·
+  <a href="https://github.com/mateaix/matedive/releases/tag/v0.1.0">Windows y Linux</a> ·
   <a href="#inicio-rápido">Inicio rápido</a> ·
   <a href="#arquitectura">Arquitectura</a> ·
   <a href="#seguridad-y-control">Seguridad</a> ·
-  <a href="#integraciones-de-modelos">Modelos</a> ·
   <a href="#licencia">Licencia MIT</a>
+</p>
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mateaix/matedive/main/scripts/install.sh | sh
+```
+
+<p align="center">
+  <sub>Firmado y notarizado con Developer ID (macOS arm64) · Verificado con <a href="https://github.com/mateaix/matedive/releases/download/v0.1.0/SHA256SUMS"><code>SHA256SUMS</code></a> · Sin <code>sudo</code> · Gestores de contraseñas ocultos antes de capturar · Mueve el ratón o pulsa <code>Esc ×2</code> para retomar el control</sub>
 </p>
 
 ---
@@ -32,11 +41,11 @@
 ## Vista del producto
 
 <p align="center">
-  <img src="assets/demo/matedive-demo.gif" alt="Grabación real en macOS de MateDive con Codex CLI: lectura de Building effective agents de Anthropic con recuadros en pantalla, dibujo de un pájaro en bicicleta en 7 turnos, partida estratégica de 2048 (0 → 52) y toma de control instantánea" width="720" />
+  <img src="assets/demo/matedive-demo.gif" alt="Resumen real de 15 s en macOS de MateDive con Codex CLI: recuadros sobre Building effective agents de Anthropic, partida de 2048, dibujo de pájaro en bicicleta y toma de control instantánea" width="720" />
 </p>
 
 <p align="center">
-  <sub>Grabación real en macOS de la app de escritorio MateDive con Codex CLI sobre un fondo limpio (esperas del modelo recortadas). Muestra cuatro tareas reales: desplazamiento por <em>Building effective agents</em> de Anthropic con recuadros flotantes sobre Workflows / Agents, dibujo multicolor de un pájaro en bicicleta en 7 turnos, partida estratégica de 2048 (0 → 52) y pausa instantánea al hacer clic. <a href="docs/public/media/matedive-demo.mp4">Ver el MP4 completo de 60 s en 720p</a> (reproducido de forma nativa en el <a href="docs/README.md">sitio de documentación</a>).</sub>
+  <sub>Resumen de 15 segundos de grabaciones reales en macOS de MateDive + Codex CLI (esperas del modelo recortadas). Cuatro tareas reales: recuadros sobre Workflows / Agents en <em>Building effective agents</em> de Anthropic, partida estratégica de 2048, dibujo de un pájaro en bicicleta en 7 turnos y pausa instantánea al hacer clic. <a href="docs/public/media/matedive-demo.mp4">Ver el MP4 completo de 60 s en 720p</a> (reproducido de forma nativa en el <a href="docs/README.md">sitio de documentación</a>).</sub>
 </p>
 
 <details>

@@ -14,17 +14,26 @@
 <h2 align="center">Intent. In motion.</h2>
 
 <p align="center">
-  A Rust-native, local-first desktop agent that understands your screen,<br />
-  acts inside real apps, and leaves you in control.
+  <strong>Pure Rust, zero Python/JVM.</strong> Instant local commands (<code>&lt;= 25ms</code> p50 target).<br />
+  Reuse your logged-in <strong>Claude Code</strong>, <strong>Codex</strong>, or <strong>Gemini CLI</strong> — no extra API key required.<br />
+  Or go 100% offline with <strong>Ollama</strong> / <strong>LM Studio</strong>.
 </p>
 
 <p align="center">
-  <a href="https://github.com/mateaix/matedive/releases/tag/v0.1.0"><strong>Download v0.1.0</strong></a> ·
+  <a href="https://github.com/mateaix/matedive/releases/download/v0.1.0/MateDive_0.1.0_aarch64.dmg"><strong>Download for macOS (DMG)</strong></a> ·
+  <a href="https://github.com/mateaix/matedive/releases/tag/v0.1.0">Windows &amp; Linux</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#safety--control">Safety</a> ·
-  <a href="#model-integrations">Models</a> ·
   <a href="#license">MIT License</a>
+</p>
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mateaix/matedive/main/scripts/install.sh | sh
+```
+
+<p align="center">
+  <sub>Developer ID signed &amp; notarized (macOS arm64) · Verified against <a href="https://github.com/mateaix/matedive/releases/download/v0.1.0/SHA256SUMS"><code>SHA256SUMS</code></a> · No <code>sudo</code> · Password managers masked before capture · Move mouse or <code>Esc ×2</code> to take over</sub>
 </p>
 
 ---
@@ -32,11 +41,11 @@
 ## Product Preview
 
 <p align="center">
-  <img src="assets/demo/matedive-demo.gif" alt="MateDive real macOS showcase with Codex CLI: reading Anthropic's Building effective agents and boxing key concepts on screen, drawing a bicycle-riding bird, playing 2048 (0 → 52), and instant click takeover" width="720" />
+  <img src="assets/demo/matedive-demo.gif" alt="MateDive 15s real macOS showcase with Codex CLI: boxing concepts on Anthropic's Building effective agents, 2048 gameplay, bicycle-riding bird sketch, and instant click takeover" width="720" />
 </p>
 
 <p align="center">
-  <sub>Real macOS screen recording of MateDive driven by Codex CLI on a clean backdrop (idle model waits trimmed). Four live tasks: scrolling Anthropic's <em>Building effective agents</em> and drawing on-screen highlight boxes around Workflows / Agents, a 7-turn bicycle-riding bird sketch, strategic 2048 gameplay (0 → 52), and instant pause when you click. <a href="docs/public/media/matedive-demo.mp4">Watch the full 60s 720p MP4</a> (embedded natively in the <a href="docs/README.md">online docs site</a>).</sub>
+  <sub>15-second highlight cut from real macOS recordings of MateDive + Codex CLI (idle model waits trimmed). Four live tasks: boxing Workflows / Agents directly on Anthropic's <em>Building effective agents</em>, strategic 2048 gameplay, a 7-turn bicycle-riding bird sketch, and instant pause when you click. <a href="docs/public/media/matedive-demo.mp4">Watch the full 60s 720p MP4</a> (embedded natively in the <a href="docs/README.md">online docs site</a>).</sub>
 </p>
 
 <details>

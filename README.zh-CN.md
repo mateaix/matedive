@@ -14,17 +14,26 @@
 <h2 align="center">意图，即行动。</h2>
 
 <p align="center">
-  一个基于 Rust 的本地优先桌面智能体：<br />
-  理解屏幕、操作真实应用，并始终把控制权留在你手里。
+  <strong>纯 Rust 原生，零 Python / JVM。</strong>常见本地指令免调大模型（目标 <code>&lt;= 25ms</code> p50）。<br />
+  直接复用已登录的 <strong>Claude Code</strong>、<strong>Codex</strong>、<strong>Gemini CLI</strong>，无需另购 API Key；<br />
+  也可通过 <strong>Ollama</strong> / <strong>LM Studio</strong> 100% 离线运行。
 </p>
 
 <p align="center">
-  <a href="https://github.com/mateaix/matedive/releases/tag/v0.1.0"><strong>下载 v0.1.0</strong></a> ·
+  <a href="https://github.com/mateaix/matedive/releases/download/v0.1.0/MateDive_0.1.0_aarch64.dmg"><strong>下载 macOS 版（DMG）</strong></a> ·
+  <a href="https://github.com/mateaix/matedive/releases/tag/v0.1.0">Windows &amp; Linux</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#架构">架构</a> ·
   <a href="#安全与控制">安全</a> ·
-  <a href="#模型接入">模型</a> ·
   <a href="#开源协议">MIT 协议</a>
+</p>
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mateaix/matedive/main/scripts/install.sh | sh
+```
+
+<p align="center">
+  <sub>macOS arm64 Developer ID 正式签名与公证 · 强制校验 <a href="https://github.com/mateaix/matedive/releases/download/v0.1.0/SHA256SUMS"><code>SHA256SUMS</code></a> · 免 <code>sudo</code> · 密码管理器截屏前遮蔽 · 动鼠标或 <code>Esc ×2</code> 立即接管</sub>
 </p>
 
 ---
@@ -32,11 +41,11 @@
 ## 产品预览
 
 <p align="center">
-  <img src="assets/demo/matedive-demo.gif" alt="MateDive + Codex CLI macOS 实机演示：阅读 Anthropic《Building effective agents》并直接在网页上圈出关键概念、7 轮绘制骑行小鸟、策略游玩 2048（0 → 52）与点击即刻接管" width="720" />
+  <img src="assets/demo/matedive-demo.gif" alt="MateDive + Codex CLI 15 秒实机精华：网页直接圈选 Anthropic 文档、策略游玩 2048、绘制骑行小鸟与点击即刻接管" width="720" />
 </p>
 
 <p align="center">
-  <sub>基于 MateDive 桌面端接入 Codex CLI 在 macOS 纯色背景下的真实录屏剪辑（裁剪模型等待耗时）。完整呈现 4 项真实任务：浏览 Anthropic《Building effective agents》并直接用悬浮框圈出 Workflows / Agents 要点、7 轮多色绘制骑行小鸟、策略游玩 2048（0 → 52），以及点击屏幕即刻暂停并由你接管。<a href="docs/public/media/matedive-demo.mp4">查看完整 60 秒 720p MP4 视频</a>（<a href="docs/README.md">在线文档站</a>已直接内嵌 MP4 播放）。</sub>
+  <sub>基于 MateDive 桌面端接入 Codex CLI 在 macOS 纯色背景下的真实录屏剪辑（15 秒精华版，裁剪模型等待耗时）。完整呈现 4 项真实任务：直接在 Anthropic《Building effective agents》网页上框选 Workflows / Agents、策略游玩 2048、7 轮绘制骑行小鸟，以及点击屏幕即刻暂停接管。<a href="docs/public/media/matedive-demo.mp4">查看完整 60 秒 720p MP4 视频</a>（<a href="docs/README.md">在线文档站</a>已直接内嵌 MP4 播放）。</sub>
 </p>
 
 <details>
