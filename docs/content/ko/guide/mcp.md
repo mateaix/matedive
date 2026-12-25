@@ -20,6 +20,9 @@ cargo run -p dive-runtime --bin matedive-cli -- connect cursor --dry-run --json
 
 # 지원 대상: claude-code | codex | opencode | cursor | antigravity
 cargo run -p dive-runtime --bin matedive-cli -- connect codex --dry-run
+
+# 또는 패키징된 플러그인 및 SKILL.md 래퍼 사용
+./plugin/matedive-computer-use/install_plugin.sh codex --dry-run
 ```
 
 TOML 설정 파일 쓰기는 `toml_edit`을 사용하며 모든 쓰기에 symlink 및 `O_NOFOLLOW` 가드와 원자적 교체를 적용합니다.

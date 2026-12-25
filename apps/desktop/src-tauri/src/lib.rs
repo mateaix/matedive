@@ -602,6 +602,7 @@ pub fn emergency_stop(app: &AppHandle, reason: &str) {
     state.overlay.clear_annotations();
     state.overlay.clear_interactive_rects();
     state.overlay.clear_chord_toast();
+    state.overlay.clear_subtitle();
     state.overlay.set_state(BuddyVisualState::Error, Some("Emergency stop".into()));
     emit_session_progress(app, 0, "", "done", &[]);
     reset_click_through(app);
@@ -1057,11 +1058,13 @@ async fn run_agent_prompt(
                 && !obs_session.is_interrupted()
                 && !text.trim().is_empty()
             {
+                let safe_text = dive_safety::redact(&text, &obs_secrets);
+                overlay.show_subtitle(&safe_text, true);
                 let v = obs_voice.clone();
                 let s = obs_session.clone();
                 tauri::async_runtime::spawn_blocking(move || {
                     if !s.kill_switch.is_killed() && !s.is_interrupted() {
-                        let _ = v.speak_with_locale(&text, Some(s.locale()));
+                        let _ = v.speak_with_locale(&safe_text, Some(s.locale()));
                     }
                 });
             }
@@ -1978,6 +1981,7 @@ fn cancel_active_task(
     state.overlay.clear_annotations();
     state.overlay.clear_interactive_rects();
     state.overlay.clear_chord_toast();
+    state.overlay.clear_subtitle();
     if !state.session.kill_switch.is_killed() {
         state.overlay.set_state(BuddyVisualState::Idle, None);
     }

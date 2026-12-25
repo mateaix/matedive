@@ -20,6 +20,9 @@ cargo run -p dive-runtime --bin matedive-cli -- connect cursor --dry-run --json
 
 # 其他支持宿主：claude-code | codex | opencode | cursor | antigravity
 cargo run -p dive-runtime --bin matedive-cli -- connect codex --dry-run
+
+# 或使用打包好的插件与 SKILL.md 安装脚本
+./plugin/matedive-computer-use/install_plugin.sh codex --dry-run
 ```
 
 TOML 配置写入使用 `toml_edit`，所有写入均包含符号链接与 `O_NOFOLLOW` 检查及原子替换。

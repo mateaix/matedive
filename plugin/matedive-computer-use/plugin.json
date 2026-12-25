@@ -1,0 +1,11 @@
+{
+  "name": "matedive-computer-use",
+  "version": "0.1.0",
+  "description": "Local-first, fail-closed Rust Computer Use MCP server and skill for MateDive (9 safety-gated tools).",
+  "license": "MIT",
+  "repository": "https://github.com/mateaix/matedive",
+  "mcp": "./mcp_config.json",
+  "skills": [
+    "./skills/matedive-computer-use/SKILL.md"
+  ]
+}

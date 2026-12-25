@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "matedive": {
+      "command": "matedive-cli",
+      "args": ["mcp", "--stdio"]
+    }
+  }
+}

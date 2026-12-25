@@ -23,7 +23,7 @@ Las credenciales se almacenan en **macOS Keychain** (archivo local privado exclu
 
 ## Voz y audio en vivo
 
-- **Entrada de voz**: Captura de micrófono con `cpal`, `EnergyVAD` contado por muestras, escape de ruido constante de ventilador (`750ms`) y pretranscripción especulativa `EarlyTranscriber`.
+- **Entrada de voz**: Captura de micrófono con `cpal`, `EnergyVAD` contado por muestras, escape de ruido constante de ventilador (`750ms`), `SpeechGateVad` de doble característica (RMS + ZCR + banda vocal Goertzel), autodescubrimiento STT local en loopback (`whisper.cpp`, `Faster-Whisper / Speaches`, `SenseVoice / MLX Whisper` local) y pretranscripción especulativa `EarlyTranscriber`.
 - **Sesiones Live dúplex completo**: `OpenAI Realtime` y `Gemini Live` admiten interrupción instantánea (barge-in), fotogramas adaptativos delta-box, mantenimiento de sesión larga (`contextWindowCompression` + `sessionResumption` en `Gemini Live`) y 9 herramientas protegidas por seguridad (`matedive_observe`, `matedive_act`, `matedive_find`, `matedive_draw`, `matedive_check`, `matedive_task`, `matedive_point`, `matedive_set_mode`, `matedive_stop`).
 
 ## Variables de entorno (CLI)

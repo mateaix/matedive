@@ -5,18 +5,24 @@
 
 pub mod audio;
 pub mod early;
+pub mod local_stt;
 pub mod pipeline;
 pub mod stt;
 pub mod tts;
+pub mod vad;
 
 pub use audio::{
     AudioDeviceInfo, AudioPlayer, DEFAULT_CAPTURE_RATE, MicCapture, StreamingResampler,
     encode_wav_pcm16, has_default_mic, list_input_devices, resample_pcm16_mono,
 };
 pub use early::{EarlyTranscriber, normalized_mic_level};
+pub use local_stt::{
+    LOCAL_STT_CANDIDATES, LocalSttCandidate, discover_from_candidates, discover_local_stt,
+};
 pub use pipeline::{MAX_UTTERANCE_BYTES, VoiceEvent, VoiceSession};
 pub use stt::{MAX_STT_SECS, OpenAISttConfig, OpenAISttProvider, SttSecret};
 pub use tts::{NativeTts, OpenAITtsProvider, TtsError, TtsProvider, sanitize_tts_text};
+pub use vad::SpeechGateVad;
 
 use async_trait::async_trait;
 use std::collections::VecDeque;

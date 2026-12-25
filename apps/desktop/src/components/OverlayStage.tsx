@@ -10,6 +10,7 @@ import {
   cubicEaseOut,
   isTauriHost,
   shouldDrawBuddyCursor,
+  smoothCatmullRom,
   stateColor,
   stepPopTransform,
   upwardArcControl,
@@ -36,6 +37,7 @@ const INITIAL_SNAPSHOT: OverlaySnapshot = {
   annotations: [],
   confirm: null,
   chord_toast: null,
+  subtitle: null,
 };
 
 function drawDiveCursor(
@@ -47,6 +49,27 @@ function drawDiveCursor(
   const color = stateColor(snap.state);
 
   if (!reducedMotion) {
+    if (snap.trail.length >= 3) {
+      const curve = smoothCatmullRom(
+        snap.trail.map((d) => d.pos),
+        4,
+      );
+      if (curve.length >= 2) {
+        ctx.save();
+        ctx.globalAlpha = 0.28;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2.5;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.beginPath();
+        ctx.moveTo(curve[0].x, curve[0].y);
+        for (let i = 1; i < curve.length; i += 1) {
+          ctx.lineTo(curve[i].x, curve[i].y);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
     for (const dot of snap.trail) {
       ctx.save();
       ctx.globalAlpha = dot.opacity;
@@ -490,8 +513,13 @@ export function OverlayStage() {
     28,
     34,
   );
+  const subtitle = snap.subtitle ?? null;
   const chordToast = snap.chord_toast;
-  const chordPos = computeChordToastPosition(window.innerWidth, window.innerHeight);
+  const chordPos = computeChordToastPosition(
+    window.innerWidth,
+    window.innerHeight,
+    Boolean(subtitle),
+  );
 
   return (
     <div ref={rootRef} className="pointer-events-none fixed inset-0 overflow-hidden select-none">
@@ -507,8 +535,30 @@ export function OverlayStage() {
       )}
 
       <div role="status" aria-live="polite" className="sr-only">
-        {chordToast ? chordToast.label : ''}
+        {subtitle ? subtitle.text : chordToast ? chordToast.label : ''}
       </div>
+
+      {subtitle && (
+        <div
+          aria-hidden="true"
+          style={{
+            left: '50%',
+            bottom: showStopPill ? 68 : 28,
+            transform: 'translateX(-50%)',
+            opacity: reducedMotion ? 1 : subtitle.opacity,
+          }}
+          className="pointer-events-none fixed flex max-w-[min(680px,calc(100vw-32px))] items-center gap-2.5 rounded-2xl border border-white/15 bg-slate-950/88 px-4 py-2 text-[13px] font-medium leading-snug text-slate-50 shadow-2xl backdrop-blur-xl"
+        >
+          <span
+            className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+              subtitle.done
+                ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]'
+                : `${reducedMotion ? '' : 'animate-pulse '}bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.8)]`
+            }`}
+          />
+          <span className="line-clamp-2">{subtitle.text}</span>
+        </div>
+      )}
 
       {chordToast && (
         <div

@@ -5,6 +5,8 @@
 pub mod board;
 pub mod confirm;
 pub mod cursor;
+pub mod spline;
+pub mod subtitle;
 pub mod toast;
 
 pub use board::{
@@ -16,6 +18,11 @@ pub use confirm::{ConfirmGuard, ConfirmSnapshot};
 pub use cursor::{
     BuddyAnimator, BuddySnapshot, BuddySpring, BuddyVisualState, ClickRipple, CometDot, Flight,
     FlightSample, SpeechBubble, cubic_ease_in_out,
+};
+pub use spline::{MAX_SMOOTH_POINTS, smooth_catmull_rom};
+pub use subtitle::{
+    DEFAULT_SUBTITLE_MAX_TTL_S, DEFAULT_SUBTITLE_MIN_TTL_S, MAX_SUBTITLE_CHARS, SUBTITLE_FADE_S,
+    SubtitlePlatter, SubtitleSnapshot,
 };
 pub use toast::{
     CHORD_TOAST_FADE_S, ChordToast, ChordToastSnapshot, DEFAULT_CHORD_TOAST_TTL_S,

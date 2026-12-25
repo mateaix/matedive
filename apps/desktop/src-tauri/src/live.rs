@@ -824,9 +824,12 @@ impl LiveController {
             let app_e = app.clone();
             let sec_e = secret_plain.clone();
             spawned.push(tauri::async_runtime::spawn(async move {
+                const MAX_SUB_BUF_BYTES: usize = 1024;
+                let mut sub_buf = String::new();
                 let mut err_out: Option<String> = None;
                 while let Some(ev) = events_rx.recv().await {
                     if gen_ref.load(Ordering::SeqCst) != my_gen || s.kill_switch.is_killed() {
+                        ov.clear_subtitle();
                         break;
                     }
                     match ev {
@@ -838,6 +841,8 @@ impl LiveController {
                             }
                         }
                         LiveEvent::Interrupted | LiveEvent::Activity { active: true } => {
+                            sub_buf.clear();
+                            ov.clear_subtitle();
                             if let Some(p) = &p_ref {
                                 p.interrupt();
                             }
@@ -857,11 +862,24 @@ impl LiveController {
                             );
                         }
                         LiveEvent::TranscriptOut { text } => {
-                            let safe = redact_with_secret(&text, sec_e.as_deref());
+                            sub_buf.push_str(&text);
+                            if sub_buf.len() > MAX_SUB_BUF_BYTES {
+                                let start = sub_buf.ceil_char_boundary(
+                                    sub_buf.len().saturating_sub(MAX_SUB_BUF_BYTES),
+                                );
+                                sub_buf.drain(..start);
+                            }
+                            let safe_full = redact_with_secret(&sub_buf, sec_e.as_deref());
+                            let safe_delta = redact_with_secret(&text, sec_e.as_deref());
+                            ov.show_subtitle(&safe_full, false);
                             let _ = app_e.emit_to(
                                 "main",
                                 "live://transcript",
-                                LiveTranscriptEvent { role: "agent", text: safe, is_final: false },
+                                LiveTranscriptEvent {
+                                    role: "agent",
+                                    text: safe_delta,
+                                    is_final: false,
+                                },
                             );
                         }
                         LiveEvent::ToolCall { call_id, name, args } => {
@@ -938,6 +956,8 @@ impl LiveController {
                             }
                         }
                         LiveEvent::TurnComplete => {
+                            sub_buf.clear();
+                            ov.mark_subtitle_done();
                             ov.set_state(BuddyVisualState::Idle, None);
                         }
                         LiveEvent::SessionResumption { .. } | LiveEvent::GoAway { .. } => {
@@ -956,11 +976,20 @@ impl LiveController {
                             let _ = app_e.emit_to("main", "live://state", snap);
                         }
                         LiveEvent::Error(msg) => {
+                            sub_buf.clear();
+                            ov.clear_subtitle();
                             err_out = Some(redact_with_secret(&msg, sec_e.as_deref()));
                             break;
                         }
-                        LiveEvent::Closed => break,
+                        LiveEvent::Closed => {
+                            sub_buf.clear();
+                            ov.clear_subtitle();
+                            break;
+                        }
                     }
+                }
+                if err_out.is_some() || s.kill_switch.is_killed() {
+                    ov.clear_subtitle();
                 }
                 ctrl.finish_with_error(&app_e, my_gen, err_out);
             }));

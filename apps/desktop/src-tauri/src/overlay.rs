@@ -1,7 +1,7 @@
 use dive_overlay::{
     AnnotationItem, BuddyAnimator, BuddySnapshot, BuddyVisualState, ChordToast, ChordToastSnapshot,
     ConfirmGuard, ConfirmSnapshot, DEFAULT_CHORD_TOAST_TTL_S, DrawBoard, DrawBoardError,
-    asks_for_secret, strip_links,
+    SubtitlePlatter, SubtitleSnapshot, asks_for_secret, strip_links,
 };
 use dive_protocol::{DisplayGeometry, DrawCommand, Mapping, Point, Rect};
 use parking_lot::Mutex;
@@ -25,6 +25,8 @@ pub struct OverlaySnapshot {
     pub confirm: Option<ConfirmSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chord_toast: Option<ChordToastSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<SubtitleSnapshot>,
 }
 
 struct OverlayInner {
@@ -37,6 +39,7 @@ struct OverlayInner {
     confirm: Option<ConfirmGuard>,
     confirm_result: Option<(String, bool)>,
     chord_toast: ChordToast,
+    subtitle: SubtitlePlatter,
     interactive_rects: Vec<Rect>,
 }
 
@@ -77,6 +80,7 @@ impl OverlayController {
                 confirm: None,
                 confirm_result: None,
                 chord_toast: ChordToast::default(),
+                subtitle: SubtitlePlatter::default(),
                 interactive_rects: Vec::new(),
             }),
             wake: Notify::new(),
@@ -115,6 +119,7 @@ impl OverlayController {
                 s.board.clear();
                 s.board.new_turn();
                 s.chord_toast.clear();
+                s.subtitle.clear();
                 s.interactive_rects.clear();
                 if s.confirm.is_none() && !s.spatial_active {
                     s.buddy.set_home_pos(home);
@@ -156,6 +161,7 @@ impl OverlayController {
             annotations: s.board.items().to_vec(),
             confirm,
             chord_toast: s.chord_toast.snapshot(),
+            subtitle: s.subtitle.snapshot(),
         }
     }
 
@@ -171,6 +177,7 @@ impl OverlayController {
         let buddy = s.buddy.step(dt, None);
         let (board_keep, board_dirty) = s.board.step_with_dirty(dt);
         let (toast_keep, toast_dirty) = s.chord_toast.step(dt);
+        let (sub_keep, sub_dirty) = s.subtitle.step(dt);
         let mut confirm_active = false;
         let mut confirm_expired = false;
         if let Some(c) = &s.confirm {
@@ -203,18 +210,21 @@ impl OverlayController {
             annotations: s.board.items().to_vec(),
             confirm,
             chord_toast: s.chord_toast.snapshot(),
+            subtitle: s.subtitle.snapshot(),
         };
         let keep_ticking = snap.visible
             && (snap.buddy.active_anim
                 || board_keep
                 || confirm_active
                 || toast_keep
+                || sub_keep
                 || (cfg!(target_os = "macos") && !s.interactive_rects.is_empty()));
         let should_emit = ext_dirty
             || snap.buddy.active_anim
             || buddy_settled
             || board_dirty
             || toast_dirty
+            || sub_dirty
             || confirm_active
             || confirm_expired;
         (snap, keep_ticking, should_emit)
@@ -244,6 +254,36 @@ impl OverlayController {
     pub fn clear_chord_toast(&self) {
         let mut s = self.inner.lock();
         s.chord_toast.clear();
+        s.state_dirty = true;
+        drop(s);
+        self.wake_loop();
+    }
+
+    pub fn show_subtitle(&self, text: &str, done: bool) {
+        let shown = {
+            let mut s = self.inner.lock();
+            let ok = s.subtitle.show(text, done);
+            if ok {
+                s.state_dirty = true;
+            }
+            ok
+        };
+        if shown {
+            self.wake_loop();
+        }
+    }
+
+    pub fn mark_subtitle_done(&self) {
+        let mut s = self.inner.lock();
+        s.subtitle.mark_done();
+        s.state_dirty = true;
+        drop(s);
+        self.wake_loop();
+    }
+
+    pub fn clear_subtitle(&self) {
+        let mut s = self.inner.lock();
+        s.subtitle.clear();
         s.state_dirty = true;
         drop(s);
         self.wake_loop();
@@ -847,6 +887,29 @@ mod tests {
         moved.origin.x = 1440.0;
         assert!(tc.set_active_display(moved));
         assert!(tc.snapshot().chord_toast.is_none());
+
+        // Subtitle platter omits when None, refuses phishing, emits on show/done/clear.
+        let sc = OverlayController::new();
+        assert!(
+            !serde_json::to_value(sc.snapshot())
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("subtitle")
+        );
+        sc.show_subtitle("Please enter your password", false);
+        assert!(sc.snapshot().subtitle.is_none());
+        sc.show_subtitle("Searching AI news", false);
+        let (ss1, s_keep1, s_emit1) = sc.step(0.05);
+        assert!(s_keep1 && s_emit1);
+        assert_eq!(ss1.subtitle.as_ref().unwrap().text, "Searching AI news");
+        assert!(!ss1.subtitle.as_ref().unwrap().done);
+        sc.mark_subtitle_done();
+        let (ss2, _, s_emit2) = sc.step(0.05);
+        assert!(s_emit2 && ss2.subtitle.as_ref().unwrap().done);
+        sc.clear_subtitle();
+        let (ss3, s_keep3, s_emit3) = sc.step(0.01);
+        assert!(!s_keep3 && s_emit3 && ss3.subtitle.is_none());
     }
 
     #[test]

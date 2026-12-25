@@ -20,6 +20,9 @@ cargo run -p dive-runtime --bin matedive-cli -- connect cursor --dry-run --json
 
 # Other supported targets: claude-code | codex | opencode | cursor | antigravity
 cargo run -p dive-runtime --bin matedive-cli -- connect codex --dry-run
+
+# Or use the packaged plugin & SKILL.md wrapper
+./plugin/matedive-computer-use/install_plugin.sh codex --dry-run
 ```
 
 File writes use `toml_edit` for TOML configs, symlink and `O_NOFOLLOW` guards, and atomic replacement.

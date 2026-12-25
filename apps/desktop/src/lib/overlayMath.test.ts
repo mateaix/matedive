@@ -5,6 +5,7 @@ import {
   computeHudLayoutMode,
   cubicEaseOut,
   shouldDrawBuddyCursor,
+  smoothCatmullRom,
   stateColor,
   stepPopTransform,
   upwardArcControl,
@@ -100,6 +101,33 @@ describe('overlay math helpers', () => {
     // Standard compact display preserves gap above Stop pill (height - 62).
     const compact = computeChordToastPosition(640, 220);
     expect(compact.y + 34).toBeLessThan(220 - 62);
+    // When bottom subtitle platter is visible, chord toast shifts upward to prevent overlap.
+    const lifted = computeChordToastPosition(1280, 800, true);
+    expect(lifted.y).toBeLessThan(computeChordToastPosition(1280, 800, false).y);
+  });
+
+  it('smooths curves with centripetal Catmull-Rom interpolation and guards NaN', () => {
+    expect(smoothCatmullRom([])).toEqual([]);
+    const dirty = [
+      { x: 0, y: 0 },
+      { x: Number.NaN, y: 10 },
+      { x: 100, y: 100 },
+    ];
+    expect(smoothCatmullRom(dirty, 4)).toEqual([
+      { x: 0, y: 0 },
+      { x: 100, y: 100 },
+    ]);
+    const pts = [
+      { x: 0, y: 0 },
+      { x: 40, y: 80 },
+      { x: 90, y: 10 },
+      { x: 140, y: 70 },
+    ];
+    const smooth = smoothCatmullRom(pts, 6);
+    expect(smooth.length).toBeGreaterThan(pts.length);
+    expect(smooth[0]).toEqual(pts[0]);
+    expect(smooth[smooth.length - 1]).toEqual(pts[pts.length - 1]);
+    expect(smooth.every((p) => Number.isFinite(p.x) && Number.isFinite(p.y))).toBe(true);
   });
 
   it('hides the AI cursor unless spatially active or confirming an action', () => {

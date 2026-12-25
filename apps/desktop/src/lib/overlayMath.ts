@@ -99,6 +99,14 @@ export interface ChordToastSnapshot {
   opacity: number;
 }
 
+export interface SubtitleSnapshot {
+  text: string;
+  done: boolean;
+  remaining_s: number;
+  total_s: number;
+  opacity: number;
+}
+
 export interface OverlaySnapshot {
   visible: boolean;
   spatial_active?: boolean;
@@ -106,6 +114,7 @@ export interface OverlaySnapshot {
   annotations: AnnotationItem[];
   confirm: ConfirmSnapshot | null;
   chord_toast?: ChordToastSnapshot | null;
+  subtitle?: SubtitleSnapshot | null;
 }
 
 export function cubicEaseOut(t: number): number {
@@ -214,15 +223,64 @@ export function stepPopTransform(
   };
 }
 
-export function computeChordToastPosition(viewportW: number, viewportH: number): Point {
+export function computeChordToastPosition(
+  viewportW: number,
+  viewportH: number,
+  subtitleVisible = false,
+): Point {
   const safeW = Number.isFinite(viewportW) && viewportW > 0 ? viewportW : 1280;
   const safeH = Number.isFinite(viewportH) && viewportH > 0 ? viewportH : 800;
   const stopY = clampOverlayPill(safeW / 2 - 58, safeH - 62, 116, 34, safeW, safeH, 0, 0).y;
-  const desiredY = Math.min(safeH - 110, stopY - 44);
+  const subtitleOffset = subtitleVisible ? 56 : 0;
+  const desiredY = Math.min(safeH - 110 - subtitleOffset, stopY - 44 - subtitleOffset);
   return {
     x: safeW / 2,
     y: Math.max(12, desiredY),
   };
+}
+
+export function smoothCatmullRom(points: Point[], subdivisions = 6): Point[] {
+  const clean = points.filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y));
+  if (clean.length <= 2 || !Number.isFinite(subdivisions) || subdivisions <= 0) {
+    return clean.slice(0, 512);
+  }
+  const subs = Math.max(1, Math.min(24, Math.floor(subdivisions)));
+  const maxPoints = 512;
+  const n = clean.length;
+  const maxPerSeg = Math.max(1, Math.floor((maxPoints - 1) / Math.max(1, n - 1)));
+  const stepCount = Math.min(subs, maxPerSeg);
+  const distAlpha = (a: Point, b: Point) => Math.max(1e-4, Math.sqrt(Math.hypot(b.x - a.x, b.y - a.y)));
+  const lerpPt = (a: Point, b: Point, t: number): Point => ({
+    x: a.x + (b.x - a.x) * t,
+    y: a.y + (b.y - a.y) * t,
+  });
+  const out: Point[] = [];
+  for (let i = 0; i < n - 1; i += 1) {
+    const p0 =
+      i === 0 ? { x: clean[0].x * 2 - clean[1].x, y: clean[0].y * 2 - clean[1].y } : clean[i - 1];
+    const p1 = clean[i];
+    const p2 = clean[i + 1];
+    const p3 =
+      i + 2 >= n
+        ? { x: clean[n - 1].x * 2 - clean[n - 2].x, y: clean[n - 1].y * 2 - clean[n - 2].y }
+        : clean[i + 2];
+    const t0 = 0;
+    const t1 = t0 + distAlpha(p0, p1);
+    const t2 = t1 + distAlpha(p1, p2);
+    const t3 = t2 + distAlpha(p2, p3);
+    for (let s = 0; s < stepCount && out.length < maxPoints - 1; s += 1) {
+      const t = t1 + (t2 - t1) * (s / stepCount);
+      const a1 = lerpPt(p0, p1, (t - t0) / (t1 - t0));
+      const a2 = lerpPt(p1, p2, (t - t1) / (t2 - t1));
+      const a3 = lerpPt(p2, p3, (t - t2) / (t3 - t2));
+      const b1 = lerpPt(a1, a2, (t - t0) / (t2 - t0));
+      const b2 = lerpPt(a2, a3, (t - t1) / (t3 - t1));
+      out.push(lerpPt(b1, b2, (t - t1) / (t2 - t1)));
+    }
+    if (out.length >= maxPoints - 1) break;
+  }
+  out.push(clean[clean.length - 1]);
+  return out;
 }
 
 export function shouldDrawBuddyCursor(snap: OverlaySnapshot): boolean {

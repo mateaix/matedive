@@ -23,7 +23,7 @@
 
 ## ライブ音声とオーディオ
 
-- **音声入力**：`cpal` 取得、サンプル計数 `EnergyVAD`、定常ノイズ回避（`750ms`）、投機的 `EarlyTranscriber`。
+- **音声入力**：`cpal` 取得、サンプル計数 `EnergyVAD`、定常ノイズ回避（`750ms`）、二重特徴 `SpeechGateVad`（RMS + ZCR + Goertzel 音声帯域比）、ループバックローカル STT 自動検出（`whisper.cpp`、`Faster-Whisper / Speaches`、ローカル `SenseVoice / MLX Whisper`）、投機的 `EarlyTranscriber`。
 - **全二重 Live セッション**：`OpenAI Realtime` / `Gemini Live` による即時割り込み、差分フレーム、長時間セッション維持（`Gemini Live` の `contextWindowCompression` + `sessionResumption`）、9 つの安全ゲート付きツール（`matedive_observe`、`matedive_act`、`matedive_find`、`matedive_draw`、`matedive_check`、`matedive_task`、`matedive_point`、`matedive_set_mode`、`matedive_stop`）。
 
 ## 環境変数（CLI）
