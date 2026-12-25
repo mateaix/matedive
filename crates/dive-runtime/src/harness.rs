@@ -10,7 +10,7 @@ use dive_model::{
 use dive_protocol::{
     Command, CoordinateSpace, LineParser, Mode, MouseButton, Point, TaskOp, command::ParseContext,
 };
-use dive_safety::{Verdict, risk_score};
+use dive_safety::Verdict;
 use futures_util::StreamExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -99,7 +99,6 @@ fn extract_pure_display_after_preamble(
     (err_count > 0 && saw_done).then_some(out)
 }
 const DECIDER_ESCALATE_SCORE: f64 = 0.7;
-const DECIDER_PRECHECK_RISK: f64 = 0.35;
 pub use crate::session::{MAX_CLIPBOARD_READBACK_BYTES, sanitize_clipboard_readback};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,6 +154,19 @@ pub type HarnessObserver = Arc<dyn Fn(HarnessEvent) + Send + Sync>;
 /// Receives `(task_id, raw_text)` and may return an `AbortHandle` managed by `TaskManager`.
 pub type TaskDelegator =
     Arc<dyn Fn(String, String) -> Option<tokio::task::AbortHandle> + Send + Sync>;
+
+/// Optional async inline confirmation handler invoked when `Verdict::Confirm` is produced.
+/// Suspends `Brain::run` in place instead of aborting the task; returning an executed
+/// `DispatchRecord` lets the harness observe a fresh frame and continue until `done`.
+pub type ConfirmHandler = Arc<
+    dyn Fn(
+            Command,
+            String,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<DispatchRecord, String>> + Send>,
+        > + Send
+        + Sync,
+>;
 
 enum CommandOutcome {
     Continue { executed: bool, mutating: bool, done: bool },
@@ -496,8 +508,11 @@ pub(crate) fn needs_decider_check(cmd: &Command) -> bool {
         return false;
     }
     match cmd {
+        // Single-line typing without newline submission is non-submitting and remains fully
+        // guarded by `SafetyGate::evaluate` (shell deny, `TypedLine`, secure/sensitive fields,
+        // `extra_deny_substrings`). Do not apply button-label `risk_score` to search/text input.
         Command::Type { text } | Command::ElementType { text, .. } => {
-            risk_score(text) >= DECIDER_PRECHECK_RISK || text.contains('\n')
+            text.contains('\n') || text.contains('\r') || text.contains('\t')
         }
         Command::Open { .. } | Command::Press { .. } => true,
         _ => false,
@@ -842,6 +857,7 @@ pub struct Brain {
     decider: Option<Arc<dyn Decider>>,
     observer: Option<HarnessObserver>,
     delegator: Option<TaskDelegator>,
+    confirm_handler: Option<ConfirmHandler>,
     speculative_streaming: bool,
     verify_after_mutation: bool,
     settle_delay: Duration,
@@ -857,6 +873,7 @@ impl Brain {
             decider: None,
             observer: None,
             delegator: None,
+            confirm_handler: None,
             speculative_streaming: true,
             verify_after_mutation: false,
             settle_delay: Duration::from_millis(120),
@@ -876,6 +893,11 @@ impl Brain {
 
     pub fn with_task_delegator(mut self, delegator: TaskDelegator) -> Self {
         self.delegator = Some(delegator);
+        self
+    }
+
+    pub fn with_confirm_handler(mut self, handler: ConfirmHandler) -> Self {
+        self.confirm_handler = Some(handler);
         self
     }
 
@@ -1643,6 +1665,85 @@ impl Brain {
                 Ok(CommandOutcome::Deny)
             }
             Verdict::Confirm { reason } => {
+                if let Some(handler) = &self.confirm_handler {
+                    self.emit(HarnessEvent::Status {
+                        status: "waiting_for_user",
+                        detail: Some(reason.clone()),
+                    });
+                    match handler(rec.command.clone(), reason.clone()).await {
+                        Ok(resolved) => {
+                            let summary = safe_command_summary(&resolved.command);
+                            let target = resolved.command.target_point();
+                            self.emit(HarnessEvent::CommandEvaluated {
+                                summary: summary.clone(),
+                                verdict: resolved.verdict.clone(),
+                                executed: resolved.executed,
+                                target,
+                            });
+                            if resolved.executed && matches!(resolved.verdict, Verdict::Allow) {
+                                let is_mut = resolved.command.is_mutating();
+                                state.turn_summaries.push(summary.clone());
+                                let note_els = state
+                                    .latest_table
+                                    .map(|t| t.elements.as_slice())
+                                    .unwrap_or(&[]);
+                                state.send_guard.note_executed_with_target(
+                                    state.turns,
+                                    &resolved.command,
+                                    note_els,
+                                    &held_keys_before,
+                                    None,
+                                );
+                                if let Command::Type { text } | Command::ElementType { text, .. } =
+                                    &resolved.command
+                                {
+                                    state.retype_guard.note_typed(text);
+                                }
+                                if is_mut {
+                                    state.turn_mutating_cmds.push(resolved.command.clone());
+                                }
+                                record_visual_feedback(
+                                    &resolved.command,
+                                    state.frame,
+                                    state.latest_table,
+                                    state.last_turn_pointer,
+                                    state.active_overlays,
+                                );
+                                state.turn_notes.push(format!(
+                                    "User approved and executed {summary}. Observe the updated screen in the next screenshot and continue completing the goal."
+                                ));
+                                if let Some(clip) = self.session.take_approved_clipboard_note() {
+                                    state.turn_notes.push(clip);
+                                }
+                                state.records.push(resolved);
+                                return Ok(CommandOutcome::EndTurn {
+                                    executed: true,
+                                    mutating: is_mut,
+                                });
+                            }
+                            state.records.push(resolved);
+                            if self.session.kill_switch.is_killed() || self.session.is_interrupted()
+                            {
+                                return Ok(CommandOutcome::Stop);
+                            }
+                            return Ok(CommandOutcome::Deny);
+                        }
+                        Err(err) => {
+                            let fail = DispatchRecord {
+                                command: rec.command,
+                                verdict: Verdict::Deny { reason: err },
+                                executed: false,
+                                via: None,
+                            };
+                            state.records.push(fail);
+                            if self.session.kill_switch.is_killed() || self.session.is_interrupted()
+                            {
+                                return Ok(CommandOutcome::Stop);
+                            }
+                            return Ok(CommandOutcome::Deny);
+                        }
+                    }
+                }
                 let pending = (rec.command.clone(), reason.clone());
                 state.records.push(rec);
                 Ok(CommandOutcome::NeedsConfirm(pending))
@@ -1782,19 +1883,71 @@ impl Brain {
                 executed: rec.executed,
                 target,
             });
-            let (status, pending_confirm) = match &rec.verdict {
-                Verdict::Allow => (RunStatus::Completed, None),
+            let (final_rec, status, pending_confirm) = match &rec.verdict {
+                Verdict::Allow => (rec, RunStatus::Completed, None),
                 Verdict::Confirm { reason } => {
-                    (RunStatus::NeedsConfirm, Some((rec.command.clone(), reason.clone())))
+                    if let Some(handler) = &self.confirm_handler {
+                        self.emit(HarnessEvent::Status {
+                            status: "waiting_for_user",
+                            detail: Some(reason.clone()),
+                        });
+                        match handler(rec.command.clone(), reason.clone()).await {
+                            Ok(resolved) => {
+                                self.emit(HarnessEvent::CommandEvaluated {
+                                    summary: safe_command_summary(&resolved.command),
+                                    verdict: resolved.verdict.clone(),
+                                    executed: resolved.executed,
+                                    target: resolved.command.target_point(),
+                                });
+                                let st = if resolved.executed
+                                    && matches!(resolved.verdict, Verdict::Allow)
+                                {
+                                    // Drain any approved Copy clipboard note so it cannot leak
+                                    // into a later unrelated Channel 3 prompt.
+                                    let _ = self.session.take_approved_clipboard_note();
+                                    RunStatus::Completed
+                                } else if self.session.kill_switch.is_killed()
+                                    || self.session.is_interrupted()
+                                {
+                                    RunStatus::Stopped
+                                } else {
+                                    RunStatus::Denied
+                                };
+                                (resolved, st, None)
+                            }
+                            Err(err) => {
+                                let st = if self.session.kill_switch.is_killed()
+                                    || self.session.is_interrupted()
+                                {
+                                    RunStatus::Stopped
+                                } else {
+                                    RunStatus::Denied
+                                };
+                                (
+                                    DispatchRecord {
+                                        command: rec.command,
+                                        verdict: Verdict::Deny { reason: err },
+                                        executed: false,
+                                        via: None,
+                                    },
+                                    st,
+                                    None,
+                                )
+                            }
+                        }
+                    } else {
+                        let pending = (rec.command.clone(), reason.clone());
+                        (rec, RunStatus::NeedsConfirm, Some(pending))
+                    }
                 }
-                Verdict::Deny { .. } => (RunStatus::Denied, None),
+                Verdict::Deny { .. } => (rec, RunStatus::Denied, None),
             };
             self.emit(HarnessEvent::Finished { status: status.clone(), turns: 0 });
             return Ok(RunReport {
                 status,
                 used_instant_channel: true,
                 turns: 0,
-                records: vec![rec],
+                records: vec![final_rec],
                 pending_confirm,
             });
         }
@@ -6700,5 +6853,241 @@ mod tests {
         assert_eq!(seen[1].1, expected_jpeg);
         // Raw FrameRing buffer remains pristine and unmutated.
         assert_eq!(session.frames.latest().unwrap().jpeg, raw_jpeg);
+    }
+
+    #[test]
+    fn needs_decider_check_skips_single_line_typing_but_checks_newlines_open_and_press() {
+        assert!(!needs_decider_check(&Command::Type {
+            text: "今天最值得关注的AI新模型发布 post send delete".into(),
+        }));
+        assert!(!needs_decider_check(&Command::ElementType {
+            n: 1,
+            text: "search delete instructions".into(),
+        }));
+        assert!(needs_decider_check(&Command::Type { text: "echo hi\n".into() }));
+        assert!(needs_decider_check(&Command::Type { text: "echo hi\r".into() }));
+        assert!(needs_decider_check(&Command::Type { text: "field1\tfield2".into() }));
+        assert!(needs_decider_check(&Command::ElementType { n: 1, text: "line1\nline2".into() }));
+        assert!(needs_decider_check(&Command::Open {
+            target: "https://www.google.com/search?q=ai".into(),
+        }));
+        assert!(needs_decider_check(&Command::Press {
+            combo: dive_protocol::KeyCombo { modifiers: Vec::new(), key: "return".into() },
+        }));
+    }
+
+    #[tokio::test]
+    async fn inline_confirm_handler_suspends_and_resumes_until_done() {
+        let gov = Arc::new(LocalGovernance::new(None));
+        let session = Arc::new(Session::new(fake_backends(), gov));
+        session.set_drive_consent(true);
+        session.set_mode(Mode::Drive).await.unwrap();
+
+        let provider = Arc::new(FakeProvider::scripted(vec![
+            "press cmd+k\n".into(),
+            "done \"completed after approval\"\n".into(),
+        ]));
+        let s_approve = session.clone();
+        let handler: ConfirmHandler = Arc::new(move |cmd, reason| {
+            let s = s_approve.clone();
+            Box::pin(async move {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                s.set_awaiting_approval(true);
+                assert!(s.queue_approval_with_waiter(
+                    "cid-inline-ok".into(),
+                    cmd,
+                    reason,
+                    60,
+                    None,
+                    Some(tx),
+                ));
+                let s2 = s.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    let _ = s2.resolve_approval("cid-inline-ok", true).await;
+                });
+                let res = rx.await.unwrap();
+                s.set_awaiting_approval(false);
+                res
+            })
+        });
+
+        // Always escalate Press via MalformedDecider so ConfirmHandler runs inline.
+        let rep = Brain::new(session.clone(), provider, 4)
+            .with_decider(Arc::new(MalformedDecider))
+            .with_confirm_handler(handler)
+            .with_settle_delay(Duration::ZERO)
+            .run("trigger shortcut then finish")
+            .await
+            .unwrap();
+        assert_eq!(rep.status, RunStatus::Completed);
+        assert_eq!(rep.turns, 2);
+        assert!(rep.pending_confirm.is_none());
+        assert!(
+            rep.records.iter().any(|r| r.executed && matches!(r.command, Command::Press { .. }))
+        );
+
+        // Denial stops cleanly without executing turn 2.
+        let provider_deny = Arc::new(FakeProvider::scripted(vec![
+            "press cmd+k\n".into(),
+            "done \"should not run\"\n".into(),
+        ]));
+        let s_deny = session.clone();
+        let deny_handler: ConfirmHandler = Arc::new(move |cmd, reason| {
+            let s = s_deny.clone();
+            Box::pin(async move {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                assert!(s.queue_approval_with_waiter(
+                    "cid-inline-no".into(),
+                    cmd,
+                    reason,
+                    60,
+                    None,
+                    Some(tx),
+                ));
+                let s2 = s.clone();
+                tokio::spawn(async move {
+                    let _ = s2.resolve_approval("cid-inline-no", false).await;
+                });
+                rx.await.unwrap()
+            })
+        });
+        let rep_deny = Brain::new(session, provider_deny, 4)
+            .with_decider(Arc::new(MalformedDecider))
+            .with_confirm_handler(deny_handler)
+            .with_settle_delay(Duration::ZERO)
+            .run("denied shortcut")
+            .await
+            .unwrap();
+        assert_eq!(rep_deny.status, RunStatus::Denied);
+        assert_eq!(rep_deny.turns, 1);
+        assert!(rep_deny.records.iter().all(|r| !r.executed));
+    }
+
+    #[tokio::test]
+    async fn inline_confirm_handler_drains_approved_clipboard_note_into_next_turn() {
+        use dive_action::{
+            AccessibilityBackend, FakeAccessibility, FakeInput, FakeProbe, InputBackend,
+        };
+        struct ClipAx(Arc<FakeAccessibility>);
+        impl AccessibilityBackend for ClipAx {
+            fn elements(&self, s: CaptureScope) -> Vec<dive_protocol::AxElement> {
+                self.0.elements(s)
+            }
+            fn secure_rects(&self, s: CaptureScope) -> Vec<dive_protocol::Rect> {
+                self.0.secure_rects(s)
+            }
+            fn is_focused_secure(&self) -> Result<bool, String> {
+                Ok(false)
+            }
+        }
+        struct ClipInput(Arc<FakeInput>);
+        impl InputBackend for ClipInput {
+            fn execute(
+                &self,
+                mode: Mode,
+                events: &[dive_action::PlannedEvent],
+            ) -> Result<dive_protocol::ObservedVia, String> {
+                self.0.execute(mode, events)
+            }
+            fn release_all(&self, held: &mut dive_action::HeldState) {
+                self.0.release_all(held);
+            }
+            fn read_clipboard_text(
+                &self,
+                ax: &dyn AccessibilityBackend,
+                max_bytes: usize,
+            ) -> Result<Option<String>, String> {
+                self.0.read_clipboard_text(ax, max_bytes)
+            }
+        }
+        struct RecProv {
+            turn: parking_lot::Mutex<u32>,
+            seen: Arc<parking_lot::Mutex<Vec<String>>>,
+        }
+        #[async_trait::async_trait]
+        impl Provider for RecProv {
+            fn name(&self) -> &str {
+                "inline-clip-test"
+            }
+            fn is_offline(&self) -> bool {
+                true
+            }
+            async fn stream(
+                &self,
+                req: StreamRequest,
+            ) -> Result<dive_model::ProviderStream, ProviderError> {
+                if let Some(last) = req.messages.last() {
+                    self.seen.lock().push(last.content.clone());
+                }
+                let mut t = self.turn.lock();
+                *t += 1;
+                let line = if *t == 1 {
+                    "copy 10 10 80 40\n".to_string()
+                } else {
+                    "done \"read clipboard\"\n".to_string()
+                };
+                Ok(Box::pin(futures_util::stream::once(async move {
+                    Ok(dive_model::StreamChunk::Plain(line))
+                })))
+            }
+        }
+
+        let ax = Arc::new(FakeAccessibility::default());
+        ax.set_focused_secure(Ok(false));
+        let input = Arc::new(FakeInput::default());
+        input.set_clipboard(Some("CLIPBOARD_MARKER_42".into()));
+        let gov = Arc::new(LocalGovernance::new(None));
+        let session = Arc::new(Session::new(
+            dive_action::Backends {
+                capture: fake_backends().capture,
+                ax: Box::new(ClipAx(ax)),
+                input: Box::new(ClipInput(input)),
+                probe: Box::new(FakeProbe),
+            },
+            gov,
+        ));
+        session.set_drive_consent(true);
+        session.set_mode(Mode::Drive).await.unwrap();
+        session.observe_once(CaptureScope::FullScreen).unwrap();
+
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let provider = Arc::new(RecProv { turn: parking_lot::Mutex::new(0), seen: seen.clone() });
+        let s_cb = session.clone();
+        let handler: ConfirmHandler = Arc::new(move |cmd, reason| {
+            let s = s_cb.clone();
+            Box::pin(async move {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                assert!(s.queue_approval_with_waiter(
+                    "cid-inline-copy".into(),
+                    cmd,
+                    reason,
+                    60,
+                    None,
+                    Some(tx),
+                ));
+                let s2 = s.clone();
+                tokio::spawn(async move {
+                    let _ = s2.resolve_approval("cid-inline-copy", true).await;
+                });
+                rx.await.unwrap()
+            })
+        });
+        let rep = Brain::new(session.clone(), provider, 4)
+            .with_confirm_handler(handler)
+            .with_settle_delay(Duration::ZERO)
+            .run("copy selection and finish")
+            .await
+            .unwrap();
+        assert_eq!(rep.status, RunStatus::Completed);
+        assert_eq!(rep.turns, 2);
+        let prompts = seen.lock();
+        assert_eq!(prompts.len(), 2);
+        assert!(
+            prompts[1].contains("CLIPBOARD_MARKER_42"),
+            "turn 2 prompt missing approved clipboard content: {}",
+            prompts[1]
+        );
+        assert!(session.take_approved_clipboard_note().is_none());
     }
 }

@@ -1,4 +1,6 @@
-use crate::approval::{ApprovalError, ApprovalStore, PendingApprovalView};
+use crate::approval::{
+    ApprovalError, ApprovalStore, ApprovalWaiter, PendingApproval, PendingApprovalView,
+};
 use crate::history::RunHistoryStore;
 use crate::notes::AppNotesStore;
 use crate::tasks::{SteeringQueue, TaskManager};
@@ -254,6 +256,7 @@ pub struct Session {
     pub budget: crate::guards::BudgetGuard,
     pub egress: Mutex<EgressPolicy>,
     pub agent_busy: Arc<AtomicBool>,
+    awaiting_approval: AtomicBool,
     user_interrupted: AtomicBool,
     run_cancelled: AtomicBool,
     paused_prompt: Mutex<Option<String>>,
@@ -289,6 +292,7 @@ impl Session {
             budget: crate::guards::BudgetGuard::new(None),
             egress: Mutex::new(EgressPolicy::default()),
             agent_busy: Arc::new(AtomicBool::new(false)),
+            awaiting_approval: AtomicBool::new(false),
             user_interrupted: AtomicBool::new(false),
             run_cancelled: AtomicBool::new(false),
             paused_prompt: Mutex::new(None),
@@ -404,6 +408,14 @@ impl Session {
 
     pub fn cancel_notified(&self) -> tokio::sync::futures::Notified<'_> {
         self.cancel_notify.notified()
+    }
+
+    pub fn set_awaiting_approval(&self, waiting: bool) {
+        self.awaiting_approval.store(waiting, Ordering::SeqCst);
+    }
+
+    pub fn is_awaiting_approval(&self) -> bool {
+        self.awaiting_approval.load(Ordering::SeqCst)
     }
 
     pub fn trigger_user_takeover(&self) {
@@ -594,6 +606,7 @@ impl Session {
     /// tasks, releases held inputs, cancels any pending approval, and records audit event.
     pub fn emergency_stop_sync(&self, reason: &str) {
         self.kill_switch.trigger(reason);
+        self.awaiting_approval.store(false, Ordering::SeqCst);
         self.user_interrupted.store(false, Ordering::SeqCst);
         self.run_cancelled.store(false, Ordering::SeqCst);
         self.steering.clear();
@@ -633,12 +646,25 @@ impl Session {
         reason: String,
         ttl_secs: u64,
     ) -> bool {
-        if self.kill_switch.is_killed() {
+        self.queue_approval_with_waiter(confirm_id, cmd, reason, ttl_secs, None, None)
+    }
+
+    /// Queues a pending approval with optional target app PID and inline `Brain` waiter.
+    pub fn queue_approval_with_waiter(
+        &self,
+        confirm_id: String,
+        cmd: Command,
+        reason: String,
+        ttl_secs: u64,
+        target_pid: Option<u32>,
+        waiter: Option<ApprovalWaiter>,
+    ) -> bool {
+        if self.kill_switch.is_killed() || self.is_interrupted() {
             return false;
         }
         let summary = crate::harness::safe_command_summary(&cmd);
         let baseline_frame = self.frames.latest();
-        self.approvals.set_with_frame(
+        self.approvals.set_with_frame_and_waiter(
             confirm_id,
             cmd,
             summary,
@@ -646,8 +672,10 @@ impl Session {
             self.mode(),
             ttl_secs,
             baseline_frame,
+            target_pid,
+            waiter,
         );
-        if self.kill_switch.is_killed() {
+        if self.kill_switch.is_killed() || self.is_interrupted() {
             self.approvals.cancel();
             return false;
         }
@@ -661,31 +689,44 @@ impl Session {
         confirm_id: &str,
         approved: bool,
     ) -> Result<DispatchRecord, String> {
-        let pending = match self.approvals.take_matching(confirm_id, Instant::now()) {
-            Ok(p) => p,
-            Err(ApprovalError::Expired) => {
-                let ev = AuditEvent {
-                    event_id: Uuid::new_v4().to_string(),
-                    timestamp: Utc::now().to_rfc3339(),
-                    device_id: self.governance.device_id(),
-                    subject_id: self.governance.subject_id(),
-                    event_type: "command.approval_expired".to_string(),
-                    mode: self.mode(),
-                    verdict: AuditVerdict::Deny,
-                    summary: "approval expired".to_string(),
-                    correlation_id: Some(confirm_id.to_string()),
-                };
-                let _ = self.governance.record(ev).await;
-                return Err("pending approval expired".to_string());
-            }
-            Err(ApprovalError::Mismatch) => {
-                return Err("approval id mismatch".to_string());
-            }
-            Err(ApprovalError::NotFound) => {
-                return Err("no pending approval".to_string());
-            }
-        };
+        let (pending, waiter) =
+            match self.approvals.take_matching_with_waiter(confirm_id, Instant::now()) {
+                Ok(pair) => pair,
+                Err(ApprovalError::Expired) => {
+                    let ev = AuditEvent {
+                        event_id: Uuid::new_v4().to_string(),
+                        timestamp: Utc::now().to_rfc3339(),
+                        device_id: self.governance.device_id(),
+                        subject_id: self.governance.subject_id(),
+                        event_type: "command.approval_expired".to_string(),
+                        mode: self.mode(),
+                        verdict: AuditVerdict::Deny,
+                        summary: "approval expired".to_string(),
+                        correlation_id: Some(confirm_id.to_string()),
+                    };
+                    let _ = self.governance.record(ev).await;
+                    return Err("pending approval expired".to_string());
+                }
+                Err(ApprovalError::Mismatch) => {
+                    return Err("approval id mismatch".to_string());
+                }
+                Err(ApprovalError::NotFound) => {
+                    return Err("no pending approval".to_string());
+                }
+            };
+        let result = self.resolve_taken_approval(confirm_id, pending, approved).await;
+        if let Some(tx) = waiter {
+            let _ = tx.send(result.clone());
+        }
+        result
+    }
 
+    async fn resolve_taken_approval(
+        self: &Arc<Self>,
+        confirm_id: &str,
+        pending: PendingApproval,
+        approved: bool,
+    ) -> Result<DispatchRecord, String> {
         if self.kill_switch.is_killed() {
             let verdict = Verdict::Deny { reason: "kill switch active".to_string() };
             self.record_typed_audit(
@@ -763,9 +804,95 @@ impl Session {
             });
         }
 
-        // Re-run SafetyGate so a hard Deny or newly tightened policy can NEVER be bypassed.
+        // Re-run SafetyGate with fresh AX elements fetched off the async runtime thread
+        // so a hard Deny, newly focused secure field, missing target `#n`, or newly tightened
+        // policy can NEVER be bypassed.
         let effective_cfg = apply_policy_to_gate(&self.gate_cfg.lock(), &policy);
-        let els = self.elements.latest().map(|t| t.elements).unwrap_or_default();
+        let scope_for_ax = self.scope();
+        let needs_secure_check =
+            matches!(pending.command, Command::Type { .. } | Command::ElementType { .. });
+        let this_ax = Arc::clone(self);
+        let (fresh_els, focused_secure) = match tokio::task::spawn_blocking(move || {
+            let els = this_ax.backends.ax.elements(scope_for_ax);
+            let sec = if needs_secure_check {
+                Some(this_ax.backends.ax.is_focused_secure())
+            } else {
+                None
+            };
+            (els, sec)
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(e) => {
+                let err_verdict =
+                    Verdict::Deny { reason: format!("fresh AX check task failed: {e}") };
+                self.record_typed_audit(
+                    "command.approval_denied",
+                    &pending.command,
+                    current_mode,
+                    &err_verdict,
+                    Some(confirm_id.to_string()),
+                )
+                .await;
+                return Ok(DispatchRecord {
+                    command: pending.command,
+                    verdict: err_verdict,
+                    executed: false,
+                    via: None,
+                });
+            }
+        };
+        if let Some(target_n) = match pending.command {
+            Command::ElementPress { n }
+            | Command::ElementType { n, .. }
+            | Command::ElementFocus { n } => Some(n),
+            _ => None,
+        } && !fresh_els.iter().any(|e| e.n == target_n)
+        {
+            let err_verdict = Verdict::Deny {
+                reason: format!("target element #{target_n} missing in fresh AX snapshot"),
+            };
+            self.record_typed_audit(
+                "command.approval_denied",
+                &pending.command,
+                current_mode,
+                &err_verdict,
+                Some(confirm_id.to_string()),
+            )
+            .await;
+            return Ok(DispatchRecord {
+                command: pending.command,
+                verdict: err_verdict,
+                executed: false,
+                via: None,
+            });
+        }
+        if let Some(sec_res) = focused_secure {
+            let deny_reason = match sec_res {
+                Ok(false) => None,
+                Ok(true) => Some("refusing to type into focused secure password field".to_string()),
+                Err(e) => Some(format!("refusing to type: secure field check unavailable ({e})")),
+            };
+            if let Some(reason) = deny_reason {
+                let err_verdict = Verdict::Deny { reason };
+                self.record_typed_audit(
+                    "command.approval_denied",
+                    &pending.command,
+                    current_mode,
+                    &err_verdict,
+                    Some(confirm_id.to_string()),
+                )
+                .await;
+                return Ok(DispatchRecord {
+                    command: pending.command,
+                    verdict: err_verdict,
+                    executed: false,
+                    via: None,
+                });
+            }
+        }
+        let els = fresh_els;
         let held_keys = self.held.lock().snapshot_keys();
         let drive_consent = *self.drive_consent.lock();
         let private_capture = matches!(*self.scope.lock(), CaptureScope::Private(_));
@@ -860,9 +987,21 @@ impl Session {
                 via: None,
             });
         }
-        // TOCTOU confirmation screen-drift guard: if a real JPEG baseline existed when the
-        // approval card was shown, grab a fresh frame and abort fail-closed on non-caret drift.
-        if !matches!(pending.command, Command::Copy { .. })
+        // TOCTOU confirmation screen-drift guard: scope full-screen pixel drift checks to
+        // coordinate-targeted pointer commands and pre-approval AX element actions
+        // (`ElementPress`, `ElementType`) to defend against clickjacking/index-shift swaps.
+        // Non-element keyboard/URL commands (`Type`/`Press`/`Open`/`ElementFocus`) rely on
+        // fresh AX + fail-closed `is_focused_secure()` + `SafetyGate` recheck above.
+        let needs_screen_drift_guard = matches!(
+            pending.command,
+            Command::Click { .. }
+                | Command::DoubleClick { .. }
+                | Command::Drag { .. }
+                | Command::Scroll { .. }
+                | Command::ElementPress { .. }
+                | Command::ElementType { .. }
+        );
+        if needs_screen_drift_guard
             && current_mode != Mode::DryRun
             && let Some(ref baseline) = pending.baseline_frame
             && !baseline.jpeg.is_empty()
@@ -2065,5 +2204,203 @@ mod tests {
             session.set_custom_instructions(&long_ascii).unwrap().chars().count(),
             MAX_CUSTOM_INSTRUCTIONS_CHARS
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_approval_allows_type_across_drift_but_blocks_secure_ax_and_click_drift() {
+        struct DriftCap {
+            seq: parking_lot::Mutex<u64>,
+            a: bytes::Bytes,
+            b: bytes::Bytes,
+        }
+        impl dive_capture::CaptureBackend for DriftCap {
+            fn displays(&self) -> Vec<dive_protocol::DisplayGeometry> {
+                vec![dive_protocol::DisplayGeometry {
+                    id: 1,
+                    width_pt: 64.0,
+                    height_pt: 64.0,
+                    scale: 1.0,
+                    origin: Point::new(0.0, 0.0),
+                }]
+            }
+            fn grab(&self, _scope: CaptureScope) -> Result<dive_capture::Frame, String> {
+                let mut seq = self.seq.lock();
+                *seq += 1;
+                let jpeg = if *seq == 1 { self.a.clone() } else { self.b.clone() };
+                Ok(dive_capture::Frame {
+                    seq: *seq,
+                    width: 64,
+                    height: 64,
+                    captured_at: Instant::now(),
+                    display: Some(self.displays()[0].clone()),
+                    changed: true,
+                    changed_rect: None,
+                    jpeg,
+                })
+            }
+        }
+        struct DynamicAx {
+            secure: Arc<AtomicBool>,
+            secure_err: Arc<AtomicBool>,
+            present: Arc<AtomicBool>,
+        }
+        impl dive_action::AccessibilityBackend for DynamicAx {
+            fn elements(&self, _scope: CaptureScope) -> Vec<dive_protocol::AxElement> {
+                if !self.present.load(Ordering::SeqCst) {
+                    return Vec::new();
+                }
+                let secure = self.secure.load(Ordering::SeqCst);
+                vec![dive_protocol::AxElement {
+                    n: 1,
+                    role: if secure { "AXSecureTextField".into() } else { "AXTextField".into() },
+                    title: Some("Search".into()),
+                    label: None,
+                    placeholder: None,
+                    id: None,
+                    value: None,
+                    help: None,
+                    ancestor: None,
+                    dialog: None,
+                    frame: Rect::new(0.0, 0.0, 40.0, 20.0),
+                    enabled: true,
+                    layer: None,
+                }]
+            }
+            fn is_focused_secure(&self) -> Result<bool, String> {
+                if self.secure_err.load(Ordering::SeqCst) {
+                    return Err("ax check unavailable".into());
+                }
+                Ok(self.secure.load(Ordering::SeqCst))
+            }
+        }
+
+        let dark = dive_capture::encode_rgb_jpeg(&vec![16u8; 64 * 64 * 3], 64, 64, 95).unwrap();
+        let bright = dive_capture::encode_rgb_jpeg(&vec![240u8; 64 * 64 * 3], 64, 64, 95).unwrap();
+        let secure_flag = Arc::new(AtomicBool::new(false));
+        let secure_err_flag = Arc::new(AtomicBool::new(false));
+        let present_flag = Arc::new(AtomicBool::new(true));
+        let session = Arc::new(Session::new(
+            Backends {
+                capture: Box::new(DriftCap { seq: parking_lot::Mutex::new(0), a: dark, b: bright }),
+                ax: Box::new(DynamicAx {
+                    secure: secure_flag.clone(),
+                    secure_err: secure_err_flag.clone(),
+                    present: present_flag.clone(),
+                }),
+                input: Box::new(dive_action::FakeInput::default()),
+                probe: Box::new(dive_action::FakeProbe),
+            },
+            Arc::new(LocalGovernance::new(None)),
+        ));
+        session.set_drive_consent(true);
+        session.set_mode(Mode::Drive).await.unwrap();
+        session.observe_once(CaptureScope::FullScreen).unwrap();
+
+        // 1. Non-coordinate Type succeeds even when the background frame drifts (secure=Ok(false)).
+        assert!(session.queue_approval_with_waiter(
+            "cid-type-drift".into(),
+            Command::Type { text: "AI news".into() },
+            "confirm".into(),
+            60,
+            Some(1234),
+            None,
+        ));
+        assert!(session.approvals.has_matching("cid-type-drift"));
+        assert_eq!(session.approvals.peek_target_pid("cid-type-drift"), Some(1234));
+        let rec_ok = session.resolve_approval("cid-type-drift", true).await.unwrap();
+        assert!(rec_ok.executed);
+
+        // 2. If a password field gains focus while approval is pending, fresh AX denies fail-closed.
+        secure_flag.store(true, Ordering::SeqCst);
+        assert!(session.queue_approval(
+            "cid-type-secure".into(),
+            Command::Type { text: "secret".into() },
+            "confirm".into(),
+            60,
+        ));
+        let rec_sec = session.resolve_approval("cid-type-secure", true).await.unwrap();
+        assert!(!rec_sec.executed);
+        assert!(matches!(rec_sec.verdict, Verdict::Deny { .. }));
+
+        // 3. If is_focused_secure() errors, Command::Type MUST fail closed.
+        secure_flag.store(false, Ordering::SeqCst);
+        secure_err_flag.store(true, Ordering::SeqCst);
+        assert!(session.queue_approval(
+            "cid-type-err".into(),
+            Command::Type { text: "AI news".into() },
+            "confirm".into(),
+            60,
+        ));
+        let rec_err = session.resolve_approval("cid-type-err", true).await.unwrap();
+        assert!(!rec_err.executed);
+        assert!(matches!(
+            rec_err.verdict,
+            Verdict::Deny { ref reason } if reason.contains("secure field check unavailable")
+        ));
+        secure_err_flag.store(false, Ordering::SeqCst);
+
+        // 4. Click still fails closed on screen drift.
+        assert!(session.queue_approval(
+            "cid-click-drift".into(),
+            Command::Click { x: 10.0, y: 10.0, button: dive_protocol::MouseButton::Left, count: 1 },
+            "confirm".into(),
+            60,
+        ));
+        let rec_click = session.resolve_approval("cid-click-drift", true).await.unwrap();
+        assert!(!rec_click.executed);
+        assert!(matches!(
+            rec_click.verdict,
+            Verdict::Deny { ref reason } if reason.contains("screen drift")
+        ));
+
+        // 5. ElementType fails closed on screen drift AND when #n disappears from fresh AX.
+        assert!(session.queue_approval(
+            "cid-eltype-drift".into(),
+            Command::ElementType { n: 1, text: "hello".into() },
+            "confirm".into(),
+            60,
+        ));
+        let rec_elt = session.resolve_approval("cid-eltype-drift", true).await.unwrap();
+        assert!(!rec_elt.executed);
+        assert!(matches!(
+            rec_elt.verdict,
+            Verdict::Deny { ref reason } if reason.contains("screen drift")
+        ));
+
+        present_flag.store(false, Ordering::SeqCst);
+        assert!(session.queue_approval(
+            "cid-eltype-missing".into(),
+            Command::ElementType { n: 1, text: "hello".into() },
+            "confirm".into(),
+            60,
+        ));
+        let rec_miss = session.resolve_approval("cid-eltype-missing", true).await.unwrap();
+        assert!(!rec_miss.executed);
+        assert!(matches!(
+            rec_miss.verdict,
+            Verdict::Deny { ref reason } if reason.contains("missing in fresh AX snapshot")
+        ));
+    }
+
+    #[test]
+    fn awaiting_approval_preserves_session_takeover_and_emergency_stop() {
+        let session =
+            Session::new(dive_action::fake_backends(), Arc::new(LocalGovernance::new(None)));
+        session.set_awaiting_approval(true);
+        assert!(session.queue_approval(
+            "cid-cancel".into(),
+            Command::Type { text: "hello".into() },
+            "confirm".into(),
+            60,
+        ));
+        session.trigger_user_takeover();
+        assert!(session.is_user_interrupted());
+        assert!(!session.approvals.has_matching("cid-cancel"));
+
+        session.clear_interrupt();
+        session.set_awaiting_approval(true);
+        session.emergency_stop_sync("Esc pressed twice");
+        assert!(session.kill_switch.is_killed());
+        assert!(!session.is_awaiting_approval());
     }
 }

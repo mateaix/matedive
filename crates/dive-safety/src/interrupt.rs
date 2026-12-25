@@ -125,8 +125,10 @@ pub struct InputArbiter {
     tolerance: AtomicU8,
     was_busy: AtomicBool,
     type_while_working: AtomicBool,
+    awaiting_approval: AtomicBool,
     hud_focused: AtomicBool,
     hud_bounds: Mutex<Option<Rect>>,
+    approval_ui_rects: Mutex<Vec<Rect>>,
     pub platform: Platform,
     pub kill_switch: KillSwitch,
     moves: Mutex<Vec<(f64, f64, Instant)>>,
@@ -148,8 +150,10 @@ impl InputArbiter {
             tolerance: AtomicU8::new(tolerance.to_u8()),
             was_busy: AtomicBool::new(false),
             type_while_working: AtomicBool::new(true),
+            awaiting_approval: AtomicBool::new(false),
             hud_focused: AtomicBool::new(false),
             hud_bounds: Mutex::new(None),
+            approval_ui_rects: Mutex::new(Vec::new()),
             platform,
             kill_switch: KillSwitch::default(),
             moves: Mutex::new(Vec::new()),
@@ -176,6 +180,34 @@ impl InputArbiter {
 
     pub fn set_hud_focused(&self, focused: bool) {
         self.hud_focused.store(focused, Ordering::Release);
+    }
+
+    /// When waiting on an explicit approval dialog, exempt cursor movement and clicks on
+    /// MateDive's own HUD / approval overlay rects so answering never triggers takeover,
+    /// while preserving single-`Esc` cancel, double-`Esc` kill switch, and foreign-app takeover.
+    pub fn set_awaiting_approval(&self, waiting: bool) {
+        let mut moves = self.moves.lock();
+        self.awaiting_approval.store(waiting, Ordering::Release);
+        moves.clear();
+    }
+
+    pub fn set_approval_ui_rects(&self, rects: Vec<Rect>) {
+        let clean: Vec<Rect> = rects
+            .into_iter()
+            .filter(|r| {
+                [r.x, r.y, r.w, r.h].into_iter().all(f64::is_finite) && r.w > 0.0 && r.h > 0.0
+            })
+            .take(64)
+            .collect();
+        *self.approval_ui_rects.lock() = clean;
+    }
+
+    fn point_in_approval_ui(&self, x: f64, y: f64) -> bool {
+        if !x.is_finite() || !y.is_finite() {
+            return false;
+        }
+        let pt = Point::new(x, y);
+        self.approval_ui_rects.lock().iter().any(|r| r.contains(pt))
     }
 
     pub fn set_hud_bounds(&self, bounds: Option<Rect>) {
@@ -236,6 +268,7 @@ impl InputArbiter {
 
         let esc_code = escape_keycode_for(self.platform);
         let exempt_hud = agent_busy && self.type_while_working.load(Ordering::Relaxed);
+        let awaiting = agent_busy && self.awaiting_approval.load(Ordering::Relaxed);
         match ev {
             UserInputEvent::KeyDown { keycode, at, .. } if keycode == esc_code => {
                 // Emergency stop & Esc interrupt are NEVER exempted even when typing in the HUD.
@@ -263,13 +296,18 @@ impl InputArbiter {
                 if !agent_busy {
                     return InterruptAction::Ignore;
                 }
-                if exempt_hud && pt.is_some_and(|(x, y)| self.point_in_hud(x, y)) {
+                let in_hud = pt.is_some_and(|(x, y)| self.point_in_hud(x, y));
+                let in_approval_ui = pt.is_some_and(|(x, y)| self.point_in_approval_ui(x, y));
+                if (exempt_hud && in_hud) || (awaiting && (in_hud || in_approval_ui)) {
                     return InterruptAction::Ignore;
                 }
                 InterruptAction::Interrupt
             }
             UserInputEvent::MouseMove { x, y, at, .. } => {
                 if !agent_busy || !x.is_finite() || !y.is_finite() {
+                    return InterruptAction::Ignore;
+                }
+                if awaiting {
                     return InterruptAction::Ignore;
                 }
                 if exempt_hud && self.point_in_hud(x, y) {
@@ -581,5 +619,75 @@ mod tests {
             );
             assert!(arbiter.kill_switch.is_killed());
         }
+    }
+
+    #[test]
+    fn awaiting_approval_exempts_mouse_move_and_approval_ui_only() {
+        let t0 = Instant::now();
+        let arbiter = InputArbiter::for_platform(PointerTolerance::Standard, Platform::Macos);
+        arbiter.set_type_while_working(false);
+        arbiter.set_hud_bounds(Some(Rect::new(400.0, 20.0, 480.0, 76.0)));
+        arbiter.set_approval_ui_rects(vec![Rect::new(500.0, 300.0, 280.0, 120.0)]);
+        arbiter.set_awaiting_approval(true);
+
+        for i in 0..5 {
+            assert_eq!(
+                arbiter.handle_at(
+                    UserInputEvent::MouseMove {
+                        x: 100.0 + i as f64 * 40.0,
+                        y: 100.0 + i as f64 * 30.0,
+                        tag: 0,
+                        at: t0 + Duration::from_millis(i * 20),
+                    },
+                    true,
+                    Some((100.0 + i as f64 * 40.0, 100.0 + i as f64 * 30.0)),
+                ),
+                InterruptAction::Ignore
+            );
+        }
+        assert_eq!(
+            arbiter.handle_at(
+                UserInputEvent::MouseDown { tag: 0, at: t0 },
+                true,
+                Some((450.0, 50.0)),
+            ),
+            InterruptAction::Ignore
+        );
+        assert_eq!(
+            arbiter.handle_at(
+                UserInputEvent::MouseDown { tag: 0, at: t0 },
+                true,
+                Some((600.0, 360.0)),
+            ),
+            InterruptAction::Ignore
+        );
+        assert_eq!(
+            arbiter.handle_at(
+                UserInputEvent::MouseDown { tag: 0, at: t0 },
+                true,
+                Some((50.0, 500.0)),
+            ),
+            InterruptAction::Interrupt
+        );
+        assert_eq!(
+            arbiter.handle_at(UserInputEvent::KeyDown { keycode: 0, tag: 0, at: t0 }, true, None),
+            InterruptAction::Interrupt
+        );
+        assert_eq!(
+            arbiter.handle_at(UserInputEvent::KeyDown { keycode: 53, tag: 0, at: t0 }, true, None),
+            InterruptAction::Interrupt
+        );
+        assert_eq!(
+            arbiter.handle_at(
+                UserInputEvent::KeyDown {
+                    keycode: 53,
+                    tag: 0,
+                    at: t0 + Duration::from_millis(180),
+                },
+                true,
+                None,
+            ),
+            InterruptAction::KillAll
+        );
     }
 }

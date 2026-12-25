@@ -552,6 +552,9 @@ export function FloatingAssistant() {
         setLiveProgress(null);
       } else {
         setLiveProgress(ev.payload);
+        if (ev.payload.phase === 'confirm') {
+          void refresh();
+        }
       }
     }).then((fn) => {
       if (cancelled) fn();

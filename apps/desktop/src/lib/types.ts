@@ -80,7 +80,7 @@ export interface ObserveSummary {
   secure_field_count: number;
 }
 
-export type LiveProgressPhase = 'observing' | 'working' | 'steered' | 'done';
+export type LiveProgressPhase = 'observing' | 'working' | 'steered' | 'confirm' | 'done';
 
 export interface LiveProgress {
   turn: number;

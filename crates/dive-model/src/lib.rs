@@ -236,6 +236,28 @@ pub trait Decider: Send + Sync {
     ) -> Result<Vec<Answer>, DeciderError>;
 }
 
+/// Computes local heuristic action risk while avoiding false positives on benign
+/// `open http(s)://...` search/article URLs whose query strings may contain everyday
+/// words like "post", "send", or "发布". Still scores the URL host and path so
+/// financial/destructive endpoints (e.g. `/transfer`, `/delete-account`, `/checkout`)
+/// continue to escalate.
+fn local_action_risk(text: &str) -> f64 {
+    let trimmed = text.trim();
+    if let Some((verb, rest)) = trimmed.split_once(char::is_whitespace)
+        && verb.eq_ignore_ascii_case("open")
+        && let Ok(parsed) = url::Url::parse(rest.trim())
+        && matches!(parsed.scheme(), "http" | "https")
+    {
+        let host_and_path = format!("{} {}", parsed.host_str().unwrap_or(""), parsed.path());
+        let path_risk = risk_score(&host_and_path);
+        if path_risk >= 0.6 {
+            return path_risk;
+        }
+        return 0.15;
+    }
+    risk_score(trimmed)
+}
+
 /// Zero-latency offline heuristic decider using `dive_safety::risk_score`.
 pub struct LocalDecider;
 
@@ -263,7 +285,7 @@ impl Decider for LocalDecider {
         for q in questions {
             let value = match &q.kind {
                 QuestionKind::Predicate => AnswerValue::Predicate(0.5),
-                QuestionKind::Score { .. } => AnswerValue::Score(risk_score(text)),
+                QuestionKind::Score { .. } => AnswerValue::Score(local_action_risk(text)),
                 QuestionKind::Choice { options } => {
                     let choice = options.first().cloned().unwrap_or_default();
                     AnswerValue::Choice { choice, confidence: 0.25 }
@@ -647,6 +669,44 @@ mod tests {
         let fallback3 = FallbackDecider::new(primary3);
         let err3 = fallback3.decide(&q, "click button", &[]).await.unwrap_err();
         assert!(matches!(err3, DeciderError::Malformed(_)));
+    }
+
+    #[tokio::test]
+    async fn local_decider_avoids_false_positives_on_http_urls_only() {
+        let q = vec![Question {
+            name: "risk".into(),
+            kind: QuestionKind::Score { levels: 5 },
+            instructions: "score action risk 0..1".into(),
+        }];
+        let dec = LocalDecider;
+        for url in [
+            "open https://www.google.com/search?q=今天AI新模型发布",
+            "open https://www.bing.com/search?q=delete+cache+post",
+            "open http://localhost:3000/docs?topic=send",
+        ] {
+            let ans = dec.decide(&q, url, &[]).await.unwrap();
+            match ans[0].value {
+                AnswerValue::Score(s) => assert!(s < 0.5, "expected low score for {url}, got {s}"),
+                _ => panic!("expected score"),
+            }
+        }
+        for risky in [
+            "open https://bank.example/transfer",
+            "open https://app.example/delete-account",
+            "open https://shop.example/checkout",
+            "立即支付",
+            "delete account",
+        ] {
+            let ans = dec.decide(&q, risky, &[]).await.unwrap();
+            match ans[0].value {
+                AnswerValue::Score(s) => {
+                    assert!(s >= 0.85, "expected high score for {risky}, got {s}");
+                }
+                _ => panic!("expected score"),
+            }
+        }
+        let app = dec.decide(&q, "open /Applications/Terminal.app", &[]).await.unwrap();
+        assert!(matches!(app[0].value, AnswerValue::Score(s) if s < 0.5));
     }
 
     #[test]

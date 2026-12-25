@@ -702,6 +702,23 @@ fn maybe_show_chord_toast(
     }
 }
 
+async fn refocus_before_approved_command(preferred_pid: Option<u32>) {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(Some(_)) = tauri::async_runtime::spawn_blocking(move || {
+            dive_macos::yield_focus_to_foreign_app(preferred_pid)
+        })
+        .await
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = preferred_pid;
+    }
+}
+
 #[tauri::command]
 async fn reply_pending_approval(
     window: WebviewWindow,
@@ -713,9 +730,14 @@ async fn reply_pending_approval(
     if window.label() != "main" && window.label() != "overlay" {
         return Err("unauthorized window".to_string());
     }
+    let was_awaiting_inline = state.session.is_awaiting_approval();
     // Enforce ConfirmGuard anti-self-approval settle window BEFORE touching Session approvals.
     let accepted = state.overlay.reply_confirm(&confirm_id, approved, false)?;
     reset_click_through(&app);
+    if accepted && state.session.approvals.has_matching(&confirm_id) {
+        let preferred_pid = state.session.approvals.peek_target_pid(&confirm_id);
+        refocus_before_approved_command(preferred_pid).await;
+    }
     let rec = state.session.resolve_approval(&confirm_id, accepted).await?;
     let summary = safe_command_summary(&rec.command);
     if rec.executed {
@@ -726,7 +748,9 @@ async fn reply_pending_approval(
             &rec.verdict,
             rec.executed,
         );
-        state.overlay.set_state(BuddyVisualState::Done, Some(summary.clone()));
+        let visual =
+            if was_awaiting_inline { BuddyVisualState::Working } else { BuddyVisualState::Done };
+        state.overlay.set_state(visual, Some(summary.clone()));
     } else if accepted {
         state.overlay.set_state(BuddyVisualState::Error, Some(summary.clone()));
     } else {
@@ -1127,10 +1151,114 @@ async fn run_agent_prompt(
         }
     }
     let settle_delay = state.settings.lock().cursor_speed.settle_delay();
+    let confirm_app = window.app_handle().clone();
+    let confirm_session = state.session.clone();
+    let confirm_overlay = state.overlay.clone();
+    let confirm_arbiter = state.input_arbiter.clone();
+    let confirm_secrets = extra_secrets.clone();
+    let confirm_handler: dive_runtime::ConfirmHandler = Arc::new(move |cmd, reason| {
+        let app = confirm_app.clone();
+        let sess = confirm_session.clone();
+        let ov = confirm_overlay.clone();
+        let arbiter = confirm_arbiter.clone();
+        let secrets = confirm_secrets.clone();
+        Box::pin(async move {
+            struct AwaitingApprovalGuard {
+                session: Arc<Session>,
+                overlay: Arc<OverlayController>,
+                arbiter: Arc<dive_safety::InputArbiter>,
+                completed: Arc<std::sync::atomic::AtomicBool>,
+            }
+            impl Drop for AwaitingApprovalGuard {
+                fn drop(&mut self) {
+                    self.arbiter.set_awaiting_approval(false);
+                    self.arbiter.reset_moves();
+                    self.session.set_awaiting_approval(false);
+                    if !self.completed.load(std::sync::atomic::Ordering::SeqCst) {
+                        self.overlay.cancel_confirm("Cancelled");
+                        self.session.approvals.cancel();
+                    }
+                }
+            }
+
+            #[cfg(target_os = "macos")]
+            let prev_front_pid = tauri::async_runtime::spawn_blocking(|| {
+                let own_pid = std::process::id();
+                dive_macos::frontmost_app().and_then(|a| (a.pid != own_pid).then_some(a.pid))
+            })
+            .await
+            .ok()
+            .flatten();
+            #[cfg(not(target_os = "macos"))]
+            let prev_front_pid: Option<u32> = None;
+
+            if sess.kill_switch.is_killed() || sess.is_interrupted() {
+                return Err("interrupted or kill switch active".to_string());
+            }
+
+            let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            arbiter.set_awaiting_approval(true);
+            sess.set_awaiting_approval(true);
+            let _await_guard = AwaitingApprovalGuard {
+                session: sess.clone(),
+                overlay: ov.clone(),
+                arbiter,
+                completed: completed.clone(),
+            };
+
+            let cancel_fut = sess.cancel_notified();
+            tokio::pin!(cancel_fut);
+
+            let summary = safe_command_summary(&cmd);
+            let snap = ov
+                .request_confirm(reason.clone(), 60)
+                .or_else(|_| ov.request_confirm(format!("Approval required: {summary}"), 60))?;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if !sess.queue_approval_with_waiter(
+                snap.confirm_id,
+                cmd,
+                reason.clone(),
+                60,
+                prev_front_pid,
+                Some(tx),
+            ) {
+                ov.cancel_confirm("Cancelled");
+                return Err("interrupted or kill switch active".to_string());
+            }
+            if sess.kill_switch.is_killed() || sess.is_interrupted() {
+                ov.cancel_confirm("Cancelled");
+                sess.approvals.cancel();
+                return Err("interrupted or kill switch active".to_string());
+            }
+            emit_session_progress(&app, 0, &reason, "confirm", &secrets);
+
+            let outcome = tokio::select! {
+                res = rx => res.unwrap_or_else(|_| Err("approval cancelled".to_string())),
+                _ = &mut cancel_fut => {
+                    ov.cancel_confirm("Cancelled");
+                    sess.approvals.cancel();
+                    Err("interrupted or kill switch active".to_string())
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(62)) => {
+                    ov.cancel_confirm("Confirmation timed out");
+                    sess.approvals.cancel();
+                    Err("pending approval expired".to_string())
+                }
+            };
+            completed.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Ok(ref rec) = outcome
+                && rec.executed
+            {
+                emit_session_progress(&app, 0, "", "working", &secrets);
+            }
+            outcome
+        })
+    });
     let brain = Brain::new(state.session.clone(), provider, 12)
         .with_verify_after_mutation(true)
         .with_settle_delay(settle_delay)
         .with_decider(Arc::new(dive_model::LocalDecider))
+        .with_confirm_handler(confirm_handler)
         .with_observer(observer);
     struct ArbiterResetGuard<'a>(&'a dive_safety::InputArbiter);
     impl Drop for ArbiterResetGuard<'_> {
@@ -1745,6 +1873,10 @@ fn overlay_set_interactive_rects(
     rects: Vec<Rect>,
 ) -> Result<(), String> {
     require_window(&window, "overlay")?;
+    let origin = state.overlay.active_display().origin;
+    let global_rects: Vec<Rect> =
+        rects.iter().map(|r| Rect::new(r.x + origin.x, r.y + origin.y, r.w, r.h)).collect();
+    state.input_arbiter.set_approval_ui_rects(global_rects);
     state.overlay.set_interactive_rects(rects);
     Ok(())
 }
@@ -1785,8 +1917,13 @@ async fn overlay_reply_confirm(
     if window.label() != "overlay" && window.label() != "main" {
         return Err("unauthorized window".to_string());
     }
+    let was_awaiting_inline = state.session.is_awaiting_approval();
     let res = state.overlay.reply_confirm(&confirm_id, approved, false)?;
     reset_click_through(&app);
+    if res && state.session.approvals.has_matching(&confirm_id) {
+        let preferred_pid = state.session.approvals.peek_target_pid(&confirm_id);
+        refocus_before_approved_command(preferred_pid).await;
+    }
     // Execute/deny pending command if one is queued under this confirm_id (ignore sample previews).
     match state.session.resolve_approval(&confirm_id, res).await {
         Ok(rec) => {
@@ -1799,7 +1936,7 @@ async fn overlay_reply_confirm(
                     &rec.verdict,
                     rec.executed,
                 );
-                BuddyVisualState::Done
+                if was_awaiting_inline { BuddyVisualState::Working } else { BuddyVisualState::Done }
             } else if res {
                 BuddyVisualState::Error
             } else {

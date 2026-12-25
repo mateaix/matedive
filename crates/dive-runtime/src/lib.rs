@@ -16,7 +16,9 @@ pub mod prompt;
 pub mod session;
 pub mod tasks;
 
-pub use approval::{ApprovalError, ApprovalStore, PendingApproval, PendingApprovalView};
+pub use approval::{
+    ApprovalError, ApprovalStore, ApprovalWaiter, PendingApproval, PendingApprovalView,
+};
 pub use connect::{AgentHost, ConnectOutcome, ConnectReport, connect_host};
 pub use context::{ContextMemory, ContextStats};
 pub use diagnostics::{
@@ -28,8 +30,8 @@ pub use guards::{
     DEFAULT_REPEAT_CLICK_TOLERANCE_PX, ProgressGuard, RepeatGuard,
 };
 pub use harness::{
-    Brain, BusyGuard, HarnessEvent, HarnessObserver, MAX_MUTATING_PER_TURN, RunReport, RunStatus,
-    TaskDelegator, safe_command_summary,
+    Brain, BusyGuard, ConfirmHandler, HarnessEvent, HarnessObserver, MAX_MUTATING_PER_TURN,
+    RunReport, RunStatus, TaskDelegator, safe_command_summary,
 };
 pub use history::{RunHistoryEntry, RunHistoryStore};
 pub use instant::match_instant;
