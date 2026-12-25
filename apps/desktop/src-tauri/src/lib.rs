@@ -1463,7 +1463,7 @@ async fn run_agent_prompt(
                 && let dive_protocol::Command::Done { ref summary } = r.command
             {
                 let safe = dive_safety::redact(summary, &extra_secrets);
-                (!safe.trim().is_empty()).then_some(safe)
+                should_mirror_done_to_subtitle(&safe).then_some(safe)
             } else {
                 None
             }
@@ -2447,14 +2447,41 @@ fn stop_governance_server(
     Ok(state.servers.stop_governance())
 }
 
+pub(crate) const PILL_RESULT_MIN_HEIGHT: f64 = 136.0;
+pub(crate) const PILL_RESULT_DEFAULT_HEIGHT: f64 = 220.0;
+pub(crate) const PILL_RESULT_MAX_HEIGHT: f64 = 380.0;
+
+pub(crate) fn should_mirror_done_to_subtitle(text: &str) -> bool {
+    let trimmed = text.trim();
+    !trimmed.is_empty()
+        && !trimmed.contains('\n')
+        && !trimmed.contains('\r')
+        && trimmed.chars().count() <= 140
+}
+
 pub(crate) fn hud_size_for_mode(mode: &str) -> Result<(f64, f64), String> {
     match mode {
         "pill" => Ok((480.0, 76.0)),
+        "pill-result" => Ok((480.0, PILL_RESULT_DEFAULT_HEIGHT)),
         "pill-alert" => Ok((480.0, 232.0)),
         "permission-dock" => Ok((460.0, 124.0)),
         "drawer" => Ok((480.0, 640.0)),
         _ => Err("invalid hud layout mode".to_string()),
     }
+}
+
+pub(crate) fn hud_size_for_mode_with_height(
+    mode: &str,
+    height: Option<f64>,
+) -> Result<(f64, f64), String> {
+    let (w, default_h) = hud_size_for_mode(mode)?;
+    if mode == "pill-result"
+        && let Some(h) = height
+        && h.is_finite()
+    {
+        return Ok((w, h.ceil().clamp(PILL_RESULT_MIN_HEIGHT, PILL_RESULT_MAX_HEIGHT)));
+    }
+    Ok((w, default_h))
 }
 
 #[tauri::command]
@@ -2673,9 +2700,9 @@ fn recenter_hud(window: WebviewWindow) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn set_hud_layout(window: WebviewWindow, mode: String) -> Result<(), String> {
+fn set_hud_layout(window: WebviewWindow, mode: String, height: Option<f64>) -> Result<(), String> {
     require_window(&window, "main")?;
-    let (target_w, target_h) = hud_size_for_mode(&mode)?;
+    let (target_w, target_h) = hud_size_for_mode_with_height(&mode, height)?;
     let is_drawer = mode == "drawer";
     let mon_opt = window.current_monitor().ok().flatten();
     let scale = mon_opt
@@ -3520,11 +3547,55 @@ mod tests {
     #[test]
     fn hud_layout_modes_validate_strictly() {
         assert_eq!(hud_size_for_mode("pill").unwrap(), (480.0, 76.0));
+        assert_eq!(hud_size_for_mode("pill-result").unwrap(), (480.0, 220.0));
         assert_eq!(hud_size_for_mode("pill-alert").unwrap(), (480.0, 232.0));
         assert_eq!(hud_size_for_mode("permission-dock").unwrap(), (460.0, 124.0));
         assert_eq!(hud_size_for_mode("drawer").unwrap(), (480.0, 640.0));
         assert!(hud_size_for_mode("fullscreen").is_err());
         assert!(hud_size_for_mode("").is_err());
+
+        assert_eq!(
+            super::hud_size_for_mode_with_height("pill-result", Some(50.0)).unwrap(),
+            (480.0, super::PILL_RESULT_MIN_HEIGHT)
+        );
+        assert_eq!(
+            super::hud_size_for_mode_with_height("pill-result", Some(264.2)).unwrap(),
+            (480.0, 265.0)
+        );
+        assert_eq!(
+            super::hud_size_for_mode_with_height("pill-result", Some(999.0)).unwrap(),
+            (480.0, super::PILL_RESULT_MAX_HEIGHT)
+        );
+        assert_eq!(
+            super::hud_size_for_mode_with_height("pill-result", Some(f64::NAN)).unwrap(),
+            (480.0, super::PILL_RESULT_DEFAULT_HEIGHT)
+        );
+        assert_eq!(
+            super::hud_size_for_mode_with_height("pill-result", Some(f64::INFINITY)).unwrap(),
+            (480.0, super::PILL_RESULT_DEFAULT_HEIGHT)
+        );
+        assert_eq!(
+            super::hud_size_for_mode_with_height("pill", Some(320.0)).unwrap(),
+            (480.0, 76.0)
+        );
+        assert_eq!(
+            super::hud_size_for_mode_with_height("drawer", Some(200.0)).unwrap(),
+            (480.0, 640.0)
+        );
+    }
+
+    #[test]
+    fn should_mirror_done_to_subtitle_filters_multiline_and_long_replies() {
+        assert!(!super::should_mirror_done_to_subtitle(""));
+        assert!(!super::should_mirror_done_to_subtitle("   \t  "));
+        assert!(super::should_mirror_done_to_subtitle("Opened Calculator."));
+        assert!(super::should_mirror_done_to_subtitle("已打开计算器"));
+        assert!(super::should_mirror_done_to_subtitle(&"a".repeat(140)));
+        assert!(!super::should_mirror_done_to_subtitle(&"a".repeat(141)));
+        assert!(super::should_mirror_done_to_subtitle(&"字".repeat(140)));
+        assert!(!super::should_mirror_done_to_subtitle(&"字".repeat(141)));
+        assert!(!super::should_mirror_done_to_subtitle("Line 1\nLine 2"));
+        assert!(!super::should_mirror_done_to_subtitle("Line 1\rLine 2"));
     }
 
     #[test]

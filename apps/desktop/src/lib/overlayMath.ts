@@ -169,16 +169,34 @@ export function stateColor(state: BuddyVisualState): string {
   }
 }
 
-export type HudLayoutMode = 'pill' | 'pill-alert' | 'permission-dock' | 'drawer';
+export const PILL_RESULT_MIN_HEIGHT = 136;
+export const PILL_RESULT_DEFAULT_HEIGHT = 220;
+export const PILL_RESULT_MAX_HEIGHT = 380;
+
+export type HudLayoutMode =
+  | 'pill'
+  | 'pill-result'
+  | 'pill-alert'
+  | 'permission-dock'
+  | 'drawer';
 
 export function computeHudLayoutMode(
   expanded: boolean,
   hasPendingApproval: boolean,
   permissionDock = false,
+  hasFloatingResult = false,
 ): HudLayoutMode {
   if (permissionDock && !hasPendingApproval) return 'permission-dock';
   if (expanded) return 'drawer';
-  return hasPendingApproval ? 'pill-alert' : 'pill';
+  if (hasPendingApproval) return 'pill-alert';
+  if (hasFloatingResult) return 'pill-result';
+  return 'pill';
+}
+
+export function clampPillResultHeight(rawHeight: number): number {
+  if (!Number.isFinite(rawHeight)) return PILL_RESULT_DEFAULT_HEIGHT;
+  const quantized = Math.ceil(rawHeight / 4) * 4;
+  return Math.max(PILL_RESULT_MIN_HEIGHT, Math.min(PILL_RESULT_MAX_HEIGHT, quantized));
 }
 
 export function clampOverlayPill(

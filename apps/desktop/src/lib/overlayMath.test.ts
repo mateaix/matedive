@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
   BOTTOM_DOCK_SAFE_CLEARANCE_PX,
+  PILL_RESULT_DEFAULT_HEIGHT,
+  PILL_RESULT_MAX_HEIGHT,
+  PILL_RESULT_MIN_HEIGHT,
   clampOverlayPill,
+  clampPillResultHeight,
   computeAnnotationChipPosition,
   computeChordToastPosition,
   computeHudLayoutMode,
@@ -37,16 +41,32 @@ describe('overlay math helpers', () => {
     expect(stateColor('waiting-for-user')).not.toBe(stateColor('working'));
   });
 
-  it('maps expanded and pending-approval states to HUD layout modes', () => {
+  it('maps expanded, pending-approval, permission-dock, and floating-result states to HUD layout modes', () => {
     expect(computeHudLayoutMode(false, false)).toBe('pill');
+    expect(computeHudLayoutMode(false, false, false, true)).toBe('pill-result');
     expect(computeHudLayoutMode(false, true)).toBe('pill-alert');
+    expect(computeHudLayoutMode(false, true, false, true)).toBe('pill-alert');
     expect(computeHudLayoutMode(true, false)).toBe('drawer');
+    expect(computeHudLayoutMode(true, false, false, true)).toBe('drawer');
     expect(computeHudLayoutMode(true, true)).toBe('drawer');
     expect(computeHudLayoutMode(true, false, true)).toBe('permission-dock');
     expect(computeHudLayoutMode(false, false, true)).toBe('permission-dock');
-    // Safety approval / takeover always overrides the permission dock.
+    expect(computeHudLayoutMode(false, false, true, true)).toBe('permission-dock');
+    // Safety approval / takeover always overrides the permission dock and floating result.
     expect(computeHudLayoutMode(false, true, true)).toBe('pill-alert');
+    expect(computeHudLayoutMode(false, true, true, true)).toBe('pill-alert');
     expect(computeHudLayoutMode(true, true, true)).toBe('drawer');
+  });
+
+  it('clamps and quantizes floating pill-result height safely', () => {
+    expect(clampPillResultHeight(40)).toBe(PILL_RESULT_MIN_HEIGHT);
+    expect(clampPillResultHeight(136)).toBe(136);
+    expect(clampPillResultHeight(137)).toBe(140);
+    expect(clampPillResultHeight(219.1)).toBe(220);
+    expect(clampPillResultHeight(600)).toBe(PILL_RESULT_MAX_HEIGHT);
+    expect(clampPillResultHeight(Number.NaN)).toBe(PILL_RESULT_DEFAULT_HEIGHT);
+    expect(clampPillResultHeight(Number.POSITIVE_INFINITY)).toBe(PILL_RESULT_DEFAULT_HEIGHT);
+    expect(clampPillResultHeight(Number.NEGATIVE_INFINITY)).toBe(PILL_RESULT_DEFAULT_HEIGHT);
   });
 
   it('clamps overlay pills inside viewport margins and handles non-finite inputs', () => {

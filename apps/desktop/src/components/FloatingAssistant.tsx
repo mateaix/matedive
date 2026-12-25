@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
@@ -11,15 +11,19 @@ import {
 } from 'lucide-react';
 import { useI18n, type LocaleCode } from '../i18n';
 import {
-  classifyErrorGuide,
-  formatRunOutcome,
-  type OutputActionSpec,
-} from '../lib/errorGuide';
+  buildErrorDialogResult,
+  buildInfoDialogResult,
+  buildRunDialogResult,
+  buildTranscriptDialogResult,
+  type DialogResult,
+  type DialogResultKind,
+} from '../lib/dialogResult';
+import type { OutputActionSpec } from '../lib/errorGuide';
 import {
+  clampPillResultHeight,
   computeHudLayoutMode,
   isTauriHost,
   type BuddyVisualState,
-  type HudLayoutMode,
 } from '../lib/overlayMath';
 import {
   computePermissionGuideSteps,
@@ -69,11 +73,13 @@ import type {
 } from '../lib/types';
 import { HudPill } from './HudPill';
 import { PermissionDock } from './PermissionDock';
+import { ResultCard } from './ResultCard';
 import { ControlDeck, type DeckTab } from './deck/ControlDeck';
 import { IntentOverview } from './deck/IntentOverview';
 import { ModeControls } from './deck/ModeControls';
 import { SessionActivity } from './deck/SessionActivity';
 import {
+  formatLiveProgress,
   interactionState,
   restoreVisualStateAfterVoice,
   shouldRouteToSteer,
@@ -98,11 +104,6 @@ const MODES: Array<{ id: string; labelKey: string }> = [
   { id: 'drive', labelKey: 'mode.drive' },
 ];
 
-function shouldExpandReply(replyText?: string | null): boolean {
-  const trimmed = replyText?.trim() ?? '';
-  return trimmed.length > 160 || trimmed.includes('\n');
-}
-
 export function FloatingAssistant() {
   const { locale, setLocale, t, locales } = useI18n();
   const [status, setStatus] = useState<RuntimeStatus | null>(null);
@@ -110,9 +111,14 @@ export function FloatingAssistant() {
   const [audits, setAudits] = useState<AuditEvent[]>([]);
   const [attached, setAttached] = useState(false);
   const [prompt, setPrompt] = useState('');
-  const [output, setOutput] = useState('');
-  const [outputTone, setOutputTone] = useState<'info' | 'error'>('info');
-  const [outputAction, setOutputAction] = useState<OutputActionSpec | null>(null);
+  const [dialogResult, setDialogResult] = useState<DialogResult | null>(null);
+  const [resultPaused, setResultPaused] = useState(false);
+  const [measuredPillResult, setMeasuredPillResult] = useState<{
+    id: string;
+    height: number;
+  } | null>(null);
+  const floatingResultRef = useRef<HTMLDivElement | null>(null);
+  const resultPausedRef = useRef(false);
   const [visualState, setVisualState] = useState<BuddyVisualState>('idle');
   const [permissionDockStep, setPermissionDockStep] = useState<PermissionGuideStepId | null>(null);
   const dockTimersRef = useRef<number[]>([]);
@@ -181,8 +187,9 @@ export function FloatingAssistant() {
   const handleTalkCancelRef = useRef<() => void>(() => {});
   const prevVisualStateRef = useRef<BuddyVisualState>('idle');
   const statusRef = useRef<RuntimeStatus | null>(null);
-  const lastLayoutModeRef = useRef<HudLayoutMode>('pill');
+  const lastLayoutKeyRef = useRef<string>('pill');
   const layoutSeqRef = useRef(0);
+  const dockActiveRef = useRef(false);
   const replyingApprovalRef = useRef(false);
   const runBusyRef = useRef(false);
   const takeoverBusyRef = useRef(false);
@@ -234,19 +241,99 @@ export function FloatingAssistant() {
   }, [assistantPrefs?.sound_cues_enabled]);
   const dockActive = Boolean(permissionDockStep && status?.platform === 'macos');
   const hasBlockingAlert = Boolean(status?.pending_approval || status?.user_interrupted);
-  const hudLayoutMode = computeHudLayoutMode(expanded, hasBlockingAlert, dockActive);
+  const isWorking = running || Boolean(status?.agent_busy);
+  const showFloatingResult =
+    !expanded && !hasBlockingAlert && !dockActive && !isWorking && dialogResult !== null;
+  const hudLayoutMode = computeHudLayoutMode(
+    expanded,
+    hasBlockingAlert,
+    dockActive,
+    showFloatingResult,
+  );
+  const hudLayoutHeight =
+    hudLayoutMode === 'pill-result'
+      ? measuredPillResult && measuredPillResult.id === dialogResult?.id
+        ? measuredPillResult.height
+        : null
+      : null;
+  const hudLayoutReady = hudLayoutMode !== 'pill-result' || hudLayoutHeight !== null;
+  const hudLayoutKey =
+    hudLayoutMode === 'pill-result' ? `pill-result:${hudLayoutHeight}` : hudLayoutMode;
   useEffect(() => {
-    if (!isTauriHost()) return;
-    if (lastLayoutModeRef.current === hudLayoutMode) return;
-    const prev = lastLayoutModeRef.current;
+    dockActiveRef.current = dockActive;
+  }, [dockActive]);
+  useEffect(() => {
+    resultPausedRef.current = resultPaused;
+  }, [resultPaused]);
+  useLayoutEffect(() => {
+    if (!showFloatingResult || !dialogResult) return;
+    const node = floatingResultRef.current;
+    if (!node) return;
+    const currentId = dialogResult.id;
+    const measure = () => {
+      const card = node.firstElementChild as HTMLElement | null;
+      const body = node.querySelector('.result-card-body') as HTMLElement | null;
+      const cardHeight = card ? Math.max(card.scrollHeight, card.getBoundingClientRect().height) : 0;
+      const extraScroll = body ? Math.max(0, body.scrollHeight - body.clientHeight) : 0;
+      const naturalCardHeight = cardHeight + extraScroll;
+      if (naturalCardHeight > 0) {
+        // main has 8px top + 8px bottom padding (16px) + 52px HudPill + 8px gap = 76px chrome.
+        const next = clampPillResultHeight(76 + naturalCardHeight);
+        setMeasuredPillResult((prev) =>
+          prev && prev.id === currentId && prev.height === next
+            ? prev
+            : { id: currentId, height: next },
+        );
+      }
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => measure());
+    observer.observe(node);
+    const bodyEl = node.querySelector('.result-card-body');
+    if (bodyEl) observer.observe(bodyEl);
+    return () => observer.disconnect();
+  }, [showFloatingResult, dialogResult]);
+  useEffect(() => {
+    if (!isTauriHost() || !hudLayoutReady) return;
+    if (lastLayoutKeyRef.current === hudLayoutKey) return;
+    const prev = lastLayoutKeyRef.current;
     const seq = ++layoutSeqRef.current;
-    lastLayoutModeRef.current = hudLayoutMode;
-    void invoke('set_hud_layout', { mode: hudLayoutMode }).catch(() => {
+    lastLayoutKeyRef.current = hudLayoutKey;
+    void invoke('set_hud_layout', { mode: hudLayoutMode, height: hudLayoutHeight }).catch(() => {
       if (layoutSeqRef.current === seq) {
-        lastLayoutModeRef.current = prev;
+        lastLayoutKeyRef.current = prev;
       }
     });
-  }, [hudLayoutMode]);
+  }, [hudLayoutKey, hudLayoutMode, hudLayoutHeight, hudLayoutReady]);
+  useEffect(() => {
+    if (!showFloatingResult || !dialogResult || dialogResult.autoDismissMs === null || resultPaused) {
+      return;
+    }
+    const targetId = dialogResult.id;
+    const timer = window.setTimeout(() => {
+      setDialogResult((prev) => (prev && prev.id === targetId ? null : prev));
+    }, dialogResult.autoDismissMs);
+    return () => window.clearTimeout(timer);
+  }, [showFloatingResult, dialogResult, resultPaused]);
+  useEffect(() => {
+    if (!showFloatingResult || isWorking) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229 || e.repeat) return;
+      if (
+        voiceStatus?.listening ||
+        liveStatus?.mic_streaming ||
+        talkHeldRef.current ||
+        talkStoppingRef.current
+      ) {
+        return;
+      }
+      setDialogResult(null);
+      setResultPaused(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showFloatingResult, isWorking, voiceStatus?.listening, liveStatus?.mic_streaming]);
 
   const refresh = useCallback(async () => {
     if (!isTauriHost()) return;
@@ -377,8 +464,6 @@ export function FloatingAssistant() {
     void listen<string>('voice://error', (ev) => {
       if (cancelled) return;
       showError(ev.payload);
-      setExpanded(true);
-      setDeckTab('session');
       setSessionScrollSignal((n) => n + 1);
     }).then((fn) => {
       if (cancelled) fn();
@@ -487,8 +572,25 @@ export function FloatingAssistant() {
       else unlistenState = fn;
     });
     void listen<LiveTranscriptEvent>('live://transcript', (ev) => {
-      if (!cancelled) {
-        setLiveTranscripts((prev) => [...prev.slice(-11), ev.payload]);
+      if (cancelled) return;
+      setLiveTranscripts((prev) => [...prev.slice(-11), ev.payload]);
+      // Only show user speech transcripts in the floating ResultCard; agent deltas stream to
+      // the overlay subtitle platter, and never overwrite active results or paused cards.
+      if (
+        ev.payload.role === 'user' &&
+        !expandedRef.current &&
+        !statusRef.current?.pending_approval &&
+        !statusRef.current?.user_interrupted &&
+        !dockActiveRef.current &&
+        !runningRef.current &&
+        !statusRef.current?.agent_busy &&
+        !resultPausedRef.current &&
+        ev.payload.text.trim()
+      ) {
+        setDialogResult((prev) => {
+          if (prev !== null && prev.kind !== 'transcript') return prev;
+          return buildTranscriptDialogResult(ev.payload);
+        });
       }
     }).then((fn) => {
       if (cancelled) fn();
@@ -701,22 +803,25 @@ export function FloatingAssistant() {
     }
   };
 
-  const clearOutputMeta = useCallback(() => {
-    setOutputTone('info');
-    setOutputAction(null);
+  const dismissResult = useCallback(() => {
+    setResultPaused(false);
+    setDialogResult(null);
   }, []);
 
-  const showInfo = useCallback((text: string) => {
-    setOutputTone('info');
-    setOutputAction(null);
-    setOutput(text);
+  const showInfo = useCallback((text: string, kind: DialogResultKind = 'instant') => {
+    setResultPaused(false);
+    setDialogResult(buildInfoDialogResult(text, kind));
   }, []);
 
-  const showError = useCallback((raw: unknown) => {
-    const guided = classifyErrorGuide(raw, statusRef.current?.platform, tRef.current);
-    setOutputTone(guided.tone);
-    setOutput(guided.text);
-    setOutputAction(guided.action);
+  const showError = useCallback((raw: unknown, sourcePrompt: string | null = null) => {
+    setResultPaused(false);
+    setDialogResult(
+      buildErrorDialogResult(raw, {
+        prompt: sourcePrompt,
+        platform: statusRef.current?.platform,
+        t: tRef.current,
+      }),
+    );
   }, []);
 
   const handleRun = async (textToRun: string, preserveDraftOnSteer = false) => {
@@ -726,8 +831,7 @@ export function FloatingAssistant() {
       setExpanded(true);
       setDeckTab('session');
       setSessionScrollSignal((n) => n + 1);
-      clearOutputMeta();
-      setOutput(t('status.browserPreview'));
+      showInfo(t('status.browserPreview'));
       return;
     }
     if (shouldRouteToSteer(Boolean(statusRef.current?.agent_busy), runBusyRef.current)) {
@@ -737,8 +841,7 @@ export function FloatingAssistant() {
         try {
           const count = await invoke<number>('steer_agent_task', { text: trimmed });
           if (!preserveDraftOnSteer) setPrompt('');
-          clearOutputMeta();
-          setOutput(t('hud.steered', { count }));
+          showInfo(t('hud.steered', { count }), 'instant');
           steered = true;
           break;
         } catch (err) {
@@ -751,9 +854,7 @@ export function FloatingAssistant() {
           if (noActiveRun && !runBusyRef.current) {
             break;
           }
-          setExpanded(true);
-          setDeckTab('session');
-          showError(err);
+          showError(err, trimmed);
           await refresh();
           return;
         }
@@ -766,18 +867,17 @@ export function FloatingAssistant() {
         document.activeElement.blur();
       }
       setExpanded(false);
-    } else {
-      setExpanded(true);
-      setDeckTab('session');
-      setSessionScrollSignal((n) => n + 1);
     }
     if (runBusyRef.current) return;
     runBusyRef.current = true;
     setRunning(true);
     if (!preserveDraftOnSteer) setPrompt('');
     setVisualState('working');
-    clearOutputMeta();
-    setOutput(t('command.running'));
+    setResultPaused(false);
+    setDialogResult(null);
+    if (expandedRef.current) {
+      setSessionScrollSignal((n) => n + 1);
+    }
     try {
       const runPromise = invoke<AgentRunResult>('run_agent_prompt', { text: trimmed });
       // Sync live `agent_busy` promptly so subsequent submits/voice steer mid-flight.
@@ -785,12 +885,12 @@ export function FloatingAssistant() {
       const res = await runPromise;
       const isFailure = res.status === 'Denied' || res.status === 'Stuck';
       const isStopped = res.status === 'Stopped';
-      const outcome = formatRunOutcome(
-        res,
-        statusRef.current?.mode,
-        statusRef.current?.platform,
+      const nextResult = buildRunDialogResult(res, {
+        prompt: trimmed,
+        currentMode: statusRef.current?.mode,
+        platform: statusRef.current?.platform,
         t,
-      );
+      });
       if (isStopped) {
         let freshStatus: RuntimeStatus | null = null;
         try {
@@ -805,37 +905,33 @@ export function FloatingAssistant() {
         );
         const isKilled = Boolean(freshStatus ? freshStatus.killed : statusRef.current?.killed);
         if (takeoverActive) {
-          clearOutputMeta();
-          setOutput('');
+          dismissResult();
         } else {
-          setOutputTone(outcome.tone);
-          setOutput(outcome.text);
-          setOutputAction(outcome.action);
-          if (
-            outcome.tone === 'error' ||
-            outcome.action !== null ||
-            shouldExpandReply(res.reply_text) ||
-            !isDriveMode
-          ) {
-            setExpanded(true);
-            setDeckTab('session');
-          }
+          setResultPaused(false);
+          setDialogResult(nextResult);
         }
-        setVisualState(isKilled || outcome.tone === 'error' ? 'error' : 'idle');
+        setVisualState(isKilled || nextResult.tone === 'error' ? 'error' : 'idle');
         setSessionScrollSignal((n) => n + 1);
         void refresh();
       } else {
-        setOutputTone(outcome.tone);
-        setOutput(outcome.text);
-        setOutputAction(outcome.action);
-        if (
-          isFailure ||
-          res.status === 'NeedsConfirm' ||
-          shouldExpandReply(res.reply_text) ||
-          statusRef.current?.mode === 'dry-run'
-        ) {
-          setExpanded(true);
-          setDeckTab('session');
+        if (res.status === 'NeedsConfirm') {
+          let freshStatus: RuntimeStatus | null = null;
+          try {
+            freshStatus = await invoke<RuntimeStatus>('get_runtime_status');
+            statusRef.current = freshStatus;
+            setStatus(freshStatus);
+          } catch {
+            freshStatus = null;
+          }
+          if (!expandedRef.current && freshStatus?.pending_approval) {
+            dismissResult();
+          } else {
+            setResultPaused(false);
+            setDialogResult(nextResult);
+          }
+        } else {
+          setResultPaused(false);
+          setDialogResult(nextResult);
         }
         if (isFailure) {
           setVisualState('error');
@@ -852,13 +948,9 @@ export function FloatingAssistant() {
       }
     } catch (err) {
       const msg = String(err);
-      setExpanded(true);
-      setDeckTab('session');
-      showError(msg);
-      if (msg.toLowerCase().includes('no model provider configured')) {
-        setExpanded(true);
-        setDeckTab('session');
-        if (!discovery) void handleScanModels();
+      showError(msg, trimmed);
+      if (msg.toLowerCase().includes('no model provider configured') && !discovery) {
+        void handleScanModels();
       }
       if (!msg.includes('already active')) {
         setVisualState('error');
@@ -1502,12 +1594,11 @@ export function FloatingAssistant() {
     setTakeoverBusy(true);
     try {
       const res = await invoke<AgentRunResult>('resume_agent_task');
-      const outcome = formatRunOutcome(
-        res,
-        statusRef.current?.mode,
-        statusRef.current?.platform,
+      const nextResult = buildRunDialogResult(res, {
+        currentMode: statusRef.current?.mode,
+        platform: statusRef.current?.platform,
         t,
-      );
+      });
       if (res.status === 'Stopped') {
         let freshStatus: RuntimeStatus | null = null;
         try {
@@ -1522,30 +1613,36 @@ export function FloatingAssistant() {
         );
         const isKilled = Boolean(freshStatus ? freshStatus.killed : statusRef.current?.killed);
         if (takeoverActive) {
-          clearOutputMeta();
-          setOutput('');
+          dismissResult();
         } else {
-          setOutputTone(outcome.tone);
-          setOutputAction(outcome.action);
-          setOutput(outcome.text);
-          if (
-            outcome.tone === 'error' ||
-            outcome.action !== null ||
-            shouldExpandReply(res.reply_text)
-          ) {
-            setExpanded(true);
-            setDeckTab('session');
-          }
+          setResultPaused(false);
+          setDialogResult(nextResult);
         }
-        setVisualState(isKilled || outcome.tone === 'error' ? 'error' : 'idle');
+        setVisualState(isKilled || nextResult.tone === 'error' ? 'error' : 'idle');
         void refresh();
+      } else if (res.status === 'NeedsConfirm') {
+        let freshStatus: RuntimeStatus | null = null;
+        try {
+          freshStatus = await invoke<RuntimeStatus>('get_runtime_status');
+          statusRef.current = freshStatus;
+          setStatus(freshStatus);
+        } catch {
+          freshStatus = null;
+        }
+        if (!expandedRef.current && freshStatus?.pending_approval) {
+          dismissResult();
+        } else {
+          setResultPaused(false);
+          setDialogResult(nextResult);
+        }
+        setVisualState('waiting-for-user');
+        await refresh();
       } else {
-        setOutputTone(outcome.tone);
-        setOutputAction(outcome.action);
-        setOutput(
-          outcome.tone === 'error'
-            ? outcome.text
-            : `${t('takeover.resumed')} ${outcome.text}`,
+        setResultPaused(false);
+        setDialogResult(
+          nextResult.tone === 'error'
+            ? nextResult
+            : { ...nextResult, text: `${t('takeover.resumed')}\n\n${nextResult.text}` },
         );
         await refresh();
       }
@@ -1564,8 +1661,7 @@ export function FloatingAssistant() {
     setTakeoverBusy(true);
     try {
       await invoke('dismiss_takeover');
-      clearOutputMeta();
-      setOutput('');
+      dismissResult();
       let isKilled = Boolean(statusRef.current?.killed);
       try {
         const freshStatus = await invoke<RuntimeStatus>('get_runtime_status');
@@ -1593,7 +1689,7 @@ export function FloatingAssistant() {
       setRunning(false);
       setLiveProgress(null);
       setVisualState('idle');
-      showInfo(t('hud.stoppedGracefully'));
+      showInfo(t('hud.stoppedGracefully'), 'stopped');
     } catch (err) {
       showError(err);
     }
@@ -1627,6 +1723,38 @@ export function FloatingAssistant() {
 
   const currentModeDef = MODES.find((m) => m.id === (status?.mode ?? 'dry-run')) ?? MODES[0];
 
+  const resolveResultAction = (spec: OutputActionSpec | null) =>
+    spec
+      ? {
+          label: t(spec.labelKey),
+          onClick: () => {
+            if (spec.kind === 'privacy') {
+              const pane = spec.pane;
+              if (
+                status?.platform === 'macos' &&
+                pane !== 'microphone' &&
+                !hasBlockingAlert &&
+                (!perms || computePermissionGuideSteps(perms).some((s) => !s.granted))
+              ) {
+                startPermissionDock(pane);
+              } else {
+                openPrivacy(pane);
+              }
+            } else {
+              setExpanded(true);
+              setDeckTab('settings');
+              providerOpenRef.current = true;
+              setProviderOpen(true);
+              if (!discovery) void handleScanModels();
+            }
+          },
+        }
+      : null;
+
+  const activeResultAction = resolveResultAction(dialogResult?.action ?? null);
+  const rerunDisabled =
+    !attached || !status || Boolean(status.killed || status.pending_approval || status.user_interrupted);
+
   if (dockActive && !hasBlockingAlert && permissionDockStep) {
     return (
       <main className="assistant-shell flex h-screen flex-col p-1.5 text-slate-100">
@@ -1648,7 +1776,7 @@ export function FloatingAssistant() {
   return (
     <main
       className={`assistant-shell flex h-screen flex-col gap-2 text-slate-100 ${
-        expanded || status?.pending_approval || status?.user_interrupted
+        expanded || status?.pending_approval || status?.user_interrupted || showFloatingResult
           ? 'p-2'
           : 'justify-center px-2 py-2'
       }`}
@@ -1657,14 +1785,14 @@ export function FloatingAssistant() {
         modeLabel={t(currentModeDef.labelKey)}
         liveConnected={Boolean(liveStatus?.connected)}
         agentBusy={Boolean(status?.agent_busy)}
-        working={running || Boolean(status?.agent_busy)}
+        working={isWorking}
         liveProgress={liveProgress}
         killed={Boolean(status?.killed)}
         listening={microphoneOn}
         uiState={uiState}
         micLevel={micLevel}
         stateLabel={t(`deck.state.${uiState}`)}
-        disabled={!attached || !status || Boolean(status.killed || status.pending_approval || status.user_interrupted)}
+        disabled={rerunDisabled}
         expanded={expanded}
         prompt={prompt}
         setPrompt={setPrompt}
@@ -1677,6 +1805,28 @@ export function FloatingAssistant() {
         onToggleExpand={() => setExpanded((prev) => !prev)}
         t={t}
       />
+
+      {showFloatingResult && dialogResult && (
+        <div
+          ref={floatingResultRef}
+          className="flex min-h-0 max-h-[calc(100vh-76px)] shrink flex-col"
+        >
+          <ResultCard
+            result={dialogResult}
+            variant="floating"
+            action={activeResultAction}
+            disableRerun={rerunDisabled}
+            onDismiss={dismissResult}
+            onRerun={(text) => void handleRun(text)}
+            onOpenWorkspace={() => {
+              setExpanded(true);
+              setDeckTab('session');
+            }}
+            onPauseAutoDismiss={setResultPaused}
+            t={t}
+          />
+        </div>
+      )}
 
       {(status?.pending_approval || status?.user_interrupted) && (
         <div
@@ -1738,37 +1888,13 @@ export function FloatingAssistant() {
             <>
               <IntentOverview
                 target={targetLabel}
-                output={output}
-                working={running || Boolean(status?.agent_busy)}
-                outputTone={outputTone}
-                outputAction={
-                  outputAction
-                    ? {
-                        label: t(outputAction.labelKey),
-                        onClick: () => {
-                          if (outputAction.kind === 'privacy') {
-                            const pane = outputAction.pane;
-                            if (
-                              status?.platform === 'macos' &&
-                              pane !== 'microphone' &&
-                              !hasBlockingAlert &&
-                              (!perms || computePermissionGuideSteps(perms).some((s) => !s.granted))
-                            ) {
-                              startPermissionDock(pane);
-                            } else {
-                              openPrivacy(pane);
-                            }
-                          } else {
-                            setExpanded(true);
-                            setDeckTab('settings');
-                            providerOpenRef.current = true;
-                            setProviderOpen(true);
-                            if (!discovery) void handleScanModels();
-                          }
-                        },
-                      }
-                    : null
-                }
+                result={dialogResult}
+                working={isWorking}
+                workingText={formatLiveProgress(liveProgress, t) ?? t('command.running')}
+                resultAction={activeResultAction}
+                disableRerun={rerunDisabled}
+                onDismissResult={dismissResult}
+                onRerun={(text) => void handleRun(text)}
                 hub={hubState}
                 discovery={discovery}
                 onQuickConnect={async (input) => {
@@ -1809,7 +1935,7 @@ export function FloatingAssistant() {
           }
           activity={
             <>
-              <SessionActivity tasks={tasks} output={output} t={t} />
+              <SessionActivity tasks={tasks} output={dialogResult?.text ?? ''} t={t} />
               <HistoryAndNotesPanel
           history={history}
           notes={appNotes}

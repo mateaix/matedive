@@ -1,13 +1,12 @@
 import { useRef, useState } from 'react';
 import {
-  AlertTriangle,
   ArrowUpRight,
   CornerDownLeft,
   AppWindow,
-  Loader2,
   Sparkles,
   Zap,
 } from 'lucide-react';
+import type { DialogResult } from '../../lib/dialogResult';
 import {
   inferPresetIdFromApiKey,
   pickPreferredBrainModel,
@@ -21,13 +20,17 @@ import type {
   TranslateFn,
   UpsertProviderInput,
 } from '../../lib/types';
+import { ResultCard } from '../ResultCard';
 
 interface IntentOverviewProps {
   target: string;
-  output: string;
+  result: DialogResult | null;
   working?: boolean;
-  outputTone?: 'info' | 'error';
-  outputAction?: { label: string; onClick: () => void } | null;
+  workingText?: string | null;
+  resultAction?: { label: string; onClick: () => void } | null;
+  disableRerun?: boolean;
+  onDismissResult?: () => void;
+  onRerun?: (prompt: string) => void;
   hub: ModelHubState | null;
   discovery: DiscoveryReport | null;
   onQuickConnect: (input: UpsertProviderInput) => Promise<void>;
@@ -41,10 +44,13 @@ const TOP_LOCAL_IDS = ['ollama', 'lmstudio', 'vllm'];
 
 export function IntentOverview({
   target,
-  output,
+  result,
   working = false,
-  outputTone = 'info',
-  outputAction = null,
+  workingText = null,
+  resultAction = null,
+  disableRerun = false,
+  onDismissResult,
+  onRerun,
   hub,
   discovery,
   onQuickConnect,
@@ -164,45 +170,26 @@ export function IntentOverview({
 
   return (
     <>
+      {(working || result) && (
+        <ResultCard
+          result={result}
+          working={working}
+          workingText={workingText}
+          variant="embedded"
+          action={resultAction}
+          disableRerun={disableRerun}
+          onDismiss={onDismissResult}
+          onRerun={onRerun}
+          t={t}
+        />
+      )}
+
       <div className="intent-hero">
         <div className="deck-eyebrow">{t('deck.eyebrow')}</div>
         <h2>{t('deck.title')}</h2>
         <p>{t('deck.subtitle')}</p>
         <div className="intent-target"><AppWindow aria-hidden="true" size={13} /><span>{target}</span></div>
       </div>
-
-      {output && (
-        <div
-          className={`deck-output${working ? ' deck-output--working' : outputTone === 'error' ? ' deck-output--error' : ''}`}
-          role={!working && outputTone === 'error' ? 'alert' : 'status'}
-        >
-          {working ? (
-            <Loader2
-              aria-hidden="true"
-              size={14}
-              className="mt-0.5 shrink-0 animate-spin text-sky-300"
-            />
-          ) : outputTone === 'error' ? (
-            <AlertTriangle
-              aria-hidden="true"
-              size={14}
-              className="mt-0.5 shrink-0 text-rose-300"
-            />
-          ) : null}
-          <div className="min-w-0 flex-1 space-y-2">
-            <div className="whitespace-pre-wrap break-words">{output}</div>
-            {!working && outputAction && (
-              <button
-                type="button"
-                className="deck-output-action"
-                onClick={outputAction.onClick}
-              >
-                {outputAction.label}
-              </button>
-            )}
-          </div>
-        </div>
-      )}
 
       {showQuickSetup && (
         <section className="deck-card space-y-2 border-sky-500/35 bg-sky-500/5">
