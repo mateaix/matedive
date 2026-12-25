@@ -223,16 +223,107 @@ export function stepPopTransform(
   };
 }
 
+export const BOTTOM_DOCK_SAFE_CLEARANCE_PX = 104;
+export const COMPACT_BOTTOM_CLEARANCE_PX = 28;
+const STOP_PILL_W = 116;
+const STOP_PILL_H = 34;
+const CHORD_TOAST_H = 34;
+const SUBTITLE_MAX_H = 58;
+const STACK_GAP_PX = 10;
+const STOP_TO_SUBTITLE_GAP_PX = 12;
+
+export interface ScreenMetrics {
+  height?: number;
+  availHeight?: number;
+  availTop?: number;
+}
+
+export function measureBottomDockInset(screenMetrics?: ScreenMetrics): number {
+  if (!screenMetrics) return 0;
+  const { height, availHeight, availTop } = screenMetrics;
+  if (
+    typeof height !== 'number' ||
+    typeof availHeight !== 'number' ||
+    typeof availTop !== 'number' ||
+    !Number.isFinite(height) ||
+    !Number.isFinite(availHeight) ||
+    !Number.isFinite(availTop) ||
+    height <= 0 ||
+    availHeight <= 0 ||
+    availTop < 0
+  ) {
+    return 0;
+  }
+  const bottomInset = height - (availTop + availHeight);
+  if (!Number.isFinite(bottomInset) || bottomInset <= 0) {
+    return 0;
+  }
+  return Math.min(bottomInset, height * 0.25);
+}
+
+function effectiveBottomClearance(viewportH: number, bottomDockInset = 0): number {
+  const safeH = Number.isFinite(viewportH) && viewportH > 0 ? viewportH : 800;
+  const base = safeH >= 480 ? BOTTOM_DOCK_SAFE_CLEARANCE_PX : COMPACT_BOTTOM_CLEARANCE_PX;
+  const inset =
+    Number.isFinite(bottomDockInset) && bottomDockInset > 0
+      ? Math.min(bottomDockInset, safeH * 0.25)
+      : 0;
+  return Math.max(base, inset > 0 ? Math.round(inset + 16) : 0);
+}
+
+export function computeStopPillPosition(
+  viewportW: number,
+  viewportH: number,
+  bottomDockInset = 0,
+): Point {
+  const safeW = Number.isFinite(viewportW) && viewportW > 0 ? viewportW : 1280;
+  const safeH = Number.isFinite(viewportH) && viewportH > 0 ? viewportH : 800;
+  const clearance = effectiveBottomClearance(safeH, bottomDockInset);
+  const desiredY = safeH - clearance - STOP_PILL_H;
+  return clampOverlayPill(
+    safeW / 2 - STOP_PILL_W / 2,
+    desiredY,
+    STOP_PILL_W,
+    STOP_PILL_H,
+    safeW,
+    safeH,
+    0,
+    0,
+  );
+}
+
+export function computeSubtitleBottomOffset(
+  viewportH: number,
+  showStopPill: boolean,
+  bottomDockInset = 0,
+): number {
+  const safeH = Number.isFinite(viewportH) && viewportH > 0 ? viewportH : 800;
+  const clearance = effectiveBottomClearance(safeH, bottomDockInset);
+  const rawBottom = showStopPill
+    ? clearance + STOP_PILL_H + STOP_TO_SUBTITLE_GAP_PX
+    : clearance;
+  return Math.max(12, Math.min(rawBottom, Math.max(12, safeH - 72)));
+}
+
 export function computeChordToastPosition(
   viewportW: number,
   viewportH: number,
   subtitleVisible = false,
+  showStopPill = true,
+  bottomDockInset = 0,
 ): Point {
   const safeW = Number.isFinite(viewportW) && viewportW > 0 ? viewportW : 1280;
   const safeH = Number.isFinite(viewportH) && viewportH > 0 ? viewportH : 800;
-  const stopY = clampOverlayPill(safeW / 2 - 58, safeH - 62, 116, 34, safeW, safeH, 0, 0).y;
-  const subtitleOffset = subtitleVisible ? 56 : 0;
-  const desiredY = Math.min(safeH - 110 - subtitleOffset, stopY - 44 - subtitleOffset);
+  let desiredY: number;
+  if (subtitleVisible) {
+    const subBottom = computeSubtitleBottomOffset(safeH, showStopPill, bottomDockInset);
+    desiredY = safeH - subBottom - SUBTITLE_MAX_H - STACK_GAP_PX - CHORD_TOAST_H;
+  } else if (showStopPill) {
+    const stopY = computeStopPillPosition(safeW, safeH, bottomDockInset).y;
+    desiredY = stopY - (CHORD_TOAST_H + STACK_GAP_PX);
+  } else {
+    desiredY = safeH - effectiveBottomClearance(safeH, bottomDockInset) - CHORD_TOAST_H;
+  }
   return {
     x: safeW / 2,
     y: Math.max(12, desiredY),

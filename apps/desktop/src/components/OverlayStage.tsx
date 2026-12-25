@@ -7,8 +7,11 @@ import { DIVE_MARK_PATH } from '../lib/brandGeometry';
 import {
   clampOverlayPill,
   computeChordToastPosition,
+  computeStopPillPosition,
+  computeSubtitleBottomOffset,
   cubicEaseOut,
   isTauriHost,
+  measureBottomDockInset,
   shouldDrawBuddyCursor,
   smoothCatmullRom,
   stateColor,
@@ -16,6 +19,7 @@ import {
   upwardArcControl,
   type AnnotationItem,
   type OverlaySnapshot,
+  type ScreenMetrics,
 } from '../lib/overlayMath';
 
 const INITIAL_SNAPSHOT: OverlaySnapshot = {
@@ -241,6 +245,11 @@ export function OverlayStage() {
   const rafRef = useRef<number>(0);
   const [snap, setSnap] = useState<OverlaySnapshot>(INITIAL_SNAPSHOT);
   const [reducedMotion, setReducedMotion] = useState(false);
+  const [viewport, setViewport] = useState(() => ({
+    w: window.innerWidth,
+    h: window.innerHeight,
+    dockInset: measureBottomDockInset(window.screen as unknown as ScreenMetrics),
+  }));
 
   const syncClickThrough = useCallback(() => {
     if (isTauriHost()) {
@@ -374,7 +383,14 @@ export function OverlayStage() {
       });
     }
 
-    const onResize = () => scheduleDraw();
+    const onResize = () => {
+      setViewport({
+        w: window.innerWidth,
+        h: window.innerHeight,
+        dockInset: measureBottomDockInset(window.screen as unknown as ScreenMetrics),
+      });
+      scheduleDraw();
+    };
     window.addEventListener('resize', onResize);
 
     return () => {
@@ -464,7 +480,7 @@ export function OverlayStage() {
       window.removeEventListener('resize', schedule);
       if (raf) window.cancelAnimationFrame(raf);
     };
-  }, [interactiveKey, snap.visible]);
+  }, [interactiveKey, snap.visible, viewport.w, viewport.h, viewport.dockInset]);
 
   useEffect(() => {
     return () => {
@@ -486,39 +502,37 @@ export function OverlayStage() {
     snap.buddy.pos.y,
     248,
     64,
-    window.innerWidth,
-    window.innerHeight,
+    viewport.w,
+    viewport.h,
     30,
     -6,
   );
-  // Stationary bottom-center emergency Stop pill so users never chase a moving 60Hz cursor
-  // and it never overlaps multi-line speech bubbles.
-  const stopPos = clampOverlayPill(
-    window.innerWidth / 2 - 58,
-    window.innerHeight - 62,
-    116,
-    34,
-    window.innerWidth,
-    window.innerHeight,
-    0,
-    0,
-  );
+  // Stationary bottom-center emergency Stop pill positioned cleanly above the macOS Dock
+  // so users never chase a moving 60Hz cursor and it never overlaps multi-line speech bubbles.
+  const stopPos = computeStopPillPosition(viewport.w, viewport.h, viewport.dockInset);
   const confirmPos = clampOverlayPill(
     snap.buddy.pos.x,
     snap.buddy.pos.y,
     356,
     120,
-    window.innerWidth,
-    window.innerHeight,
+    viewport.w,
+    viewport.h,
     28,
     34,
   );
   const subtitle = snap.subtitle ?? null;
   const chordToast = snap.chord_toast;
   const chordPos = computeChordToastPosition(
-    window.innerWidth,
-    window.innerHeight,
+    viewport.w,
+    viewport.h,
     Boolean(subtitle),
+    showStopPill,
+    viewport.dockInset,
+  );
+  const subtitleBottom = computeSubtitleBottomOffset(
+    viewport.h,
+    showStopPill,
+    viewport.dockInset,
   );
 
   return (
@@ -543,7 +557,7 @@ export function OverlayStage() {
           aria-hidden="true"
           style={{
             left: '50%',
-            bottom: showStopPill ? 68 : 28,
+            bottom: subtitleBottom,
             transform: 'translateX(-50%)',
             opacity: reducedMotion ? 1 : subtitle.opacity,
           }}

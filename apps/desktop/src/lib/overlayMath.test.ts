@@ -1,9 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  BOTTOM_DOCK_SAFE_CLEARANCE_PX,
   clampOverlayPill,
   computeChordToastPosition,
   computeHudLayoutMode,
+  computeStopPillPosition,
+  computeSubtitleBottomOffset,
   cubicEaseOut,
+  measureBottomDockInset,
   shouldDrawBuddyCursor,
   smoothCatmullRom,
   stateColor,
@@ -92,18 +96,84 @@ describe('overlay math helpers', () => {
     expect(stepPopTransform(Number.NaN, false)).toEqual({ scale: 0.72, translateY: 6, opacity: 0 });
   });
 
-  it('positions live key-chord toast pill centered above the Stop pill', () => {
-    expect(computeChordToastPosition(1280, 800)).toEqual({ x: 640, y: 690 });
-    expect(computeChordToastPosition(Number.NaN, -1)).toEqual({ x: 640, y: 690 });
+  it('measures macOS bottom Dock inset safely from screen metrics', () => {
+    expect(measureBottomDockInset({ height: 1080, availTop: 30, availHeight: 963 })).toBe(87);
+    expect(measureBottomDockInset({ height: 1080, availTop: 30, availHeight: 930 })).toBe(120);
+    // Clamps extreme bogus inset to 25% of screen height.
+    expect(measureBottomDockInset({ height: 1000, availTop: 0, availHeight: 400 })).toBe(250);
+    // Missing or invalid metrics safely yield 0.
+    expect(measureBottomDockInset(undefined)).toBe(0);
+    expect(measureBottomDockInset({ height: 1080, availHeight: 963 })).toBe(0);
+    expect(measureBottomDockInset({ height: 1080, availTop: -10, availHeight: 963 })).toBe(0);
+    expect(
+      measureBottomDockInset({ height: Number.NaN, availTop: 30, availHeight: 963 }),
+    ).toBe(0);
+    expect(measureBottomDockInset({ height: 1080, availTop: 30, availHeight: 1060 })).toBe(0);
+  });
+
+  it('positions Stop pill cleanly above standard and oversized macOS Docks', () => {
+    // Standard 1920x1080 display with 87px Dock: clearance=104, pillH=34 -> y=942, bottom edge=976.
+    const std = computeStopPillPosition(1920, 1080, 87);
+    expect(std).toEqual({ x: 902, y: 1080 - BOTTOM_DOCK_SAFE_CLEARANCE_PX - 34 });
+    expect(1080 - (std.y + 34)).toBeGreaterThanOrEqual(87 + 16);
+
+    // Oversized 120px Dock lifts Stop pill automatically to 136px clearance.
+    const tallDock = computeStopPillPosition(1920, 1080, 120);
+    expect(1080 - (tallDock.y + 34)).toBe(136);
+
+    // Compact <480px viewport degrades to compact 28px clearance.
+    const compact = computeStopPillPosition(640, 220, 0);
+    expect(compact.y).toBe(220 - 28 - 34);
+  });
+
+  it('positions subtitle platter above Dock and above Stop pill without overlap', () => {
+    expect(computeSubtitleBottomOffset(1080, false, 87)).toBe(104);
+    expect(computeSubtitleBottomOffset(1080, true, 87)).toBe(150);
+
+    // Verify zero overlap with the 34px Stop pill when visible.
+    const stop = computeStopPillPosition(1920, 1080, 87);
+    const subBottom = computeSubtitleBottomOffset(1080, true, 87);
+    expect(1080 - subBottom).toBeLessThan(stop.y);
+
+    // Oversized Dock lifts subtitle cleanly in both states.
+    expect(computeSubtitleBottomOffset(1080, false, 120)).toBe(136);
+    expect(computeSubtitleBottomOffset(1080, true, 120)).toBe(182);
+
+    // Tiny viewport clamps bottom offset so subtitle stays on-screen.
+    expect(computeSubtitleBottomOffset(120, true, 0)).toBe(48);
+  });
+
+  it('positions live key-chord toast pill cleanly across all stack combinations', () => {
+    // 1280x800, subtitle=false, showStopPill=true -> stopY=662, chordY=618.
+    expect(computeChordToastPosition(1280, 800)).toEqual({ x: 640, y: 618 });
+    expect(computeChordToastPosition(Number.NaN, -1)).toEqual({ x: 640, y: 618 });
     const tiny = computeChordToastPosition(100, 90);
     expect(tiny.x).toBe(50);
     expect(tiny.y).toBe(12);
-    // Standard compact display preserves gap above Stop pill (height - 62).
-    const compact = computeChordToastPosition(640, 220);
-    expect(compact.y + 34).toBeLessThan(220 - 62);
-    // When bottom subtitle platter is visible, chord toast shifts upward to prevent overlap.
-    const lifted = computeChordToastPosition(1280, 800, true);
-    expect(lifted.y).toBeLessThan(computeChordToastPosition(1280, 800, false).y);
+
+    // Compact display preserves gap above Stop pill.
+    const compactStop = computeStopPillPosition(640, 220);
+    const compact = computeChordToastPosition(640, 220, false, true);
+    expect(compact.y + 34).toBeLessThan(compactStop.y);
+
+    // Check all 4 combinations of subtitleVisible x showStopPill on 1920x1080 with 87px Dock.
+    const stopPos = computeStopPillPosition(1920, 1080, 87);
+    const chordOnly = computeChordToastPosition(1920, 1080, false, false, 87);
+    expect(1080 - (chordOnly.y + 34)).toBe(104);
+
+    const chordAboveStop = computeChordToastPosition(1920, 1080, false, true, 87);
+    expect(chordAboveStop.y + 34).toBeLessThan(stopPos.y);
+
+    const chordAboveSub = computeChordToastPosition(1920, 1080, true, false, 87);
+    const subNoStopTop = 1080 - computeSubtitleBottomOffset(1080, false, 87) - 58;
+    expect(chordAboveSub.y + 34).toBeLessThan(subNoStopTop);
+
+    const chordAboveBoth = computeChordToastPosition(1920, 1080, true, true, 87);
+    const subWithStopTop = 1080 - computeSubtitleBottomOffset(1080, true, 87) - 58;
+    expect(chordAboveBoth.y + 34).toBeLessThan(subWithStopTop);
+    expect(chordAboveBoth.y).toBeLessThan(chordAboveSub.y);
+    expect(chordAboveSub.y).toBeLessThan(chordAboveStop.y);
+    expect(chordAboveStop.y).toBeLessThan(chordOnly.y);
   });
 
   it('smooths curves with centripetal Catmull-Rom interpolation and guards NaN', () => {
