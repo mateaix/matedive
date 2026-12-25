@@ -386,6 +386,152 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
   transition: background-color 150ms ease;
 }
 .result-action-btn:hover { background: rgba(31, 76, 92, 0.95); }
+
+/* Unified Takeover & Approval single-surface frosted glass cards (matches HudPill & ResultCard). */
+.alert-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  border: 1px solid rgba(56, 189, 248, 0.42);
+  border-radius: 18px;
+  padding: 12px 14px;
+  background: linear-gradient(180deg, rgba(11, 20, 34, 0.96) 0%, rgba(8, 15, 26, 0.97) 100%);
+  color: var(--deck-ink);
+  box-shadow: 0 4px 14px rgba(2, 6, 14, 0.44), 0 1px 3px rgba(2, 6, 14, 0.30), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+.alert-card--floating {
+  backdrop-filter: blur(24px) saturate(115%);
+  -webkit-backdrop-filter: blur(24px) saturate(115%);
+  animation: deck-reveal 180ms cubic-bezier(.2, .8, .2, 1);
+}
+.alert-card--embedded {
+  border-radius: 16px;
+  box-shadow: none;
+}
+.alert-card--approval {
+  border-color: rgba(251, 191, 36, 0.48);
+  background: linear-gradient(180deg, rgba(28, 22, 12, 0.96) 0%, rgba(18, 15, 10, 0.97) 100%);
+}
+.alert-card-header {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 22px;
+}
+.alert-card-title-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.alert-card-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: #38bdf8;
+}
+.alert-card--approval .alert-card-dot { background: #fbbf24; }
+.alert-card-title {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: #e6f3fb;
+}
+.alert-card--approval .alert-card-title { color: #fef3c7; }
+.alert-card-body {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  flex-direction: column;
+  gap: 6px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
+  scrollbar-color: #355166 transparent;
+}
+.alert-card-subtitle {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: #9eb7c9;
+}
+.alert-card--approval .alert-card-subtitle { color: #fde68a; }
+.alert-card-preview {
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 6px 10px;
+  border-left: 2px solid #38bdf8;
+  border-radius: 8px;
+  background: rgba(6, 13, 24, 0.68);
+  color: #e7f2f8;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.alert-card-preview--mono {
+  white-space: pre-wrap;
+  border-left-color: #fbbf24;
+  background: rgba(12, 10, 6, 0.65);
+  color: #fef3c7;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+}
+.alert-card-actions {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 8px;
+  padding-top: 2px;
+}
+.alert-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 14px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  transition: background-color 140ms ease, border-color 140ms ease, transform 110ms ease;
+}
+.alert-btn:active:not(:disabled) { transform: scale(0.97); }
+.alert-btn:disabled { opacity: 0.45; }
+.alert-btn--primary {
+  background: #9ff1e7;
+  color: #06323b;
+}
+.alert-btn--primary:hover:not(:disabled) { background: #bcfaf1; }
+.alert-btn--ghost {
+  border-color: rgba(148, 187, 210, 0.24);
+  background: rgba(24, 41, 58, 0.72);
+  color: #d6e8f4;
+  font-weight: 500;
+}
+.alert-btn--ghost:hover:not(:disabled) {
+  border-color: rgba(148, 187, 210, 0.42);
+  background: rgba(34, 56, 77, 0.9);
+}
+.alert-btn--danger {
+  border-color: rgba(251, 113, 133, 0.42);
+  background: rgba(63, 23, 38, 0.85);
+  color: #ffe4e6;
+  font-weight: 500;
+}
+.alert-btn--danger:hover:not(:disabled) {
+  border-color: rgba(251, 113, 133, 0.65);
+  background: rgba(90, 31, 54, 0.95);
+}
 .deck-empty { display: flex; flex-direction: column; align-items: center; text-align: center; color: #8baabd; padding: 20px 10px; gap: 12px; font-size: 12px; }
 .task-timeline { list-style: none; padding: 0; margin: 0; }
 .task-timeline li { display: flex; align-items: flex-start; gap: 9px; font-size: 12px; padding: 12px 0; border-bottom: 1px solid #22394a; overflow-wrap: anywhere; }
@@ -421,7 +567,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
   .control-deck { animation: none; }
   .intent-bar { transition: none; }
   .intent-bar--working::after { animation: none; opacity: 0.7; }
-  .intent-tool, .intent-send, .hud-voice-bar, .deck-output-action, .result-icon-btn, .result-action-btn { transition: none; }
-  .result-card--floating { animation: none; }
+  .intent-tool, .intent-send, .hud-voice-bar, .deck-output-action, .result-icon-btn, .result-action-btn, .alert-btn { transition: none; }
+  .result-card--floating, .alert-card--floating { animation: none; }
+  .alert-btn:active:not(:disabled) { transform: none; }
   .intent-tool:active:not(:disabled), .intent-send:active:not(:disabled) { transform: none; }
 }

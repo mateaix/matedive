@@ -809,11 +809,16 @@ async fn reply_pending_approval(
     // Enforce ConfirmGuard anti-self-approval settle window BEFORE touching Session approvals.
     let accepted = state.overlay.reply_confirm(&confirm_id, approved, false)?;
     reset_click_through(&app);
-    if accepted && state.session.approvals.has_matching(&confirm_id) {
+    // Take the approval out of Session BEFORE refocus sleep so concurrent status refreshes
+    // triggered by `confirmCleared` never report a stale `pending_approval` and flicker the card.
+    let rec = if accepted && state.session.approvals.has_matching(&confirm_id) {
         let preferred_pid = state.session.approvals.peek_target_pid(&confirm_id);
+        let taken = state.session.take_approval_for_resolution(&confirm_id).await?;
         refocus_before_approved_command(preferred_pid).await;
-    }
-    let rec = state.session.resolve_approval(&confirm_id, accepted).await?;
+        state.session.finish_approval_resolution(&confirm_id, taken, accepted).await?
+    } else {
+        state.session.resolve_approval(&confirm_id, accepted).await?
+    };
     let summary = safe_command_summary(&rec.command);
     if rec.executed {
         maybe_show_chord_toast(
@@ -1781,9 +1786,13 @@ async fn resume_agent_task(
     let prompt =
         state.session.take_paused_prompt().ok_or_else(|| "no paused task to resume".to_string())?;
     state.session.clear_interrupt();
+    // Brief MouseMove-only grace window so post-click hand inertia after shrinking the alert
+    // card doesn't immediately re-trigger takeover; Escape/clicks/keys/scroll still stop instantly.
+    state.input_arbiter.arm_resume_pointer_grace(std::time::Duration::from_millis(350));
     match run_agent_prompt(window, state.clone(), prompt.clone()).await {
         Ok(res) => Ok(res),
         Err(e) => {
+            state.input_arbiter.arm_resume_pointer_grace(std::time::Duration::ZERO);
             if !state.session.kill_switch.is_killed()
                 && !state.session.agent_busy.load(std::sync::atomic::Ordering::SeqCst)
                 && !e.contains("already active")
@@ -2450,6 +2459,9 @@ fn stop_governance_server(
 pub(crate) const PILL_RESULT_MIN_HEIGHT: f64 = 136.0;
 pub(crate) const PILL_RESULT_DEFAULT_HEIGHT: f64 = 220.0;
 pub(crate) const PILL_RESULT_MAX_HEIGHT: f64 = 380.0;
+pub(crate) const PILL_ALERT_MIN_HEIGHT: f64 = 136.0;
+pub(crate) const PILL_ALERT_DEFAULT_HEIGHT: f64 = 232.0;
+pub(crate) const PILL_ALERT_MAX_HEIGHT: f64 = 320.0;
 
 pub(crate) fn should_mirror_done_to_subtitle(text: &str) -> bool {
     let trimmed = text.trim();
@@ -2463,7 +2475,7 @@ pub(crate) fn hud_size_for_mode(mode: &str) -> Result<(f64, f64), String> {
     match mode {
         "pill" => Ok((480.0, 76.0)),
         "pill-result" => Ok((480.0, PILL_RESULT_DEFAULT_HEIGHT)),
-        "pill-alert" => Ok((480.0, 232.0)),
+        "pill-alert" => Ok((480.0, PILL_ALERT_DEFAULT_HEIGHT)),
         "permission-dock" => Ok((460.0, 124.0)),
         "drawer" => Ok((480.0, 640.0)),
         _ => Err("invalid hud layout mode".to_string()),
@@ -2475,11 +2487,15 @@ pub(crate) fn hud_size_for_mode_with_height(
     height: Option<f64>,
 ) -> Result<(f64, f64), String> {
     let (w, default_h) = hud_size_for_mode(mode)?;
-    if mode == "pill-result"
-        && let Some(h) = height
+    if let Some(h) = height
         && h.is_finite()
     {
-        return Ok((w, h.ceil().clamp(PILL_RESULT_MIN_HEIGHT, PILL_RESULT_MAX_HEIGHT)));
+        if mode == "pill-result" {
+            return Ok((w, h.ceil().clamp(PILL_RESULT_MIN_HEIGHT, PILL_RESULT_MAX_HEIGHT)));
+        }
+        if mode == "pill-alert" {
+            return Ok((w, h.ceil().clamp(PILL_ALERT_MIN_HEIGHT, PILL_ALERT_MAX_HEIGHT)));
+        }
     }
     Ok((w, default_h))
 }
@@ -3577,6 +3593,22 @@ mod tests {
         assert_eq!(
             super::hud_size_for_mode_with_height("pill", Some(320.0)).unwrap(),
             (480.0, 76.0)
+        );
+        assert_eq!(
+            super::hud_size_for_mode_with_height("pill-alert", Some(80.0)).unwrap(),
+            (480.0, super::PILL_ALERT_MIN_HEIGHT)
+        );
+        assert_eq!(
+            super::hud_size_for_mode_with_height("pill-alert", Some(184.2)).unwrap(),
+            (480.0, 185.0)
+        );
+        assert_eq!(
+            super::hud_size_for_mode_with_height("pill-alert", Some(500.0)).unwrap(),
+            (480.0, super::PILL_ALERT_MAX_HEIGHT)
+        );
+        assert_eq!(
+            super::hud_size_for_mode_with_height("pill-alert", Some(f64::NAN)).unwrap(),
+            (480.0, super::PILL_ALERT_DEFAULT_HEIGHT)
         );
         assert_eq!(
             super::hud_size_for_mode_with_height("drawer", Some(200.0)).unwrap(),

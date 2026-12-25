@@ -20,6 +20,7 @@ import {
 } from '../lib/dialogResult';
 import type { OutputActionSpec } from '../lib/errorGuide';
 import {
+  clampPillAlertHeight,
   clampPillResultHeight,
   computeHudLayoutMode,
   isTauriHost,
@@ -117,7 +118,12 @@ export function FloatingAssistant() {
     id: string;
     height: number;
   } | null>(null);
+  const [measuredPillAlert, setMeasuredPillAlert] = useState<{
+    key: string;
+    height: number;
+  } | null>(null);
   const floatingResultRef = useRef<HTMLDivElement | null>(null);
+  const floatingAlertRef = useRef<HTMLDivElement | null>(null);
   const resultPausedRef = useRef(false);
   const [visualState, setVisualState] = useState<BuddyVisualState>('idle');
   const [permissionDockStep, setPermissionDockStep] = useState<PermissionGuideStepId | null>(null);
@@ -174,6 +180,7 @@ export function FloatingAssistant() {
   const soundCuesRef = useRef(true);
   const prevTakeoverActiveRef = useRef(false);
   const prefsSeqRef = useRef(0);
+  const statusSeqRef = useRef(0);
 
   const talkHeldRef = useRef(false);
   const talkLatchedRef = useRef(false);
@@ -244,6 +251,12 @@ export function FloatingAssistant() {
   const isWorking = running || Boolean(status?.agent_busy);
   const showFloatingResult =
     !expanded && !hasBlockingAlert && !dockActive && !isWorking && dialogResult !== null;
+  const showFloatingAlert = !expanded && hasBlockingAlert && !dockActive;
+  const floatingAlertKey = showFloatingAlert
+    ? status?.pending_approval
+      ? `approval:${status.pending_approval.confirm_id}`
+      : `takeover:${status?.paused_prompt_preview ?? ''}`
+    : null;
   const hudLayoutMode = computeHudLayoutMode(
     expanded,
     hasBlockingAlert,
@@ -255,10 +268,18 @@ export function FloatingAssistant() {
       ? measuredPillResult && measuredPillResult.id === dialogResult?.id
         ? measuredPillResult.height
         : null
-      : null;
-  const hudLayoutReady = hudLayoutMode !== 'pill-result' || hudLayoutHeight !== null;
+      : hudLayoutMode === 'pill-alert'
+        ? measuredPillAlert && measuredPillAlert.key === floatingAlertKey
+          ? measuredPillAlert.height
+          : null
+        : null;
+  const hudLayoutReady =
+    (hudLayoutMode !== 'pill-result' && hudLayoutMode !== 'pill-alert') ||
+    hudLayoutHeight !== null;
   const hudLayoutKey =
-    hudLayoutMode === 'pill-result' ? `pill-result:${hudLayoutHeight}` : hudLayoutMode;
+    hudLayoutMode === 'pill-result' || hudLayoutMode === 'pill-alert'
+      ? `${hudLayoutMode}:${hudLayoutHeight}`
+      : hudLayoutMode;
   useEffect(() => {
     dockActiveRef.current = dockActive;
   }, [dockActive]);
@@ -294,6 +315,34 @@ export function FloatingAssistant() {
     if (bodyEl) observer.observe(bodyEl);
     return () => observer.disconnect();
   }, [showFloatingResult, dialogResult]);
+  useLayoutEffect(() => {
+    if (!showFloatingAlert || !floatingAlertKey) return;
+    const node = floatingAlertRef.current;
+    if (!node) return;
+    const measure = () => {
+      const card = node.firstElementChild as HTMLElement | null;
+      const body = node.querySelector('.alert-card-body') as HTMLElement | null;
+      const cardHeight = card ? Math.max(card.scrollHeight, card.getBoundingClientRect().height) : 0;
+      const extraScroll = body ? Math.max(0, body.scrollHeight - body.clientHeight) : 0;
+      const naturalCardHeight = cardHeight + extraScroll;
+      if (naturalCardHeight > 0) {
+        // main has 8px top + 8px bottom padding (16px) + 52px HudPill + 8px gap = 76px chrome.
+        const next = clampPillAlertHeight(76 + naturalCardHeight);
+        setMeasuredPillAlert((prev) =>
+          prev && prev.key === floatingAlertKey && prev.height === next
+            ? prev
+            : { key: floatingAlertKey, height: next },
+        );
+      }
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => measure());
+    observer.observe(node);
+    const bodyEl = node.querySelector('.alert-card-body');
+    if (bodyEl) observer.observe(bodyEl);
+    return () => observer.disconnect();
+  }, [showFloatingAlert, floatingAlertKey]);
   useEffect(() => {
     if (!isTauriHost() || !hudLayoutReady) return;
     if (lastLayoutKeyRef.current === hudLayoutKey) return;
@@ -339,6 +388,7 @@ export function FloatingAssistant() {
     if (!isTauriHost()) return;
     try {
       const prefsSeq = prefsSeqRef.current;
+      const statusSeq = ++statusSeqRef.current;
       const [s, hk, a, p, w, pv, vs, lv, cp, tk, rh, an, caps, hub, ap] = await Promise.all([
         invoke<RuntimeStatus>('get_runtime_status'),
         invoke<HotkeyStatus>('get_hotkey_status'),
@@ -356,8 +406,10 @@ export function FloatingAssistant() {
         invoke<ModelHubState>('get_model_hub_state'),
         invoke<AssistantPreferences>('get_assistant_preferences'),
       ]);
-      statusRef.current = s;
-      setStatus(s);
+      if (statusSeq === statusSeqRef.current) {
+        statusRef.current = s;
+        setStatus(s);
+      }
       setHotkeys(hk);
       setAudits(a.slice().reverse());
       setPerms(p);
@@ -791,12 +843,21 @@ export function FloatingAssistant() {
     if (!isTauriHost() || replyingApprovalRef.current) return;
     replyingApprovalRef.current = true;
     setReplyingApproval(true);
+    // Clear the banner synchronously on frame 0 so the HUD feels instant; refresh() restores
+    // backend truth if the IPC call fails.
+    statusSeqRef.current += 1;
+    setStatus((prev) => {
+      if (!prev) return prev;
+      const next = { ...prev, pending_approval: null };
+      statusRef.current = next;
+      return next;
+    });
     try {
-      const res = await invoke<string>('reply_pending_approval', { confirmId, approved });
-      showInfo(res);
+      await invoke<string>('reply_pending_approval', { confirmId, approved });
       await refresh();
     } catch (err) {
       showError(err);
+      await refresh();
     } finally {
       replyingApprovalRef.current = false;
       setReplyingApproval(false);
@@ -1589,12 +1650,40 @@ export function FloatingAssistant() {
   };
 
   const handleResumeTakeover = async () => {
-    if (!isTauriHost() || takeoverBusyRef.current) return;
+    if (!isTauriHost() || takeoverBusyRef.current || runBusyRef.current) return;
     takeoverBusyRef.current = true;
+    runBusyRef.current = true;
     setTakeoverBusy(true);
+    const pausedPreview = statusRef.current?.paused_prompt_preview ?? null;
+    const isDriveMode = statusRef.current?.mode === 'drive';
+    if (isDriveMode) {
+      if (document.activeElement instanceof HTMLElement) {
+        document.activeElement.blur();
+      }
+      setExpanded(false);
+    }
+    // Hide TakeoverBanner synchronously on click so the HUD shrinks back to the compact working
+    // pill immediately instead of appearing frozen while the resumed task executes.
+    statusSeqRef.current += 1;
+    setStatus((prev) => {
+      if (!prev) return prev;
+      const next = {
+        ...prev,
+        user_interrupted: false,
+        has_paused_task: false,
+        paused_prompt_preview: null,
+        agent_busy: true,
+      };
+      statusRef.current = next;
+      return next;
+    });
+    setRunning(true);
+    setVisualState('working');
+    dismissResult();
     try {
       const res = await invoke<AgentRunResult>('resume_agent_task');
       const nextResult = buildRunDialogResult(res, {
+        prompt: pausedPreview,
         currentMode: statusRef.current?.mode,
         platform: statusRef.current?.platform,
         t,
@@ -1638,19 +1727,33 @@ export function FloatingAssistant() {
         setVisualState('waiting-for-user');
         await refresh();
       } else {
+        const isFailure =
+          res.status === 'Denied' || res.status === 'Stuck' || nextResult.tone === 'error';
         setResultPaused(false);
         setDialogResult(
           nextResult.tone === 'error'
             ? nextResult
             : { ...nextResult, text: `${t('takeover.resumed')}\n\n${nextResult.text}` },
         );
+        if (isFailure) {
+          setVisualState('error');
+        } else {
+          setVisualState('done');
+          if (res.status === 'Completed') {
+            playSoundCue('task-done', soundCuesRef.current);
+          }
+        }
         await refresh();
       }
     } catch (err) {
-      showError(err);
+      showError(err, pausedPreview);
+      setVisualState('error');
       await refresh();
     } finally {
+      runBusyRef.current = false;
       takeoverBusyRef.current = false;
+      setRunning(false);
+      setLiveProgress(null);
       setTakeoverBusy(false);
     }
   };
@@ -1659,20 +1762,25 @@ export function FloatingAssistant() {
     if (!isTauriHost() || takeoverBusyRef.current) return;
     takeoverBusyRef.current = true;
     setTakeoverBusy(true);
+    const wasKilled = Boolean(statusRef.current?.killed);
+    // Dismiss synchronously for zero perceived lag; refresh() reconciles on error.
+    statusSeqRef.current += 1;
+    setStatus((prev) => {
+      if (!prev) return prev;
+      const next = {
+        ...prev,
+        user_interrupted: false,
+        has_paused_task: false,
+        paused_prompt_preview: null,
+      };
+      statusRef.current = next;
+      return next;
+    });
+    dismissResult();
+    setVisualState(wasKilled ? 'error' : 'idle');
     try {
       await invoke('dismiss_takeover');
-      dismissResult();
-      let isKilled = Boolean(statusRef.current?.killed);
-      try {
-        const freshStatus = await invoke<RuntimeStatus>('get_runtime_status');
-        statusRef.current = freshStatus;
-        setStatus(freshStatus);
-        isKilled = Boolean(freshStatus.killed);
-      } catch {
-        // Keep last-known kill-switch state on transient status error.
-      }
-      setVisualState(isKilled ? 'error' : 'idle');
-      void refresh();
+      await refresh();
     } catch (err) {
       showError(err);
       await refresh();
@@ -1830,16 +1938,18 @@ export function FloatingAssistant() {
 
       {(status?.pending_approval || status?.user_interrupted) && (
         <div
-          className={`${
-            expanded ? 'shrink-0 max-h-[min(260px,35vh)]' : 'min-h-0 flex-1'
-          } overflow-y-auto rounded-2xl border bg-slate-950/94 p-2 shadow-2xl backdrop-blur-xl [&>div]:mt-0 ${
-            status?.pending_approval ? 'border-amber-400/50' : 'border-sky-400/50'
-          }`}
+          ref={floatingAlertRef}
+          className={
+            expanded
+              ? 'flex min-h-0 shrink-0 max-h-[min(260px,35vh)] flex-col'
+              : 'flex min-h-0 max-h-[calc(100vh-76px)] shrink flex-col'
+          }
         >
           {status?.pending_approval ? (
             <ApprovalBanner
               pending={status.pending_approval}
               replying={replyingApproval}
+              variant={expanded ? 'embedded' : 'floating'}
               t={t}
               onReply={(id, ok) => void handleReplyApproval(id, ok)}
             />
@@ -1849,6 +1959,7 @@ export function FloatingAssistant() {
               hasPausedTask={Boolean(status?.has_paused_task)}
               busy={takeoverBusy}
               killed={Boolean(status?.killed)}
+              variant={expanded ? 'embedded' : 'floating'}
               t={t}
               onResume={() => void handleResumeTakeover()}
               onDismiss={() => void handleDismissTakeover()}

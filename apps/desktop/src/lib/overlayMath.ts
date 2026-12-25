@@ -172,6 +172,9 @@ export function stateColor(state: BuddyVisualState): string {
 export const PILL_RESULT_MIN_HEIGHT = 136;
 export const PILL_RESULT_DEFAULT_HEIGHT = 220;
 export const PILL_RESULT_MAX_HEIGHT = 380;
+export const PILL_ALERT_MIN_HEIGHT = 136;
+export const PILL_ALERT_DEFAULT_HEIGHT = 232;
+export const PILL_ALERT_MAX_HEIGHT = 320;
 
 export type HudLayoutMode =
   | 'pill'
@@ -197,6 +200,12 @@ export function clampPillResultHeight(rawHeight: number): number {
   if (!Number.isFinite(rawHeight)) return PILL_RESULT_DEFAULT_HEIGHT;
   const quantized = Math.ceil(rawHeight / 4) * 4;
   return Math.max(PILL_RESULT_MIN_HEIGHT, Math.min(PILL_RESULT_MAX_HEIGHT, quantized));
+}
+
+export function clampPillAlertHeight(rawHeight: number): number {
+  if (!Number.isFinite(rawHeight)) return PILL_ALERT_DEFAULT_HEIGHT;
+  const quantized = Math.ceil(rawHeight / 4) * 4;
+  return Math.max(PILL_ALERT_MIN_HEIGHT, Math.min(PILL_ALERT_MAX_HEIGHT, quantized));
 }
 
 export function clampOverlayPill(

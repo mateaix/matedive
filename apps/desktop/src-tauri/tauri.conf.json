@@ -24,7 +24,8 @@
         "transparent": true,
         "alwaysOnTop": true,
         "shadow": false,
-        "resizable": false
+        "resizable": false,
+        "acceptFirstMouse": true
       },
       {
         "label": "overlay",
@@ -39,7 +40,8 @@
         "skipTaskbar": true,
         "focus": false,
         "resizable": false,
-        "visible": false
+        "visible": false,
+        "acceptFirstMouse": true
       }
     ],
     "security": {

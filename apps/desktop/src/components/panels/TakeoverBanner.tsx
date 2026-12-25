@@ -1,4 +1,4 @@
-import { PauseCircle, Play, X } from 'lucide-react';
+import { Pause, Play, X } from 'lucide-react';
 import type { TranslateFn } from '../../lib/types';
 
 interface TakeoverBannerProps {
@@ -6,6 +6,7 @@ interface TakeoverBannerProps {
   hasPausedTask: boolean;
   busy: boolean;
   killed: boolean;
+  variant?: 'floating' | 'embedded';
   t: TranslateFn;
   onResume: () => void;
   onDismiss: () => void;
@@ -16,44 +17,65 @@ export function TakeoverBanner({
   hasPausedTask,
   busy,
   killed,
+  variant = 'floating',
   t,
   onResume,
   onDismiss,
 }: TakeoverBannerProps) {
   return (
-    <div className="mt-2 rounded-lg border border-sky-400/45 bg-sky-500/10 p-2 text-[10px]">
-      <div className="flex items-center gap-1.5 font-semibold text-sky-200">
-        <PauseCircle className="h-3.5 w-3.5 shrink-0 text-sky-300" />
-        <span>{t('takeover.title')}</span>
+    <section
+      className={`alert-card alert-card--takeover alert-card--${variant}`}
+      role="status"
+      aria-live="polite"
+    >
+      <header className="alert-card-header">
+        <div className="alert-card-title-group">
+          <span className="alert-card-dot" aria-hidden="true" />
+          <Pause aria-hidden="true" size={12.5} className="shrink-0 text-sky-300" />
+          <h2 className="alert-card-title">{t('takeover.title')}</h2>
+        </div>
+        <button
+          type="button"
+          className="result-icon-btn"
+          disabled={busy}
+          title={t('takeover.dismiss')}
+          aria-label={t('takeover.dismiss')}
+          onClick={onDismiss}
+        >
+          <X aria-hidden="true" size={13.5} />
+        </button>
+      </header>
+
+      <div className="alert-card-body">
+        <p className="alert-card-subtitle">{t('takeover.subtitle')}</p>
+        {preview && (
+          <p className="alert-card-preview" title={preview}>
+            {preview}
+          </p>
+        )}
       </div>
-      <p className="mt-0.5 text-sky-100/80">{t('takeover.subtitle')}</p>
-      {preview && (
-        <p className="mt-1 truncate rounded bg-slate-950/60 px-1.5 py-0.5 font-mono text-[10px] text-slate-200">
-          {preview}
-        </p>
-      )}
-      <div className="mt-2 flex gap-1.5">
+
+      <footer className="alert-card-actions">
         {hasPausedTask && !killed && (
           <button
             type="button"
+            className="alert-btn alert-btn--primary"
             disabled={busy}
             onClick={onResume}
-            className="inline-flex items-center gap-1 rounded border border-emerald-500/50 bg-emerald-500/20 px-2 py-0.5 font-medium text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-50"
           >
-            <Play className="h-2.5 w-2.5" />
+            <Play aria-hidden="true" size={12} fill="currentColor" />
             <span>{t('takeover.resume')}</span>
           </button>
         )}
         <button
           type="button"
+          className="alert-btn alert-btn--ghost"
           disabled={busy}
           onClick={onDismiss}
-          className="inline-flex items-center gap-1 rounded border border-slate-600/70 bg-slate-800/80 px-2 py-0.5 font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
         >
-          <X className="h-2.5 w-2.5" />
           <span>{t('takeover.dismiss')}</span>
         </button>
-      </div>
-    </div>
+      </footer>
+    </section>
   );
 }

@@ -2792,3 +2792,23 @@ Independent reviewer subagent (`R57 Grand Final Adversarial Reviewer`) initially
   - `cargo test --workspace` (pre-P2) + `cargo test -p matedive-desktop` (post-P2, **33/33 passed**): **PASS**.
   - `cargo run -p dive-runtime --bin matedive-cli -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
   - **Signed Install & Launch**: `bash scripts/desktop-release-macos.sh --skip-notarize --install` → `/Applications/MateDive.app` (`Developer ID Application: Beijing Daotiandi Technology Co., Ltd.`, `TeamIdentifier=5C8T5KLB8W`, `SHA-256: 18e9ab7f8fc2efde7c0eccebc4bf5c1b47c545587824174f1cbb620b92085e79`), launched cleanly as PID `41542` without stealing focus (`Antigravity` remained frontmost). Interactive visual capture of the floating `ResultCard` under live task execution was not performed in this round.
+
+### Takeover & Approval Card Polish — Instant Click, Optimistic Dismiss & Single-Surface Glass
+- **Root Causes Fixed (4)**:
+  1. macOS swallowed Click #1 when unfocused (`acceptFirstMouse` defaulted to `false` in `tauri.conf.json`).
+  2. `handleResumeTakeover` / `handleDismissTakeover` / `handleReplyApproval` waited for IPC completion before clearing banner state, keeping `TakeoverBanner` frozen across multi-second resumed runs.
+  3. Shrinking the HUD right after clicking Resume caused 3 tiny hand-release mouse moves outside `hud_bounds` to immediately re-trigger takeover.
+  4. Double nested borders + `flex-1` stretching to fixed `232px` left ~60px of empty dark void below buttons.
+- **Changes**:
+  - `apps/desktop/src-tauri/tauri.conf.json`: Added `"acceptFirstMouse": true` to `main` and `overlay` windows.
+  - `crates/dive-safety/src/interrupt.rs`: Added `resume_grace_until` + `arm_resume_pointer_grace` (hard-capped `<= 500ms`, strictly `MouseMove`-only; `Escape`, `KeyDown`, `MouseDown`, and `Scroll` stay unexempted and clear grace immediately, plus `reset_moves()` cleanup) + unit tests including `Duration::ZERO` disarm.
+  - `crates/dive-runtime/src/session.rs` & `apps/desktop/src-tauri/src/lib.rs`: Added `Session::take_approval_for_resolution` / `finish_approval_resolution` so `reply_pending_approval` enforces `overlay.reply_confirm` settle-guard first, removes the pending entry **before** the 90ms refocus sleep (eliminating `confirmCleared` flicker), added `PILL_ALERT_{MIN=136,DEFAULT=232,MAX=320}_HEIGHT` dynamic clamping, and armed `350ms` `MouseMove` grace on `resume_agent_task` (disarming with `Duration::ZERO` on immediate `Err`).
+  - `apps/desktop/src/lib/overlayMath.{ts,test.ts}`: Added `clampPillAlertHeight` (`[136, 320]`, 4px grid) + unit tests.
+  - `apps/desktop/src/components/panels/{TakeoverBanner,ApprovalBanner}.tsx` & `apps/desktop/src/index.css`: Replaced double-boxed markup with single-surface frosted-glass `.alert-card` matching `HudPill`/`ResultCard`, sleek prompt pill, mint `#9ff1e7` primary CTA (`10.61:1` contrast), `aria-modal="false"`/`aria-describedby` on `ApprovalBanner`, and base `.alert-card` overflow bounds so buttons never clip in floating or embedded modes.
+  - `apps/desktop/src/components/FloatingAssistant.tsx`: Added `statusSeqRef` monotonic guard against stale `refresh()` overwrites, synchronous 0ms optimistic clears on Resume/Discard/Approve-Cancel (with `refresh()` reconciliation on error), removed racy post-resume `void refresh()`, fixed partial-denial `isFailure` check in `handleResumeTakeover`, and added `useLayoutEffect` + `ResizeObserver` `measuredPillAlert` sizing (`hudLayoutReady`).
+- **Independent Adversarial Review (`25c414b9-0e8e-4b61-ab73-115e089d9785`)**: Round 1 `NO-GO` (3 P1 + 6 P2: stale `refresh()` flicker, `reply_pending_approval` refocus flicker, embedded `.alert-card` overflow clipping) → fixed all 3 P1 + targeted P2s → Round 2 **`GO`**.
+- **Verification**:
+  - `cd apps/desktop && npm test && npm run build`: **11 files / 68 passed**, `tsc --noEmit && vite build` OK (`dist/assets/index-BQT-PsMI.js` 529.71 kB).
+  - `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings`: **PASS**.
+  - `cargo test -p dive-safety -p dive-runtime -p matedive-desktop`: **32 + 74 + 33 passed (0 failed)**; `matedive-cli smoke`: **PASS**.
+  - **Signed Install & Relaunch**: `/Applications/MateDive.app` (`Developer ID Application: Beijing Daotiandi Technology Co., Ltd.`, `TeamIdentifier=5C8T5KLB8W`, `SHA-256: 6fa71ddaeaebd01589df8c5bdc25870ce213ebd407fd8f61cf48a25451be4714`), relaunched cleanly as PID `69643`. Interactive visual verification after relaunch was not captured in this turn.

@@ -1,36 +1,63 @@
+import { useId } from 'react';
+import { ShieldAlert } from 'lucide-react';
 import type { PendingApprovalView, TranslateFn } from '../../lib/types';
 
 interface ApprovalBannerProps {
   pending: PendingApprovalView;
   replying: boolean;
+  variant?: 'floating' | 'embedded';
   t: TranslateFn;
   onReply: (confirmId: string, approved: boolean) => void;
 }
 
-export function ApprovalBanner({ pending, replying, t, onReply }: ApprovalBannerProps) {
+export function ApprovalBanner({
+  pending,
+  replying,
+  variant = 'floating',
+  t,
+  onReply,
+}: ApprovalBannerProps) {
+  const descId = useId();
   return (
-    <div className="mt-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2 text-[10px]">
-      <p className="font-semibold text-amber-200">{t('security.pendingTitle')}</p>
-      <p className="mt-0.5 font-mono text-amber-100">{pending.summary}</p>
-      <p className="mt-0.5 text-amber-200/80">{pending.reason}</p>
-      <div className="mt-2 flex gap-1.5">
+    <section
+      className={`alert-card alert-card--approval alert-card--${variant}`}
+      role="alertdialog"
+      aria-modal="false"
+      aria-live="assertive"
+      aria-label={t('security.pendingTitle')}
+      aria-describedby={descId}
+    >
+      <header className="alert-card-header">
+        <div className="alert-card-title-group">
+          <span className="alert-card-dot" aria-hidden="true" />
+          <ShieldAlert aria-hidden="true" size={13} className="shrink-0 text-amber-300" />
+          <h2 className="alert-card-title">{t('security.pendingTitle')}</h2>
+        </div>
+      </header>
+
+      <div id={descId} className="alert-card-body">
+        <p className="alert-card-preview alert-card-preview--mono">{pending.summary}</p>
+        {pending.reason && <p className="alert-card-subtitle">{pending.reason}</p>}
+      </div>
+
+      <footer className="alert-card-actions">
         <button
           type="button"
+          className="alert-btn alert-btn--primary"
           disabled={replying}
           onClick={() => onReply(pending.confirm_id, true)}
-          className="rounded border border-emerald-500/50 bg-emerald-500/20 px-2 py-0.5 font-medium text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-50"
         >
           {t('confirm.approve')}
         </button>
         <button
           type="button"
+          className="alert-btn alert-btn--danger"
           disabled={replying}
           onClick={() => onReply(pending.confirm_id, false)}
-          className="rounded border border-rose-500/50 bg-rose-500/20 px-2 py-0.5 font-medium text-rose-200 hover:bg-rose-500/30 disabled:opacity-50"
         >
           {t('confirm.cancel')}
         </button>
-      </div>
-    </div>
+      </footer>
+    </section>
   );
 }

@@ -1,10 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
   BOTTOM_DOCK_SAFE_CLEARANCE_PX,
+  PILL_ALERT_DEFAULT_HEIGHT,
+  PILL_ALERT_MAX_HEIGHT,
+  PILL_ALERT_MIN_HEIGHT,
   PILL_RESULT_DEFAULT_HEIGHT,
   PILL_RESULT_MAX_HEIGHT,
   PILL_RESULT_MIN_HEIGHT,
   clampOverlayPill,
+  clampPillAlertHeight,
   clampPillResultHeight,
   computeAnnotationChipPosition,
   computeChordToastPosition,
@@ -67,6 +71,16 @@ describe('overlay math helpers', () => {
     expect(clampPillResultHeight(Number.NaN)).toBe(PILL_RESULT_DEFAULT_HEIGHT);
     expect(clampPillResultHeight(Number.POSITIVE_INFINITY)).toBe(PILL_RESULT_DEFAULT_HEIGHT);
     expect(clampPillResultHeight(Number.NEGATIVE_INFINITY)).toBe(PILL_RESULT_DEFAULT_HEIGHT);
+  });
+
+  it('clamps and quantizes floating pill-alert height safely', () => {
+    expect(clampPillAlertHeight(40)).toBe(PILL_ALERT_MIN_HEIGHT);
+    expect(clampPillAlertHeight(136)).toBe(136);
+    expect(clampPillAlertHeight(137)).toBe(140);
+    expect(clampPillAlertHeight(231.1)).toBe(232);
+    expect(clampPillAlertHeight(500)).toBe(PILL_ALERT_MAX_HEIGHT);
+    expect(clampPillAlertHeight(Number.NaN)).toBe(PILL_ALERT_DEFAULT_HEIGHT);
+    expect(clampPillAlertHeight(Number.POSITIVE_INFINITY)).toBe(PILL_ALERT_DEFAULT_HEIGHT);
   });
 
   it('clamps overlay pills inside viewport margins and handles non-finite inputs', () => {

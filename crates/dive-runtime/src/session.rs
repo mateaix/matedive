@@ -689,31 +689,47 @@ impl Session {
         confirm_id: &str,
         approved: bool,
     ) -> Result<DispatchRecord, String> {
-        let (pending, waiter) =
-            match self.approvals.take_matching_with_waiter(confirm_id, Instant::now()) {
-                Ok(pair) => pair,
-                Err(ApprovalError::Expired) => {
-                    let ev = AuditEvent {
-                        event_id: Uuid::new_v4().to_string(),
-                        timestamp: Utc::now().to_rfc3339(),
-                        device_id: self.governance.device_id(),
-                        subject_id: self.governance.subject_id(),
-                        event_type: "command.approval_expired".to_string(),
-                        mode: self.mode(),
-                        verdict: AuditVerdict::Deny,
-                        summary: "approval expired".to_string(),
-                        correlation_id: Some(confirm_id.to_string()),
-                    };
-                    let _ = self.governance.record(ev).await;
-                    return Err("pending approval expired".to_string());
-                }
-                Err(ApprovalError::Mismatch) => {
-                    return Err("approval id mismatch".to_string());
-                }
-                Err(ApprovalError::NotFound) => {
-                    return Err("no pending approval".to_string());
-                }
-            };
+        let pair = self.take_approval_for_resolution(confirm_id).await?;
+        self.finish_approval_resolution(confirm_id, pair, approved).await
+    }
+
+    /// Removes and returns a matching pending approval so callers can emit UI transitions or
+    /// refocus the target app without `Session::status()` reporting a stale `pending_approval`.
+    pub async fn take_approval_for_resolution(
+        self: &Arc<Self>,
+        confirm_id: &str,
+    ) -> Result<(PendingApproval, Option<crate::approval::ApprovalWaiter>), String> {
+        match self.approvals.take_matching_with_waiter(confirm_id, Instant::now()) {
+            Ok(pair) => Ok(pair),
+            Err(ApprovalError::Expired) => {
+                let ev = AuditEvent {
+                    event_id: Uuid::new_v4().to_string(),
+                    timestamp: Utc::now().to_rfc3339(),
+                    device_id: self.governance.device_id(),
+                    subject_id: self.governance.subject_id(),
+                    event_type: "command.approval_expired".to_string(),
+                    mode: self.mode(),
+                    verdict: AuditVerdict::Deny,
+                    summary: "approval expired".to_string(),
+                    correlation_id: Some(confirm_id.to_string()),
+                };
+                let _ = self.governance.record(ev).await;
+                Err("pending approval expired".to_string())
+            }
+            Err(ApprovalError::Mismatch) => Err("approval id mismatch".to_string()),
+            Err(ApprovalError::NotFound) => Err("no pending approval".to_string()),
+        }
+    }
+
+    /// Completes resolution of an approval previously taken via
+    /// [`Self::take_approval_for_resolution`] and notifies its inline waiter, if any.
+    pub async fn finish_approval_resolution(
+        self: &Arc<Self>,
+        confirm_id: &str,
+        taken: (PendingApproval, Option<crate::approval::ApprovalWaiter>),
+        approved: bool,
+    ) -> Result<DispatchRecord, String> {
+        let (pending, waiter) = taken;
         let result = self.resolve_taken_approval(confirm_id, pending, approved).await;
         if let Some(tx) = waiter {
             let _ = tx.send(result.clone());

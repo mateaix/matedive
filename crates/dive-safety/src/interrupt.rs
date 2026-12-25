@@ -129,10 +129,13 @@ pub struct InputArbiter {
     hud_focused: AtomicBool,
     hud_bounds: Mutex<Option<Rect>>,
     approval_ui_rects: Mutex<Vec<Rect>>,
+    resume_grace_until: Mutex<Option<Instant>>,
     pub platform: Platform,
     pub kill_switch: KillSwitch,
     moves: Mutex<Vec<(f64, f64, Instant)>>,
 }
+
+const MAX_RESUME_POINTER_GRACE: Duration = Duration::from_millis(500);
 
 impl Default for InputArbiter {
     fn default() -> Self {
@@ -154,10 +157,22 @@ impl InputArbiter {
             hud_focused: AtomicBool::new(false),
             hud_bounds: Mutex::new(None),
             approval_ui_rects: Mutex::new(Vec::new()),
+            resume_grace_until: Mutex::new(None),
             platform,
             kill_switch: KillSwitch::default(),
             moves: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Briefly ignores `MouseMove` jitter right after resuming from takeover so hand inertia
+    /// after shrinking the alert card cannot immediately re-pause the run. Duration is hard-capped
+    /// at 500ms. `Escape`, `KeyDown`, `MouseDown`, and `Scroll` are NEVER exempted.
+    pub fn arm_resume_pointer_grace(&self, duration: Duration) {
+        let capped = duration.min(MAX_RESUME_POINTER_GRACE);
+        let mut moves = self.moves.lock();
+        moves.clear();
+        *self.resume_grace_until.lock() =
+            if capped.is_zero() { None } else { Some(Instant::now() + capped) };
     }
 
     pub fn tolerance(&self) -> PointerTolerance {
@@ -232,6 +247,7 @@ impl InputArbiter {
             let mut moves = self.moves.lock();
             self.was_busy.store(false, Ordering::Release);
             moves.clear();
+            *self.resume_grace_until.lock() = None;
         }
     }
 
@@ -271,6 +287,7 @@ impl InputArbiter {
         let awaiting = agent_busy && self.awaiting_approval.load(Ordering::Relaxed);
         match ev {
             UserInputEvent::KeyDown { keycode, at, .. } if keycode == esc_code => {
+                *self.resume_grace_until.lock() = None;
                 // Emergency stop & Esc interrupt are NEVER exempted even when typing in the HUD.
                 if self.kill_switch.press_escape(at) {
                     InterruptAction::KillAll
@@ -290,6 +307,7 @@ impl InputArbiter {
                 {
                     return InterruptAction::Ignore;
                 }
+                *self.resume_grace_until.lock() = None;
                 InterruptAction::Interrupt
             }
             UserInputEvent::MouseDown { .. } | UserInputEvent::Scroll { .. } => {
@@ -301,6 +319,7 @@ impl InputArbiter {
                 if (exempt_hud && in_hud) || (awaiting && (in_hud || in_approval_ui)) {
                     return InterruptAction::Ignore;
                 }
+                *self.resume_grace_until.lock() = None;
                 InterruptAction::Interrupt
             }
             UserInputEvent::MouseMove { x, y, at, .. } => {
@@ -309,6 +328,15 @@ impl InputArbiter {
                 }
                 if awaiting {
                     return InterruptAction::Ignore;
+                }
+                {
+                    let mut grace = self.resume_grace_until.lock();
+                    if let Some(deadline) = *grace {
+                        if at <= deadline {
+                            return InterruptAction::Ignore;
+                        }
+                        *grace = None;
+                    }
                 }
                 if exempt_hud && self.point_in_hud(x, y) {
                     return InterruptAction::Ignore;
@@ -683,6 +711,124 @@ mod tests {
                     keycode: 53,
                     tag: 0,
                     at: t0 + Duration::from_millis(180),
+                },
+                true,
+                None,
+            ),
+            InterruptAction::KillAll
+        );
+    }
+
+    #[test]
+    fn resume_pointer_grace_only_exempts_mousemove_and_caps_duration() {
+        let arbiter = InputArbiter::for_platform(PointerTolerance::Standard, Platform::Macos);
+        // Oversized duration is hard-capped to MAX_RESUME_POINTER_GRACE (500ms).
+        let before = Instant::now();
+        arbiter.arm_resume_pointer_grace(Duration::from_secs(60));
+        let deadline = (*arbiter.resume_grace_until.lock()).expect("grace deadline armed");
+        assert!(
+            deadline.duration_since(before) <= MAX_RESUME_POINTER_GRACE + Duration::from_millis(50)
+        );
+
+        let during = before + Duration::from_millis(120);
+        // MouseMove jitter is ignored while grace is active.
+        for i in 0..4 {
+            assert_eq!(
+                arbiter.handle_at(
+                    UserInputEvent::MouseMove {
+                        x: 200.0 + i as f64 * 10.0,
+                        y: 300.0,
+                        tag: 0,
+                        at: during + Duration::from_millis(i * 10),
+                    },
+                    true,
+                    Some((200.0 + i as f64 * 10.0, 300.0)),
+                ),
+                InterruptAction::Ignore
+            );
+        }
+
+        // Intentional click, scroll, and non-Esc key STILL interrupt immediately during grace.
+        assert_eq!(
+            arbiter.handle_at(
+                UserInputEvent::MouseDown { tag: 0, at: during },
+                true,
+                Some((50.0, 500.0)),
+            ),
+            InterruptAction::Interrupt
+        );
+        assert_eq!(
+            arbiter.handle_at(
+                UserInputEvent::Scroll { tag: 0, at: during },
+                true,
+                Some((50.0, 500.0)),
+            ),
+            InterruptAction::Interrupt
+        );
+        assert_eq!(
+            arbiter.handle_at(
+                UserInputEvent::KeyDown { keycode: 0, tag: 0, at: during },
+                true,
+                None
+            ),
+            InterruptAction::Interrupt
+        );
+
+        // After grace expires, MouseMove resumes normal interruption immediately.
+        let after = deadline + Duration::from_millis(10);
+        for i in 0..2 {
+            assert_eq!(
+                arbiter.handle_at(
+                    UserInputEvent::MouseMove {
+                        x: 400.0 + i as f64 * 5.0,
+                        y: 400.0,
+                        tag: 0,
+                        at: after + Duration::from_millis(i * 5)
+                    },
+                    true,
+                    Some((400.0, 400.0)),
+                ),
+                InterruptAction::Ignore
+            );
+        }
+        assert_eq!(
+            arbiter.handle_at(
+                UserInputEvent::MouseMove {
+                    x: 420.0,
+                    y: 400.0,
+                    tag: 0,
+                    at: after + Duration::from_millis(20)
+                },
+                true,
+                Some((420.0, 400.0)),
+            ),
+            InterruptAction::Interrupt
+        );
+
+        // Duration::ZERO immediately disarms an active grace window.
+        arbiter.arm_resume_pointer_grace(Duration::from_millis(400));
+        assert!(arbiter.resume_grace_until.lock().is_some());
+        arbiter.arm_resume_pointer_grace(Duration::ZERO);
+        assert!(arbiter.resume_grace_until.lock().is_none());
+
+        // Escape clears grace and still triggers KillAll on double press.
+        arbiter.arm_resume_pointer_grace(Duration::from_millis(400));
+        let esc_t = Instant::now();
+        assert_eq!(
+            arbiter.handle_at(
+                UserInputEvent::KeyDown { keycode: 53, tag: 0, at: esc_t },
+                true,
+                None
+            ),
+            InterruptAction::Interrupt
+        );
+        assert!(arbiter.resume_grace_until.lock().is_none());
+        assert_eq!(
+            arbiter.handle_at(
+                UserInputEvent::KeyDown {
+                    keycode: 53,
+                    tag: 0,
+                    at: esc_t + Duration::from_millis(150)
                 },
                 true,
                 None,
