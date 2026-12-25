@@ -129,6 +129,7 @@ pub struct InputArbiter {
     hud_focused: AtomicBool,
     hud_bounds: Mutex<Option<Rect>>,
     approval_ui_rects: Mutex<Vec<Rect>>,
+    has_resume_grace: AtomicBool,
     resume_grace_until: Mutex<Option<Instant>>,
     pub platform: Platform,
     pub kill_switch: KillSwitch,
@@ -157,6 +158,7 @@ impl InputArbiter {
             hud_focused: AtomicBool::new(false),
             hud_bounds: Mutex::new(None),
             approval_ui_rects: Mutex::new(Vec::new()),
+            has_resume_grace: AtomicBool::new(false),
             resume_grace_until: Mutex::new(None),
             platform,
             kill_switch: KillSwitch::default(),
@@ -171,8 +173,20 @@ impl InputArbiter {
         let capped = duration.min(MAX_RESUME_POINTER_GRACE);
         let mut moves = self.moves.lock();
         moves.clear();
-        *self.resume_grace_until.lock() =
-            if capped.is_zero() { None } else { Some(Instant::now() + capped) };
+        let mut grace = self.resume_grace_until.lock();
+        if capped.is_zero() {
+            *grace = None;
+            self.has_resume_grace.store(false, Ordering::Release);
+        } else {
+            *grace = Some(Instant::now() + capped);
+            self.has_resume_grace.store(true, Ordering::Release);
+        }
+    }
+
+    /// Clears buffered pointer movement samples without disarming an active resume pointer grace
+    /// window. Used when starting a run right after `arm_resume_pointer_grace`.
+    pub fn clear_moves_only(&self) {
+        self.moves.lock().clear();
     }
 
     pub fn tolerance(&self) -> PointerTolerance {
@@ -243,11 +257,12 @@ impl InputArbiter {
     /// Uses a lock-free fast-path when already idle so high-frequency pointer events
     /// do not contend on `self.moves` while no agent run is active.
     pub fn reset_moves(&self) {
-        if self.was_busy.load(Ordering::Relaxed) {
+        if self.was_busy.load(Ordering::Relaxed) || self.has_resume_grace.load(Ordering::Relaxed) {
             let mut moves = self.moves.lock();
             self.was_busy.store(false, Ordering::Release);
             moves.clear();
             *self.resume_grace_until.lock() = None;
+            self.has_resume_grace.store(false, Ordering::Release);
         }
     }
 
@@ -288,6 +303,7 @@ impl InputArbiter {
         match ev {
             UserInputEvent::KeyDown { keycode, at, .. } if keycode == esc_code => {
                 *self.resume_grace_until.lock() = None;
+                self.has_resume_grace.store(false, Ordering::Release);
                 // Emergency stop & Esc interrupt are NEVER exempted even when typing in the HUD.
                 if self.kill_switch.press_escape(at) {
                     InterruptAction::KillAll
@@ -308,6 +324,7 @@ impl InputArbiter {
                     return InterruptAction::Ignore;
                 }
                 *self.resume_grace_until.lock() = None;
+                self.has_resume_grace.store(false, Ordering::Release);
                 InterruptAction::Interrupt
             }
             UserInputEvent::MouseDown { .. } | UserInputEvent::Scroll { .. } => {
@@ -320,6 +337,7 @@ impl InputArbiter {
                     return InterruptAction::Ignore;
                 }
                 *self.resume_grace_until.lock() = None;
+                self.has_resume_grace.store(false, Ordering::Release);
                 InterruptAction::Interrupt
             }
             UserInputEvent::MouseMove { x, y, at, .. } => {
@@ -336,6 +354,7 @@ impl InputArbiter {
                             return InterruptAction::Ignore;
                         }
                         *grace = None;
+                        self.has_resume_grace.store(false, Ordering::Release);
                     }
                 }
                 if exempt_hud && self.point_in_hud(x, y) {
@@ -835,5 +854,52 @@ mod tests {
             ),
             InterruptAction::KillAll
         );
+    }
+
+    #[test]
+    fn reset_moves_clears_grace_even_when_idle_and_clear_moves_only_preserves_grace() {
+        let arbiter = InputArbiter::for_platform(PointerTolerance::Standard, Platform::Macos);
+        // Idle fast-path must NOT leak an armed grace window when was_busy == false.
+        arbiter.arm_resume_pointer_grace(Duration::from_millis(400));
+        assert!(!arbiter.was_busy.load(Ordering::Relaxed));
+        assert!(arbiter.has_resume_grace.load(Ordering::Relaxed));
+        arbiter.reset_moves();
+        assert!(!arbiter.has_resume_grace.load(Ordering::Relaxed));
+        assert!(arbiter.resume_grace_until.lock().is_none());
+
+        // clear_moves_only preserves grace after MouseMove flipped was_busy == true.
+        arbiter.arm_resume_pointer_grace(Duration::from_millis(400));
+        let t0 = Instant::now() + Duration::from_millis(50);
+        assert_eq!(
+            arbiter.handle_at(
+                UserInputEvent::MouseMove { x: 10.0, y: 10.0, tag: 0, at: t0 },
+                true,
+                Some((10.0, 10.0)),
+            ),
+            InterruptAction::Ignore
+        );
+        assert!(arbiter.was_busy.load(Ordering::Relaxed));
+        arbiter.clear_moves_only();
+        assert!(arbiter.has_resume_grace.load(Ordering::Relaxed));
+        for i in 1..=3 {
+            assert_eq!(
+                arbiter.handle_at(
+                    UserInputEvent::MouseMove {
+                        x: 10.0 + i as f64 * 10.0,
+                        y: 10.0,
+                        tag: 0,
+                        at: t0 + Duration::from_millis(i * 10),
+                    },
+                    true,
+                    Some((10.0 + i as f64 * 10.0, 10.0)),
+                ),
+                InterruptAction::Ignore
+            );
+        }
+        // Exit guard reset_moves() clears both was_busy and grace.
+        arbiter.reset_moves();
+        assert!(!arbiter.was_busy.load(Ordering::Relaxed));
+        assert!(!arbiter.has_resume_grace.load(Ordering::Relaxed));
+        assert!(arbiter.resume_grace_until.lock().is_none());
     }
 }

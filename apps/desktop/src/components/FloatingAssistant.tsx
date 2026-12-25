@@ -15,6 +15,7 @@ import {
   buildInfoDialogResult,
   buildRunDialogResult,
   buildTranscriptDialogResult,
+  computeResultAutoDismissMs,
   type DialogResult,
   type DialogResultKind,
 } from '../lib/dialogResult';
@@ -104,6 +105,19 @@ const MODES: Array<{ id: string; labelKey: string }> = [
   { id: 'background', labelKey: 'mode.background' },
   { id: 'drive', labelKey: 'mode.drive' },
 ];
+
+function measureCardOuterHeight(node: HTMLElement, bodySelector: string): number {
+  const card = node.firstElementChild as HTMLElement | null;
+  if (!card) return 0;
+  const style = window.getComputedStyle(card);
+  const borderY =
+    (Number.parseFloat(style.borderTopWidth) || 0) +
+    (Number.parseFloat(style.borderBottomWidth) || 0);
+  const cardHeight = Math.max(card.scrollHeight + borderY, card.getBoundingClientRect().height);
+  const body = node.querySelector(bodySelector) as HTMLElement | null;
+  const extraScroll = body ? Math.max(0, body.scrollHeight - body.clientHeight) : 0;
+  return cardHeight + extraScroll;
+}
 
 export function FloatingAssistant() {
   const { locale, setLocale, t, locales } = useI18n();
@@ -292,11 +306,7 @@ export function FloatingAssistant() {
     if (!node) return;
     const currentId = dialogResult.id;
     const measure = () => {
-      const card = node.firstElementChild as HTMLElement | null;
-      const body = node.querySelector('.result-card-body') as HTMLElement | null;
-      const cardHeight = card ? Math.max(card.scrollHeight, card.getBoundingClientRect().height) : 0;
-      const extraScroll = body ? Math.max(0, body.scrollHeight - body.clientHeight) : 0;
-      const naturalCardHeight = cardHeight + extraScroll;
+      const naturalCardHeight = measureCardOuterHeight(node, '.result-card-body');
       if (naturalCardHeight > 0) {
         // main has 8px top + 8px bottom padding (16px) + 52px HudPill + 8px gap = 76px chrome.
         const next = clampPillResultHeight(76 + naturalCardHeight);
@@ -308,23 +318,31 @@ export function FloatingAssistant() {
       }
     };
     measure();
-    if (typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(() => measure());
-    observer.observe(node);
-    const bodyEl = node.querySelector('.result-card-body');
-    if (bodyEl) observer.observe(bodyEl);
-    return () => observer.disconnect();
+    const resizeObserver =
+      typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => measure());
+    if (resizeObserver) {
+      resizeObserver.observe(node);
+      const cardEl = node.firstElementChild;
+      if (cardEl) resizeObserver.observe(cardEl);
+      const bodyEl = node.querySelector('.result-card-body');
+      if (bodyEl) resizeObserver.observe(bodyEl);
+      const stepsEl = node.querySelector('.result-steps');
+      if (stepsEl) resizeObserver.observe(stepsEl);
+    }
+    const mutationObserver =
+      typeof MutationObserver === 'undefined' ? null : new MutationObserver(() => measure());
+    mutationObserver?.observe(node, { childList: true, subtree: true });
+    return () => {
+      resizeObserver?.disconnect();
+      mutationObserver?.disconnect();
+    };
   }, [showFloatingResult, dialogResult]);
   useLayoutEffect(() => {
     if (!showFloatingAlert || !floatingAlertKey) return;
     const node = floatingAlertRef.current;
     if (!node) return;
     const measure = () => {
-      const card = node.firstElementChild as HTMLElement | null;
-      const body = node.querySelector('.alert-card-body') as HTMLElement | null;
-      const cardHeight = card ? Math.max(card.scrollHeight, card.getBoundingClientRect().height) : 0;
-      const extraScroll = body ? Math.max(0, body.scrollHeight - body.clientHeight) : 0;
-      const naturalCardHeight = cardHeight + extraScroll;
+      const naturalCardHeight = measureCardOuterHeight(node, '.alert-card-body');
       if (naturalCardHeight > 0) {
         // main has 8px top + 8px bottom padding (16px) + 52px HudPill + 8px gap = 76px chrome.
         const next = clampPillAlertHeight(76 + naturalCardHeight);
@@ -339,6 +357,8 @@ export function FloatingAssistant() {
     if (typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => measure());
     observer.observe(node);
+    const cardEl = node.firstElementChild;
+    if (cardEl) observer.observe(cardEl);
     const bodyEl = node.querySelector('.alert-card-body');
     if (bodyEl) observer.observe(bodyEl);
     return () => observer.disconnect();
@@ -377,8 +397,14 @@ export function FloatingAssistant() {
       ) {
         return;
       }
+      const focusInside = Boolean(
+        floatingResultRef.current?.contains(document.activeElement),
+      );
       setDialogResult(null);
       setResultPaused(false);
+      if (focusInside) {
+        document.getElementById('matedive-intent')?.focus();
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -864,9 +890,27 @@ export function FloatingAssistant() {
     }
   };
 
+  const fetchFreshStatus = useCallback(async (): Promise<RuntimeStatus | null> => {
+    const seq = ++statusSeqRef.current;
+    try {
+      const fresh = await invoke<RuntimeStatus>('get_runtime_status');
+      if (seq === statusSeqRef.current) {
+        statusRef.current = fresh;
+        setStatus(fresh);
+      }
+      return fresh;
+    } catch {
+      return null;
+    }
+  }, []);
+
   const dismissResult = useCallback(() => {
+    const focusInside = Boolean(floatingResultRef.current?.contains(document.activeElement));
     setResultPaused(false);
     setDialogResult(null);
+    if (focusInside) {
+      document.getElementById('matedive-intent')?.focus();
+    }
   }, []);
 
   const showInfo = useCallback((text: string, kind: DialogResultKind = 'instant') => {
@@ -944,7 +988,6 @@ export function FloatingAssistant() {
       // Sync live `agent_busy` promptly so subsequent submits/voice steer mid-flight.
       void refresh();
       const res = await runPromise;
-      const isFailure = res.status === 'Denied' || res.status === 'Stuck';
       const isStopped = res.status === 'Stopped';
       const nextResult = buildRunDialogResult(res, {
         prompt: trimmed,
@@ -952,15 +995,10 @@ export function FloatingAssistant() {
         platform: statusRef.current?.platform,
         t,
       });
+      const isFailure =
+        res.status === 'Denied' || res.status === 'Stuck' || nextResult.tone === 'error';
       if (isStopped) {
-        let freshStatus: RuntimeStatus | null = null;
-        try {
-          freshStatus = await invoke<RuntimeStatus>('get_runtime_status');
-          statusRef.current = freshStatus;
-          setStatus(freshStatus);
-        } catch {
-          freshStatus = null;
-        }
+        const freshStatus = await fetchFreshStatus();
         const takeoverActive = Boolean(
           freshStatus?.user_interrupted || freshStatus?.killed,
         );
@@ -976,14 +1014,7 @@ export function FloatingAssistant() {
         void refresh();
       } else {
         if (res.status === 'NeedsConfirm') {
-          let freshStatus: RuntimeStatus | null = null;
-          try {
-            freshStatus = await invoke<RuntimeStatus>('get_runtime_status');
-            statusRef.current = freshStatus;
-            setStatus(freshStatus);
-          } catch {
-            freshStatus = null;
-          }
+          const freshStatus = await fetchFreshStatus();
           if (!expandedRef.current && freshStatus?.pending_approval) {
             dismissResult();
           } else {
@@ -1689,13 +1720,15 @@ export function FloatingAssistant() {
         t,
       });
       if (res.status === 'Stopped') {
-        let freshStatus: RuntimeStatus | null = null;
-        try {
-          freshStatus = await invoke<RuntimeStatus>('get_runtime_status');
-          statusRef.current = freshStatus;
-          setStatus(freshStatus);
-        } catch {
-          freshStatus = null;
+        const freshStatus = await fetchFreshStatus();
+        if (!freshStatus) {
+          statusSeqRef.current += 1;
+          setStatus((prev) => {
+            if (!prev) return prev;
+            const next = { ...prev, agent_busy: false };
+            statusRef.current = next;
+            return next;
+          });
         }
         const takeoverActive = Boolean(
           freshStatus?.user_interrupted || freshStatus?.killed,
@@ -1708,16 +1741,10 @@ export function FloatingAssistant() {
           setDialogResult(nextResult);
         }
         setVisualState(isKilled || nextResult.tone === 'error' ? 'error' : 'idle');
+        setSessionScrollSignal((n) => n + 1);
         void refresh();
       } else if (res.status === 'NeedsConfirm') {
-        let freshStatus: RuntimeStatus | null = null;
-        try {
-          freshStatus = await invoke<RuntimeStatus>('get_runtime_status');
-          statusRef.current = freshStatus;
-          setStatus(freshStatus);
-        } catch {
-          freshStatus = null;
-        }
+        const freshStatus = await fetchFreshStatus();
         if (!expandedRef.current && freshStatus?.pending_approval) {
           dismissResult();
         } else {
@@ -1725,15 +1752,29 @@ export function FloatingAssistant() {
           setDialogResult(nextResult);
         }
         setVisualState('waiting-for-user');
+        setSessionScrollSignal((n) => n + 1);
         await refresh();
       } else {
         const isFailure =
           res.status === 'Denied' || res.status === 'Stuck' || nextResult.tone === 'error';
+        const resumedText =
+          nextResult.tone === 'error'
+            ? nextResult.text
+            : `${t('takeover.resumed')}\n\n${nextResult.text}`;
         setResultPaused(false);
         setDialogResult(
           nextResult.tone === 'error'
             ? nextResult
-            : { ...nextResult, text: `${t('takeover.resumed')}\n\n${nextResult.text}` },
+            : {
+                ...nextResult,
+                text: resumedText,
+                autoDismissMs: computeResultAutoDismissMs(
+                  nextResult.kind,
+                  resumedText,
+                  nextResult.action,
+                  true,
+                ),
+              },
         );
         if (isFailure) {
           setVisualState('error');
@@ -1743,6 +1784,7 @@ export function FloatingAssistant() {
             playSoundCue('task-done', soundCuesRef.current);
           }
         }
+        setSessionScrollSignal((n) => n + 1);
         await refresh();
       }
     } catch (err) {

@@ -1,4 +1,4 @@
-import { Pause, Play, X } from 'lucide-react';
+import { Pause, Play } from 'lucide-react';
 import type { TranslateFn } from '../../lib/types';
 
 interface TakeoverBannerProps {
@@ -34,16 +34,6 @@ export function TakeoverBanner({
           <Pause aria-hidden="true" size={12.5} className="shrink-0 text-sky-300" />
           <h2 className="alert-card-title">{t('takeover.title')}</h2>
         </div>
-        <button
-          type="button"
-          className="result-icon-btn"
-          disabled={busy}
-          title={t('takeover.dismiss')}
-          aria-label={t('takeover.dismiss')}
-          onClick={onDismiss}
-        >
-          <X aria-hidden="true" size={13.5} />
-        </button>
       </header>
 
       <div className="alert-card-body">

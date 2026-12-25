@@ -812,8 +812,8 @@ async fn reply_pending_approval(
     // Take the approval out of Session BEFORE refocus sleep so concurrent status refreshes
     // triggered by `confirmCleared` never report a stale `pending_approval` and flicker the card.
     let rec = if accepted && state.session.approvals.has_matching(&confirm_id) {
-        let preferred_pid = state.session.approvals.peek_target_pid(&confirm_id);
         let taken = state.session.take_approval_for_resolution(&confirm_id).await?;
+        let preferred_pid = taken.0.target_pid;
         refocus_before_approved_command(preferred_pid).await;
         state.session.finish_approval_resolution(&confirm_id, taken, accepted).await?
     } else {
@@ -1381,7 +1381,7 @@ async fn run_agent_prompt(
             self.0.reset_moves();
         }
     }
-    state.input_arbiter.reset_moves();
+    state.input_arbiter.clear_moves_only();
     let _arbiter_reset = ArbiterResetGuard(&state.input_arbiter);
     let rep = match brain.run_with_guard(trimmed, busy).await {
         Ok(r) => r,

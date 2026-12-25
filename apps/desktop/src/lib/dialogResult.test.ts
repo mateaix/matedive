@@ -210,5 +210,58 @@ describe('dialogResult', () => {
     expect(parseInlineSegments('unclosed **bold and `code')).toEqual([
       { kind: 'text', value: 'unclosed **bold and `code' },
     ]);
+    expect(parseInlineSegments('empty **** and `` markers')).toEqual([
+      { kind: 'text', value: 'empty **** and `` markers' },
+    ]);
+  });
+
+  it('handles [Deny] inside command labels, empty reason, #### headings, clipping, Stuck, and single-step', () => {
+    const labelWithDeny = humanizeSummaryLines(
+      ['click("[Deny] button") [Deny { reason: "policy gate" }] executed=false'],
+      false,
+    );
+    expect(labelWithDeny.deniedReasons).toEqual(['policy gate']);
+    expect(labelWithDeny.steps).toEqual(['click("[Deny] button") — policy gate']);
+
+    const emptyReason = humanizeSummaryLines(
+      ['click(1,2) [Deny { reason: "" }] executed=false'],
+      false,
+    );
+    expect(emptyReason.deniedReasons).toEqual(['Deny { reason: "" }']);
+
+    expect(computeResultAutoDismissMs('reply', '#### Deep Heading', null, true)).toBeNull();
+
+    // Surrogate-pair-safe clipping around MAX_PARSED_CHARS (12,000).
+    const longEmoji = `${'a'.repeat(11_999)}😀tail`;
+    const clippedBlocks = parseResultBlocks(longEmoji);
+    expect(clippedBlocks).toHaveLength(1);
+    if (clippedBlocks[0]?.kind === 'paragraph') {
+      const last = clippedBlocks[0].text.charCodeAt(clippedBlocks[0].text.length - 1);
+      expect(last < 0xd800 || last > 0xdbff).toBe(true);
+    }
+
+    // MAX_PARSED_BLOCKS (80) cap.
+    const manyBlocks = Array.from({ length: 100 }, (_, i) => `### H${i}`).join('\n\n');
+    expect(parseResultBlocks(manyBlocks)).toHaveLength(80);
+
+    const stuckEmpty = buildRunDialogResult(
+      { status: 'Stuck', mode: 'drive', used_instant_channel: false, turns: 1, summary_lines: [], reply_text: null },
+      { t, id: 'st1' },
+    );
+    expect(stuckEmpty.kind).toBe('error');
+    expect(stuckEmpty.text).toBe('command.errModelEmptyReply');
+
+    const singleStep = buildRunDialogResult(
+      {
+        status: 'Completed',
+        mode: 'drive',
+        used_instant_channel: false,
+        turns: 1,
+        summary_lines: ['click(10,20) [Allow] executed=true'],
+        reply_text: null,
+      },
+      { t, id: 'ss1' },
+    );
+    expect(singleStep.text).toBe('result.completedSingle:summary=click(10,20)');
   });
 });

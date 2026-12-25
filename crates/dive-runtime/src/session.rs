@@ -674,6 +674,7 @@ impl Session {
             baseline_frame,
             target_pid,
             waiter,
+            self.scope(),
         );
         if self.kill_switch.is_killed() || self.is_interrupted() {
             self.approvals.cancel();
@@ -743,8 +744,13 @@ impl Session {
         pending: PendingApproval,
         approved: bool,
     ) -> Result<DispatchRecord, String> {
-        if self.kill_switch.is_killed() {
-            let verdict = Verdict::Deny { reason: "kill switch active".to_string() };
+        if self.kill_switch.is_killed() || self.is_interrupted() {
+            let reason = if self.kill_switch.is_killed() {
+                "kill switch active"
+            } else {
+                "interrupted by user"
+            };
+            let verdict = Verdict::Deny { reason: reason.to_string() };
             self.record_typed_audit(
                 "command.approval_denied",
                 &pending.command,
@@ -783,6 +789,25 @@ impl Session {
         if current_mode != pending.mode {
             let verdict =
                 Verdict::Deny { reason: "mode changed while approval was pending".to_string() };
+            self.record_typed_audit(
+                "command.approval_denied",
+                &pending.command,
+                current_mode,
+                &verdict,
+                Some(confirm_id.to_string()),
+            )
+            .await;
+            return Ok(DispatchRecord {
+                command: pending.command,
+                verdict,
+                executed: false,
+                via: None,
+            });
+        }
+
+        if self.scope() != pending.scope {
+            let verdict =
+                Verdict::Deny { reason: "scope changed while approval was pending".to_string() };
             self.record_typed_audit(
                 "command.approval_denied",
                 &pending.command,
@@ -2418,5 +2443,64 @@ mod tests {
         session.emergency_stop_sync("Esc pressed twice");
         assert!(session.kill_switch.is_killed());
         assert!(!session.is_awaiting_approval());
+    }
+
+    #[tokio::test]
+    async fn two_phase_approval_guards_scope_interrupt_and_waiter_drop() {
+        let session = Arc::new(Session::new(
+            dive_action::fake_backends(),
+            Arc::new(LocalGovernance::new(None)),
+        ));
+        // 1. Scope change between take and finish must fail closed.
+        assert!(session.queue_approval(
+            "cid-scope".into(),
+            Command::Type { text: "hello".into() },
+            "confirm".into(),
+            60,
+        ));
+        let taken = session.take_approval_for_resolution("cid-scope").await.unwrap();
+        assert!(session.status().await.pending_approval.is_none());
+        session.set_scope(CaptureScope::Private(dive_capture::TargetBinding {
+            pid: 4242,
+            start_time_us: 123_456,
+        }));
+        let rec = session.finish_approval_resolution("cid-scope", taken, true).await.unwrap();
+        assert!(!rec.executed);
+        assert!(matches!(
+            rec.verdict,
+            Verdict::Deny { ref reason } if reason.contains("scope changed")
+        ));
+
+        // 2. Takeover between take and finish must deny cleanly without executing.
+        session.set_scope(CaptureScope::FullScreen);
+        assert!(session.queue_approval(
+            "cid-int".into(),
+            Command::Type { text: "hello".into() },
+            "confirm".into(),
+            60,
+        ));
+        let taken_int = session.take_approval_for_resolution("cid-int").await.unwrap();
+        session.trigger_user_takeover();
+        let rec_int = session.finish_approval_resolution("cid-int", taken_int, true).await.unwrap();
+        assert!(!rec_int.executed);
+        assert!(matches!(
+            rec_int.verdict,
+            Verdict::Deny { ref reason } if reason.contains("interrupted by user")
+        ));
+        session.clear_interrupt();
+
+        // 3. Dropping a taken approval unblocks the inline waiter safely.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        assert!(session.queue_approval_with_waiter(
+            "cid-drop".into(),
+            Command::Type { text: "hello".into() },
+            "confirm".into(),
+            60,
+            None,
+            Some(tx),
+        ));
+        let taken_drop = session.take_approval_for_resolution("cid-drop").await.unwrap();
+        drop(taken_drop);
+        assert!(rx.await.is_err());
     }
 }

@@ -1,4 +1,4 @@
-use dive_capture::Frame;
+use dive_capture::{CaptureScope, Frame};
 use dive_protocol::{Command, Mode};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,7 @@ pub struct PendingApproval {
     pub expires_at: Instant,
     pub baseline_frame: Option<Frame>,
     pub target_pid: Option<u32>,
+    pub scope: CaptureScope,
 }
 
 struct PendingSlot {
@@ -65,7 +66,16 @@ impl ApprovalStore {
         ttl_secs: u64,
     ) {
         self.set_with_frame_and_waiter(
-            confirm_id, command, summary, reason, mode, ttl_secs, None, None, None,
+            confirm_id,
+            command,
+            summary,
+            reason,
+            mode,
+            ttl_secs,
+            None,
+            None,
+            None,
+            CaptureScope::FullScreen,
         );
     }
 
@@ -90,6 +100,7 @@ impl ApprovalStore {
             baseline_frame,
             None,
             None,
+            CaptureScope::FullScreen,
         );
     }
 
@@ -105,6 +116,7 @@ impl ApprovalStore {
         baseline_frame: Option<Frame>,
         target_pid: Option<u32>,
         waiter: Option<ApprovalWaiter>,
+        scope: CaptureScope,
     ) {
         let now = Instant::now();
         let ttl = Duration::from_secs(ttl_secs.clamp(5, 300));
@@ -119,6 +131,7 @@ impl ApprovalStore {
                 expires_at: now + ttl,
                 baseline_frame,
                 target_pid,
+                scope,
             },
             waiter,
         });

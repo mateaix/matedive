@@ -80,8 +80,14 @@ export function sanitizeResultText(raw: string): string {
     .trim();
 }
 
+function findDenyMarkerIndex(rawLine: string): number {
+  const spaced = rawLine.lastIndexOf(` ${DENY_MARKER}`);
+  if (spaced >= 0) return spaced + 1;
+  return rawLine.lastIndexOf(DENY_MARKER);
+}
+
 function extractDenyReason(rawLine: string): string | null {
-  const idx = rawLine.indexOf(DENY_MARKER);
+  const idx = findDenyMarkerIndex(rawLine);
   if (idx < 0) return null;
   const segment = rawLine.slice(idx);
   const reasonKey = 'reason:';
@@ -150,7 +156,7 @@ export function humanizeSummaryLines(
     const denyReason = extractDenyReason(clean);
     if (denyReason !== null) {
       deniedReasons.push(denyReason);
-      const beforeDeny = clean.slice(0, clean.indexOf(DENY_MARKER)).trim();
+      const beforeDeny = clean.slice(0, findDenyMarkerIndex(clean)).trim();
       steps.push(beforeDeny ? `${beforeDeny} — ${denyReason}` : denyReason);
       continue;
     }
@@ -165,7 +171,7 @@ function hasMarkdownStructure(text: string): boolean {
   const lines = text.split('\n');
   for (const line of lines) {
     const t = line.trimStart();
-    if (t.startsWith('# ') || t.startsWith('## ') || t.startsWith('### ')) return true;
+    if (matchHeading(t) !== null) return true;
     if (t.startsWith('- ') || t.startsWith('* ') || t.startsWith('• ')) return true;
     if (matchOrderedListItem(t) !== null) return true;
   }
@@ -508,7 +514,14 @@ function matchUnorderedListItem(trimmed: string): string | null {
 export function parseResultBlocks(raw: string): ResultBlock[] {
   const clean = sanitizeResultText(raw);
   if (!clean) return [];
-  const clipped = clean.length > MAX_PARSED_CHARS ? clean.slice(0, MAX_PARSED_CHARS) : clean;
+  let clipEnd = Math.min(clean.length, MAX_PARSED_CHARS);
+  if (clipEnd < clean.length && clipEnd > 0) {
+    const code = clean.charCodeAt(clipEnd - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      clipEnd -= 1;
+    }
+  }
+  const clipped = clean.slice(0, clipEnd);
   const lines = clipped.split('\n');
   const blocks: ResultBlock[] = [];
   let paraLines: string[] = [];

@@ -75,12 +75,15 @@ describe('overlay math helpers', () => {
 
   it('clamps and quantizes floating pill-alert height safely', () => {
     expect(clampPillAlertHeight(40)).toBe(PILL_ALERT_MIN_HEIGHT);
+    expect(clampPillAlertHeight(0)).toBe(PILL_ALERT_MIN_HEIGHT);
+    expect(clampPillAlertHeight(-100)).toBe(PILL_ALERT_MIN_HEIGHT);
     expect(clampPillAlertHeight(136)).toBe(136);
     expect(clampPillAlertHeight(137)).toBe(140);
     expect(clampPillAlertHeight(231.1)).toBe(232);
     expect(clampPillAlertHeight(500)).toBe(PILL_ALERT_MAX_HEIGHT);
     expect(clampPillAlertHeight(Number.NaN)).toBe(PILL_ALERT_DEFAULT_HEIGHT);
     expect(clampPillAlertHeight(Number.POSITIVE_INFINITY)).toBe(PILL_ALERT_DEFAULT_HEIGHT);
+    expect(clampPillAlertHeight(Number.NEGATIVE_INFINITY)).toBe(PILL_ALERT_DEFAULT_HEIGHT);
   });
 
   it('clamps overlay pills inside viewport margins and handles non-finite inputs', () => {
