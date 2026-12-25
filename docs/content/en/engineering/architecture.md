@@ -6,7 +6,7 @@ MateDive keeps the real-time Rust execution path fast and standalone. Models, CL
 
 ## Four layers
 
-1. **User Intent** — Floating pill HUD, global shortcuts, voice, Live audio, or MCP tool calls.
+1. **User Intent** — Floating pill HUD, global shortcuts, voice, Live audio, non-focus-stealing bottom `SubtitlePlatter`, centripetal Catmull-Rom overlay smoothing (`dive-overlay`), or MCP tool calls.
 2. **MateDive Runtime** — Mode enforcement, 3 execution channels, streaming harness, session state, and `HeldJournal` crash recovery.
 3. **Safety & Native Execution** — Fail-closed `SafetyGate`, unified `InputArbiter`, password masking, and pure-Rust OS adapters (`dive-macos`, `dive-windows`, `dive-linux`).
 4. **Desktop Apps** — Real native windows controlled via Accessibility / UIA / AT-SPI2 or physical HID events.

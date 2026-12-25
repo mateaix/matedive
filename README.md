@@ -92,12 +92,12 @@ MateDive runs a continuous, safety-gated loop: observe the screen and UI tree, c
 
 ## Key Features
 
-- **Floating Pill & Overlay** — Minimal workspace deck, independent AI cursor, screen highlights, and a step-by-step `PermissionDock` for macOS privacy permissions.
-- **Three Execution Channels** — Deterministic local commands in 5 languages (`<= 25ms` p50 target), live voice and vision sessions (`OpenAI Realtime` / `Gemini Live`), and a multi-turn streaming planner with live `Type while working` HUD steering (`Automatic` / `Pause`; `Esc` always stops).
+- **Floating Pill & Overlay** — Minimal workspace deck, independent AI cursor with centripetal Catmull-Rom smooth trail/ink, non-focus-stealing bottom `SubtitlePlatter` (double-pass redacted & anti-phishing guarded), screen highlights, and a step-by-step `PermissionDock` for macOS privacy permissions.
+- **Three Execution Channels** — Deterministic local commands in 5 languages (`<= 25ms` p50 target), live voice and vision sessions (`OpenAI Realtime` / `Gemini Live` with `contextWindowCompression` + `sessionResumption` keepalive), pure-Rust `SpeechGateVad` + loopback local STT auto-discovery, and a multi-turn streaming planner with KV-cache-friendly append-only `ContextMemory` (hysteresis block compaction), in-memory closed-loop visual self-check (red crosshair + mirrored overlays), and live `Type while working` HUD steering (`Automatic` / `Pause`; `Esc` always stops).
 - **Bring Any Model or CLI** — Auto-detects local CLIs and local model engines, supports 17 built-in presets, global model speed & cursor settle presets, 1-click task memory reset, session spend limits, and secret-free JSON export/import.
 - **Five-Language Desktop UI** — Ships in `en`, `zh-CN`, `ja`, `es`, and `ko` (385 keys kept in parity).
 - **Signed Auto-Updates** — Built-in `tauri-plugin-updater` checks `latest.json` silently after startup or from **Settings → Software updates** and the tray menu, verifying Ed25519 signatures and `requireSignedVersion` before installing.
-- **MCP Ready** — Built-in 9-tool MCP server (loopback HTTP and cancel-safe, preemptible `stdio`) with one-command setup for `claude-code`, `codex`, `opencode`, `cursor`, and `antigravity`.
+- **MCP Ready** — Built-in 9-tool MCP server (loopback HTTP and cancel-safe, preemptible `stdio`) with one-command setup for `claude-code`, `codex`, `opencode`, `cursor`, and `antigravity`, plus the packaged [`plugin/matedive-computer-use`](plugin/matedive-computer-use/) (`SKILL.md` + `install_plugin.sh`).
 
 ---
 
@@ -124,7 +124,7 @@ Every action — whether from voice, a local command, a cloud model, a CLI, or M
 - **Privacy by default** — Password fields are masked before screenshots leave the device. Turning on `keep_local` blocks all cloud egress, including cloud-backed CLIs.
 - **Isolated CLI execution** — `Codex`, `Claude Code`, and `Gemini` CLIs run in fresh `0o700` read-only / tool-disabled temp directories with `0o600` JPEGs removed on exit.
 - **Signed software updates** — Pinned Ed25519 public key with `requireSignedVersion: true`. Downloads and verifies updates before locking active tasks or stopping local services. Official macOS builds are Developer ID signed, Apple notarized, and stapled.
-- **Local-only governance by default** — Audit logs write to rotating `0o600` local JSONL files. Optional Java/Spring Boot control planes (`MateGovern`, `MateHive`, `MateOne`) communicate over a decoupled SPI that can only tighten rules — never weaken local safety.
+- **Local-only governance by default** — Audit logs write to rotating `0o600` local JSONL files. Loopback HTTP endpoints (`dive-governance` and `dive-mcp`) enforce `Host`, `Origin`, and `Sec-Fetch-Site` cross-site request guards alongside CSPRNG bearer tokens and HMAC-SHA256 + TTL replay protection. Optional Java/Spring Boot control planes (`MateGovern`, `MateHive`, `MateOne`) communicate over a decoupled SPI that can only tighten rules — never weaken local safety.
 
 ---
 

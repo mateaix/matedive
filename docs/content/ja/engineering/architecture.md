@@ -6,7 +6,7 @@
 
 ## 4 つの層
 
-1. **User Intent** — フローティングピル、ショートカット、音声、Live、MCP ツール呼び出し。
+1. **User Intent** — フローティングピル、ショートカット、音声、Live、フォーカスを奪わない下部 `SubtitlePlatter`、求心 Catmull-Rom オーバーレイ平滑化（`dive-overlay`）、MCP ツール呼び出し。
 2. **MateDive Runtime** — モード強制、3 つの実行チャネル、ストリーミング計画、`HeldJournal` クラッシュ復旧。
 3. **Safety & Native Execution** — fail-closed `SafetyGate`、統一 `InputArbiter`、パスワードマスク、Pure Rust アダプター（`dive-macos`、`dive-windows`、`dive-linux`）。
 4. **Desktop Apps** — Accessibility / UIA / AT-SPI2 または物理 HID で実アプリを操作。

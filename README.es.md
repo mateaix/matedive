@@ -92,12 +92,12 @@ MateDive ejecuta un bucle simple protegido por compuertas de seguridad: observa 
 
 ## Funciones clave
 
-- **Píldora flotante y superposición** — Espacio de trabajo minimalista, cursor IA independiente, resaltados y `PermissionDock` paso a paso para permisos de macOS.
-- **Tres canales de ejecución** — Comandos locales deterministas en 5 idiomas (objetivo `<= 25ms` p50), voz y visión en vivo (`OpenAI Realtime` / `Gemini Live`) y planificador en streaming con redirección `Escribir mientras trabaja` (`Automático` / `Pausar`; `Esc` siempre detiene).
+- **Píldora flotante y superposición** — Espacio de trabajo minimalista, cursor IA independiente con estela/trazo suave Catmull-Rom centrípeta, barra inferior de subtítulos `SubtitlePlatter` sin robar foco (doble censura y antiphishing), resaltados y `PermissionDock` paso a paso para permisos de macOS.
+- **Tres canales de ejecución** — Comandos locales deterministas en 5 idiomas (objetivo `<= 25ms` p50), voz y visión en vivo (`OpenAI Realtime` / `Gemini Live` con `contextWindowCompression` + `sessionResumption`), `SpeechGateVad` en Rust puro + autodescubrimiento STT local en loopback, y planificador en streaming con `ContextMemory` amigable con KV-cache (compactación por histéresis), autoverificación visual en memoria (retícula roja + superposiciones reflejadas) y redirección `Escribir mientras trabaja` (`Automático` / `Pausar`; `Esc` siempre detiene).
 - **Cualquier modelo o CLI** — Detección automática de CLI y motores locales, 17 preajustes integrados, velocidad global y ritmo del cursor, limpieza de memoria en 1 clic, límite de gasto y exportación/importación JSON sin secretos.
 - **Interfaz en 5 idiomas** — Disponible en `en`, `zh-CN`, `ja`, `es` y `ko` (385 claves alineadas).
 - **Actualizaciones firmadas** — `tauri-plugin-updater` integrado consulta `latest.json` tras iniciar o desde **Ajustes → Actualizaciones** y la bandeja, verificando firmas Ed25519 y `requireSignedVersion` antes de instalar.
-- **Listo para MCP** — Servidor MCP tipado de 9 herramientas (HTTP loopback y `stdio` cancelable y apropiativo) con configuración rápida para `claude-code`, `codex`, `opencode`, `cursor` y `antigravity`.
+- **Listo para MCP** — Servidor MCP tipado de 9 herramientas (HTTP loopback y `stdio` cancelable y apropiativo) con configuración rápida para `claude-code`, `codex`, `opencode`, `cursor` y `antigravity`, además del paquete [`plugin/matedive-computer-use`](plugin/matedive-computer-use/) (`SKILL.md` + `install_plugin.sh`).
 
 ---
 
@@ -124,7 +124,7 @@ Toda acción — ya provenga de voz, comando local, modelo en la nube, CLI o MCP
 - **Privacidad por defecto** — Las contraseñas se enmascaran antes de salir del equipo. `keep_local` bloquea todo tráfico a la nube, incluidas las CLI respaldadas en la nube.
 - **Aislamiento de CLI** — `Codex`, `Claude Code` y `Gemini` CLI se ejecutan en directorios temporales `0o700` de solo lectura / sin herramientas con JPEG `0o600` eliminados al salir.
 - **Actualizaciones firmadas** — Clave pública Ed25519 fijada con `requireSignedVersion: true`. Descarga y verifica antes de bloquear tareas o detener servicios. Las compilaciones oficiales de macOS están firmadas con Developer ID, notarizadas por Apple y con staple.
-- **Gobernanza local por defecto** — La auditoría se guarda en JSONL rotativo local `0o600`. Los planos opcionales en Java/Spring Boot (`MateGovern`, `MateHive`, `MateOne`) solo pueden endurecer reglas, nunca debilitar la seguridad local.
+- **Gobernanza local por defecto** — La auditoría se guarda en JSONL rotativo local `0o600`. Los servidores HTTP en loopback (`dive-governance` y `dive-mcp`) exigen `Host`, `Origin` y `Sec-Fetch-Site` frente a peticiones entre sitios junto con tokens bearer CSPRNG y protección HMAC-SHA256 + TTL. Los planos opcionales en Java/Spring Boot (`MateGovern`, `MateHive`, `MateOne`) solo pueden endurecer reglas, nunca debilitar la seguridad local.
 
 ---
 

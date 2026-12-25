@@ -92,12 +92,12 @@ MateDive는 안전 게이트가 감싸는 간결한 루프로 동작합니다. �
 
 ## 핵심 기능
 
-- **플로팅 필과 오버레이** — 간결한 워크스페이스, 독립 AI 커서, 강조 표시, 단계별 macOS 권한 안내용 `PermissionDock`.
-- **3가지 실행 채널** — 5개 언어 결정론적 로컬 즉시 명령(목표 `<= 25ms` p50), 양방향 실시간 음성·시각(`OpenAI Realtime` / `Gemini Live`), 작업 중 HUD 입력으로 방향을 수정하는 멀티턴 스트리밍 플래너(`자동` / `일시 중지`; `Esc`는 항상 중지).
+- **플로팅 필과 오버레이** — 간결한 워크스페이스, 구심 Catmull-Rom 부드러운 궤적/잉크를 갖춘 독립 AI 커서, 포커스를 빼앗지 않는 하단 `SubtitlePlatter` 자막 바(이중 마스킹 및 피싱 차단), 강조 표시, 단계별 macOS 권한 안내용 `PermissionDock`.
+- **3가지 실행 채널** — 5개 언어 결정론적 로컬 즉시 명령(목표 `<= 25ms` p50), 양방향 실시간 음성·시각(`OpenAI Realtime` / `Gemini Live`, `contextWindowCompression` + `sessionResumption` 장기 세션 유지), 순수 Rust `SpeechGateVad` + 루프백 로컬 STT 자동 탐색, 그리고 KV-Cache 친화적 `ContextMemory`(히스테리시스 블록 압축)·메모리 내 폐루프 시각 자체 검증(빨간 조준선 + 오버레이 미러)·작업 중 HUD 입력(`자동` / `일시 중지`; `Esc`는 항상 중지)을 지원하는 멀티턴 스트리밍 플래너.
 - **모델 및 CLI 자유 전환** — 로컬 CLI와 로컬 엔진 자동 감지, 17개 내장 프리셋, 전역 모델 속도·커서 정착 프리셋, 원클릭 작업 기억 삭제, 세션 예산 한도, 키 없는 JSON 내보내기/가져오기.
 - **5개 언어 데스크톱 UI** — `en`, `zh-CN`, `ja`, `es`, `ko` 지원(385키 완전 일치).
 - **서명된 자동 업데이트** — `tauri-plugin-updater` 내장으로 시작 후 자동 확인 또는 **설정 → 소프트웨어 업데이트** / 트레이에서 `latest.json`을 확인하며 설치 전 Ed25519 서명과 `requireSignedVersion`을 검증합니다.
-- **MCP 기본 지원** — 9개 도구 MCP 서버(루프백 HTTP 및 취소 안전·선점형 `stdio`)와 `claude-code`, `codex`, `opencode`, `cursor`, `antigravity` 원커맨드 연동.
+- **MCP 기본 지원** — 9개 도구 MCP 서버(루프백 HTTP 및 취소 안전·선점형 `stdio`), `claude-code`, `codex`, `opencode`, `cursor`, `antigravity` 원커맨드 연동, 그리고 패키징된 [`plugin/matedive-computer-use`](plugin/matedive-computer-use/) (`SKILL.md` + `install_plugin.sh`).
 
 ---
 
@@ -124,7 +124,7 @@ MateDive는 안전 게이트가 감싸는 간결한 루프로 동작합니다. �
 - **기본 프라이버시** — 비밀번호 입력란은 캡처가 기기를 떠나기 전에 마스킹됩니다. `keep_local`은 클라우드 기반 CLI를 포함한 모든 외부 전송을 차단합니다.
 - **CLI 샌드박스 격리** — `Codex`, `Claude Code`, `Gemini` CLI는 `0o700` 읽기 전용 / 도구 비활성 임시 디렉터리에서 실행되며, `0o600` JPEG는 종료 즉시 삭제됩니다.
 - **서명된 소프트웨어 업데이트** — 고정 Ed25519 공개 키와 `requireSignedVersion: true`. 다운로드·검증 후에만 작업을 잠그고 서비스를 중지합니다. 공식 macOS 빌드는 Developer ID 서명·Apple 공증·staple 완료.
-- **기본 로컬 감사** — 감사 로그는 `0o600` 순환 로컬 JSONL 파일로 저장됩니다. 선택형 Java/Spring Boot 제어 평면(`MateGovern`, `MateHive`, `MateOne`)은 규칙을 강화할 수만 있으며 로컬 안전을 약화시킬 수 없습니다.
+- **기본 로컬 감사** — 감사 로그는 `0o600` 순환 로컬 JSONL 파일로 저장됩니다. 루프백 HTTP 서버(`dive-governance`, `dive-mcp`)는 CSPRNG bearer 토큰 및 HMAC-SHA256 + TTL 재전송 방지와 함께 `Host`, `Origin`, `Sec-Fetch-Site` 교차 사이트 방어를 강제합니다. 선택형 Java/Spring Boot 제어 평면(`MateGovern`, `MateHive`, `MateOne`)은 규칙을 강화할 수만 있으며 로컬 안전을 약화시킬 수 없습니다.
 
 ---
 

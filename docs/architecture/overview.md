@@ -7,19 +7,19 @@ MateDive enforces strict decoupling between the real-time **Rust Execution Plane
 ```mermaid
 flowchart TD
     UI["Desktop Shell (Tauri 2 + React 19 + TS + Vite)"]
-    OVERLAY["Overlay Layer (Per-display NSPanel + React Canvas)"]
-    RUNTIME["dive-runtime (Agent Harness, Session, 4 Modes, Instant Channel)"]
+    OVERLAY["Overlay Layer (Per-display NSPanel + React Canvas, SubtitlePlatter, Catmull-Rom)"]
+    RUNTIME["dive-runtime (Agent Harness, ContextMemory, Session, 4 Modes, Instant Channel)"]
     PROTO["dive-protocol (Wire v1, Typed Command AST, LineParser, Mapping)"]
     SAFETY["dive-safety (Fail-Closed SafetyGate, Deny, Risk, KillSwitch, Redact)"]
-    GOV["dive-governance (SPI Traits + LocalGovernance + Broadcast Bus)"]
+    GOV["dive-governance (SPI Traits + LocalGovernance + Broadcast Bus + Sec-Fetch-Site)"]
     MODEL["dive-model (Provider/Decider Traits, StreamGuard, LocalDecider)"]
-    LIVE["dive-live (LiveBackend, Barge-in, PCM16 Resampler)"]
-    VOICE["dive-voice (EnergyVAD + Noise Escape, EarlyTranscriber, is_stop)"]
-    CAP["dive-capture & dive-vision (ChangeGate, FrameRing, Mask, FrameGuard)"]
+    LIVE["dive-live (LiveBackend, Barge-in, Compression/Resumption, PCM16 Resampler)"]
+    VOICE["dive-voice (EnergyVAD, SpeechGateVad, Local STT Discovery, EarlyTranscriber, is_stop)"]
+    CAP["dive-capture & dive-vision (ChangeGate, FrameRing, Mask, FrameGuard, annotate)"]
     GND["dive-grounding (ElementTableStore, 3-Tier Resolver)"]
     ACT["dive-action (EventPlanner, HeldState, ActionExecutor)"]
     OS["Platform Adapters (dive-macos / dive-windows / dive-linux)"]
-    MCP["dive-mcp (9-Tool Registry, Loopback Auth)"]
+    MCP["dive-mcp (9-Tool Registry, Loopback Auth + Sec-Fetch-Site, plugin/matedive-computer-use)"]
     JAVA["Future Java/Spring Boot Plane (MateGovern / MateHive / MateOne)"]
 
     UI --> RUNTIME
@@ -49,9 +49,9 @@ flowchart TD
 1. **Channel 1 — Local Instant Commands (`dive-runtime::instant`)**:
    Deterministic zero-LLM grammar across 5 languages (`en`, `zh-CN`, `ja`, `es`, `ko`: `open`, `scroll`, `again`, `next/prev tab`, `zoom`, `undo`, `press`, `click`, `type`) with Unicode folding. Routes through `SafetyGate`, `Governance` audit hooks, and `ActionExecutor`. Target overhead: <= 25 ms.
 2. **Channel 2 — Live Multimodal Session (`dive-live`)**:
-   Always-on full-duplex audio (24 kHz wire / 16 kHz Gemini & Qwen) + adaptive change-gated frames. Forces semantic `@target` / `@tN` resolution via `dive-grounding`, never raw ungrounded coordinates. Supports instant barge-in and spoken stop.
+   Always-on full-duplex audio (24 kHz wire / 16 kHz Gemini & Qwen) + adaptive change-gated frames, with `Gemini Live` `contextWindowCompression` + `sessionResumption` long-session keepalive. Forces semantic `@target` / `@tN` resolution via `dive-grounding`, never raw ungrounded coordinates. Supports instant barge-in and spoken stop.
 3. **Channel 3 — Complex Task Planner (`dive-runtime::harness`)**:
-   Multi-turn streaming vision-action loop: `Provider::stream` -> `StreamGuard` (dedup/reorder/divergence halt) -> `LineParser` -> speculative `SafetyGate::evaluate` -> `Governance::audit` -> `ActionExecutor::execute` -> settle & verification -> repeat/stall guard.
+   Multi-turn streaming vision-action loop: `Provider::stream` -> `StreamGuard` (dedup/reorder/divergence halt) -> `LineParser` -> speculative `SafetyGate::evaluate` -> `Governance::audit` -> `ActionExecutor::execute` -> settle & verification -> repeat/stall guard. Uses KV-cache-friendly append-only `ContextMemory` (hysteresis block compaction) and in-memory closed-loop visual self-check (`dive-capture::annotate` red crosshair + mirrored overlays), paired with `dive-voice` (`SpeechGateVad` + loopback `discover_local_stt`), `dive-overlay` (`SubtitlePlatter` + `smooth_catmull_rom`), loopback `Sec-Fetch-Site` guards, and the packaged [`plugin/matedive-computer-use`](../../plugin/matedive-computer-use/) skill.
 
 ## 3. Four Operating Modes
 

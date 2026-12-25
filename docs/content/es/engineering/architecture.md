@@ -6,7 +6,7 @@ MateDive mantiene la ruta de ejecución en tiempo real en Rust rápida e indepen
 
 ## Cuatro capas
 
-1. **Intención del usuario** — Cápsula flotante HUD, atajos globales, voz, audio en vivo o llamadas de herramientas MCP.
+1. **Intención del usuario** — Cápsula flotante HUD, atajos globales, voz, audio en vivo, barra inferior `SubtitlePlatter` sin robar foco, suavizado Catmull-Rom centrípeto (`dive-overlay`) o llamadas de herramientas MCP.
 2. **MateDive Runtime** — Aplicación de modos, 3 canales de ejecución, arnés en streaming, estado de sesión y recuperación tras fallos `HeldJournal`.
 3. **Seguridad y ejecución nativa** — `SafetyGate` fail-closed, `InputArbiter` unificado, enmascaramiento de contraseñas y adaptadores puros en Rust (`dive-macos`, `dive-windows`, `dive-linux`).
 4. **Aplicaciones de escritorio** — Ventanas nativas reales controladas mediante Accesibilidad / UIA / AT-SPI2 o eventos HID físicos.

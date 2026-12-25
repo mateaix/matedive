@@ -92,12 +92,12 @@ MateDive は安全ゲート付きのシンプルなループで動きます。�
 
 ## 主な機能
 
-- **フローティングピルとオーバーレイ** — ミニマルなワークスペース、独立 AI カーソル、強調表示、macOS 権限案内用 `PermissionDock`。
-- **3 つの実行チャネル** — 5 言語対応の決定論的ローカル即時コマンド（目標 `<= 25ms` p50）、全二重ライブ音声・視覚（`OpenAI Realtime` / `Gemini Live`）、実行中でも HUD から指示できる多ターン計画実行（`自動` / `一時停止`、`Esc` は常に停止）。
+- **フローティングピルとオーバーレイ** — ミニマルなワークスペース、独立 AI カーソル（求心 Catmull-Rom スムーズ軌跡）、フォーカスを奪わない下部 `SubtitlePlatter` 字幕バー（二重マスキング・フィッシング防止）、強調表示、macOS 権限案内用 `PermissionDock`。
+- **3 つの実行チャネル** — 5 言語対応の決定論的ローカル即時コマンド（目標 `<= 25ms` p50）、全二重ライブ音声・視覚（`OpenAI Realtime` / `Gemini Live`、`contextWindowCompression` + `sessionResumption` 長時間セッション維持）、Pure Rust `SpeechGateVad` + ループバックローカル STT 自動検出、KV-Cache 最適化 `ContextMemory`（ヒステリシス圧縮）・閉ループ視覚セルフチェック（赤い照準＋オーバーレイミラー）・実行中入力（`自動` / `一時停止`、`Esc` は常に停止）対応の多ターン計画実行。
 - **モデルと CLI の自由選択** — ローカル CLI とローカルエンジンを自動検出し、17 種のプリセット、モデル速度/カーソル間隔プリセット、タスク履歴のワンクリック消去、セッション予算上限、キーなし JSON 入出力を備えます。
 - **5 言語デスクトップ UI** — `en`、`zh-CN`、`ja`、`es`、`ko`（385 キー完全一致）。
 - **署名付き自動更新** — `tauri-plugin-updater` を内蔵し、起動後に自動確認または **設定 → ソフトウェアアップデート** / トレイメニューから `latest.json` を確認。インストール前に Ed25519 署名と `requireSignedVersion` を検証します。
-- **MCP 対応** — 9 ツール型付き MCP サーバー（ループバック HTTP・キャンセル安全かつプリエンプティブな `stdio`）。`claude-code`、`codex`、`opencode`、`cursor`、`antigravity` を 1 コマンドで接続できます。
+- **MCP 対応** — 9 ツール型付き MCP サーバー（ループバック HTTP・キャンセル安全かつプリエンプティブな `stdio`）。`claude-code`、`codex`、`opencode`、`cursor`、`antigravity` を 1 コマンドで接続でき、同梱プラグイン [`plugin/matedive-computer-use`](plugin/matedive-computer-use/)（`SKILL.md` + `install_plugin.sh`）も提供します。
 
 ---
 
@@ -124,7 +124,7 @@ MateDive は安全ゲート付きのシンプルなループで動きます。�
 - **プライバシー優先** — パスワード欄は送信前にマスクされ、`keep_local` はクラウド利用 CLI を含む全クラウド送信を遮断します。
 - **CLI の隔離実行** — `Codex`、`Claude Code`、`Gemini` CLI は `0o700` の読み取り専用・ツール無効化一時ディレクトリで動き、`0o600` の JPEG は終了時に削除されます。
 - **署名付きアップデート** — Ed25519 公開鍵固定と `requireSignedVersion: true`。ダウンロードと署名検証を終えてからタスクをロックしローカルサービスを停止します。macOS 公式版は Developer ID 署名・Apple 公証・staple 済み。
-- **既定はローカル監査のみ** — 監査ログは `0o600` のローカルローテーション JSONL です。任意の Java/Spring Boot 統制基盤（`MateGovern`、`MateHive`、`MateOne`）はルールを厳格化できるのみで、ローカル安全を弱めることはできません。
+- **既定はローカル監査のみ** — 監査ログは `0o600` のローカルローテーション JSONL です。ループバック HTTP サーバー（`dive-governance`・`dive-mcp`）は CSPRNG Bearer トークンおよび HMAC-SHA256 + TTL リプレイ防止に加え、`Host`・`Origin`・`Sec-Fetch-Site` クロスサイト防御を強制します。任意の Java/Spring Boot 統制基盤（`MateGovern`、`MateHive`、`MateOne`）はルールを厳格化できるのみで、ローカル安全を弱めることはできません。
 
 ---
 

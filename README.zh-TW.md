@@ -92,12 +92,12 @@ MateDive 執行一個受安全閘門約束的極簡閉環：觀察螢幕與元�
 
 ## 核心特色
 
-- **極簡懸浮窗與覆蓋層** — 輕量工作台、獨立 AI 游標、目標醒目提示，以及分步引導授權的 macOS `PermissionDock`。
-- **三條執行通道** — 5 語言確定性本機即時指令（目標 `<= 25ms` p50）、全雙工即時語音與視覺（`OpenAI Realtime` / `Gemini Live`），以及支援執行中打字修正（`自動` / `暫停`，`Esc` 始終急停）的多輪串流規劃。
+- **極簡懸浮窗與覆蓋層** — 輕量工作台、獨立 AI 游標（向心 Catmull-Rom 平滑拖尾與筆跡）、底部不搶焦點 `SubtitlePlatter` 字幕列（雙遍去識別化與反釣魚攔截）、目標醒目提示，以及分步引導授權的 macOS `PermissionDock`。
+- **三條執行通道** — 5 語言確定性本機即時指令（目標 `<= 25ms` p50）、全雙工即時語音與視覺（`OpenAI Realtime` / `Gemini Live`，支援 `contextWindowCompression` + `sessionResumption` 長工作階段保活）、純 Rust `SpeechGateVad` + 本機迴路 STT 自動偵測，以及內建 KV-Cache 友善只追加 `ContextMemory`（遲滯區塊壓縮）、記憶體閉環視覺自檢（紅十字準星 + Overlay 鏡像）與執行中打字修正（`自動` / `暫停`，`Esc` 始終急停）的多輪串流規劃。
 - **模型與 CLI 自由切換** — 自動偵測本機 CLI 與本機引擎，內建 17 個預設，支援全域模型速度與游標節拍檔位、一鍵清空任務記憶、工作階段預算上限與無金鑰 JSON 匯出匯入。
 - **五語言桌面介面** — 支援 `en`、`zh-CN`、`ja`、`es`、`ko`（385 個 key 完整對齊）。
 - **簽章自動升級** — 內建 `tauri-plugin-updater`，啟動後靜默檢查或透過 **設定 → 軟體更新** / 系統匣手動檢查 `latest.json`，安裝前驗證 Ed25519 簽章與 `requireSignedVersion`。
-- **原生 MCP 接入** — 內建 9 工具 MCP 服務（迴路 HTTP 與可取消、可搶佔 `stdio`），一行指令對接 `claude-code`、`codex`、`opencode`、`cursor` 與 `antigravity`。
+- **原生 MCP 接入** — 內建 9 工具 MCP 服務（迴路 HTTP 與可取消、可搶佔 `stdio`），一行指令對接 `claude-code`、`codex`、`opencode`、`cursor` 與 `antigravity`，並提供標準外掛套件 [`plugin/matedive-computer-use`](plugin/matedive-computer-use/)（`SKILL.md` + `install_plugin.sh`）。
 
 ---
 
@@ -124,7 +124,7 @@ MateDive 執行一個受安全閘門約束的極簡閉環：觀察螢幕與元�
 - **隱私優先** — 密碼欄位在截圖離開裝置前完成遮蔽；開啟 `keep_local` 後會攔截一切雲端外傳（包含雲端驅動的 CLI）。
 - **CLI 沙箱隔離** — `Codex`、`Claude Code`、`Gemini` CLI 在獨立的 `0o700` 唯讀 / 停用工具暫存目錄執行，暫存 `0o600` JPEG 結束即刪。
 - **簽章軟體更新** — 固定 Ed25519 公鑰並啟用 `requireSignedVersion: true`，先下載驗證簽章再原子鎖定任務並停止本機服務；macOS 官方安裝檔已完成 Developer ID 正式簽章、Apple 公證與 staple。
-- **預設純本機治理** — 稽核紀錄寫入 `0o600` 輪替本機 JSONL。選用的 Java/Spring Boot 控制平面（`MateGovern`、`MateHive`、`MateOne`）透過解耦 SPI 接入，只能收緊規則，絕不能削弱本機安全。
+- **預設純本機治理** — 稽核紀錄寫入 `0o600` 輪替本機 JSONL。本機迴路 HTTP 服務（`dive-governance` 與 `dive-mcp`）強制驗證 `Host`、`Origin` 與 `Sec-Fetch-Site` 跨站防護標頭以及 CSPRNG Bearer Token 與 HMAC-SHA256 + TTL 防重放。選用的 Java/Spring Boot 控制平面（`MateGovern`、`MateHive`、`MateOne`）透過解耦 SPI 接入，只能收緊規則，絕不能削弱本機安全。
 
 ---
 

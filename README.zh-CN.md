@@ -92,12 +92,12 @@ MateDive 运行一个受安全门禁约束的极简闭环：观察屏幕与控�
 
 ## 核心特性
 
-- **极简悬浮窗与覆盖层** — 轻量工作台、独立 AI 光标、目标高亮，以及分步引导授权的 macOS `PermissionDock`。
-- **三条执行通道** — 5 语言确定性本地即时指令（目标 `<= 25ms` p50）、全双工实时语音与视觉（`OpenAI Realtime` / `Gemini Live`），以及支持运行中打字纠偏（`自动` / `暂停`，`Esc` 始终急停）的多轮流式规划。
+- **极简悬浮窗与覆盖层** — 轻量工作台、独立 AI 光标（向心 Catmull-Rom 平滑拖尾与笔迹）、底部不抢焦点 `SubtitlePlatter` 字幕条（双遍脱敏与反钓鱼拦截）、目标高亮，以及分步引导授权的 macOS `PermissionDock`。
+- **三条执行通道** — 5 语言确定性本地即时指令（目标 `<= 25ms` p50）、全双工实时语音与视觉（`OpenAI Realtime` / `Gemini Live`，支持 `contextWindowCompression` + `sessionResumption` 长会话保活）、纯 Rust `SpeechGateVad` + 本机环回 STT 自动发现，以及内置 KV-Cache 友好只追加 `ContextMemory`（滞回块压缩）、内存闭环视觉自检（红十字准星 + Overlay 镜像）和运行中打字纠偏（`自动` / `暂停`，`Esc` 始终急停）的多轮流式规划。
 - **模型与 CLI 自由切换** — 自动探测本机 CLI 与本地引擎，内置 17 个预设，支持全局模型速度与光标节拍档位、一键清空任务记忆、会话预算上限及无密钥 JSON 导入导出。
 - **五语言桌面界面** — 支持 `en`、`zh-CN`、`ja`、`es`、`ko`（385 个 key 全量对齐）。
 - **签名自动升级** — 内置 `tauri-plugin-updater`，启动后静默检查或通过 **设置 → 软件更新** / 系统托盘手动检查 `latest.json`，安装前校验 Ed25519 签名与 `requireSignedVersion`。
-- **原生 MCP 接入** — 内置 9 工具 MCP 服务（环回 HTTP 与可取消、可抢占 `stdio`），一行命令对接 `claude-code`、`codex`、`opencode`、`cursor` 与 `antigravity`。
+- **原生 MCP 接入** — 内置 9 工具 MCP 服务（环回 HTTP 与可取消、可抢占 `stdio`），一行命令对接 `claude-code`、`codex`、`opencode`、`cursor` 与 `antigravity`，并提供标准插件包 [`plugin/matedive-computer-use`](plugin/matedive-computer-use/)（`SKILL.md` + `install_plugin.sh`）。
 
 ---
 
@@ -124,7 +124,7 @@ MateDive 运行一个受安全门禁约束的极简闭环：观察屏幕与控�
 - **隐私优先** — 密码框在截图离开设备前完成遮蔽；开启 `keep_local` 后会拦截一切云端外发（包括云端驱动的 CLI）。
 - **CLI 沙箱隔离** — `Codex`、`Claude Code`、`Gemini` CLI 在独立的 `0o700` 只读 / 禁工具临时目录运行，临时 `0o600` JPEG 结束即删。
 - **签名软件更新** — 固定 Ed25519 公钥并启用 `requireSignedVersion: true`，先下载校验签名再原子锁定任务并停止本地服务；macOS 官方包已完成 Developer ID 正式签名、Apple 公证与 staple。
-- **默认纯本地治理** — 审计日志落盘为 `0o600` 滚动本地 JSONL。可选的 Java/Spring Boot 控制平面（`MateGovern`、`MateHive`、`MateOne`）通过解耦 SPI 接入，只能收紧策略，绝不能削弱本地安全。
+- **默认纯本地治理** — 审计日志落盘为 `0o600` 滚动本地 JSONL。本地环回 HTTP 服务（`dive-governance` 与 `dive-mcp`）强制校验 `Host`、`Origin` 与 `Sec-Fetch-Site` 跨站请求头及 CSPRNG Bearer Token 与 HMAC-SHA256 + TTL 防重放。可选的 Java/Spring Boot 控制平面（`MateGovern`、`MateHive`、`MateOne`）通过解耦 SPI 接入，只能收紧策略，绝不能削弱本地安全。
 
 ---
 

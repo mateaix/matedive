@@ -6,7 +6,7 @@ MateDive 让实时 Rust 执行路径保持高速与独立。模型、CLI 与企�
 
 ## 四层边界
 
-1. **User Intent（用户意图）** — 悬浮胶囊、全局快捷键、语音、Live 音频或 MCP 工具调用。
+1. **User Intent（用户意图）** — 悬浮胶囊、全局快捷键、语音、Live 音频、底部不抢焦点 `SubtitlePlatter` 字幕条、向心 Catmull-Rom 平滑笔迹/轨迹（`dive-overlay`）或 MCP 工具调用。
 2. **MateDive Runtime（运行时）** — 模式强制、三条执行通道、流式规划器、会话状态与 `HeldJournal` 崩溃恢复。
 3. **Safety & Native Execution（安全与原生执行）** — fail-closed `SafetyGate`、统一 `InputArbiter`、密码遮蔽与纯 Rust 平台适配器（`dive-macos`、`dive-windows`、`dive-linux`）。
 4. **Desktop Apps（桌面应用）** — 通过 Accessibility / UIA / AT-SPI2 或真实 HID 事件驱动原生窗口。

@@ -6,7 +6,7 @@ MateDive는 실시간 Rust 실행 경로를 빠르고 독립적으로 유지합�
 
 ## 4계층 구조
 
-1. **사용자 의도** — 플로팅 캡슐 HUD, 전역 단축키, 음성, Live 오디오, MCP 도구 호출.
+1. **사용자 의도** — 플로팅 캡슐 HUD, 전역 단축키, 음성, Live 오디오, 포커스를 빼앗지 않는 하단 `SubtitlePlatter`, 구심 Catmull-Rom 오버레이 스무딩(`dive-overlay`), MCP 도구 호출.
 2. **MateDive Runtime** — 모드 적용, 3가지 실행 채널, 스트리밍 하니스, 세션 상태, `HeldJournal` 크래시 복구.
 3. **안전성 및 네이티브 실행** — Fail-closed `SafetyGate`, 통합 `InputArbiter`, 비밀번호 마스킹, 순수 Rust OS 어댑터(`dive-macos`, `dive-windows`, `dive-linux`).
 4. **데스크톱 앱** — Accessibility / UIA / AT-SPI2 또는 물리적 HID 이벤트로 제어되는 실제 네이티브 창.
