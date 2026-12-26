@@ -143,6 +143,24 @@ fn is_physical_pointer_summary(summary: &str) -> bool {
         || summary.starts_with("scroll(")
 }
 
+fn parse_scroll_summary_deltas(summary: &str) -> Option<(f64, f64)> {
+    let inner = summary.strip_prefix("scroll(")?.strip_suffix(')')?;
+    let mut parts = inner.split(',');
+    let x = parts.next()?.trim().parse::<f64>().ok()?;
+    let y = parts.next()?.trim().parse::<f64>().ok()?;
+    let dx = parts.next()?.trim().parse::<f64>().ok()?;
+    let dy = parts.next()?.trim().parse::<f64>().ok()?;
+    if parts.next().is_some()
+        || !x.is_finite()
+        || !y.is_finite()
+        || !dx.is_finite()
+        || !dy.is_finite()
+    {
+        return None;
+    }
+    Some((dx, dy))
+}
+
 fn is_viewport_shift_command(cmd: &dive_protocol::Command) -> bool {
     match cmd {
         dive_protocol::Command::Open { .. } => true,
@@ -1045,7 +1063,14 @@ async fn run_agent_prompt(
             } else {
                 pt
             };
-            state.overlay.fly_to(mapped, false);
+            if let dive_protocol::Command::Scroll { dx, dy, .. } = rec.command
+                && rec.executed
+                && matches!(rec.verdict, dive_safety::Verdict::Allow)
+            {
+                state.overlay.trigger_scroll_local(mapped, dx, dy);
+            } else {
+                state.overlay.fly_to(mapped, false);
+            }
         }
         let status = match &rec.verdict {
             dive_safety::Verdict::Allow => {
@@ -1116,6 +1141,14 @@ async fn run_agent_prompt(
                     && matches!(verdict, dive_safety::Verdict::Allow)
                     && obs_session.mode() == Mode::Drive
                     && is_physical_pointer_summary(&summary));
+            if skip_fly
+                && target.is_some()
+                && let Some(frame) = obs_session.frames.latest()
+                && let Some(disp) = &frame.display
+                && let Some(host_disp) = overlay::resolve_host_display(disp)
+            {
+                overlay::sync_overlay_display(&obs_app, &overlay, host_disp);
+            }
             if !skip_fly && let Some(pt) = target {
                 let mapped = if let Some(frame) = obs_session.frames.latest() {
                     overlay::project_shot_point_for_overlay(
@@ -1129,7 +1162,14 @@ async fn run_agent_prompt(
                 } else {
                     pt
                 };
-                overlay.fly_to(mapped, false);
+                if executed
+                    && matches!(verdict, dive_safety::Verdict::Allow)
+                    && let Some((dx, dy)) = parse_scroll_summary_deltas(&summary)
+                {
+                    overlay.trigger_scroll_local(mapped, dx, dy);
+                } else {
+                    overlay.fly_to(mapped, false);
+                }
             }
             match verdict {
                 dive_safety::Verdict::Allow => {
@@ -1395,7 +1435,7 @@ async fn run_agent_prompt(
             outcome
         })
     });
-    let brain = Brain::new(state.session.clone(), provider, 12)
+    let brain = Brain::unbounded(state.session.clone(), provider)
         .with_verify_after_mutation(true)
         .with_settle_delay(settle_delay)
         .with_decider(Arc::new(dive_model::LocalDecider))
@@ -3084,7 +3124,7 @@ pub fn run() {
         let obs_overlay = overlay.clone();
         let obs_enabled = pointer_sync_enabled.clone();
         let obs_session = pointer_session_slot.clone();
-        let obs: dive_macos::PointerObserver = Arc::new(move |pt, is_click| {
+        let obs: dive_macos::PointerObserver = Arc::new(move |pt, kind| {
             if !obs_enabled.load(std::sync::atomic::Ordering::Acquire) {
                 return true;
             }
@@ -3093,7 +3133,17 @@ pub fn run() {
             {
                 return false;
             }
-            obs_overlay.sync_pointer_global(pt, is_click);
+            match kind {
+                dive_macos::PointerObservation::Move => {
+                    obs_overlay.sync_pointer_global(pt, false);
+                }
+                dive_macos::PointerObservation::ClickDown => {
+                    obs_overlay.sync_pointer_global(pt, true);
+                }
+                dive_macos::PointerObservation::Scroll { dx_lines, dy_lines } => {
+                    obs_overlay.trigger_scroll_global(pt, f64::from(dx_lines), f64::from(dy_lines));
+                }
+            }
             true
         });
         dive_macos::mac_backends_with_pointer_observer(Some(obs))

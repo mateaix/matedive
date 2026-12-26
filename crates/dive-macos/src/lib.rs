@@ -25,7 +25,7 @@ pub use clipboard::{
     MAX_CLIPBOARD_BYTES, is_concealed_pasteboard_type, read_pasteboard_text_macos,
     truncate_utf8_bytes,
 };
-pub use input::{MacInput, PointerObserver};
+pub use input::{MacInput, PointerObservation, PointerObserver};
 pub use permissions::{
     MacPermissions, MicAuthStatus, app_bundle_from_exe, begin_app_bundle_drag, check_permissions,
     current_app_bundle_path, microphone_auth_status, privacy_pane_url, request_permission_for_pane,

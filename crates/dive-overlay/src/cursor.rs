@@ -1,5 +1,10 @@
 use dive_protocol::Point;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+
+const SNAP_TRAIL_MAX_POINTS: usize = 20;
+const SNAP_TRAIL_TTL_S: f64 = 0.42;
+const SCROLL_CUE_DURATION_S: f64 = 0.58;
 
 /// Visual state of the independent MateDive AI cursor ("the Drop").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -36,6 +41,15 @@ pub struct ClickRipple {
     pub pos: Point,
     pub progress: f64,
     pub radius: f64,
+    pub opacity: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ScrollCue {
+    pub pos: Point,
+    pub dx: f64,
+    pub dy: f64,
+    pub progress: f64,
     pub opacity: f64,
 }
 
@@ -130,8 +144,8 @@ impl Flight {
             let sample = self.sample(t);
             dots.push(CometDot {
                 pos: sample.pos,
-                diameter: 7.0 - 6.0 * frac,
-                opacity: 0.45 * (1.0 - frac),
+                diameter: 8.5 - 6.0 * frac,
+                opacity: 0.72 * (1.0 - frac),
             });
         }
         dots
@@ -189,6 +203,8 @@ pub struct BuddySnapshot {
     pub state: BuddyVisualState,
     pub trail: Vec<CometDot>,
     pub ripple: Option<ClickRipple>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_cue: Option<ScrollCue>,
     pub mic_level: f64,
     pub shake_x: f64,
     pub breath_phase: f64,
@@ -205,6 +221,8 @@ pub struct BuddyAnimator {
     state: BuddyVisualState,
     mic_level: f64,
     ripple_state: Option<(Point, f64)>,
+    scroll_cue_state: Option<(Point, f64, f64, f64)>,
+    snap_trail: VecDeque<(Point, f64)>,
     error_shake_t: Option<f64>,
     bubble: Option<SpeechBubble>,
     terminal_pending_idle: bool,
@@ -226,6 +244,8 @@ impl BuddyAnimator {
             state: BuddyVisualState::Idle,
             mic_level: 0.0,
             ripple_state: None,
+            scroll_cue_state: None,
+            snap_trail: VecDeque::new(),
             error_shake_t: None,
             bubble: None,
             terminal_pending_idle: false,
@@ -264,6 +284,8 @@ impl BuddyAnimator {
         self.flight = None;
         self.is_preview = false;
         self.ripple_state = None;
+        self.scroll_cue_state = None;
+        self.snap_trail.clear();
         self.error_shake_t = None;
         self.tilt_deg = 0.0;
         self.scale = 1.0;
@@ -291,7 +313,37 @@ impl BuddyAnimator {
             return;
         }
         self.is_preview = preview;
+        self.snap_trail.clear();
         self.flight = Some((Flight::new(start, target, self.flight_speed), 0.0));
+    }
+
+    fn record_snap_trail(&mut self, prev: Point, next: Point) {
+        if self.reduced_motion {
+            self.snap_trail.clear();
+            return;
+        }
+        let dist = ((next.x - prev.x).powi(2) + (next.y - prev.y).powi(2)).sqrt();
+        if self.snap_trail.is_empty() && dist >= 2.0 && is_finite_point(prev) {
+            self.snap_trail.push_back((prev, 0.0));
+        }
+        let append = match self.snap_trail.back_mut() {
+            Some((last_pt, last_age)) => {
+                let d = ((next.x - last_pt.x).powi(2) + (next.y - last_pt.y).powi(2)).sqrt();
+                if d >= 2.0 {
+                    true
+                } else {
+                    *last_age = 0.0;
+                    false
+                }
+            }
+            None => true,
+        };
+        if append {
+            self.snap_trail.push_back((next, 0.0));
+        }
+        while self.snap_trail.len() > SNAP_TRAIL_MAX_POINTS {
+            self.snap_trail.pop_front();
+        }
     }
 
     /// Snaps the cursor directly to a live OS pointer sample without queuing a separate
@@ -300,6 +352,7 @@ impl BuddyAnimator {
         if !is_finite_point(target) {
             return;
         }
+        let prev = self.spring.pos;
         self.spring.pos = target;
         self.spring.vel = Point::new(0.0, 0.0);
         self.home = target;
@@ -307,9 +360,32 @@ impl BuddyAnimator {
         self.is_preview = false;
         self.tilt_deg = 0.0;
         self.scale = 1.0;
+        self.record_snap_trail(prev, target);
         if emit_ripple && !self.reduced_motion {
             self.ripple_state = Some((target, 0.0));
         }
+    }
+
+    /// Snaps the cursor to `pos` and emits a normalized directional scroll cue so in-place
+    /// and post-move scrolls always render a clear trajectory on screen.
+    pub fn trigger_scroll(&mut self, pos: Point, dx: f64, dy: f64) {
+        if !is_finite_point(pos) || !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        let prev = self.spring.pos;
+        self.spring.pos = pos;
+        self.spring.vel = Point::new(0.0, 0.0);
+        self.home = pos;
+        self.flight = None;
+        self.is_preview = false;
+        self.tilt_deg = 0.0;
+        self.scale = 1.0;
+        self.record_snap_trail(prev, pos);
+        let mag = (dx * dx + dy * dy).sqrt();
+        if mag <= 1e-6 || self.reduced_motion {
+            return;
+        }
+        self.scroll_cue_state = Some((pos, dx / mag, dy / mag, 0.0));
     }
 
     pub fn cancel_preview(&mut self) {
@@ -322,6 +398,10 @@ impl BuddyAnimator {
     pub fn set_state(&mut self, next: BuddyVisualState) {
         self.state = next;
         self.terminal_pending_idle = false;
+        if matches!(next, BuddyVisualState::Error | BuddyVisualState::Holding) {
+            self.scroll_cue_state = None;
+            self.snap_trail.clear();
+        }
         if next == BuddyVisualState::Error && !self.reduced_motion {
             self.error_shake_t = Some(0.0);
         } else {
@@ -429,6 +509,33 @@ impl BuddyAnimator {
             self.scale = 1.0;
         }
 
+        if self.reduced_motion {
+            self.snap_trail.clear();
+        } else {
+            for (_, age) in &mut self.snap_trail {
+                *age += dt;
+            }
+            while self.snap_trail.front().is_some_and(|(_, age)| *age >= SNAP_TRAIL_TTL_S) {
+                self.snap_trail.pop_front();
+            }
+            if self.flight.is_none() && !self.snap_trail.is_empty() {
+                trail = self
+                    .snap_trail
+                    .iter()
+                    .rev()
+                    .map(|(pt, age)| {
+                        let frac = (*age / SNAP_TRAIL_TTL_S).clamp(0.0, 1.0);
+                        CometDot {
+                            pos: *pt,
+                            diameter: 8.5 - 6.0 * frac,
+                            opacity: 0.78 * (1.0 - frac),
+                        }
+                    })
+                    .collect();
+                active_anim = true;
+            }
+        }
+
         let ripple = if self.reduced_motion {
             self.ripple_state = None;
             None
@@ -447,6 +554,24 @@ impl BuddyAnimator {
                     radius: 10.0 + 34.0 * p,
                     opacity: 0.65 * (1.0 - p),
                 })
+            }
+        } else {
+            None
+        };
+
+        let scroll_cue = if self.reduced_motion {
+            self.scroll_cue_state = None;
+            None
+        } else if let Some((pos, dx, dy, mut t)) = self.scroll_cue_state {
+            t += dt;
+            if t >= SCROLL_CUE_DURATION_S {
+                self.scroll_cue_state = None;
+                None
+            } else {
+                self.scroll_cue_state = Some((pos, dx, dy, t));
+                active_anim = true;
+                let p = (t / SCROLL_CUE_DURATION_S).clamp(0.0, 1.0);
+                Some(ScrollCue { pos, dx, dy, progress: p, opacity: (1.0 - p).powf(0.85) })
             }
         } else {
             None
@@ -485,6 +610,8 @@ impl BuddyAnimator {
             && self.bubble.is_none()
             && self.flight.is_none()
             && self.ripple_state.is_none()
+            && self.scroll_cue_state.is_none()
+            && self.snap_trail.is_empty()
             && self.error_shake_t.is_none()
         {
             self.state = BuddyVisualState::Idle;
@@ -510,6 +637,7 @@ impl BuddyAnimator {
             state: self.state,
             trail,
             ripple,
+            scroll_cue,
             mic_level: self.mic_level,
             shake_x,
             breath_phase,

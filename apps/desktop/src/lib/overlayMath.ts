@@ -33,6 +33,14 @@ export interface ClickRipple {
   opacity: number;
 }
 
+export interface ScrollCue {
+  pos: Point;
+  dx: number;
+  dy: number;
+  progress: number;
+  opacity: number;
+}
+
 export interface SpeechBubble {
   text: string;
   remaining_s: number;
@@ -46,6 +54,7 @@ export interface BuddySnapshot {
   state: BuddyVisualState;
   trail: CometDot[];
   ripple: ClickRipple | null;
+  scroll_cue?: ScrollCue | null;
   mic_level: number;
   shake_x: number;
   breath_phase: number;
@@ -474,4 +483,63 @@ export function computeAnnotationChipPosition(
   const rx = ann.rect?.x ?? 0;
   const ry = ann.rect?.y ?? 0;
   return clampOverlayPill(rx, ry - 26, chipW, chipH, safeW, safeH, 0, 0);
+}
+
+export interface ScrollCueVisual {
+  angle: number;
+  start: Point;
+  end: Point;
+  chevrons: Array<{ pos: Point; opacity: number }>;
+  ringRadius: number;
+  ringOpacity: number;
+}
+
+/**
+ * Computes pure geometry for a directional scroll cue centered at `cue.pos`
+ * so the streak, staggered chevrons, and anchor ring stay finite and crisp.
+ */
+export function computeScrollCueVisual(cue: ScrollCue): ScrollCueVisual | null {
+  if (
+    !Number.isFinite(cue.pos.x) ||
+    !Number.isFinite(cue.pos.y) ||
+    !Number.isFinite(cue.dx) ||
+    !Number.isFinite(cue.dy)
+  ) {
+    return null;
+  }
+  const mag = Math.hypot(cue.dx, cue.dy);
+  if (mag <= 1e-6) return null;
+  const ux = cue.dx / mag;
+  const uy = cue.dy / mag;
+  const p = Number.isFinite(cue.progress) ? Math.max(0, Math.min(1, cue.progress)) : 0;
+  const alpha = Number.isFinite(cue.opacity) ? Math.max(0, Math.min(1, cue.opacity)) : 1;
+  const eased = cubicEaseOut(p);
+  const travel = -14 + 34 * eased;
+  const halfLen = 28;
+  const start = {
+    x: cue.pos.x + ux * (travel - halfLen),
+    y: cue.pos.y + uy * (travel - halfLen),
+  };
+  const end = {
+    x: cue.pos.x + ux * (travel + halfLen),
+    y: cue.pos.y + uy * (travel + halfLen),
+  };
+  const chevrons = [0, -14].map((offset, idx) => {
+    const shift = travel + halfLen + offset;
+    return {
+      pos: {
+        x: cue.pos.x + ux * shift,
+        y: cue.pos.y + uy * shift,
+      },
+      opacity: alpha * (idx === 0 ? 1 : 0.72),
+    };
+  });
+  return {
+    angle: Math.atan2(uy, ux),
+    start,
+    end,
+    chevrons,
+    ringRadius: 10 + 18 * eased,
+    ringOpacity: alpha * 0.6,
+  };
 }

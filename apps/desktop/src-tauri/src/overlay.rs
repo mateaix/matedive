@@ -402,6 +402,55 @@ impl OverlayController {
         }
     }
 
+    /// Snaps the overlay cursor to a global Quartz scroll location and emits a directional
+    /// scroll cue so both in-place and post-move scrolls render clearly.
+    pub fn trigger_scroll_global(&self, global_pt: Point, dx: f64, dy: f64) {
+        if !global_pt.x.is_finite()
+            || !global_pt.y.is_finite()
+            || !dx.is_finite()
+            || !dy.is_finite()
+        {
+            return;
+        }
+        let updated = {
+            let mut s = self.inner.lock();
+            if matches!(s.buddy.state(), BuddyVisualState::Error | BuddyVisualState::Holding) {
+                return;
+            }
+            let local = global_to_local_pt(&s.active_display, global_pt);
+            s.spatial_active = true;
+            s.state_dirty = true;
+            s.buddy.set_state(BuddyVisualState::Working);
+            s.buddy.trigger_scroll(local, dx, dy);
+            true
+        };
+        if updated {
+            self.wake_loop();
+        }
+    }
+
+    /// Triggers a directional scroll cue using display-local overlay coordinates.
+    pub fn trigger_scroll_local(&self, local_pt: Point, dx: f64, dy: f64) {
+        if !local_pt.x.is_finite() || !local_pt.y.is_finite() || !dx.is_finite() || !dy.is_finite()
+        {
+            return;
+        }
+        let updated = {
+            let mut s = self.inner.lock();
+            if matches!(s.buddy.state(), BuddyVisualState::Error | BuddyVisualState::Holding) {
+                return;
+            }
+            s.spatial_active = true;
+            s.state_dirty = true;
+            s.buddy.set_state(BuddyVisualState::Working);
+            s.buddy.trigger_scroll(local_pt, dx, dy);
+            true
+        };
+        if updated {
+            self.wake_loop();
+        }
+    }
+
     pub fn set_state(&self, state: BuddyVisualState, bubble: Option<String>) -> OverlaySnapshot {
         {
             let mut s = self.inner.lock();
@@ -1108,5 +1157,25 @@ mod tests {
         let (snap_idle, _, emit_idle) = ctrl.step(0.016);
         assert!(emit_idle, "state_dirty must emit Idle transition even with interactive_rects");
         assert!(!snap_idle.spatial_active);
+    }
+
+    #[test]
+    fn overlay_controller_trigger_scroll_global_emits_and_settles() {
+        let ctrl = OverlayController::new();
+        let initial_json = serde_json::to_value(ctrl.snapshot().buddy).unwrap();
+        assert!(!initial_json.as_object().unwrap().contains_key("scroll_cue"));
+
+        ctrl.trigger_scroll_global(Point::new(420.0, 380.0), 0.0, 6.0);
+        assert!(ctrl.is_spatial_active());
+        let (snap, keep, emit) = ctrl.step(0.016);
+        assert!(keep && emit);
+        let cue = snap.buddy.scroll_cue.expect("scroll_cue must be emitted");
+        assert!((cue.dy - 1.0).abs() < 1e-6);
+
+        let mut last = snap;
+        for _ in 0..20 {
+            last = ctrl.step(0.05).0;
+        }
+        assert!(last.buddy.scroll_cue.is_none());
     }
 }

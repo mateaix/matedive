@@ -8,6 +8,7 @@ import {
   clampOverlayPill,
   computeAnnotationChipPosition,
   computeChordToastPosition,
+  computeScrollCueVisual,
   computeStopPillPosition,
   computeSubtitleBottomOffset,
   cubicEaseOut,
@@ -34,6 +35,7 @@ const INITIAL_SNAPSHOT: OverlaySnapshot = {
     state: 'idle',
     trail: [],
     ripple: null,
+    scroll_cue: null,
     mic_level: 0,
     shake_x: 0,
     breath_phase: 0,
@@ -55,46 +57,144 @@ function drawDiveCursor(
   const color = stateColor(snap.state);
 
   if (!reducedMotion) {
-    if (snap.trail.length >= 3) {
-      const curve = smoothCatmullRom(
-        snap.trail.map((d) => d.pos),
-        4,
-      );
+    if (snap.trail.length >= 2) {
+      const curve =
+        snap.trail.length >= 3
+          ? smoothCatmullRom(
+              snap.trail.map((d) => d.pos),
+              4,
+            )
+          : snap.trail.map((d) => d.pos);
       if (curve.length >= 2) {
+        const head = curve[0];
+        const tail = curve[curve.length - 1];
+        const buildPath = () => {
+          ctx.beginPath();
+          ctx.moveTo(head.x, head.y);
+          for (let i = 1; i < curve.length; i += 1) {
+            ctx.lineTo(curve[i].x, curve[i].y);
+          }
+        };
+        // Two-pass high-contrast ribbon so live pointer trails stay legible on light & dark apps.
         ctx.save();
-        ctx.globalAlpha = 0.28;
-        ctx.strokeStyle = color;
-        ctx.lineWidth = 2.5;
+        ctx.strokeStyle = 'rgba(7, 23, 38, 0.44)';
+        ctx.lineWidth = 5.6;
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
-        ctx.beginPath();
-        ctx.moveTo(curve[0].x, curve[0].y);
-        for (let i = 1; i < curve.length; i += 1) {
-          ctx.lineTo(curve[i].x, curve[i].y);
+        buildPath();
+        ctx.stroke();
+
+        if (Math.hypot(tail.x - head.x, tail.y - head.y) > 0.5) {
+          const grad = ctx.createLinearGradient(head.x, head.y, tail.x, tail.y);
+          grad.addColorStop(0, snap.state === 'working' ? '#43f4ed' : color);
+          grad.addColorStop(1, color);
+          ctx.strokeStyle = grad;
+        } else {
+          ctx.strokeStyle = snap.state === 'working' ? '#43f4ed' : color;
         }
+        ctx.globalAlpha = 0.86;
+        ctx.lineWidth = 2.8;
+        buildPath();
         ctx.stroke();
         ctx.restore();
       }
     }
     for (const dot of snap.trail) {
       ctx.save();
-      ctx.globalAlpha = dot.opacity;
+      ctx.globalAlpha = Math.max(0, Math.min(1, dot.opacity));
+      ctx.strokeStyle = 'rgba(7, 23, 38, 0.5)';
+      ctx.lineWidth = 1.4;
       ctx.fillStyle = color;
       ctx.beginPath();
       ctx.arc(dot.pos.x, dot.pos.y, dot.diameter / 2, 0, Math.PI * 2);
       ctx.fill();
+      ctx.stroke();
       ctx.restore();
     }
 
     if (snap.ripple) {
       ctx.save();
       ctx.globalAlpha = snap.ripple.opacity;
+      ctx.strokeStyle = 'rgba(7, 23, 38, 0.35)';
+      ctx.lineWidth = 4.2;
+      ctx.beginPath();
+      ctx.arc(snap.ripple.pos.x, snap.ripple.pos.y, snap.ripple.radius, 0, Math.PI * 2);
+      ctx.stroke();
       ctx.strokeStyle = color;
-      ctx.lineWidth = 2;
+      ctx.lineWidth = 2.2;
       ctx.beginPath();
       ctx.arc(snap.ripple.pos.x, snap.ripple.pos.y, snap.ripple.radius, 0, Math.PI * 2);
       ctx.stroke();
       ctx.restore();
+    }
+
+    if (snap.scroll_cue) {
+      const cueVis = computeScrollCueVisual(snap.scroll_cue);
+      if (cueVis) {
+        const cueAlpha = Math.max(0, Math.min(1, snap.scroll_cue.opacity));
+        // Expanding anchor ring at the scroll origin.
+        ctx.save();
+        ctx.globalAlpha = cueVis.ringOpacity;
+        ctx.strokeStyle = 'rgba(7, 23, 38, 0.38)';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.arc(snap.scroll_cue.pos.x, snap.scroll_cue.pos.y, cueVis.ringRadius, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(snap.scroll_cue.pos.x, snap.scroll_cue.pos.y, cueVis.ringRadius, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+
+        // Sliding directional motion streak with dark contrast casing.
+        ctx.save();
+        ctx.globalAlpha = cueAlpha;
+        ctx.lineCap = 'round';
+        ctx.strokeStyle = 'rgba(7, 23, 38, 0.52)';
+        ctx.lineWidth = 6.2;
+        ctx.beginPath();
+        ctx.moveTo(cueVis.start.x, cueVis.start.y);
+        ctx.lineTo(cueVis.end.x, cueVis.end.y);
+        ctx.stroke();
+
+        const streakGrad = ctx.createLinearGradient(
+          cueVis.start.x,
+          cueVis.start.y,
+          cueVis.end.x,
+          cueVis.end.y,
+        );
+        streakGrad.addColorStop(0, '#3182ff');
+        streakGrad.addColorStop(1, '#43f4ed');
+        ctx.strokeStyle = streakGrad;
+        ctx.lineWidth = 3.0;
+        ctx.beginPath();
+        ctx.moveTo(cueVis.start.x, cueVis.start.y);
+        ctx.lineTo(cueVis.end.x, cueVis.end.y);
+        ctx.stroke();
+        ctx.restore();
+
+        // Two staggered chevrons along the scroll axis.
+        for (const ch of cueVis.chevrons) {
+          ctx.save();
+          ctx.translate(ch.pos.x, ch.pos.y);
+          ctx.rotate(cueVis.angle);
+          ctx.globalAlpha = ch.opacity;
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          ctx.beginPath();
+          ctx.moveTo(-6, -6);
+          ctx.lineTo(2, 0);
+          ctx.lineTo(-6, 6);
+          ctx.strokeStyle = 'rgba(7, 23, 38, 0.58)';
+          ctx.lineWidth = 5.0;
+          ctx.stroke();
+          ctx.strokeStyle = '#43f4ed';
+          ctx.lineWidth = 2.4;
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
     }
 
     if (snap.state === 'listening') {

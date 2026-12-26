@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const DEFAULT_REPEAT_ACTION_LIMIT: usize = 4;
 pub const DEFAULT_REPEAT_BATCH_LIMIT: usize = 3;
-pub const DEFAULT_PROGRESSIVE_NAV_WARN_TURNS: usize = 8;
-pub const DEFAULT_PROGRESSIVE_NAV_HARD_LIMIT: usize = 16;
+pub const DEFAULT_PROGRESSIVE_NAV_WARN_TURNS: usize = 16;
+pub const DEFAULT_PROGRESSIVE_NAV_HARD_LIMIT: usize = 128;
 pub const DEFAULT_REPEAT_CLICK_TOLERANCE_PX: f64 = 8.0;
 pub const DEFAULT_PROGRESS_STALL_LIMIT: u32 = 3;
 const MAX_BATCH_HISTORY: usize = 8;
@@ -163,15 +163,34 @@ pub enum BatchLoopVerdict {
 /// Unmodified navigation/scroll turns that produce observable screen/AX progress are tracked
 /// separately with a higher warn/hard ceiling so games (e.g. 2048) and multi-screen scrolling
 /// do not trip false-positive `Stuck` stops.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct BatchRepeatGuard {
     history: VecDeque<String>,
     progressive_nav_streak: usize,
+    progressive_nav_hard_limit: Option<usize>,
+}
+
+impl Default for BatchRepeatGuard {
+    fn default() -> Self {
+        Self {
+            history: VecDeque::new(),
+            progressive_nav_streak: 0,
+            progressive_nav_hard_limit: Some(DEFAULT_PROGRESSIVE_NAV_HARD_LIMIT),
+        }
+    }
 }
 
 impl BatchRepeatGuard {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Overrides the hard consecutive limit for advancing unmodified navigation/scroll turns.
+    /// Defaults to `Some(DEFAULT_PROGRESSIVE_NAV_HARD_LIMIT)` so long games/scrolling run smoothly
+    /// while unattended animated pages cannot loop forever.
+    pub fn with_progressive_nav_hard_limit(mut self, limit: Option<usize>) -> Self {
+        self.progressive_nav_hard_limit = limit;
+        self
     }
 
     pub fn reset(&mut self) {
@@ -196,7 +215,9 @@ impl BatchRepeatGuard {
         if progressed && mutating.iter().all(|c| is_progressive_nav_command(c)) {
             self.progressive_nav_streak = self.progressive_nav_streak.saturating_add(1);
             self.history.clear();
-            if self.progressive_nav_streak >= DEFAULT_PROGRESSIVE_NAV_HARD_LIMIT {
+            if let Some(limit) = self.progressive_nav_hard_limit
+                && self.progressive_nav_streak >= limit
+            {
                 return BatchLoopVerdict::Stuck;
             }
             if self.progressive_nav_streak.is_multiple_of(DEFAULT_PROGRESSIVE_NAV_WARN_TURNS) {
@@ -791,15 +812,27 @@ mod tests {
             );
         }
 
-        // Advancing 2048 sequence continues, warns at 8, and caps at 16.
+        // Default guard runs smoothly past 16 and 64 turns, warns every 16 turns, and caps at 128.
         let mut g = BatchRepeatGuard::new();
         for turn in 1..=DEFAULT_PROGRESSIVE_NAV_HARD_LIMIT {
             let cmd = if turn % 2 == 1 { &down } else { &left };
             let v = g.evaluate_turn(cmd, true);
             if turn == DEFAULT_PROGRESSIVE_NAV_HARD_LIMIT {
                 assert_eq!(v, BatchLoopVerdict::Stuck);
-            } else if turn == DEFAULT_PROGRESSIVE_NAV_WARN_TURNS {
-                assert_eq!(v, BatchLoopVerdict::WarnLoop);
+            } else if turn % DEFAULT_PROGRESSIVE_NAV_WARN_TURNS == 0 {
+                assert_eq!(v, BatchLoopVerdict::WarnLoop, "expected WarnLoop on turn {turn}");
+            } else {
+                assert_eq!(v, BatchLoopVerdict::Continue, "unexpected verdict on turn {turn}");
+            }
+        }
+
+        // Explicit opt-out (`None`) runs past the default hard limit when requested.
+        let mut g_unbounded = BatchRepeatGuard::new().with_progressive_nav_hard_limit(None);
+        for turn in 1..=(DEFAULT_PROGRESSIVE_NAV_HARD_LIMIT + 16) {
+            let cmd = if turn % 2 == 1 { &down } else { &left };
+            let v = g_unbounded.evaluate_turn(cmd, true);
+            if turn % DEFAULT_PROGRESSIVE_NAV_WARN_TURNS == 0 {
+                assert_eq!(v, BatchLoopVerdict::WarnLoop, "expected WarnLoop on turn {turn}");
             } else {
                 assert_eq!(v, BatchLoopVerdict::Continue, "unexpected verdict on turn {turn}");
             }

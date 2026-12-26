@@ -13,6 +13,7 @@ import {
   computeAnnotationChipPosition,
   computeChordToastPosition,
   computeHudLayoutMode,
+  computeScrollCueVisual,
   computeStopPillPosition,
   computeSubtitleBottomOffset,
   cubicEaseOut,
@@ -32,6 +33,65 @@ describe('overlay math helpers', () => {
     expect(cubicEaseOut(0.5)).toBeCloseTo(0.875, 5);
     expect(cubicEaseOut(1)).toBe(1);
     expect(cubicEaseOut(2)).toBe(1);
+  });
+
+  it('computes directional scroll cue geometry safely for all axes', () => {
+    const down = computeScrollCueVisual({
+      pos: { x: 400, y: 300 },
+      dx: 0,
+      dy: 1,
+      progress: 0.25,
+      opacity: 0.8,
+    });
+    expect(down).not.toBeNull();
+    expect(down!.angle).toBeCloseTo(Math.PI / 2, 5);
+    expect(down!.end.y).toBeGreaterThan(down!.start.y);
+    expect(down!.chevrons).toHaveLength(2);
+    expect(down!.chevrons[0].pos.y).toBeGreaterThan(down!.chevrons[1].pos.y);
+
+    const up = computeScrollCueVisual({
+      pos: { x: 400, y: 300 },
+      dx: 0,
+      dy: -5,
+      progress: 0.5,
+      opacity: 0.5,
+    });
+    expect(up!.angle).toBeCloseTo(-Math.PI / 2, 5);
+    expect(up!.end.y).toBeLessThan(up!.start.y);
+
+    const left = computeScrollCueVisual({
+      pos: { x: 400, y: 300 },
+      dx: -2,
+      dy: 0,
+      progress: 0.0,
+      opacity: 1,
+    });
+    expect(left!.angle).toBeCloseTo(Math.PI, 5);
+    expect(left!.end.x).toBeLessThan(left!.start.x);
+
+    const right = computeScrollCueVisual({
+      pos: { x: 400, y: 300 },
+      dx: 2,
+      dy: 0,
+      progress: 1.5,
+      opacity: 0.9,
+    });
+    expect(right!.angle).toBeCloseTo(0, 5);
+    expect(right!.end.x).toBeGreaterThan(right!.start.x);
+    expect(right!.ringRadius).toBeCloseTo(28, 5);
+
+    expect(
+      computeScrollCueVisual({ pos: { x: 0, y: 0 }, dx: 0, dy: 0, progress: 0.2, opacity: 1 }),
+    ).toBeNull();
+    expect(
+      computeScrollCueVisual({
+        pos: { x: Number.NaN, y: 0 },
+        dx: 0,
+        dy: 1,
+        progress: 0.2,
+        opacity: 1,
+      }),
+    ).toBeNull();
   });
 
   it('always arcs quadratic arrow control point upward', () => {

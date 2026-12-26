@@ -17,7 +17,7 @@ pub use board::{
 pub use confirm::{ConfirmGuard, ConfirmSnapshot};
 pub use cursor::{
     BuddyAnimator, BuddySnapshot, BuddySpring, BuddyVisualState, ClickRipple, CometDot, Flight,
-    FlightSample, SpeechBubble, cubic_ease_in_out,
+    FlightSample, ScrollCue, SpeechBubble, cubic_ease_in_out,
 };
 pub use spline::{MAX_SMOOTH_POINTS, smooth_catmull_rom};
 pub use subtitle::{
@@ -545,11 +545,63 @@ mod tests {
         assert_eq!(snapped.tilt_deg, 0.0);
         assert_eq!(snapped.scale, 1.0);
         assert!(snapped.ripple.is_some());
-        assert!(snapped.trail.is_empty());
+        assert!(snapped.trail.len() >= 2, "snap_to should record live trail from prev to target");
+        assert!(
+            snapped.trail[0].opacity > snapped.trail[snapped.trail.len() - 1].opacity
+                || snapped.trail[0].pos == Point::new(250.0, 180.0)
+        );
+
+        // Aging past TTL clears the live trail cleanly.
+        let mut last = snapped;
+        for _ in 0..12 {
+            last = b.step(0.05, None);
+        }
+        assert!(last.trail.is_empty());
 
         let mut rm = BuddyAnimator::new(Point::new(0.0, 0.0));
         rm.reduced_motion = true;
         rm.snap_to(Point::new(120.0, 90.0), true);
-        assert!(rm.step(0.016, None).ripple.is_none());
+        let rm_snap = rm.step(0.016, None);
+        assert!(rm_snap.ripple.is_none());
+        assert!(rm_snap.trail.is_empty());
+    }
+
+    #[test]
+    fn trigger_scroll_emits_normalized_directional_cue_and_fades_out() {
+        let mut b = BuddyAnimator::new(Point::new(300.0, 300.0));
+        b.trigger_scroll(Point::new(300.0, 300.0), 0.0, 6.0);
+        let first = b.step(0.016, None);
+        assert!(first.active_anim);
+        let cue = first.scroll_cue.expect("scroll_cue should be active");
+        assert_eq!(cue.pos, Point::new(300.0, 300.0));
+        assert!((cue.dx - 0.0).abs() < 1e-6);
+        assert!((cue.dy - 1.0).abs() < 1e-6);
+        assert!(cue.opacity > 0.9);
+
+        // Diagonal scroll normalizes unit vector.
+        b.trigger_scroll(Point::new(320.0, 320.0), 3.0, -4.0);
+        let diag = b.step(0.016, None).scroll_cue.unwrap();
+        assert!((diag.dx - 0.6).abs() < 1e-6);
+        assert!((diag.dy + 0.8).abs() < 1e-6);
+
+        // Fades out cleanly past SCROLL_CUE_DURATION_S.
+        let mut settled = b.step(0.05, None);
+        for _ in 0..15 {
+            settled = b.step(0.05, None);
+        }
+        assert!(settled.scroll_cue.is_none());
+
+        // Entering Error/Holding clears any active scroll cue and snap trail immediately.
+        b.trigger_scroll(Point::new(340.0, 340.0), 0.0, 4.0);
+        b.set_state(BuddyVisualState::Error);
+        let err_snap = b.step(0.016, None);
+        assert!(err_snap.scroll_cue.is_none());
+        assert!(err_snap.trail.is_empty());
+
+        // reduced_motion suppresses scroll cue.
+        let mut rm = BuddyAnimator::new(Point::new(300.0, 300.0));
+        rm.reduced_motion = true;
+        rm.trigger_scroll(Point::new(300.0, 300.0), 0.0, -5.0);
+        assert!(rm.step(0.016, None).scroll_cue.is_none());
     }
 }

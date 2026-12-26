@@ -14,10 +14,18 @@ use dive_safety::EVENT_TAG;
 use parking_lot::Mutex;
 use std::sync::Arc;
 
-/// Optional callback invoked with global Quartz logical coordinates and `is_click_down`
+/// Live HID pointer observation kind forwarded from `MacInput` to the overlay AI cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerObservation {
+    Move,
+    ClickDown,
+    Scroll { dx_lines: i32, dy_lines: i32 },
+}
+
+/// Optional callback invoked with global Quartz logical coordinates and observation kind
 /// during live `Mode::Drive` HID pointer events so the AI cursor tracks OS motion in lockstep.
 /// Returning `false` aborts any remaining `Move` glide steps immediately (e.g. kill-switch or takeover).
-pub type PointerObserver = Arc<dyn Fn(Point, bool) -> bool + Send + Sync>;
+pub type PointerObserver = Arc<dyn Fn(Point, PointerObservation) -> bool + Send + Sync>;
 
 /// Native macOS input executor supporting:
 /// - `DryRun` (no OS calls)
@@ -568,14 +576,17 @@ fn post_cg_event(
                 let d = ((x - cur.x).powi(2) + (y - cur.y).powi(2)).sqrt();
                 if d > 12.0 {
                     glided = true;
-                    const STEPS: usize = 6;
-                    for i in 1..=STEPS {
-                        let t = i as f64 / STEPS as f64;
+                    if !obs(cur, PointerObservation::Move) {
+                        return Err("interrupted during pointer glide".to_string());
+                    }
+                    let steps = ((d / 80.0).round() as usize).clamp(6, 12);
+                    for i in 1..=steps {
+                        let t = i as f64 / steps as f64;
                         let ease = 1.0 - (1.0 - t).powi(3);
                         let px = cur.x + (x - cur.x) * ease;
                         let py = cur.y + (y - cur.y) * ease;
                         let pt = Point::new(px, py);
-                        if !obs(pt, false) {
+                        if !obs(pt, PointerObservation::Move) {
                             return Err("interrupted during pointer glide".to_string());
                         }
                         if let Some(e) = CGEvent::new_mouse_event(
@@ -586,7 +597,7 @@ fn post_cg_event(
                         ) {
                             send(&e, Some(pt))?;
                         }
-                        if i < STEPS {
+                        if i < steps {
                             std::thread::sleep(std::time::Duration::from_millis(10));
                         }
                     }
@@ -605,7 +616,7 @@ fn post_cg_event(
             {
                 send(&e, Some(Point::new(*x, *y)))?;
                 if let Some(obs) = sync_obs {
-                    let _ = obs(Point::new(*x, *y), false);
+                    let _ = obs(Point::new(*x, *y), PointerObservation::Move);
                 }
                 if next_is_mouse_down {
                     std::thread::sleep(std::time::Duration::from_millis(8));
@@ -624,7 +635,7 @@ fn post_cg_event(
                 }
                 send(&e, Some(Point::new(*x, *y)))?;
                 if let Some(obs) = sync_obs {
-                    let _ = obs(Point::new(*x, *y), true);
+                    let _ = obs(Point::new(*x, *y), PointerObservation::ClickDown);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(12));
             }
@@ -634,7 +645,7 @@ fn post_cg_event(
             if let Some(e) = CGEvent::new_mouse_event(Some(&src), drag, CGPoint::new(*x, *y), mb) {
                 send(&e, Some(Point::new(*x, *y)))?;
                 if let Some(obs) = sync_obs {
-                    let _ = obs(Point::new(*x, *y), false);
+                    let _ = obs(Point::new(*x, *y), PointerObservation::Move);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(12));
             }
@@ -658,7 +669,7 @@ fn post_cg_event(
                 }
                 send(&e, Some(Point::new(target_pt.x, target_pt.y)))?;
                 if let Some(obs) = sync_obs {
-                    let _ = obs(Point::new(target_pt.x, target_pt.y), false);
+                    let _ = obs(Point::new(target_pt.x, target_pt.y), PointerObservation::Move);
                 }
                 if !is_cleanup {
                     std::thread::sleep(std::time::Duration::from_millis(18));
@@ -678,7 +689,10 @@ fn post_cg_event(
                 CGEvent::set_location(Some(&e), CGPoint::new(*x, *y));
                 send(&e, Some(Point::new(*x, *y)))?;
                 if let Some(obs) = sync_obs {
-                    let _ = obs(Point::new(*x, *y), false);
+                    let _ = obs(
+                        Point::new(*x, *y),
+                        PointerObservation::Scroll { dx_lines: *dx_lines, dy_lines: *dy_lines },
+                    );
                 }
             }
         }

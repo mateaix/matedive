@@ -847,6 +847,22 @@ fn is_ax_set_value_ambiguous_mismatch_error(verdict: &Verdict) -> bool {
         || lower.contains("axsetvalue readback unavailable")
 }
 
+const MAX_RETAINED_RECORDS: usize = 256;
+
+fn push_bounded_record(records: &mut Vec<DispatchRecord>, rec: DispatchRecord) {
+    if records.len() >= MAX_RETAINED_RECORDS {
+        let drop_idx = records
+            .iter()
+            .position(|r| {
+                !matches!(r.command, Command::Say { .. } | Command::Done { .. })
+                    && matches!(r.verdict, Verdict::Allow)
+            })
+            .unwrap_or(0);
+        records.remove(drop_idx);
+    }
+    records.push(rec);
+}
+
 fn is_text_entry_ax_role(role: &str) -> bool {
     matches!(role, "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox")
 }
@@ -885,8 +901,23 @@ impl Brain {
         }
     }
 
+    /// Constructs a `Brain` without an artificial low per-run turn cap so actively
+    /// progressing tasks continue until `done`, stall (`ProgressGuard`), progressive-nav
+    /// circuit breaker, non-nav loop, approval/deny, budget limit, or user stop/takeover.
+    pub fn unbounded(session: Arc<Session>, provider: Arc<dyn Provider>) -> Self {
+        Self::new(session, provider, u32::MAX)
+    }
+
     pub fn with_decider(mut self, decider: Arc<dyn Decider>) -> Self {
         self.decider = Some(decider);
+        self
+    }
+
+    /// Removes the artificial per-run turn ceiling so actively progressing tasks run until
+    /// `done`, genuine no-progress stall (`ProgressGuard`), non-nav runaway loop, approval/deny,
+    /// budget limit, or user stop/takeover.
+    pub fn with_unbounded_turns(mut self) -> Self {
+        self.max_turns = u32::MAX;
         self
     }
 
@@ -1127,12 +1158,10 @@ impl Brain {
                 executed: false,
                 target: cmd.target_point(),
             });
-            state.records.push(DispatchRecord {
-                command: cmd,
-                verdict: deny,
-                executed: false,
-                via: None,
-            });
+            push_bounded_record(
+                state.records,
+                DispatchRecord { command: cmd, verdict: deny, executed: false, via: None },
+            );
             self.emit(HarnessEvent::Finished { status: RunStatus::Denied, turns: state.turns });
             return Err("screen recording permission required".to_string());
         }
@@ -1160,12 +1189,15 @@ impl Brain {
                             executed: false,
                             target: cmd.target_point(),
                         });
-                        state.records.push(DispatchRecord {
-                            command: cmd,
-                            verdict: deny,
-                            executed: false,
-                            via: None,
-                        });
+                        push_bounded_record(
+                            state.records,
+                            DispatchRecord {
+                                command: cmd,
+                                verdict: deny,
+                                executed: false,
+                                via: None,
+                            },
+                        );
                         return Ok(CommandOutcome::Deny);
                     }
                     Ok(gt)
@@ -1216,12 +1248,10 @@ impl Brain {
                 executed: false,
                 target,
             });
-            state.records.push(DispatchRecord {
-                command: cmd,
-                verdict: deny,
-                executed: false,
-                via: None,
-            });
+            push_bounded_record(
+                state.records,
+                DispatchRecord { command: cmd, verdict: deny, executed: false, via: None },
+            );
             return Ok(CommandOutcome::Stuck);
         }
         let mut active_elements: Option<Vec<dive_protocol::AxElement>> = None;
@@ -1687,10 +1717,10 @@ impl Brain {
                         "{kind} {safe_target:?} could not be launched. Do NOT repeat `open` with that target; if the user meant a website, bookmark, or browser tab, interact with the browser on screen (click or press {chord}) or ask for the URL with done."
                     );
                     state.turn_notes.push(note);
-                    state.records.push(rec);
+                    push_bounded_record(state.records, rec);
                     return Ok(CommandOutcome::EndTurn { executed: false, mutating: false });
                 }
-                state.records.push(rec);
+                push_bounded_record(state.records, rec);
                 Ok(CommandOutcome::Deny)
             }
             Verdict::Confirm { reason } => {
@@ -1777,13 +1807,13 @@ impl Brain {
                                 if let Some(clip) = self.session.take_approved_clipboard_note() {
                                     state.turn_notes.push(clip);
                                 }
-                                state.records.push(resolved);
+                                push_bounded_record(state.records, resolved);
                                 return Ok(CommandOutcome::EndTurn {
                                     executed: true,
                                     mutating: is_mut,
                                 });
                             }
-                            state.records.push(resolved);
+                            push_bounded_record(state.records, resolved);
                             if self.session.kill_switch.is_killed() || self.session.is_interrupted()
                             {
                                 return Ok(CommandOutcome::Stop);
@@ -1797,7 +1827,7 @@ impl Brain {
                                 executed: false,
                                 via: None,
                             };
-                            state.records.push(fail);
+                            push_bounded_record(state.records, fail);
                             if self.session.kill_switch.is_killed() || self.session.is_interrupted()
                             {
                                 return Ok(CommandOutcome::Stop);
@@ -1807,7 +1837,7 @@ impl Brain {
                     }
                 }
                 let pending = (rec.command.clone(), reason.clone());
-                state.records.push(rec);
+                push_bounded_record(state.records, rec);
                 Ok(CommandOutcome::NeedsConfirm(pending))
             }
             Verdict::Allow => {
@@ -1821,7 +1851,7 @@ impl Brain {
                 let batch_cap_reached = executed
                     && rec_mutating
                     && state.turn_mutating_cmds.len() >= MAX_MUTATING_PER_TURN;
-                state.records.push(rec);
+                push_bounded_record(state.records, rec);
                 if defer_after_open {
                     *state.any_open = true;
                     state.turn_notes.push(
@@ -2095,7 +2125,7 @@ impl Brain {
                     pending_confirm: None,
                 });
             }
-            turns += 1;
+            turns = turns.saturating_add(1);
 
             let frame_opt = if screen_unavailable {
                 None
@@ -2814,12 +2844,15 @@ impl Brain {
                             executed: false,
                             target: denied_cmd.target_point(),
                         });
-                        records.push(DispatchRecord {
-                            command: denied_cmd.clone(),
-                            verdict: deny,
-                            executed: false,
-                            via: None,
-                        });
+                        push_bounded_record(
+                            &mut records,
+                            DispatchRecord {
+                                command: denied_cmd.clone(),
+                                verdict: deny,
+                                executed: false,
+                                via: None,
+                            },
+                        );
                         self.emit(HarnessEvent::Finished { status: RunStatus::Denied, turns });
                         return Err("screen recording permission required".to_string());
                     }
@@ -7223,5 +7256,333 @@ mod tests {
             prompts[1]
         );
         assert!(session.take_approved_clipboard_note().is_none());
+    }
+
+    #[tokio::test]
+    async fn unbounded_brain_runs_past_16_advancing_nav_turns_and_stops_on_done_or_stall_or_interrupt()
+     {
+        use dive_capture::{CaptureBackend, CaptureScope, Frame};
+        use dive_protocol::DisplayGeometry;
+
+        struct ChangingCapture {
+            seq: AtomicU32,
+            freeze: std::sync::atomic::AtomicBool,
+        }
+        impl CaptureBackend for ChangingCapture {
+            fn displays(&self) -> Vec<DisplayGeometry> {
+                vec![DisplayGeometry {
+                    id: 1,
+                    width_pt: 800.0,
+                    height_pt: 600.0,
+                    scale: 1.0,
+                    origin: Point::new(0.0, 0.0),
+                }]
+            }
+            fn grab(&self, _scope: CaptureScope) -> Result<Frame, String> {
+                let frozen = self.freeze.load(Ordering::SeqCst);
+                let n = if frozen {
+                    self.seq.load(Ordering::SeqCst)
+                } else {
+                    self.seq.fetch_add(1, Ordering::SeqCst)
+                };
+                let r = ((n * 53) % 256) as u8;
+                let g = ((n * 97) % 256) as u8;
+                let b = ((n * 193) % 256) as u8;
+                let mut rgb = Vec::with_capacity(64 * 64 * 3);
+                for _ in 0..(64 * 64) {
+                    rgb.extend_from_slice(&[r, g, b]);
+                }
+                let jpeg = dive_capture::encode_rgb_jpeg(&rgb, 64, 64, 80)?;
+                Ok(Frame {
+                    seq: u64::from(n),
+                    width: 64,
+                    height: 64,
+                    captured_at: std::time::Instant::now(),
+                    display: Some(self.displays().remove(0)),
+                    changed: !frozen,
+                    changed_rect: None,
+                    jpeg,
+                })
+            }
+        }
+
+        struct NavProvider {
+            turn: AtomicU32,
+            total_nav_turns: u32,
+            interrupt_session: Option<(u32, Arc<Session>)>,
+        }
+        #[async_trait::async_trait]
+        impl Provider for NavProvider {
+            fn name(&self) -> &str {
+                "fake:nav-unbounded"
+            }
+            async fn stream(&self, _req: StreamRequest) -> Result<ProviderStream, ProviderError> {
+                let t = self.turn.fetch_add(1, Ordering::SeqCst) + 1;
+                if let Some((at, ref sess)) = self.interrupt_session
+                    && t == at
+                {
+                    sess.trigger_user_takeover();
+                }
+                let text = if t <= self.total_nav_turns {
+                    if t % 2 == 1 { "press down\n".to_string() } else { "press left\n".to_string() }
+                } else {
+                    "done \"won\"\n".to_string()
+                };
+                let chunks =
+                    vec![Ok(StreamChunk::Plain(text)), Ok(StreamChunk::Done { truncated: false })];
+                Ok(Box::pin(futures_util::stream::iter(chunks)))
+            }
+        }
+
+        let make_session = |freeze: bool| {
+            let cap = Arc::new(ChangingCapture {
+                seq: AtomicU32::new(1),
+                freeze: std::sync::atomic::AtomicBool::new(freeze),
+            });
+            struct CapWrap(Arc<ChangingCapture>);
+            impl CaptureBackend for CapWrap {
+                fn displays(&self) -> Vec<DisplayGeometry> {
+                    self.0.displays()
+                }
+                fn grab(&self, scope: CaptureScope) -> Result<Frame, String> {
+                    self.0.grab(scope)
+                }
+            }
+            let fb = fake_backends();
+            let gov = Arc::new(LocalGovernance::new(None));
+            let sess = Arc::new(Session::new(
+                dive_action::Backends {
+                    capture: Box::new(CapWrap(cap.clone())),
+                    ax: fb.ax,
+                    input: fb.input,
+                    probe: fb.probe,
+                },
+                gov,
+            ));
+            sess.set_drive_consent(true);
+            (sess, cap)
+        };
+
+        // 1. Advancing 20 nav turns + done completes cleanly despite initial max_turns=12.
+        let (sess1, _) = make_session(false);
+        sess1.set_mode(Mode::Drive).await.unwrap();
+        let rep1 = Brain::new(
+            sess1,
+            Arc::new(NavProvider {
+                turn: AtomicU32::new(0),
+                total_nav_turns: 20,
+                interrupt_session: None,
+            }),
+            12,
+        )
+        .with_unbounded_turns()
+        .with_settle_delay(Duration::ZERO)
+        .run("play 2048")
+        .await
+        .unwrap();
+        assert_eq!(rep1.status, RunStatus::Completed);
+        assert_eq!(rep1.turns, 21);
+
+        // 2. Frozen screen still triggers ProgressGuard Stuck within 3 turns.
+        let (sess2, _) = make_session(true);
+        sess2.set_mode(Mode::Drive).await.unwrap();
+        let rep2 = Brain::new(
+            sess2,
+            Arc::new(NavProvider {
+                turn: AtomicU32::new(0),
+                total_nav_turns: 30,
+                interrupt_session: None,
+            }),
+            12,
+        )
+        .with_unbounded_turns()
+        .with_settle_delay(Duration::ZERO)
+        .run("play stalled 2048")
+        .await
+        .unwrap();
+        assert_eq!(rep2.status, RunStatus::Stuck);
+        assert!(rep2.turns <= 4, "expected stall stop within 4 turns, got {}", rep2.turns);
+
+        // 3. Interrupt mid-run immediately stops with RunStatus::Stopped.
+        let (sess3, _) = make_session(false);
+        sess3.set_mode(Mode::Drive).await.unwrap();
+        let rep3 = Brain::new(
+            sess3.clone(),
+            Arc::new(NavProvider {
+                turn: AtomicU32::new(0),
+                total_nav_turns: 30,
+                interrupt_session: Some((5, sess3)),
+            }),
+            12,
+        )
+        .with_unbounded_turns()
+        .with_settle_delay(Duration::ZERO)
+        .run("play until stopped")
+        .await
+        .unwrap();
+        assert_eq!(rep3.status, RunStatus::Stopped);
+        assert_eq!(rep3.turns, 5);
+    }
+
+    #[tokio::test]
+    async fn animated_page_spam_nav_and_hard_limit_still_stop_stuck() {
+        use dive_capture::{CaptureBackend, CaptureScope, Frame};
+        use dive_protocol::DisplayGeometry;
+
+        struct AlwaysChangingCapture(AtomicU32);
+        impl CaptureBackend for AlwaysChangingCapture {
+            fn displays(&self) -> Vec<DisplayGeometry> {
+                vec![DisplayGeometry {
+                    id: 1,
+                    width_pt: 800.0,
+                    height_pt: 600.0,
+                    scale: 1.0,
+                    origin: Point::new(0.0, 0.0),
+                }]
+            }
+            fn grab(&self, _scope: CaptureScope) -> Result<Frame, String> {
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                let r = ((n * 41) % 256) as u8;
+                let g = ((n * 83) % 256) as u8;
+                let b = ((n * 151) % 256) as u8;
+                let mut rgb = Vec::with_capacity(64 * 64 * 3);
+                for _ in 0..(64 * 64) {
+                    rgb.extend_from_slice(&[r, g, b]);
+                }
+                let jpeg = dive_capture::encode_rgb_jpeg(&rgb, 64, 64, 80)?;
+                Ok(Frame {
+                    seq: u64::from(n),
+                    width: 64,
+                    height: 64,
+                    captured_at: std::time::Instant::now(),
+                    display: Some(self.displays().remove(0)),
+                    changed: true,
+                    changed_rect: None,
+                    jpeg,
+                })
+            }
+        }
+
+        struct ScriptNavProvider {
+            turn: AtomicU32,
+            per_turn: &'static str,
+        }
+        #[async_trait::async_trait]
+        impl Provider for ScriptNavProvider {
+            fn name(&self) -> &str {
+                "fake:animated-loop"
+            }
+            async fn stream(&self, _req: StreamRequest) -> Result<ProviderStream, ProviderError> {
+                let t = self.turn.fetch_add(1, Ordering::SeqCst) + 1;
+                let text = if self.per_turn == "alt" {
+                    if t % 2 == 1 { "press down\n" } else { "press left\n" }
+                } else {
+                    self.per_turn
+                };
+                Ok(Box::pin(futures_util::stream::iter(vec![
+                    Ok(StreamChunk::Plain(text.to_string())),
+                    Ok(StreamChunk::Done { truncated: false }),
+                ])))
+            }
+        }
+
+        let mk_sess = || {
+            let fb = fake_backends();
+            let gov = Arc::new(LocalGovernance::new(None));
+            Arc::new(Session::new(
+                dive_action::Backends {
+                    capture: Box::new(AlwaysChangingCapture(AtomicU32::new(1))),
+                    ax: fb.ax,
+                    input: fb.input,
+                    probe: fb.probe,
+                },
+                gov,
+            ))
+        };
+
+        // 1. Multi-command identical nav spam on animated page hits RepeatGuard on turn 2.
+        let s_spam = mk_sess();
+        s_spam.set_drive_consent(true);
+        s_spam.set_mode(Mode::Drive).await.unwrap();
+        let rep_spam = Brain::unbounded(
+            s_spam,
+            Arc::new(ScriptNavProvider {
+                turn: AtomicU32::new(0),
+                per_turn: "press down\npress down\npress down\n",
+            }),
+        )
+        .with_settle_delay(Duration::ZERO)
+        .run("spam nav on animated page")
+        .await
+        .unwrap();
+        assert_eq!(rep_spam.status, RunStatus::Stuck);
+        assert!(rep_spam.turns <= 2, "expected spam halt <= 2 turns, got {}", rep_spam.turns);
+
+        // 2. Single-command alternating nav loop on animated page halts fail-closed:
+        //    under real wall-clock pacing it trips `DEFAULT_PROGRESSIVE_NAV_HARD_LIMIT` (Stuck),
+        //    and under zero-delay synthetic turns it trips `LocalGovernance`'s 120/min rate limit (Denied).
+        let s_lim = mk_sess();
+        s_lim.set_drive_consent(true);
+        s_lim.set_mode(Mode::Drive).await.unwrap();
+        let rep_lim = Brain::unbounded(
+            s_lim,
+            Arc::new(ScriptNavProvider { turn: AtomicU32::new(0), per_turn: "alt" }),
+        )
+        .with_settle_delay(Duration::ZERO)
+        .run("endless nav on animated page")
+        .await
+        .unwrap();
+        assert!(
+            matches!(rep_lim.status, RunStatus::Stuck | RunStatus::Denied),
+            "expected Stuck or rate-limit Denied, got {:?}",
+            rep_lim.status
+        );
+        assert!(
+            rep_lim.turns <= crate::guards::DEFAULT_PROGRESSIVE_NAV_HARD_LIMIT as u32,
+            "expected halt <= {}, got {}",
+            crate::guards::DEFAULT_PROGRESSIVE_NAV_HARD_LIMIT,
+            rep_lim.turns
+        );
+    }
+
+    #[test]
+    fn push_bounded_record_preserves_conversational_and_non_allow_entries() {
+        let mut records = Vec::new();
+        push_bounded_record(
+            &mut records,
+            DispatchRecord {
+                command: Command::Say { text: "important".into() },
+                verdict: Verdict::Allow,
+                executed: true,
+                via: None,
+            },
+        );
+        push_bounded_record(
+            &mut records,
+            DispatchRecord {
+                command: Command::Click { x: 1.0, y: 1.0, button: MouseButton::Left, count: 1 },
+                verdict: Verdict::Deny { reason: "blocked".into() },
+                executed: false,
+                via: None,
+            },
+        );
+        for i in 0..(MAX_RETAINED_RECORDS + 10) {
+            push_bounded_record(
+                &mut records,
+                DispatchRecord {
+                    command: Command::Move { x: i as f64, y: 0.0 },
+                    verdict: Verdict::Allow,
+                    executed: true,
+                    via: None,
+                },
+            );
+        }
+        assert_eq!(records.len(), MAX_RETAINED_RECORDS);
+        assert!(
+            records
+                .iter()
+                .any(|r| matches!(&r.command, Command::Say { text } if text == "important"))
+        );
+        assert!(records.iter().any(|r| matches!(r.verdict, Verdict::Deny { .. })));
     }
 }
