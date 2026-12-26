@@ -12,6 +12,7 @@ pub const AX_MAX_NODES: usize = 4000;
 pub const AX_MAX_ELEMENTS: usize = 150;
 pub const AX_TIMEOUT_S: f32 = 0.08;
 pub const AX_ACTION_TIMEOUT_S: f32 = 1.5;
+pub const AX_TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// Safe macOS `AXUIElement` backend with RAII `CFRelease`, strict `CFGetTypeID` checks,
 /// cycle detection, transient-layer priority, fail-closed secure-field pruning (never reads
@@ -331,6 +332,11 @@ mod ax_ffi {
         }
     }
 
+    fn attr_element(el: &AxRef, name: &str) -> Option<AxRef> {
+        let cf = copy_attr(el, name)?;
+        AxRef::from_borrowed(cf.as_ptr())
+    }
+
     fn attr_string_raw(el: &AxRef, name: &str) -> Option<String> {
         let cf = copy_attr(el, name)?;
         if cf.type_id() != unsafe { CFStringGetTypeID() } {
@@ -530,8 +536,27 @@ mod ax_ffi {
         else {
             return (Vec::new(), Vec::new(), HashMap::new());
         };
+        let mut secure_rects = Vec::new();
+        // Fail-closed focused-element pre-check BEFORE BFS so password fields are always masked
+        // even if a huge DOM exhausts `AX_TOTAL_BUDGET` mid-traversal.
+        if let Some(focused) = attr_element(&app, "AXFocusedUIElement") {
+            let role = attr_string(&focused, "AXRole").unwrap_or_default();
+            let subrole = attr_string(&focused, "AXSubrole");
+            let role_desc_secure = attr_string(&focused, "AXRoleDescription").is_some_and(|rd| {
+                let low = rd.to_ascii_lowercase();
+                low.contains("secure") || low.contains("password")
+            });
+            if (is_secure_role(&role, subrole.as_deref()) || role_desc_secure)
+                && let Some(frame) = attr_frame(&focused)
+            {
+                secure_rects.push(frame);
+            }
+        }
         let windows = attr_children(&app, "AXWindows");
         ensure_renderer_accessibility(&app, pid, !windows.is_empty());
+        // Start the BFS time budget AFTER one-time Chromium/Electron AX warm-up so cold
+        // activation never immediately truncates the first scan to zero elements.
+        let started = std::time::Instant::now();
         let mut queue: VecDeque<AxQueueEntry> = VecDeque::new();
         let mut seen: HashSet<usize> = HashSet::new();
         for w in windows {
@@ -542,7 +567,6 @@ mod ax_ffi {
         }
 
         let mut elements = Vec::new();
-        let mut secure_rects = Vec::new();
         let mut handles = HashMap::new();
         let mut visited = 0usize;
         let mut next_id = 1u32;
@@ -554,7 +578,7 @@ mod ax_ffi {
             dialog: inherited_dialog,
         }) = queue.pop_front()
         {
-            if visited >= AX_MAX_NODES {
+            if visited >= AX_MAX_NODES || started.elapsed() >= super::AX_TOTAL_BUDGET {
                 break;
             }
             if !seen.insert(node.cf_hash()) {

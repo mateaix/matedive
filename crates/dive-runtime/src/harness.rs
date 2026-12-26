@@ -1913,7 +1913,7 @@ impl Brain {
         }
 
         let scope = self.session.scope();
-        let screen_unavailable = match self.session.observe_once(scope) {
+        let screen_unavailable = match self.session.observe_once_async(scope).await {
             Ok(()) => false,
             Err(err) if err.to_ascii_lowercase().contains("screen recording permission") => true,
             Err(err) => return Err(err),
@@ -2132,64 +2132,6 @@ impl Brain {
             } else {
                 Some(self.session.frames.latest().ok_or("no frame")?)
             };
-            let send_frame_opt = if let Some(frame) = frame_opt.as_ref() {
-                if let Some(max_edge) = self.provider.vision_max_edge()
-                    && frame.width.max(frame.height) > max_edge
-                {
-                    let raw_jpeg = frame.jpeg.clone();
-                    let scaled = tokio::task::spawn_blocking(move || {
-                        dive_vision::downscale_jpeg_max_edge(&raw_jpeg, max_edge)
-                    })
-                    .await;
-                    let scaled_opt = match scaled {
-                        Ok(Ok(opt)) => opt,
-                        Ok(Err(err)) => {
-                            self.emit(HarnessEvent::Status {
-                                status: "downscale_skipped",
-                                detail: Some(format!(
-                                    "vision downscale failed ({err}); using original"
-                                )),
-                            });
-                            None
-                        }
-                        Err(_) => None,
-                    };
-                    if let Some((scaled_jpeg, sw, sh)) = scaled_opt {
-                        Some(dive_capture::Frame {
-                            seq: frame.seq,
-                            width: sw,
-                            height: sh,
-                            captured_at: frame.captured_at,
-                            display: frame.display.clone(),
-                            changed: frame.changed,
-                            changed_rect: frame.changed_rect,
-                            jpeg: bytes::Bytes::from(scaled_jpeg),
-                        })
-                    } else {
-                        Some(frame.clone())
-                    }
-                } else {
-                    Some(frame.clone())
-                }
-            } else {
-                None
-            };
-            let (coord_scale_x, coord_scale_y) = match (frame_opt.as_ref(), send_frame_opt.as_ref())
-            {
-                (Some(frame), Some(send_frame))
-                    if self.provider.coordinate_space() == CoordinateSpace::Pixel
-                        && send_frame.width > 0
-                        && send_frame.height > 0
-                        && (send_frame.width != frame.width
-                            || send_frame.height != frame.height) =>
-                {
-                    (
-                        frame.width as f64 / send_frame.width as f64,
-                        frame.height as f64 / send_frame.height as f64,
-                    )
-                }
-                _ => (1.0, 1.0),
-            };
             // Re-check keep_local egress policy & governance provider allowlist on EVERY turn
             // in case user toggled privacy or remote governance tightened policy mid-run.
             if let Err(reason) = self.session.check_egress_with_offline(
@@ -2228,37 +2170,73 @@ impl Brain {
             let latest_table =
                 if screen_unavailable { None } else { self.session.elements.latest() };
             let els = latest_table.as_ref().map(|t| t.elements.clone()).unwrap_or_default();
-            let send_frame_opt = if let Some(sf) = send_frame_opt {
+            // Single-pass JPEG resize + closed-loop annotation (decodes & encodes at most once).
+            let send_frame_opt = if let Some(frame) = frame_opt.as_ref() {
+                let max_edge = self.provider.vision_max_edge();
                 let feedback = dive_capture::FrameFeedback {
                     pointer: last_turn_pointer,
                     overlays: active_overlays.clone(),
                 };
-                if !feedback.is_empty() {
-                    let raw_jpeg = sf.jpeg.clone();
-                    let annotated = tokio::task::spawn_blocking(move || {
-                        dive_capture::annotate_jpeg_for_model(&raw_jpeg, &feedback, 78)
+                let needs_work = !feedback.is_empty()
+                    || max_edge.is_some_and(|cap| frame.width.max(frame.height) > cap);
+                if needs_work {
+                    let raw_jpeg = frame.jpeg.clone();
+                    let fb_clone = feedback.clone();
+                    let processed = tokio::task::spawn_blocking(move || {
+                        dive_capture::annotate_and_resize_jpeg_for_model(
+                            &raw_jpeg, &fb_clone, max_edge, 72,
+                        )
                     })
                     .await;
-                    if let Ok(Ok(Some(marked_jpeg))) = annotated {
-                        active_overlays.retain(|o| o.keep);
-                        Some(dive_capture::Frame {
-                            seq: sf.seq,
-                            width: sf.width,
-                            height: sf.height,
-                            captured_at: sf.captured_at,
-                            display: sf.display.clone(),
-                            changed: sf.changed,
-                            changed_rect: sf.changed_rect,
-                            jpeg: marked_jpeg,
-                        })
-                    } else {
-                        Some(sf)
+                    match processed {
+                        Ok(Ok(Some((out_jpeg, ow, oh)))) => {
+                            if !feedback.is_empty() {
+                                active_overlays.retain(|o| o.keep);
+                            }
+                            Some(dive_capture::Frame {
+                                seq: frame.seq,
+                                width: ow,
+                                height: oh,
+                                captured_at: frame.captured_at,
+                                display: frame.display.clone(),
+                                changed: frame.changed,
+                                changed_rect: frame.changed_rect,
+                                jpeg: out_jpeg,
+                            })
+                        }
+                        Ok(Ok(None)) => Some(frame.clone()),
+                        Ok(Err(err)) => {
+                            self.emit(HarnessEvent::Status {
+                                status: "downscale_skipped",
+                                detail: Some(format!(
+                                    "vision frame processing failed ({err}); using original"
+                                )),
+                            });
+                            Some(frame.clone())
+                        }
+                        Err(_) => Some(frame.clone()),
                     }
                 } else {
-                    Some(sf)
+                    Some(frame.clone())
                 }
             } else {
                 None
+            };
+            let (coord_scale_x, coord_scale_y) = match (frame_opt.as_ref(), send_frame_opt.as_ref())
+            {
+                (Some(frame), Some(send_frame))
+                    if self.provider.coordinate_space() == CoordinateSpace::Pixel
+                        && send_frame.width > 0
+                        && send_frame.height > 0
+                        && (send_frame.width != frame.width
+                            || send_frame.height != frame.height) =>
+                {
+                    (
+                        frame.width as f64 / send_frame.width as f64,
+                        frame.height as f64 / send_frame.height as f64,
+                    )
+                }
+                _ => (1.0, 1.0),
             };
             let frame_map = send_frame_opt.as_ref().and_then(|sf| {
                 sf.display
@@ -3037,19 +3015,29 @@ impl Brain {
                 });
             }
 
-            // Settle + verify next observation frame (interruptible by cancel or mid-flight steering).
+            // Adaptive event-driven settle: sleep a short floor, then wake immediately when the
+            // capture stream emits a post-action frame instead of waiting a fixed worst-case sleep.
             if (any_mutating || any_open)
                 && !steered_mid_turn
                 && !self.session.steering.has_pending()
                 && !self.settle_delay.is_zero()
             {
-                let effective_settle = if any_open {
-                    self.settle_delay.max(Duration::from_millis(700))
+                let action_done_at = std::time::Instant::now();
+                let max_wait = if any_open {
+                    self.settle_delay.max(Duration::from_millis(550))
                 } else if any_scroll {
-                    self.settle_delay.max(Duration::from_millis(350))
+                    self.settle_delay.max(Duration::from_millis(260))
                 } else {
                     self.settle_delay
                 };
+                let min_floor = if any_open {
+                    Duration::from_millis(240).min(max_wait)
+                } else if any_scroll {
+                    Duration::from_millis(75).min(max_wait)
+                } else {
+                    Duration::from_millis(40).min(max_wait)
+                };
+                let wait_rem = max_wait.saturating_sub(min_floor);
                 let steered = self.session.steering.notified();
                 let cancelled = self.session.cancel_notified();
                 tokio::pin!(steered);
@@ -3071,6 +3059,22 @@ impl Brain {
                 if self.session.steering.has_pending() {
                     steered_mid_turn = true;
                 } else {
+                    let settle_sess = Arc::clone(&self.session);
+                    let settle_fut = async move {
+                        if !min_floor.is_zero() {
+                            tokio::time::sleep(min_floor).await;
+                        }
+                        if !wait_rem.is_zero() {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                settle_sess.backends.capture.wait_for_change_after(
+                                    scope,
+                                    action_done_at,
+                                    wait_rem,
+                                )
+                            })
+                            .await;
+                        }
+                    };
                     tokio::select! {
                         biased;
                         _ = &mut cancelled => {
@@ -3087,7 +3091,7 @@ impl Brain {
                         _ = &mut steered => {
                             steered_mid_turn = true;
                         }
-                        _ = tokio::time::sleep(effective_settle) => {}
+                        _ = settle_fut => {}
                     }
                 }
             }
@@ -3102,7 +3106,7 @@ impl Brain {
                     pending_confirm: None,
                 });
             }
-            self.session.observe_once(scope)?;
+            self.session.observe_once_async(scope).await?;
             let next_frame = self.session.frames.latest();
             let changed = next_frame.as_ref().is_some_and(|f| f.changed);
             let el_count = self.session.elements.latest().map(|t| t.elements.len()).unwrap_or(0);
@@ -7013,7 +7017,7 @@ mod tests {
             }],
         };
         let expected_jpeg =
-            dive_capture::annotate_jpeg_for_model(&raw_jpeg, &expected_feedback, 78)
+            dive_capture::annotate_jpeg_for_model(&raw_jpeg, &expected_feedback, 72)
                 .unwrap()
                 .unwrap();
         assert_ne!(seen[1].1, raw_jpeg);

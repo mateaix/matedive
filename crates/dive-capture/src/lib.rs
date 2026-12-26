@@ -5,8 +5,8 @@ pub mod annotate;
 pub mod privacy;
 
 pub use annotate::{
-    FrameFeedback, MirroredOverlay, MirroredShape, PointerMarker, annotate_jpeg_for_model,
-    parse_overlay_color,
+    FrameFeedback, MirroredOverlay, MirroredShape, PointerMarker,
+    annotate_and_resize_jpeg_for_model, annotate_jpeg_for_model, parse_overlay_color,
 };
 pub use privacy::{WindowLayer, is_password_manager_window, visible_parts, visible_vault_rects};
 
@@ -46,6 +46,16 @@ pub trait CaptureBackend: Send + Sync {
     fn grab(&self, scope: CaptureScope) -> Result<Frame, String>;
     /// Resets any latching privacy `FrameGuard` when switching target windows/PIDs.
     fn reset_frame_guard(&self) {}
+    /// Waits up to `max_wait` for a fresh screen frame captured strictly after `since`.
+    /// Returns `true` if a newer frame arrived before the deadline, `false` otherwise.
+    fn wait_for_change_after(
+        &self,
+        _scope: CaptureScope,
+        _since: Instant,
+        _max_wait: Duration,
+    ) -> bool {
+        false
+    }
 }
 
 /// Async-notifying bounded ring buffer of recent captured frames.

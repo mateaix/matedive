@@ -1392,6 +1392,14 @@ impl Session {
         Ok(())
     }
 
+    /// Runs `observe_once` off the Tokio worker pool so native capture / AX IPC never stalls async tasks.
+    pub async fn observe_once_async(self: &Arc<Self>, scope: CaptureScope) -> Result<(), String> {
+        let sess = Arc::clone(self);
+        tokio::task::spawn_blocking(move || sess.observe_once(scope))
+            .await
+            .map_err(|e| format!("observe task failed: {e}"))?
+    }
+
     pub async fn status(&self) -> RuntimeStatus {
         let drive_consent = *self.drive_consent.lock();
         let mode = self.mode();

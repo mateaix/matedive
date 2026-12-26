@@ -15,12 +15,39 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_MAX_EDGE: u32 = 1280;
 pub const DEFAULT_JPEG_QUALITY: u8 = 70;
 pub const QUIET_STREAM_THRESHOLD: Duration = Duration::from_millis(1200);
+pub const STREAM_FRESH_REUSE_MAX_AGE: Duration = Duration::from_millis(600);
 #[cfg(target_os = "macos")]
-const FIRST_FRAME_WAIT: Duration = Duration::from_millis(350);
+const FIRST_FRAME_WAIT: Duration = Duration::from_millis(120);
+#[cfg(target_os = "macos")]
+const EXISTING_STREAM_WAIT: Duration = Duration::from_millis(80);
+#[cfg(target_os = "macos")]
+const MAX_WAIT_FOR_CHANGE: Duration = Duration::from_millis(600);
 #[cfg(target_os = "macos")]
 const STREAM_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 #[cfg(target_os = "macos")]
 const MAX_CAPTURE_DIM: u32 = 16_384;
+
+/// Pure decision helper: returns `true` when an in-memory live `SCStream` frame can be
+/// consumed directly without falling back to `SCScreenshotManager`.
+/// Requires a strictly newer frame (`frame_id > last_seen`) captured at or after `grab_started`,
+/// a healthy stream, no vault window change, and age within `max_age` (never returns stale frames).
+#[allow(clippy::too_many_arguments)]
+pub fn should_reuse_live_stream_frame(
+    frame_id: u64,
+    last_seen: u64,
+    received_at: Instant,
+    grab_started: Instant,
+    now: Instant,
+    vault_changed: bool,
+    stream_healthy: bool,
+    max_age: Duration,
+) -> bool {
+    if !stream_healthy || vault_changed {
+        return false;
+    }
+    let fresh = now.saturating_duration_since(received_at) <= max_age;
+    fresh && frame_id > last_seen && received_at >= grab_started
+}
 
 /// Pure watchdog decision: returns `true` when the caller must fall back to a fresh
 /// `SCScreenshotManager` snapshot because the persistent `SCStream` errored, has never
@@ -423,7 +450,8 @@ impl MacCapture {
                 let geom_ok = desired_area
                     .as_ref()
                     .is_none_or(|d| same_geom_tol(&active.display_geom, d, area_tol));
-                let matches = same_scope(active.scope, scope) && geom_ok && !vault_changed;
+                let vault_ok = active.vault_window_ids == vault_ids_before;
+                let matches = same_scope(active.scope, scope) && geom_ok && vault_ok;
                 if matches && !active.shared.stopped.load(Ordering::SeqCst) {
                     reuse_shared = Some(active.shared.clone());
                 } else {
@@ -453,8 +481,10 @@ impl MacCapture {
                         let geom_ok = desired_area
                             .as_ref()
                             .is_none_or(|d| same_geom_tol(&active.display_geom, d, area_tol));
+                        let vault_ok = active.vault_window_ids == vault_ids_before;
                         if same_scope(active.scope, scope)
                             && geom_ok
+                            && vault_ok
                             && !active.shared.stopped.load(Ordering::SeqCst)
                         {
                             Some(active.shared.clone())
@@ -470,13 +500,17 @@ impl MacCapture {
                         scope,
                         desired_display.as_ref().map(|d| d.id),
                         exclude_own,
+                        vault_ids_before.to_vec(),
                     ) {
                         Ok(active) => {
                             let s = active.shared.clone();
-                            let prev = self.active_stream.lock().replace(active);
+                            let prev = {
+                                let mut guard = self.active_stream.lock();
+                                self.last_consumed_stream_id.store(0, Ordering::SeqCst);
+                                guard.replace(active)
+                            };
                             drop(prev);
                             *self.stream_retry_after.lock() = None;
-                            self.last_consumed_stream_id.store(0, Ordering::SeqCst);
                             newly_started = true;
                             Some(s)
                         }
@@ -492,11 +526,17 @@ impl MacCapture {
 
         if let Some(shared) = shared_opt {
             let last_seen = self.last_consumed_stream_id.load(Ordering::SeqCst);
-            let wait_for_fresh = newly_started || last_seen > 0;
-            if wait_for_fresh {
-                let deadline = Instant::now() + FIRST_FRAME_WAIT;
+            let wait_budget = if newly_started || last_seen == 0 {
+                FIRST_FRAME_WAIT
+            } else {
+                EXISTING_STREAM_WAIT
+            };
+            let deadline = Instant::now() + wait_budget;
+            {
                 let mut latest = shared.latest.lock();
-                while latest.as_ref().is_none_or(|f| f.frame_id <= last_seen)
+                while latest
+                    .as_ref()
+                    .is_none_or(|f| f.frame_id <= last_seen || f.received_at < grab_started)
                     && !shared.stopped.load(Ordering::SeqCst)
                 {
                     let now = Instant::now();
@@ -511,13 +551,21 @@ impl MacCapture {
             let last_cb = *shared.last_callback.lock();
             let latest_frame = shared.latest.lock().clone();
             let latest_at = latest_frame.as_ref().map(|f| f.received_at);
-            let is_new_frame = latest_frame
-                .as_ref()
-                .is_some_and(|f| f.frame_id > last_seen && f.received_at >= grab_started);
-            if is_new_frame
-                && !should_use_watchdog(last_cb, latest_at, errored, now, QUIET_STREAM_THRESHOLD)
-                && let Some(frame) = latest_frame
-            {
+            let healthy =
+                !should_use_watchdog(last_cb, latest_at, errored, now, QUIET_STREAM_THRESHOLD);
+            let can_reuse = latest_frame.as_ref().is_some_and(|f| {
+                should_reuse_live_stream_frame(
+                    f.frame_id,
+                    last_seen,
+                    f.received_at,
+                    grab_started,
+                    now,
+                    vault_changed,
+                    healthy,
+                    STREAM_FRESH_REUSE_MAX_AGE,
+                )
+            });
+            if can_reuse && let Some(frame) = latest_frame {
                 if let CaptureScope::Private(binding) = scope
                     && MacProcessProbe.start_time_us(binding.pid) != Some(binding.start_time_us)
                 {
@@ -554,6 +602,58 @@ impl CaptureBackend for MacCapture {
 
     fn reset_frame_guard(&self) {
         self.reset_frame_guard();
+    }
+
+    fn wait_for_change_after(
+        &self,
+        scope: CaptureScope,
+        since: Instant,
+        max_wait: Duration,
+    ) -> bool {
+        if max_wait.is_zero() {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let capped_wait = max_wait.min(MAX_WAIT_FOR_CHANGE);
+            let shared_opt = {
+                let guard = self.active_stream.lock();
+                guard.as_ref().and_then(|active| {
+                    if same_scope(active.scope, scope)
+                        && !active.shared.stopped.load(Ordering::SeqCst)
+                    {
+                        Some(active.shared.clone())
+                    } else {
+                        None
+                    }
+                })
+            };
+            let Some(shared) = shared_opt else {
+                std::thread::sleep(capped_wait);
+                return false;
+            };
+            let deadline = Instant::now() + capped_wait;
+            let mut latest = shared.latest.lock();
+            loop {
+                if latest.as_ref().is_some_and(|f| f.received_at > since) {
+                    return true;
+                }
+                if shared.stopped.load(Ordering::SeqCst) {
+                    return false;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                let _ = shared.cond.wait_for(&mut latest, deadline - now);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (scope, since);
+            std::thread::sleep(max_wait);
+            false
+        }
     }
 
     fn grab(&self, scope: CaptureScope) -> Result<Frame, String> {
@@ -870,6 +970,7 @@ mod stream {
     pub(super) struct ActiveStream {
         pub scope: CaptureScope,
         pub display_geom: DisplayGeometry,
+        pub vault_window_ids: Vec<u32>,
         pub shared: Arc<StreamShared>,
         stream: Retained<SCStream>,
         _delegate: Retained<StreamDelegate>,
@@ -898,6 +999,7 @@ mod stream {
         scope: CaptureScope,
         preferred_display_id: Option<u32>,
         exclude_own: bool,
+        vault_window_ids: Vec<u32>,
     ) -> Result<ActiveStream, String> {
         let (tx_content, rx_content) =
             mpsc::channel::<Result<Retained<SCShareableContent>, String>>();
@@ -1117,6 +1219,7 @@ mod stream {
         Ok(ActiveStream {
             scope,
             display_geom: output_geom,
+            vault_window_ids,
             shared,
             stream,
             _delegate: delegate,
@@ -1398,6 +1501,77 @@ mod tests {
         assert!(should_use_watchdog(Some(fresh), Some(fresh), true, now, QUIET_STREAM_THRESHOLD));
         assert!(should_use_watchdog(Some(fresh), None, false, now, QUIET_STREAM_THRESHOLD));
         assert!(should_use_watchdog(None, Some(fresh), false, now, QUIET_STREAM_THRESHOLD));
+    }
+
+    #[test]
+    fn live_stream_reuse_respects_freshness_health_and_vault_changes() {
+        let now = Instant::now();
+        let grab_started = now - Duration::from_millis(120);
+        let post_action = now - Duration::from_millis(40);
+        let pre_action = now - Duration::from_millis(200);
+        let stale = now - Duration::from_millis(900);
+        // Brand-new post-action frame reuses immediately when healthy & fresh.
+        assert!(should_reuse_live_stream_frame(
+            5,
+            4,
+            post_action,
+            grab_started,
+            now,
+            false,
+            true,
+            STREAM_FRESH_REUSE_MAX_AGE
+        ));
+        // Rejects pre-action frame, unchanged frame_id, stale frame, vault change, and unhealthy stream.
+        assert!(!should_reuse_live_stream_frame(
+            5,
+            4,
+            pre_action,
+            grab_started,
+            now,
+            false,
+            true,
+            STREAM_FRESH_REUSE_MAX_AGE
+        ));
+        assert!(!should_reuse_live_stream_frame(
+            4,
+            4,
+            post_action,
+            grab_started,
+            now,
+            false,
+            true,
+            STREAM_FRESH_REUSE_MAX_AGE
+        ));
+        assert!(!should_reuse_live_stream_frame(
+            5,
+            4,
+            stale,
+            grab_started,
+            now,
+            false,
+            true,
+            STREAM_FRESH_REUSE_MAX_AGE
+        ));
+        assert!(!should_reuse_live_stream_frame(
+            5,
+            4,
+            post_action,
+            grab_started,
+            now,
+            true,
+            true,
+            STREAM_FRESH_REUSE_MAX_AGE
+        ));
+        assert!(!should_reuse_live_stream_frame(
+            5,
+            4,
+            post_action,
+            grab_started,
+            now,
+            false,
+            false,
+            STREAM_FRESH_REUSE_MAX_AGE
+        ));
     }
 
     #[test]

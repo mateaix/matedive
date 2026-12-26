@@ -7,7 +7,9 @@ use crate::encode_rgb_jpeg;
 use bytes::Bytes;
 use image::RgbImage;
 
-const MAX_ANNOTATE_DIM: u32 = 4096;
+const MAX_ANNOTATE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ANNOTATE_DIM: u32 = 8_192;
+const MAX_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
 const MAX_OVERLAY_COUNT: usize = 32;
 const CROSSHAIR_RED: [u8; 3] = [255, 36, 36];
 const HALO_WHITE: [u8; 3] = [255, 255, 255];
@@ -366,28 +368,78 @@ pub fn annotate_jpeg_for_model(
     feedback: &FrameFeedback,
     quality: u8,
 ) -> Result<Option<Bytes>, String> {
-    if feedback.is_empty() || jpeg.is_empty() {
+    Ok(annotate_and_resize_jpeg_for_model(jpeg, feedback, None, quality)?.map(|(b, _, _)| b))
+}
+
+/// Decodes `jpeg` at most once, optionally downscales proportionally so `max(w, h) <= max_edge`,
+/// renders closed-loop pointer crosshair & mirrored overlay shapes at target resolution, and
+/// re-encodes once. Returns `Ok(None)` when no annotations and no downscale are needed.
+pub fn annotate_and_resize_jpeg_for_model(
+    jpeg: &[u8],
+    feedback: &FrameFeedback,
+    max_edge: Option<u32>,
+    quality: u8,
+) -> Result<Option<(Bytes, u32, u32)>, String> {
+    if jpeg.is_empty() {
         return Ok(None);
     }
+    if jpeg.len() > MAX_ANNOTATE_BYTES {
+        return Err("annotate JPEG payload exceeds size limit".to_string());
+    }
+    if let Some(cap) = max_edge
+        && !(256..=MAX_ANNOTATE_DIM).contains(&cap)
+    {
+        return Err("max_edge must be within 256..=8192".to_string());
+    }
+    if feedback.is_empty() && max_edge.is_none() {
+        return Ok(None);
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_ANNOTATE_DIM);
+    limits.max_image_height = Some(MAX_ANNOTATE_DIM);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+
     // Inspect JPEG header dimensions before full pixel allocation (guards against bombs).
-    let reader = image::ImageReader::new(std::io::Cursor::new(jpeg))
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(jpeg))
         .with_guessed_format()
         .map_err(|e| format!("annotate format: {e}"))?;
     if reader.format() != Some(image::ImageFormat::Jpeg) {
         return Err("annotate input must be JPEG".to_string());
     }
+    reader.limits(limits.clone());
     let (hdr_w, hdr_h) =
         reader.into_dimensions().map_err(|e| format!("annotate dimensions: {e}"))?;
-    if hdr_w == 0 || hdr_h == 0 || hdr_w > MAX_ANNOTATE_DIM || hdr_h > MAX_ANNOTATE_DIM {
+    let rgb_bytes = (hdr_w as u64).checked_mul(hdr_h as u64).and_then(|n| n.checked_mul(3));
+    if hdr_w == 0
+        || hdr_h == 0
+        || hdr_w > MAX_ANNOTATE_DIM
+        || hdr_h > MAX_ANNOTATE_DIM
+        || rgb_bytes.is_none_or(|b| b > MAX_DECODE_ALLOC)
+    {
         return Err(format!("annotate image dimensions out of bounds: {hdr_w}x{hdr_h}"));
     }
-    let decoded = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg)
-        .map_err(|e| format!("annotate decode: {e}"))?;
-    let mut rgb = decoded.into_rgb8();
-    let (w, h) = rgb.dimensions();
-    if w == 0 || h == 0 || w > MAX_ANNOTATE_DIM || h > MAX_ANNOTATE_DIM {
-        return Err(format!("annotate image dimensions out of bounds: {w}x{h}"));
+    let needs_resize = max_edge.is_some_and(|cap| hdr_w.max(hdr_h) > cap);
+    if feedback.is_empty() && !needs_resize {
+        return Ok(None);
     }
+    let mut decode_reader =
+        image::ImageReader::with_format(std::io::Cursor::new(jpeg), image::ImageFormat::Jpeg);
+    decode_reader.limits(limits);
+    let decoded = decode_reader.decode().map_err(|e| format!("annotate decode: {e}"))?;
+    let mut rgb = decoded.into_rgb8();
+    let (orig_w, orig_h) = rgb.dimensions();
+    if orig_w == 0 || orig_h == 0 || orig_w > MAX_ANNOTATE_DIM || orig_h > MAX_ANNOTATE_DIM {
+        return Err(format!("annotate image dimensions out of bounds: {orig_w}x{orig_h}"));
+    }
+    if let Some(cap) = max_edge
+        && orig_w.max(orig_h) > cap
+    {
+        let scale = cap as f64 / orig_w.max(orig_h) as f64;
+        let new_w = ((orig_w as f64 * scale).round() as u32).clamp(1, cap);
+        let new_h = ((orig_h as f64 * scale).round() as u32).clamp(1, cap);
+        rgb = image::imageops::resize(&rgb, new_w, new_h, image::imageops::FilterType::Triangle);
+    }
+    let (w, h) = rgb.dimensions();
 
     for ov in feedback.overlays.iter().take(MAX_OVERLAY_COUNT) {
         match ov.shape {
@@ -406,7 +458,7 @@ pub fn annotate_jpeg_for_model(
     }
 
     let encoded = encode_rgb_jpeg(rgb.as_raw(), w as u16, h as u16, quality.clamp(50, 92))?;
-    Ok(Some(encoded))
+    Ok(Some((encoded, w, h)))
 }
 
 #[cfg(test)]
@@ -516,5 +568,34 @@ mod tests {
             overlays: Vec::new(),
         };
         assert!(annotate_jpeg_for_model(b"invalid-jpeg-bytes", &feedback, 78).is_err());
+    }
+
+    #[test]
+    fn single_pass_resize_and_annotate_short_circuits_and_scales_cleanly() {
+        let base = solid_jpeg(640, 320, [240, 240, 240]);
+        // No feedback and already within max_edge -> zero decode/encode.
+        assert!(
+            annotate_and_resize_jpeg_for_model(&base, &FrameFeedback::default(), Some(1024), 72)
+                .unwrap()
+                .is_none()
+        );
+        // Resize-only path.
+        let (resized, rw, rh) =
+            annotate_and_resize_jpeg_for_model(&base, &FrameFeedback::default(), Some(320), 72)
+                .unwrap()
+                .expect("expected resized bytes");
+        assert_eq!((rw, rh), (320, 160));
+        assert!(!resized.is_empty());
+        // Combined resize + pointer crosshair drawn at target resolution.
+        let fb = FrameFeedback {
+            pointer: Some(PointerMarker { x: 0.5, y: 0.5, drag_from: None }),
+            overlays: Vec::new(),
+        };
+        let (both, bw, bh) =
+            annotate_and_resize_jpeg_for_model(&base, &fb, Some(320), 72).unwrap().unwrap();
+        assert_eq!((bw, bh), (320, 160));
+        let img = image::load_from_memory(&both).unwrap().into_rgb8();
+        let center = img.get_pixel(160, 80);
+        assert!(center[0] > 200 && center[1] < 90 && center[2] < 90, "center={center:?}");
     }
 }
