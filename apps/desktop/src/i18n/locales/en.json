@@ -404,5 +404,12 @@
   "result.completedSingle": "Completed: {summary}",
   "result.awaitingApproval": "Waiting for your approval above to continue.",
   "result.blockedAction": "Blocked by safety policy: {reason}",
-  "result.partialDenied": "{count} action(s) were blocked by safety policy."
+  "result.partialDenied": "{count} action(s) were blocked by safety policy.",
+  "models.scanInterval": "Auto-scan",
+  "models.scanInterval.manual": "Manual only",
+  "models.scanInterval.30m": "Every 30 min",
+  "models.scanInterval.1h": "Every 1 hour",
+  "models.scanInterval.6h": "Every 6 hours",
+  "models.scanInterval.24h": "Every 24 hours",
+  "models.showMoreDetected": "+{count} more"
 }

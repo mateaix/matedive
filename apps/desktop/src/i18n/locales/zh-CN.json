@@ -404,5 +404,12 @@
   "result.completedSingle": "已完成：{summary}",
   "result.awaitingApproval": "请在上方审批后继续执行。",
   "result.blockedAction": "已被安全策略拦截：{reason}",
-  "result.partialDenied": "有 {count} 步操作被安全策略拦截。"
+  "result.partialDenied": "有 {count} 步操作被安全策略拦截。",
+  "models.scanInterval": "自动扫描",
+  "models.scanInterval.manual": "仅手动",
+  "models.scanInterval.30m": "每 30 分钟",
+  "models.scanInterval.1h": "每 1 小时",
+  "models.scanInterval.6h": "每 6 小时",
+  "models.scanInterval.24h": "每 24 小时",
+  "models.showMoreDetected": "其余 {count} 项"
 }

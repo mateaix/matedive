@@ -44,7 +44,7 @@ import type {
 } from '../../lib/types';
 import { ModelPresetPicker } from './ModelPresetPicker';
 
-type CliToolId = 'codex' | 'claude' | 'gemini';
+type CliToolId = 'codex' | 'claude' | 'gemini' | 'kimi' | 'qoder' | 'qwen' | 'opencode';
 
 const CLI_TOOLS: ReadonlyArray<{
   id: CliToolId;
@@ -78,6 +78,38 @@ const CLI_TOOLS: ReadonlyArray<{
     coordinateSpace: 'norm1000',
     loginCommand: 'gemini',
   },
+  {
+    id: 'kimi',
+    label: 'Kimi Code CLI',
+    presetId: 'kimi-cli',
+    baseUrl: 'cli://kimi',
+    coordinateSpace: 'pixel',
+    loginCommand: 'kimi login',
+  },
+  {
+    id: 'qoder',
+    label: 'Qoder CLI',
+    presetId: 'qoder-cli',
+    baseUrl: 'cli://qoder',
+    coordinateSpace: 'pixel',
+    loginCommand: 'qodercli login',
+  },
+  {
+    id: 'qwen',
+    label: 'Qwen Code CLI',
+    presetId: 'qwen-cli',
+    baseUrl: 'cli://qwen',
+    coordinateSpace: 'pixel',
+    loginCommand: 'qwen',
+  },
+  {
+    id: 'opencode',
+    label: 'OpenCode CLI',
+    presetId: 'opencode-cli',
+    baseUrl: 'cli://opencode',
+    coordinateSpace: 'pixel',
+    loginCommand: 'opencode auth login',
+  },
 ];
 
 function cliLoginCommandForTool(tool: string): string {
@@ -90,6 +122,10 @@ function parseCliToolFromUrl(rawUrl: string): CliToolId {
   const lower = rawUrl.trim().toLowerCase();
   if (lower.startsWith('cli://claude')) return 'claude';
   if (lower.startsWith('cli://gemini')) return 'gemini';
+  if (lower.startsWith('cli://kimi')) return 'kimi';
+  if (lower.startsWith('cli://qoder')) return 'qoder';
+  if (lower.startsWith('cli://qwen')) return 'qwen';
+  if (lower.startsWith('cli://opencode')) return 'opencode';
   return 'codex';
 }
 
@@ -105,6 +141,8 @@ interface ProviderPanelProps {
   discovery: DiscoveryReport | null;
   scanning: boolean;
   onScan: () => void;
+  scanIntervalMins?: number;
+  onSetScanInterval?: (mins: number) => Promise<void>;
   /** Returns an optional route-activation warning if save succeeded but auto-routing failed. */
   onUpsert: (input: UpsertProviderInput, activateAsBrain: boolean) => Promise<string | null>;
   onDelete: (providerId: string) => Promise<void>;
@@ -127,6 +165,8 @@ export function ProviderPanel({
   discovery,
   scanning,
   onScan,
+  scanIntervalMins = 60,
+  onSetScanInterval,
   onUpsert,
   onDelete,
   onSetRoutes,
@@ -181,6 +221,8 @@ export function ProviderPanel({
   const [quickBusy, setQuickBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [deciderOpen, setDeciderOpen] = useState(false);
+  const [showAllDetected, setShowAllDetected] = useState(false);
+  const [scanIntervalBusy, setScanIntervalBusy] = useState(false);
   const [modelDrafts, setModelDrafts] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
 
@@ -767,9 +809,9 @@ export function ProviderPanel({
   const savedPresetIds = new Set(
     providers.map((p) => p.preset_id?.toLowerCase()).filter(Boolean),
   );
-  const newCliTools = (discovery?.cli_tools ?? []).filter(
-    (c) => c.available && !savedPresetIds.has(c.preset_id.toLowerCase()),
-  );
+  const newCliTools = (discovery?.cli_tools ?? [])
+    .filter((c) => c.available && !savedPresetIds.has(c.preset_id.toLowerCase()))
+    .sort((a, b) => Number(b.authenticated) - Number(a.authenticated));
   const newLocalEngines = (discovery?.local_engines ?? []).filter(
     (e) => e.reachable && !savedPresetIds.has(e.preset_id.toLowerCase()),
   );
@@ -778,8 +820,25 @@ export function ProviderPanel({
     .map((h) => ({ hint: h, preset: presets.find((p) => p.id === h.preset_id) }))
     .filter((x): x is { hint: typeof x.hint; preset: ProviderPreset } => Boolean(x.preset));
 
-  const hasDetected =
-    newCliTools.length > 0 || newLocalEngines.length > 0 || newEnvHints.length > 0;
+  type DetectedEntry =
+    | { kind: 'cli'; key: string; cli: CliToolDiscovery }
+    | { kind: 'local'; key: string; eng: LocalEngineDiscovery }
+    | { kind: 'env'; key: string; hint: typeof newEnvHints[number]['hint']; preset: ProviderPreset };
+
+  const readyCliTools = newCliTools.filter((c) => c.authenticated);
+  const unauthCliTools = newCliTools.filter((c) => !c.authenticated);
+  const allDetected: DetectedEntry[] = [
+    ...readyCliTools.map((cli): DetectedEntry => ({ kind: 'cli', key: `cli:${cli.preset_id}`, cli })),
+    ...newLocalEngines.map((eng): DetectedEntry => ({ kind: 'local', key: `local:${eng.preset_id}`, eng })),
+    ...newEnvHints.map(
+      ({ hint, preset }): DetectedEntry => ({ kind: 'env', key: `env:${hint.preset_id}`, hint, preset }),
+    ),
+    ...unauthCliTools.map((cli): DetectedEntry => ({ kind: 'cli', key: `cli:${cli.preset_id}`, cli })),
+  ];
+  const DETECTED_CAP = 3;
+  const visibleDetected = showAllDetected ? allDetected : allDetected.slice(0, DETECTED_CAP);
+  const hiddenDetectedCount = Math.max(0, allDetected.length - DETECTED_CAP);
+  const hasDetected = allDetected.length > 0;
 
   const liveProviders = providers.filter(profileSupportsLive);
   const sttProviders = providers.filter(profileSupportsStt);
@@ -998,7 +1057,7 @@ export function ProviderPanel({
 
       {open && (
         <div id={bodyId} className="mt-2.5 space-y-2.5">
-          {/* Auto-detected local CLIs, engines, and env vars */}
+          {/* Auto-detected local CLIs, engines, and env vars (compact, capped to 3 by default) */}
           {hasDetected && (
             <div className="space-y-1.5 rounded-lg border border-white/10 bg-white/[0.02] p-2">
               <div className="flex items-center justify-between gap-2">
@@ -1006,114 +1065,121 @@ export function ProviderPanel({
                   <Terminal aria-hidden="true" className="h-3 w-3 text-slate-400" />
                   {t('models.detectedBanner')}
                 </span>
-                <button
-                  type="button"
-                  disabled={scanning}
-                  onClick={onScan}
-                  className="flex items-center gap-1 text-[9px] text-slate-400 hover:text-slate-200"
-                >
-                  <RefreshCw
-                    aria-hidden="true"
-                    className={`h-2.5 w-2.5 ${scanning ? 'animate-spin' : ''}`}
-                  />
-                  {t('models.scan')}
-                </button>
+                {hiddenDetectedCount > 0 && (
+                  <button
+                    type="button"
+                    aria-expanded={showAllDetected}
+                    onClick={() => setShowAllDetected((v) => !v)}
+                    className="text-[9px] text-slate-400 hover:text-slate-200"
+                  >
+                    {showAllDetected
+                      ? t('hud.collapse')
+                      : t('models.showMoreDetected', { count: hiddenDetectedCount })}
+                  </button>
+                )}
               </div>
               <div className="space-y-1">
-                {newCliTools.map((cli) => {
-                  const blockedByLocal = keepLocal;
-                  return (
-                    <div
-                      key={cli.preset_id}
-                      className="flex items-center justify-between gap-2 rounded-md border border-white/10 bg-white/[0.03] px-2.5 py-1.5"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <span className="truncate text-[10px] font-medium text-slate-100">
-                            {cli.name}
-                          </span>
-                          <span className="shrink-0 rounded border border-white/10 px-1 py-0.5 text-[8px] text-slate-400">
-                            {t('models.badgeCli')}
-                          </span>
+                {visibleDetected.map((entry) => {
+                  if (entry.kind === 'cli') {
+                    const cli = entry.cli;
+                    const blockedByLocal = keepLocal;
+                    return (
+                      <div
+                        key={entry.key}
+                        className="flex items-center justify-between gap-2 rounded-md border border-white/10 bg-white/[0.03] px-2.5 py-1.5"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate text-[10px] font-medium text-slate-100">
+                              {cli.name}
+                            </span>
+                            <span className="shrink-0 rounded border border-white/10 px-1 py-0.5 text-[8px] text-slate-400">
+                              {t('models.badgeCli')}
+                            </span>
+                          </div>
+                          {cli.version && (
+                            <p className="truncate font-mono text-[9px] text-slate-500">
+                              {cli.version}
+                            </p>
+                          )}
                         </div>
-                        {cli.version && (
-                          <p className="truncate font-mono text-[9px] text-slate-500">
-                            {cli.version}
-                          </p>
+                        {cli.authenticated ? (
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <span className="text-[9px] text-slate-500">
+                              {t('models.cliSignedIn')}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={quickBusy || blockedByLocal}
+                              title={blockedByLocal ? t('models.blockedKeepLocal') : undefined}
+                              onClick={() => void handleQuickEnableCli(cli)}
+                              className="shrink-0 rounded-md border border-white/20 bg-white/10 px-2.5 py-1 text-[9px] font-medium text-slate-100 hover:bg-white/15 disabled:opacity-40"
+                            >
+                              {t('models.enableCli')}
+                            </button>
+                          </div>
+                        ) : (
+                          <span
+                            title={cliLoginCommandForTool(cli.tool)}
+                            className="shrink-0 rounded border border-white/10 bg-white/[0.03] px-1.5 py-0.5 text-[9px] text-slate-400"
+                          >
+                            {t('models.cliNeedsLogin')}
+                          </span>
                         )}
                       </div>
-                      {cli.authenticated ? (
-                        <div className="flex shrink-0 items-center gap-1.5">
-                          <span className="text-[9px] text-slate-500">
-                            {t('models.cliSignedIn')}
+                    );
+                  }
+                  if (entry.kind === 'local') {
+                    const eng = entry.eng;
+                    return (
+                      <div
+                        key={entry.key}
+                        className="flex items-center justify-between gap-2 rounded-md border border-white/10 bg-white/[0.03] px-2.5 py-1.5"
+                      >
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="truncate text-[10px] font-medium text-slate-100">
+                            {eng.name}
                           </span>
-                          <button
-                            type="button"
-                            disabled={quickBusy || blockedByLocal}
-                            title={blockedByLocal ? t('models.blockedKeepLocal') : undefined}
-                            onClick={() => void handleQuickEnableCli(cli)}
-                            className="shrink-0 rounded-md border border-white/20 bg-white/10 px-2.5 py-1 text-[9px] font-medium text-slate-100 hover:bg-white/15 disabled:opacity-40"
-                          >
-                            {t('models.enableCli')}
-                          </button>
+                          <span className="shrink-0 font-mono text-[9px] text-slate-500">
+                            {eng.models.length}
+                          </span>
                         </div>
-                      ) : (
-                        <span
-                          title={cliLoginCommandForTool(cli.tool)}
-                          className="shrink-0 rounded border border-white/10 bg-white/[0.03] px-1.5 py-0.5 text-[9px] text-slate-400"
+                        <button
+                          type="button"
+                          disabled={quickBusy}
+                          onClick={() => void handleQuickEnableLocal(eng)}
+                          className="shrink-0 rounded-md border border-white/20 bg-white/10 px-2.5 py-1 text-[9px] font-medium text-slate-100 hover:bg-white/15 disabled:opacity-40"
                         >
-                          {t('models.cliNeedsLogin')}
+                          {t('models.enableCli')}
+                        </button>
+                      </div>
+                    );
+                  }
+                  const { hint, preset } = entry;
+                  return (
+                    <div
+                      key={entry.key}
+                      className="flex items-center justify-between gap-2 rounded-md border border-white/10 bg-white/[0.03] px-2.5 py-1.5"
+                    >
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="truncate text-[10px] font-medium text-slate-100">
+                          {preset.name}
                         </span>
-                      )}
+                        <span className="truncate font-mono text-[9px] text-slate-500">
+                          {hint.env_var}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={quickBusy || (keepLocal && !preset.is_local)}
+                        onClick={() => void handleQuickEnableEnv(preset)}
+                        className="shrink-0 rounded-md border border-white/20 bg-white/10 px-2.5 py-1 text-[9px] font-medium text-slate-100 hover:bg-white/15 disabled:opacity-40"
+                      >
+                        {t('models.enableCli')}
+                      </button>
                     </div>
                   );
                 })}
-                {newLocalEngines.map((eng) => (
-                  <div
-                    key={eng.preset_id}
-                    className="flex items-center justify-between gap-2 rounded-md border border-white/10 bg-white/[0.03] px-2.5 py-1.5"
-                  >
-                    <div className="flex min-w-0 items-center gap-1.5">
-                      <span className="truncate text-[10px] font-medium text-slate-100">
-                        {eng.name}
-                      </span>
-                      <span className="shrink-0 font-mono text-[9px] text-slate-500">
-                        {eng.models.length}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={quickBusy}
-                      onClick={() => void handleQuickEnableLocal(eng)}
-                      className="shrink-0 rounded-md border border-white/20 bg-white/10 px-2.5 py-1 text-[9px] font-medium text-slate-100 hover:bg-white/15 disabled:opacity-40"
-                    >
-                      {t('models.enableCli')}
-                    </button>
-                  </div>
-                ))}
-                {newEnvHints.map(({ hint, preset }) => (
-                  <div
-                    key={hint.preset_id}
-                    className="flex items-center justify-between gap-2 rounded-md border border-white/10 bg-white/[0.03] px-2.5 py-1.5"
-                  >
-                    <div className="flex min-w-0 items-center gap-1.5">
-                      <span className="truncate text-[10px] font-medium text-slate-100">
-                        {preset.name}
-                      </span>
-                      <span className="truncate font-mono text-[9px] text-slate-500">
-                        {hint.env_var}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={quickBusy || (keepLocal && !preset.is_local)}
-                      onClick={() => void handleQuickEnableEnv(preset)}
-                      className="shrink-0 rounded-md border border-white/20 bg-white/10 px-2.5 py-1 text-[9px] font-medium text-slate-100 hover:bg-white/15 disabled:opacity-40"
-                    >
-                      {t('models.enableCli')}
-                    </button>
-                  </div>
-                ))}
               </div>
             </div>
           )}
@@ -1670,6 +1736,35 @@ export function ProviderPanel({
               <span>{t('models.advancedSettings')}</span>
             </summary>
             <div className="space-y-3 border-t border-white/10 p-2.5">
+              {/* Auto-scan interval (single quiet row inside Advanced Settings) */}
+              {onSetScanInterval && (
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor={`${bodyId}-scan-interval`} className="text-[10px] text-slate-300">
+                    {t('models.scanInterval')}
+                  </label>
+                  <select
+                    id={`${bodyId}-scan-interval`}
+                    disabled={scanIntervalBusy}
+                    value={scanIntervalMins}
+                    onChange={(e) => {
+                      const next = Number(e.target.value);
+                      setScanIntervalBusy(true);
+                      setError(null);
+                      void onSetScanInterval(next)
+                        .catch((err) => setError(String(err)))
+                        .finally(() => setScanIntervalBusy(false));
+                    }}
+                    className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[10px] text-slate-100 disabled:opacity-50"
+                  >
+                    <option value={0}>{t('models.scanInterval.manual')}</option>
+                    <option value={30}>{t('models.scanInterval.30m')}</option>
+                    <option value={60}>{t('models.scanInterval.1h')}</option>
+                    <option value={360}>{t('models.scanInterval.6h')}</option>
+                    <option value={1440}>{t('models.scanInterval.24h')}</option>
+                  </select>
+                </div>
+              )}
+
               {/* Role Routing */}
               {providers.length > 0 && (
                 <div className="space-y-1.5">

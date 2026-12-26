@@ -382,3 +382,31 @@ export function probeStageLabel(stage: ProbeStage): string {
       return 'TIMEOUT';
   }
 }
+
+export const MODEL_SCAN_INTERVALS = [0, 30, 60, 360, 1440] as const;
+export type ModelScanInterval = (typeof MODEL_SCAN_INTERVALS)[number];
+
+const MAX_SET_TIMEOUT_MS = 2_147_000_000;
+
+export function shouldAutoScanModels(
+  scannedAtMs: number | null | undefined,
+  intervalMins: number,
+  nowMs = Date.now(),
+): boolean {
+  if (!Number.isFinite(intervalMins) || intervalMins <= 0) return false;
+  if (scannedAtMs == null || !Number.isFinite(scannedAtMs) || scannedAtMs <= 0) return true;
+  return nowMs - scannedAtMs >= intervalMins * 60_000;
+}
+
+export function nextAutoScanDelayMs(
+  scannedAtMs: number | null | undefined,
+  intervalMins: number,
+  nowMs = Date.now(),
+): number | null {
+  if (!Number.isFinite(intervalMins) || intervalMins <= 0) return null;
+  if (scannedAtMs == null || !Number.isFinite(scannedAtMs) || scannedAtMs <= 0) return 0;
+  const elapsed = Math.max(0, nowMs - scannedAtMs);
+  const remaining = intervalMins * 60_000 - elapsed;
+  if (remaining <= 0) return 0;
+  return Math.min(MAX_SET_TIMEOUT_MS, Math.ceil(remaining));
+}

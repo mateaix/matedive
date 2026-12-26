@@ -24,6 +24,9 @@ use tauri::{State, WebviewWindow};
 /// calls cannot lose updates or desync `settings.json` from active runtime slots.
 static HUB_MUTATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Serializes local CLI/engine discovery sweeps so concurrent calls reuse fresh cache.
+static DISCOVERY_SCAN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ProviderProfileView {
     pub id: String,
@@ -61,6 +64,8 @@ pub struct ModelHubState {
     pub keep_local: bool,
     pub allowed_providers: Option<Vec<String>>,
     pub budget: BudgetStatus,
+    pub scan_interval_mins: u32,
+    pub last_discovery: Option<DiscoveryReport>,
 }
 
 const MIN_BUDGET_MICRO_USD: u64 = 10_000; // $0.01
@@ -180,11 +185,42 @@ pub struct ApplyRoutesResult {
     pub live: LiveUiStatus,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DiscoveryReport {
+    #[serde(default)]
     pub local_engines: Vec<LocalEngineDiscovery>,
+    #[serde(default)]
     pub cli_tools: Vec<CliToolDiscovery>,
+    #[serde(default)]
     pub env_presets: Vec<EnvPresetHint>,
+    #[serde(default)]
+    pub scanned_at_ms: u64,
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn is_discovery_cache_fresh(
+    cached: Option<&DiscoveryReport>,
+    interval_mins: u32,
+    now_ms: u64,
+) -> bool {
+    let Some(report) = cached else {
+        return false;
+    };
+    if interval_mins == 0 {
+        // Manual-only mode always reuses whatever cache exists on disk/memory until force=true.
+        return true;
+    }
+    if report.scanned_at_ms == 0 {
+        return false;
+    }
+    let ttl_ms = u64::from(interval_mins).saturating_mul(60_000);
+    now_ms.saturating_sub(report.scanned_at_ms) < ttl_ms
 }
 
 pub struct StartupRoutes {
@@ -434,10 +470,11 @@ fn current_budget_status(state: &AppState) -> BudgetStatus {
 async fn current_hub_state(state: &AppState) -> ModelHubState {
     let keep_local = state.session.keep_local();
     let policy = dive_governance::PolicyEngine::effective_policy(&*state.session.governance).await;
-    let (providers, routes) = {
+    let (providers, routes, scan_interval_mins) = {
         let s = state.settings.lock();
-        (s.providers.clone(), s.routes.clone())
+        (s.providers.clone(), s.routes.clone(), s.model_scan_interval_mins)
     };
+    let last_discovery = state.discovery_cache.lock().clone();
     ModelHubState {
         presets: PROVIDER_PRESETS,
         providers: providers.iter().map(profile_to_view).collect(),
@@ -446,6 +483,8 @@ async fn current_hub_state(state: &AppState) -> ModelHubState {
         keep_local,
         allowed_providers: policy.allowed_providers,
         budget: current_budget_status(state),
+        scan_interval_mins,
+        last_discovery,
     }
 }
 
@@ -878,11 +917,68 @@ pub async fn get_model_hub_state(
 }
 
 #[tauri::command]
-pub async fn discover_local_models(window: WebviewWindow) -> Result<DiscoveryReport, String> {
+pub async fn discover_local_models(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> Result<DiscoveryReport, String> {
     require_window(&window, "main")?;
+    let force_scan = force.unwrap_or(false);
+    let interval_mins = state.settings.lock().model_scan_interval_mins;
+    let cached = state.discovery_cache.lock().clone();
+    if !force_scan {
+        if let Some(ref rep) = cached
+            && is_discovery_cache_fresh(Some(rep), interval_mins, now_unix_ms())
+        {
+            return Ok(rep.clone());
+        }
+        if interval_mins == 0 {
+            return Ok(cached.unwrap_or_default());
+        }
+    }
+    let _scan_guard = DISCOVERY_SCAN_LOCK.lock().await;
+    if !force_scan {
+        let interval_mins = state.settings.lock().model_scan_interval_mins;
+        let cached = state.discovery_cache.lock().clone();
+        if let Some(ref rep) = cached
+            && is_discovery_cache_fresh(Some(rep), interval_mins, now_unix_ms())
+        {
+            return Ok(rep.clone());
+        }
+        if interval_mins == 0 {
+            return Ok(cached.unwrap_or_default());
+        }
+    }
     let (local_engines, cli_tools) = tokio::join!(discover_local_engines(), discover_local_clis());
     let env_presets = detect_env_presets();
-    Ok(DiscoveryReport { local_engines, cli_tools, env_presets })
+    let report =
+        DiscoveryReport { local_engines, cli_tools, env_presets, scanned_at_ms: now_unix_ms() };
+    *state.discovery_cache.lock() = Some(report.clone());
+    let report_to_save = report.clone();
+    let save_res =
+        tokio::task::spawn_blocking(move || storage::save_discovery_cache(&report_to_save)).await;
+    match save_res {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => eprintln!("matedive: failed to save discovery cache: {err}"),
+        Err(err) => eprintln!("matedive: discovery cache save task failed: {err}"),
+    }
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn set_model_scan_interval(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    interval_mins: u32,
+) -> Result<ModelHubState, String> {
+    require_window(&window, "main")?;
+    let validated = storage::validate_model_scan_interval(interval_mins)?;
+    let _hub_guard = HUB_MUTATION_LOCK.lock().await;
+    let mut next = state.settings.lock().clone();
+    next.model_scan_interval_mins = validated;
+    storage::save_settings(&next)?;
+    *state.settings.lock() = next;
+    Ok(current_hub_state(&state).await)
 }
 
 #[tauri::command]
@@ -2113,5 +2209,40 @@ mod tests {
         assert_eq!(parsed[0].api_key_env, None);
         assert_eq!(parsed[0].credential_name, None);
         assert!(!parsed[0].is_local);
+    }
+
+    #[test]
+    fn discovery_cache_freshness_and_scan_interval_validation() {
+        assert_eq!(storage::validate_model_scan_interval(0).unwrap(), 0);
+        assert_eq!(storage::validate_model_scan_interval(30).unwrap(), 30);
+        assert_eq!(storage::validate_model_scan_interval(60).unwrap(), 60);
+        assert_eq!(storage::validate_model_scan_interval(360).unwrap(), 360);
+        assert_eq!(storage::validate_model_scan_interval(1440).unwrap(), 1440);
+        assert!(storage::validate_model_scan_interval(1).is_err());
+        assert!(storage::validate_model_scan_interval(999).is_err());
+
+        let rep = DiscoveryReport { scanned_at_ms: 1_000_000, ..DiscoveryReport::default() };
+        assert!(!is_discovery_cache_fresh(None, 60, 1_000_000));
+        assert!(is_discovery_cache_fresh(Some(&rep), 60, 1_000_000 + 59 * 60_000));
+        assert!(!is_discovery_cache_fresh(Some(&rep), 60, 1_000_000 + 60 * 60_000));
+        // Manual-only (0) reuses cached report indefinitely until force=true.
+        assert!(is_discovery_cache_fresh(Some(&rep), 0, 1_000_000 + 999 * 60_000));
+        // Zero timestamp never counts as fresh for timed modes.
+        let un_stamped = DiscoveryReport { scanned_at_ms: 0, ..DiscoveryReport::default() };
+        assert!(!is_discovery_cache_fresh(Some(&un_stamped), 60, 1_000_000));
+
+        // 0o600 discovery cache round-trip inside a private temp subdirectory
+        let dir =
+            std::env::temp_dir().join(format!("matedive-disc-cache-{}", uuid::Uuid::new_v4()));
+        let tmp = dir.join("discovery-cache.json");
+        storage::save_discovery_cache_to(&tmp, &rep).unwrap();
+        let loaded: DiscoveryReport = storage::load_discovery_cache_from(&tmp).unwrap();
+        assert_eq!(loaded.scanned_at_ms, 1_000_000);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&tmp).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

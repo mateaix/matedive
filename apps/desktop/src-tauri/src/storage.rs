@@ -396,6 +396,22 @@ fn default_bare_modifier_summon() -> String {
     if cfg!(target_os = "macos") { "double-option".to_string() } else { "off".to_string() }
 }
 
+pub const DEFAULT_MODEL_SCAN_INTERVAL_MINS: u32 = 60;
+pub const ALLOWED_MODEL_SCAN_INTERVALS: [u32; 5] = [0, 30, 60, 360, 1440];
+const MAX_DISCOVERY_CACHE_BYTES: usize = 128 * 1024;
+
+fn default_model_scan_interval_mins() -> u32 {
+    DEFAULT_MODEL_SCAN_INTERVAL_MINS
+}
+
+pub fn validate_model_scan_interval(mins: u32) -> Result<u32, String> {
+    if ALLOWED_MODEL_SCAN_INTERVALS.contains(&mins) {
+        Ok(mins)
+    } else {
+        Err("scan interval must be one of 0, 30, 60, 360, or 1440 minutes".to_string())
+    }
+}
+
 /// Non-secret persisted user settings. NEVER stores API keys, bearer/HMAC tokens,
 /// or `drive_consent` (Drive consent always requires explicit per-session opt-in).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -429,6 +445,8 @@ pub struct PersistedSettings {
     pub sound_cues_enabled: bool,
     #[serde(default)]
     pub custom_instructions: String,
+    #[serde(default = "default_model_scan_interval_mins")]
+    pub model_scan_interval_mins: u32,
 }
 
 impl Default for PersistedSettings {
@@ -450,6 +468,7 @@ impl Default for PersistedSettings {
             bare_modifier_summon: default_bare_modifier_summon(),
             sound_cues_enabled: default_true(),
             custom_instructions: String::new(),
+            model_scan_interval_mins: default_model_scan_interval_mins(),
         }
     }
 }
@@ -623,6 +642,36 @@ pub fn settings_path() -> Option<PathBuf> {
     data_dir().map(|d| d.join("settings.json"))
 }
 
+pub fn discovery_cache_path() -> Option<PathBuf> {
+    data_dir().map(|d| d.join("discovery-cache.json"))
+}
+
+pub fn load_discovery_cache<T: serde::de::DeserializeOwned>() -> Option<T> {
+    let path = discovery_cache_path()?;
+    load_discovery_cache_from(&path)
+}
+
+pub fn save_discovery_cache<T: Serialize>(report: &T) -> Result<(), String> {
+    let path =
+        discovery_cache_path().ok_or_else(|| "unable to resolve data directory".to_string())?;
+    save_discovery_cache_to(&path, report)
+}
+
+pub fn load_discovery_cache_from<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let Ok(Some(bytes)) =
+        dive_safety::private_fs::read_bounded_private(path, MAX_DISCOVERY_CACHE_BYTES)
+    else {
+        return None;
+    };
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub fn save_discovery_cache_to<T: Serialize>(path: &Path, report: &T) -> Result<(), String> {
+    let data = serde_json::to_vec_pretty(report)
+        .map_err(|e| format!("failed to serialize discovery cache: {e}"))?;
+    dive_safety::private_fs::write_atomic_private(path, &data, MAX_DISCOVERY_CACHE_BYTES)
+}
+
 pub fn audit_log_path() -> Option<PathBuf> {
     data_dir().map(|d| d.join("audit.jsonl"))
 }
@@ -703,6 +752,7 @@ mod tests {
             bare_modifier_summon: "double-option".into(),
             sound_cues_enabled: true,
             custom_instructions: "Prefer concise replies.".into(),
+            model_scan_interval_mins: DEFAULT_MODEL_SCAN_INTERVAL_MINS,
         };
         save_settings_to(&path, &settings).unwrap();
         let raw = std::fs::read_to_string(&path).unwrap();
@@ -719,6 +769,17 @@ mod tests {
 
         assert_eq!(load_settings_from(&path), settings);
         assert!(held_journal_dir().is_some_and(|p| p.ends_with("MateDive/held_journal")));
+
+        // Legacy JSON omitting `model_scan_interval_mins` deserializes cleanly under `deny_unknown_fields`.
+        let legacy_json =
+            r#"{"locale":"en","keep_local":false,"provider":null,"stt":null,"live":null}"#;
+        let legacy: PersistedSettings = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.model_scan_interval_mins, DEFAULT_MODEL_SCAN_INTERVAL_MINS);
+
+        // Backward-compat: legacy settings.json omitting model_scan_interval_mins defaults to 60.
+        let legacy_json = r#"{"keep_local":false,"providers":[],"routes":{"brain":{"type":"disabled"},"live":{"type":"disabled"},"stt":{"type":"disabled"},"decider":{"type":"local"}}}"#;
+        let legacy_parsed: PersistedSettings = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy_parsed.model_scan_interval_mins, DEFAULT_MODEL_SCAN_INTERVAL_MINS);
 
         // Legacy migration synthesizes profiles + routes without losing config or writing keys.
         let mut migrated = settings.clone();

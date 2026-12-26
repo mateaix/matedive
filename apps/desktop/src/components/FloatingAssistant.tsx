@@ -20,6 +20,7 @@ import {
   type DialogResultKind,
 } from '../lib/dialogResult';
 import type { OutputActionSpec } from '../lib/errorGuide';
+import { nextAutoScanDelayMs, shouldAutoScanModels } from '../lib/modelHub';
 import {
   clampPillAlertHeight,
   clampPillResultHeight,
@@ -178,7 +179,7 @@ export function FloatingAssistant() {
   const [running, setRunning] = useState(false);
   const [liveProgress, setLiveProgress] = useState<LiveProgress | null>(null);
   const firstConnectionRef = useRef(true);
-  const autoScannedRef = useRef(false);
+  const autoScanAttemptedAtRef = useRef<number | null>(null);
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
   const [history, setHistory] = useState<RunHistoryEntry[]>([]);
   const [appNotes, setAppNotes] = useState<Record<string, AppNote[]>>({});
@@ -442,6 +443,12 @@ export function FloatingAssistant() {
       setWindows(w);
       setProviderStatus(pv);
       setHubState(hub);
+      if (hub.last_discovery && (hub.last_discovery.scanned_at_ms ?? 0) > 0) {
+        const cached = hub.last_discovery;
+        setDiscovery((prev) =>
+          !prev || (cached.scanned_at_ms ?? 0) >= (prev.scanned_at_ms ?? 0) ? cached : prev,
+        );
+      }
       setVoiceStatus(vs);
       setLiveStatus(lv);
       setControlStatus(cp);
@@ -1041,9 +1048,6 @@ export function FloatingAssistant() {
     } catch (err) {
       const msg = String(err);
       showError(msg, trimmed);
-      if (msg.toLowerCase().includes('no model provider configured') && !discovery) {
-        void handleScanModels();
-      }
       if (!msg.includes('already active')) {
         setVisualState('error');
       }
@@ -1062,38 +1066,84 @@ export function FloatingAssistant() {
 
   const applyRoutesResult = (res: ApplyRoutesResult) => {
     setHubState(res.hub);
+    if (res.hub.last_discovery && (res.hub.last_discovery.scanned_at_ms ?? 0) > 0) {
+      const cached = res.hub.last_discovery;
+      setDiscovery((prev) =>
+        !prev || (cached.scanned_at_ms ?? 0) >= (prev.scanned_at_ms ?? 0) ? cached : prev,
+      );
+    }
     setProviderStatus(res.provider);
     setVoiceStatus(res.voice);
     setLiveStatus(res.live);
   };
 
-  const handleScanModels = useCallback(async () => {
+  const handleScanModels = useCallback(async (force = false) => {
     if (!isTauriHost() || scanBusyRef.current) return;
     scanBusyRef.current = true;
     setScanningModels(true);
     try {
-      const report = await invoke<DiscoveryReport>('discover_local_models');
-      setDiscovery(report);
+      const report = await invoke<DiscoveryReport>('discover_local_models', { force });
+      const stamped = (report.scanned_at_ms ?? 0) > 0;
+      if (force || stamped) {
+        setDiscovery(report);
+        setHubState((prev) => (prev ? { ...prev, last_discovery: report } : prev));
+      }
+      if (stamped) {
+        autoScanAttemptedAtRef.current = null;
+      } else {
+        autoScanAttemptedAtRef.current = Date.now();
+      }
     } catch {
-      // Non-fatal: discovery is best-effort.
+      // Non-fatal: back off automatic retries until the next interval window.
+      autoScanAttemptedAtRef.current = Date.now();
     } finally {
       scanBusyRef.current = false;
       setScanningModels(false);
     }
   }, []);
 
+  const handleSetScanInterval = useCallback(async (intervalMins: number) => {
+    if (!isTauriHost()) return;
+    const next = await invoke<ModelHubState>('set_model_scan_interval', { intervalMins });
+    autoScanAttemptedAtRef.current = null;
+    setHubState((prev) => {
+      const prevDisc = prev?.last_discovery;
+      const nextDisc = next.last_discovery;
+      const bestDisc =
+        prevDisc && (!nextDisc || (prevDisc.scanned_at_ms ?? 0) > (nextDisc.scanned_at_ms ?? 0))
+          ? prevDisc
+          : nextDisc;
+      return { ...next, last_discovery: bestDisc };
+    });
+  }, []);
+
+  const scanIntervalMins = hubState?.scan_interval_mins ?? 60;
+  const lastDiscoveryScannedAtMs =
+    discovery?.scanned_at_ms ?? hubState?.last_discovery?.scanned_at_ms ?? null;
+  const hasHubState = hubState !== null;
+
   useEffect(() => {
-    if (
-      expanded &&
-      hubState !== null &&
-      hubState.providers.length === 0 &&
-      !discovery &&
-      !autoScannedRef.current
-    ) {
-      autoScannedRef.current = true;
-      void handleScanModels();
+    if (!attached || !isTauriHost() || !hasHubState) return;
+    if (!Number.isFinite(scanIntervalMins) || scanIntervalMins <= 0) return;
+
+    const effectiveScannedAt = Math.max(
+      lastDiscoveryScannedAtMs ?? 0,
+      autoScanAttemptedAtRef.current ?? 0,
+    );
+    const referenceMs = effectiveScannedAt > 0 ? effectiveScannedAt : null;
+
+    if (shouldAutoScanModels(referenceMs, scanIntervalMins)) {
+      void handleScanModels(false);
+      return;
     }
-  }, [expanded, hubState, discovery, handleScanModels]);
+
+    const delay = nextAutoScanDelayMs(referenceMs, scanIntervalMins);
+    if (delay === null) return;
+    const timer = window.setTimeout(() => {
+      void handleScanModels(false);
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [attached, hasHubState, scanIntervalMins, lastDiscoveryScannedAtMs, handleScanModels]);
 
   const handleUpsertProfile = async (
     input: UpsertProviderInput,
@@ -1895,7 +1945,6 @@ export function FloatingAssistant() {
               setDeckTab('settings');
               providerOpenRef.current = true;
               setProviderOpen(true);
-              if (!discovery) void handleScanModels();
             }
           },
         }
@@ -2058,7 +2107,6 @@ export function FloatingAssistant() {
                   setDeckTab('settings');
                   providerOpenRef.current = true;
                   setProviderOpen(true);
-                  if (!discovery) void handleScanModels();
                 }}
                 onDraft={(text) => {
                   setPrompt(text);
@@ -2125,13 +2173,14 @@ export function FloatingAssistant() {
             const next = !providerOpenRef.current;
             providerOpenRef.current = next;
             setProviderOpen(next);
-            if (next && !discovery) void handleScanModels();
           }}
           status={providerStatus}
           hub={hubState}
           discovery={discovery}
           scanning={scanningModels}
-          onScan={() => void handleScanModels()}
+          onScan={() => void handleScanModels(true)}
+          scanIntervalMins={scanIntervalMins}
+          onSetScanInterval={handleSetScanInterval}
           onUpsert={handleUpsertProfile}
           onDelete={handleDeleteProfile}
           onSetRoutes={handleSetRoutes}
@@ -2168,7 +2217,6 @@ export function FloatingAssistant() {
             setVoiceOpen(false);
             providerOpenRef.current = true;
             setProviderOpen(true);
-            if (!discovery) void handleScanModels();
           }}
           t={t}
         />
@@ -2204,7 +2252,6 @@ export function FloatingAssistant() {
             setLiveOpen(false);
             providerOpenRef.current = true;
             setProviderOpen(true);
-            if (!discovery) void handleScanModels();
           }}
           t={t}
         />

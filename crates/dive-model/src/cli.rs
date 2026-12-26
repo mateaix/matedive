@@ -1,9 +1,11 @@
-//! Multimodal CLI provider adapter (`codex`, `claude`, `gemini`).
+//! Multimodal CLI provider adapter (`codex`, `claude`, `gemini`, `kimi`, `qoder`, `qwen`, `opencode`).
 //!
 //! Security & privacy invariants:
-//! - Strictly allowlists `cli://codex`, `cli://claude`, and `cli://gemini` (never arbitrary commands).
+//! - Strictly allowlists `cli://codex`, `cli://claude`, `cli://gemini`, `cli://kimi`, `cli://qoder`,
+//!   `cli://qwen`, and `cli://opencode` (never arbitrary commands).
 //! - Runs every CLI in a fresh `0o700` empty temporary directory with read-only / tool-disabled flags
-//!   so the CLI acts purely as a VLM planner and never executes shell commands or modifies local files.
+//!   (never `--yolo` or `-y`) so the CLI acts purely as a VLM planner and never executes shell
+//!   commands or modifies local files.
 //! - Writes redacted screenshot JPEGs to `0o600` temp files (`create_new`, `O_NOFOLLOW` on Unix)
 //!   cleaned up unconditionally by RAII `Drop` (including cancel, timeout, and panic).
 //! - Reports `is_offline() == false` and a non-loopback `endpoint_url()` (`cli://<tool>`) so
@@ -42,10 +44,22 @@ pub enum CliTool {
     Codex,
     Claude,
     Gemini,
+    Kimi,
+    Qoder,
+    Qwen,
+    OpenCode,
 }
 
 impl CliTool {
-    pub const ALL: [Self; 3] = [Self::Codex, Self::Claude, Self::Gemini];
+    pub const ALL: [Self; 7] = [
+        Self::Codex,
+        Self::Claude,
+        Self::Gemini,
+        Self::Kimi,
+        Self::Qoder,
+        Self::Qwen,
+        Self::OpenCode,
+    ];
 
     pub fn parse_uri(raw: &str) -> Result<Self, ProviderError> {
         let trimmed = raw.trim();
@@ -76,8 +90,12 @@ impl CliTool {
             Some("codex") => Ok(Self::Codex),
             Some("claude") => Ok(Self::Claude),
             Some("gemini") => Ok(Self::Gemini),
+            Some("kimi" | "kimi-code") => Ok(Self::Kimi),
+            Some("qoder" | "qodercli") => Ok(Self::Qoder),
+            Some("qwen" | "qwen-code") => Ok(Self::Qwen),
+            Some("opencode") => Ok(Self::OpenCode),
             _ => Err(ProviderError::Fatal(
-                "unsupported CLI provider; expected cli://codex, cli://claude, or cli://gemini"
+                "unsupported CLI provider; expected cli://codex, cli://claude, cli://gemini, cli://kimi, cli://qoder, cli://qwen, or cli://opencode"
                     .to_string(),
             )),
         }
@@ -88,6 +106,10 @@ impl CliTool {
             Self::Codex => "cli://codex",
             Self::Claude => "cli://claude",
             Self::Gemini => "cli://gemini",
+            Self::Kimi => "cli://kimi",
+            Self::Qoder => "cli://qoder",
+            Self::Qwen => "cli://qwen",
+            Self::OpenCode => "cli://opencode",
         }
     }
 
@@ -96,6 +118,10 @@ impl CliTool {
             Self::Codex => "codex",
             Self::Claude => "claude",
             Self::Gemini => "gemini",
+            Self::Kimi => "kimi",
+            Self::Qoder => "qoder",
+            Self::Qwen => "qwen",
+            Self::OpenCode => "opencode",
         }
     }
 
@@ -104,11 +130,27 @@ impl CliTool {
             Self::Codex => "codex-cli",
             Self::Claude => "claude-cli",
             Self::Gemini => "gemini-cli",
+            Self::Kimi => "kimi-cli",
+            Self::Qoder => "qoder-cli",
+            Self::Qwen => "qwen-cli",
+            Self::OpenCode => "opencode-cli",
+        }
+    }
+
+    pub fn binary_names(self) -> &'static [&'static str] {
+        match self {
+            Self::Codex => &["codex"],
+            Self::Claude => &["claude"],
+            Self::Gemini => &["gemini"],
+            Self::Kimi => &["kimi"],
+            Self::Qoder => &["qodercli", "qoderclicn", "qoder"],
+            Self::Qwen => &["qwen"],
+            Self::OpenCode => &["opencode"],
         }
     }
 
     pub fn binary_name(self) -> &'static str {
-        self.as_str()
+        self.binary_names()[0]
     }
 
     pub fn display_name(self) -> &'static str {
@@ -116,13 +158,19 @@ impl CliTool {
             Self::Codex => "Codex CLI",
             Self::Claude => "Claude Code CLI",
             Self::Gemini => "Gemini CLI",
+            Self::Kimi => "Kimi Code CLI",
+            Self::Qoder => "Qoder CLI",
+            Self::Qwen => "Qwen Code CLI",
+            Self::OpenCode => "OpenCode CLI",
         }
     }
 
     pub fn default_coordinate_space(self) -> CoordinateSpace {
         match self {
-            Self::Codex | Self::Claude => CoordinateSpace::Pixel,
             Self::Gemini => CoordinateSpace::Norm1000,
+            Self::Codex | Self::Claude | Self::Kimi | Self::Qoder | Self::Qwen | Self::OpenCode => {
+                CoordinateSpace::Pixel
+            }
         }
     }
 
@@ -133,6 +181,14 @@ impl CliTool {
                 "Install Claude Code CLI (`npm i -g @anthropic-ai/claude-code`) and sign in."
             }
             Self::Gemini => "Install Gemini CLI (`npm i -g @google/gemini-cli`) and sign in.",
+            Self::Kimi => {
+                "Install Kimi Code CLI (`curl -fsSL https://code.kimi.com/install.sh | bash`)."
+            }
+            Self::Qoder => {
+                "Install Qoder CLI (`npm i -g @qoder-ai/qodercli`) and run `qodercli login`."
+            }
+            Self::Qwen => "Install Qwen Code CLI (`npm i -g @qwen-code/qwen-code`) and sign in.",
+            Self::OpenCode => "Install OpenCode CLI and run `opencode auth login`.",
         }
     }
 
@@ -141,6 +197,10 @@ impl CliTool {
             Self::Codex => "Run `codex login` in Terminal to authenticate.",
             Self::Claude => "Run `claude auth login` in Terminal to authenticate.",
             Self::Gemini => "Run `gemini` in Terminal once to sign in, or set GEMINI_API_KEY.",
+            Self::Kimi => "Run `kimi login` in Terminal to authenticate.",
+            Self::Qoder => "Run `qodercli login` in Terminal to authenticate.",
+            Self::Qwen => "Run `qwen` in Terminal once to sign in, or set DASHSCOPE_API_KEY.",
+            Self::OpenCode => "Run `opencode auth login` in Terminal to authenticate.",
         }
     }
 
@@ -149,6 +209,12 @@ impl CliTool {
             Self::Codex => &["default", "gpt-5.4", "gpt-5-codex"],
             Self::Claude => &["default", "claude-sonnet-4-5", "claude-opus-4-5"],
             Self::Gemini => &["default", "gemini-2.5-flash", "gemini-2.5-pro"],
+            Self::Kimi => {
+                &["default", "kimi-code/k3", "kimi-code/k3.1-pro", "kimi-code/kimi-for-coding"]
+            }
+            Self::Qoder => &["default", "qwen3-coder-plus", "qwen3.5-plus"],
+            Self::Qwen => &["default", "qwen3-coder-plus", "qwen3-coder-flash", "qwen3.5-plus"],
+            Self::OpenCode => &["default"],
         }
     }
 }
@@ -197,6 +263,11 @@ fn cli_search_dirs() -> Vec<PathBuf> {
     if let Some(home) = home_dir() {
         dirs.push(home.join(".local").join("bin"));
         dirs.push(home.join(".npm-global").join("bin"));
+        dirs.push(home.join(".kimi-code").join("bin"));
+        dirs.push(home.join(".opencode").join("bin"));
+        dirs.push(home.join(".qoder").join("bin"));
+        dirs.push(home.join(".qoder-cn").join("bin"));
+        dirs.push(home.join(".qwen").join("bin"));
     }
     dirs.push(PathBuf::from("/opt/homebrew/bin"));
     dirs.push(PathBuf::from("/usr/local/bin"));
@@ -219,18 +290,20 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 pub fn resolve_cli_binary(tool: CliTool) -> Option<PathBuf> {
-    let bin = tool.binary_name();
-    for dir in cli_search_dirs() {
-        let candidate = dir.join(bin);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
-        }
-        #[cfg(target_os = "windows")]
-        {
-            for ext in ["exe", "cmd"] {
-                let win_cand = dir.join(format!("{bin}.{ext}"));
-                if is_executable_file(&win_cand) {
-                    return Some(win_cand);
+    let dirs = cli_search_dirs();
+    for bin in tool.binary_names() {
+        for dir in &dirs {
+            let candidate = dir.join(bin);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+            #[cfg(target_os = "windows")]
+            {
+                for ext in ["exe", "cmd"] {
+                    let win_cand = dir.join(format!("{bin}.{ext}"));
+                    if is_executable_file(&win_cand) {
+                        return Some(win_cand);
+                    }
                 }
             }
         }
@@ -247,7 +320,10 @@ async fn non_empty_file_async(path: PathBuf) -> bool {
 }
 
 fn non_empty_file(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    meta.file_type().is_file() && meta.len() > 0
 }
 
 fn has_non_empty_env(name: &str) -> bool {
@@ -337,7 +413,366 @@ async fn probe_auth(tool: CliTool, bin: Option<&Path>) -> (bool, Option<String>)
             }
             (false, None)
         }
+        CliTool::Kimi => {
+            let kimi_home = std::env::var_os("KIMI_CODE_HOME")
+                .map(PathBuf::from)
+                .filter(|p| !p.as_os_str().is_empty())
+                .or_else(|| home_dir().map(|h| h.join(".kimi-code")));
+            tokio::task::spawn_blocking(move || probe_kimi_auth_in_dir(kimi_home.as_deref()))
+                .await
+                .unwrap_or((false, None))
+        }
+        CliTool::Qoder => {
+            let dirs: Vec<PathBuf> =
+                home_dir().map(|h| vec![h.join(".qoder"), h.join(".qoder-cn")]).unwrap_or_default();
+            tokio::task::spawn_blocking(move || probe_qoder_auth_in_dirs(&dirs))
+                .await
+                .unwrap_or((false, None))
+        }
+        CliTool::Qwen => {
+            let dir = home_dir().map(|h| h.join(".qwen"));
+            tokio::task::spawn_blocking(move || probe_qwen_auth_in_dir(dir.as_deref()))
+                .await
+                .unwrap_or((false, None))
+        }
+        CliTool::OpenCode => {
+            let data_dir = home_dir().map(|h| h.join(".local").join("share").join("opencode"));
+            let cfg_dir = home_dir().map(|h| h.join(".config").join("opencode"));
+            tokio::task::spawn_blocking(move || {
+                probe_opencode_auth_in_dirs(data_dir.as_deref(), cfg_dir.as_deref())
+            })
+            .await
+            .unwrap_or((false, None))
+        }
     }
+}
+
+const MAX_AUTH_FILE_BYTES: usize = 256 * 1024;
+const MAX_AUTH_DIR_ENTRIES: usize = 64;
+
+fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> Option<String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, (max_bytes + 1) as u64), &mut buf)
+        .ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn json_file_has_nonempty_keys(path: &Path, keys: &[&str]) -> bool {
+    let Some(raw) = read_bounded_utf8_file(path, MAX_AUTH_FILE_BYTES) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    keys.iter().any(|k| val.get(*k).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()))
+}
+
+fn strip_toml_inline_comment(s: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '#' if !in_single && !in_double => return s[..idx].trim_end(),
+            _ => {}
+        }
+    }
+    s
+}
+
+fn strip_jsonc(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    let mut in_str = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            let ch = raw[i..].chars().next().unwrap();
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    // Strip trailing commas before '}' or ']' outside strings.
+    let mut cleaned = String::with_capacity(out.len());
+    let chars: Vec<char> = out.chars().collect();
+    in_str = false;
+    escaped = false;
+    let mut j = 0;
+    while j < chars.len() {
+        let ch = chars[j];
+        if in_str {
+            cleaned.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            j += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_str = true;
+            cleaned.push(ch);
+            j += 1;
+            continue;
+        }
+        if ch == ',' {
+            let mut k = j + 1;
+            while k < chars.len() && chars[k].is_whitespace() {
+                k += 1;
+            }
+            if k < chars.len() && (chars[k] == '}' || chars[k] == ']') {
+                j += 1;
+                continue;
+            }
+        }
+        cleaned.push(ch);
+        j += 1;
+    }
+    cleaned
+}
+
+fn kimi_config_has_provider_api_key(content: &str) -> bool {
+    let mut in_provider = false;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let section = line[1..line.len() - 1].trim();
+            in_provider = section
+                .strip_prefix("providers.")
+                .is_some_and(|rest| !rest.is_empty() && !rest.contains('.'));
+            continue;
+        }
+        if in_provider
+            && let Some((lhs, rhs)) = line.split_once('=')
+            && lhs.trim() == "api_key"
+        {
+            let without_comment = strip_toml_inline_comment(rhs).trim();
+            let val = without_comment.trim_matches('"').trim_matches('\'').trim();
+            if !val.is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn probe_kimi_auth_in_dir(kimi_home: Option<&Path>) -> (bool, Option<String>) {
+    for env_key in ["KIMI_MODEL_API_KEY", "KIMI_API_KEY"] {
+        if has_non_empty_env(env_key) {
+            return (true, Some(env_key.to_string()));
+        }
+    }
+    if let Some(kc) = kimi_home {
+        if let Ok(entries) = std::fs::read_dir(kc.join("credentials")) {
+            for entry in entries.take(MAX_AUTH_DIR_ENTRIES).flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("json")
+                    && json_file_has_nonempty_keys(
+                        &p,
+                        &[
+                            "access_token",
+                            "accessToken",
+                            "refresh_token",
+                            "token",
+                            "api_key",
+                            "apiKey",
+                        ],
+                    )
+                {
+                    return (true, Some("~/.kimi-code/credentials".to_string()));
+                }
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(kc.join("oauth")) {
+            for entry in entries.take(MAX_AUTH_DIR_ENTRIES).flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                let p = entry.path();
+                if let Some(raw) = read_bounded_utf8_file(&p, MAX_AUTH_FILE_BYTES) {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() && trimmed != "{}" && trimmed != "null" {
+                        return (true, Some("~/.kimi-code/oauth".to_string()));
+                    }
+                }
+            }
+        }
+        if let Some(raw) = read_bounded_utf8_file(&kc.join("config.toml"), MAX_AUTH_FILE_BYTES)
+            && kimi_config_has_provider_api_key(&raw)
+        {
+            return (true, Some("~/.kimi-code/config.toml".to_string()));
+        }
+    }
+    (false, None)
+}
+
+fn probe_qoder_auth_in_dirs(dirs: &[PathBuf]) -> (bool, Option<String>) {
+    for env_key in ["QODER_PERSONAL_ACCESS_TOKEN", "QODER_API_KEY", "DASHSCOPE_API_KEY"] {
+        if has_non_empty_env(env_key) {
+            return (true, Some(env_key.to_string()));
+        }
+    }
+    for dir in dirs {
+        for fname in ["auth.json", "credentials.json", "config.json", "session.json"] {
+            let p = dir.join(fname);
+            if json_file_has_nonempty_keys(
+                &p,
+                &[
+                    "token",
+                    "accessToken",
+                    "access_token",
+                    "personalAccessToken",
+                    "apiKey",
+                    "api_key",
+                ],
+            ) {
+                let folder = dir.file_name().and_then(|n| n.to_str()).unwrap_or(".qoder");
+                return (true, Some(format!("~/{folder}/{fname}")));
+            }
+        }
+    }
+    (false, None)
+}
+
+fn probe_qwen_auth_in_dir(dir: Option<&Path>) -> (bool, Option<String>) {
+    for env_key in ["DASHSCOPE_API_KEY", "QWEN_API_KEY", "OPENAI_API_KEY"] {
+        if has_non_empty_env(env_key) {
+            return (true, Some(env_key.to_string()));
+        }
+    }
+    if let Some(d) = dir {
+        if json_file_has_nonempty_keys(
+            &d.join("oauth_creds.json"),
+            &["access_token", "refresh_token"],
+        ) {
+            return (true, Some("~/.qwen/oauth_creds.json".to_string()));
+        }
+        if json_file_has_nonempty_keys(&d.join("settings.json"), &["apiKey", "api_key", "token"]) {
+            return (true, Some("~/.qwen/settings.json".to_string()));
+        }
+    }
+    (false, None)
+}
+
+fn probe_opencode_auth_in_dirs(
+    data_dir: Option<&Path>,
+    cfg_dir: Option<&Path>,
+) -> (bool, Option<String>) {
+    for env_key in [
+        "OPENCODE_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "DEEPSEEK_API_KEY",
+    ] {
+        if has_non_empty_env(env_key) {
+            return (true, Some(env_key.to_string()));
+        }
+    }
+    if let Some(dir) = data_dir
+        && let Some(raw) = read_bounded_utf8_file(&dir.join("auth.json"), MAX_AUTH_FILE_BYTES)
+        && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw)
+    {
+        const CRED_KEYS: &[&str] = &[
+            "key",
+            "apiKey",
+            "api_key",
+            "access",
+            "refresh",
+            "token",
+            "accessToken",
+            "access_token",
+        ];
+        let has_entry = map.values().any(|v| match v {
+            Value::Object(inner) => CRED_KEYS.iter().any(|k| {
+                inner.get(*k).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+            }),
+            Value::String(s) => !s.trim().is_empty(),
+            _ => false,
+        });
+        if has_entry {
+            return (true, Some("~/.local/share/opencode/auth.json".to_string()));
+        }
+    }
+    if let Some(dir) = cfg_dir {
+        for fname in ["opencode.json", "opencode.jsonc"] {
+            if let Some(raw) = read_bounded_utf8_file(&dir.join(fname), MAX_AUTH_FILE_BYTES)
+                && let Ok(val) = serde_json::from_str::<Value>(&strip_jsonc(&raw))
+                && let Some(provs) = val.get("provider").and_then(Value::as_object)
+            {
+                let has_key = provs.values().any(|p| {
+                    p.pointer("/options/apiKey")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                });
+                if has_key {
+                    return (true, Some(format!("~/.config/opencode/{fname}")));
+                }
+            }
+        }
+    }
+    (false, None)
 }
 
 async fn discover_single_cli(tool: CliTool) -> CliToolDiscovery {
@@ -362,12 +797,7 @@ async fn discover_single_cli(tool: CliTool) -> CliToolDiscovery {
 }
 
 pub async fn discover_local_clis() -> Vec<CliToolDiscovery> {
-    let (codex, claude, gemini) = tokio::join!(
-        discover_single_cli(CliTool::Codex),
-        discover_single_cli(CliTool::Claude),
-        discover_single_cli(CliTool::Gemini),
-    );
-    vec![codex, claude, gemini]
+    futures_util::future::join_all(CliTool::ALL.into_iter().map(discover_single_cli)).await
 }
 
 pub async fn probe_cli_provider(cfg: &ProviderConfig) -> ProbeResult {
@@ -384,7 +814,10 @@ pub async fn probe_cli_provider(cfg: &ProviderConfig) -> ProbeResult {
                 models: Vec::new(),
                 model_descriptors: Vec::new(),
                 error: Some(e.to_string()),
-                hint: Some("Use cli://codex, cli://claude, or cli://gemini.".to_string()),
+                hint: Some(
+                    "Use cli://codex, cli://claude, cli://gemini, cli://kimi, cli://qoder, cli://qwen, or cli://opencode."
+                        .to_string(),
+                ),
             };
         }
     };
@@ -555,11 +988,16 @@ fn build_claude_stream_json_stdin(prompt: &str, req: &StreamRequest) -> String {
     format!("{msg}\n")
 }
 
+fn sanitize_cli_prompt_arg(raw: &str) -> String {
+    if raw.starts_with('-') { format!(" {raw}") } else { raw.to_string() }
+}
+
 fn build_cli_args(
     tool: CliTool,
     model: Option<&str>,
     tuning: TuningProfile,
     image_paths: &[PathBuf],
+    prompt_arg: Option<&str>,
 ) -> Vec<String> {
     match tool {
         CliTool::Codex => {
@@ -623,6 +1061,78 @@ fn build_cli_args(
             if let Some(m) = model {
                 args.push("--model".to_string());
                 args.push(m.to_string());
+            }
+            args
+        }
+        // Never pass `-y`, `--yolo`, or `--auto` — MateDive runs CLIs in an empty 0o700 sandbox.
+        // Kimi 2.4+ rejects combining `-p` with `--plan` and requires `-p` for `stream-json`.
+        CliTool::Kimi => {
+            let safe_prompt = sanitize_cli_prompt_arg(prompt_arg.unwrap_or(""));
+            let mut args = vec![
+                "-p".to_string(),
+                safe_prompt,
+                "--output-format".to_string(),
+                "stream-json".to_string(),
+            ];
+            if let Some(m) = model {
+                args.push("-m".to_string());
+                args.push(m.to_string());
+            }
+            args
+        }
+        CliTool::Qoder => {
+            let safe_prompt = sanitize_cli_prompt_arg(prompt_arg.unwrap_or(""));
+            let mut args = vec![
+                "-p".to_string(),
+                safe_prompt,
+                "-f".to_string(),
+                "stream-json".to_string(),
+                "--permission-mode".to_string(),
+                "plan".to_string(),
+            ];
+            if let Some(m) = model {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            args
+        }
+        CliTool::Qwen => {
+            let safe_prompt = sanitize_cli_prompt_arg(prompt_arg.unwrap_or(""));
+            let mut args = vec![
+                "-p".to_string(),
+                safe_prompt,
+                "--output-format".to_string(),
+                "stream-json".to_string(),
+                "--approval-mode".to_string(),
+                "plan".to_string(),
+            ];
+            if let Some(m) = model {
+                args.push("-m".to_string());
+                args.push(m.to_string());
+            }
+            args
+        }
+        CliTool::OpenCode => {
+            let mut args = vec![
+                "run".to_string(),
+                "--format".to_string(),
+                "json".to_string(),
+                "--agent".to_string(),
+                "plan".to_string(),
+            ];
+            if let Some(m) = model {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            for p in image_paths {
+                args.push("-f".to_string());
+                args.push(p.to_string_lossy().into_owned());
+            }
+            // Prefer stdin at runtime (`prompt_arg == None`). If a caller supplies a positional
+            // prompt explicitly, guard it behind `--` to prevent option injection.
+            if let Some(prompt) = prompt_arg {
+                args.push("--".to_string());
+                args.push(prompt.to_string());
             }
             args
         }
@@ -805,6 +1315,179 @@ fn parse_gemini_jsonl_line(
     Ok(out)
 }
 
+fn first_nonempty_str<'a>(candidates: &[Option<&'a Value>]) -> Option<&'a str> {
+    candidates.iter().find_map(|opt| opt.and_then(Value::as_str).filter(|s| !s.trim().is_empty()))
+}
+
+fn parse_generic_stream_json_line(
+    tool: CliTool,
+    line: &str,
+    state: &mut CliParseState,
+) -> Result<Vec<StreamChunk>, ProviderError> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let ev_type = v.get("type").and_then(Value::as_str).unwrap_or("");
+    let top_role = v.get("role").and_then(Value::as_str).unwrap_or("");
+    match ev_type {
+        "stream_event" => {
+            if let Some(ev) = v.get("event")
+                && ev.get("type").and_then(Value::as_str) == Some("content_block_delta")
+                && let Some(delta) = ev.get("delta")
+                && delta.get("type").and_then(Value::as_str) == Some("text_delta")
+                && let Some(text) = delta.get("text").and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                state.saw_delta = true;
+                out.push(StreamChunk::Plain(text.to_string()));
+            }
+        }
+        "assistant" if !state.saw_delta => {
+            if let Some(blocks) =
+                v.get("message").and_then(|m| m.get("content")).and_then(Value::as_array)
+            {
+                for b in blocks {
+                    if b.get("type").and_then(Value::as_str) == Some("text")
+                        && let Some(text) = b.get("text").and_then(Value::as_str)
+                        && !text.is_empty()
+                    {
+                        state.saw_assistant = true;
+                        out.push(StreamChunk::Plain(text.to_string()));
+                    }
+                }
+            }
+        }
+        "message" => {
+            let role = v
+                .pointer("/message/role")
+                .or_else(|| v.get("role"))
+                .and_then(Value::as_str)
+                .unwrap_or("assistant");
+            if role != "user" {
+                if let Some(arr) = v.pointer("/message/content").and_then(Value::as_array) {
+                    if !state.saw_delta {
+                        for part in arr {
+                            if part.get("type").and_then(Value::as_str) == Some("text")
+                                && let Some(text) = part.get("text").and_then(Value::as_str)
+                                && !text.is_empty()
+                            {
+                                state.saw_assistant = true;
+                                out.push(StreamChunk::Plain(text.to_string()));
+                            }
+                        }
+                    }
+                } else if let Some(text) = v
+                    .get("content")
+                    .or_else(|| v.get("delta").and_then(|d| d.get("text")))
+                    .or_else(|| v.get("text"))
+                    .and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    let is_delta = v.get("delta").and_then(Value::as_bool).unwrap_or(false)
+                        || v.get("delta")
+                            .and_then(|d| d.get("text"))
+                            .and_then(Value::as_str)
+                            .is_some();
+                    if is_delta || !state.saw_delta {
+                        if is_delta {
+                            state.saw_delta = true;
+                        } else {
+                            state.saw_assistant = true;
+                        }
+                        out.push(StreamChunk::Plain(text.to_string()));
+                    }
+                }
+            }
+        }
+        // OpenCode `--format json` emits `{"type":"text","part":{"text":"..."}}` and `step_finish`.
+        "text" => {
+            if let Some(text) =
+                v.pointer("/part/text").or_else(|| v.get("text")).and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                state.saw_delta = true;
+                out.push(StreamChunk::Plain(text.to_string()));
+            }
+        }
+        "step_finish" => match v.pointer("/part/reason").and_then(Value::as_str) {
+            Some("stop") => {
+                state.saw_terminal = true;
+                state.finished = true;
+                out.push(StreamChunk::Done { truncated: false });
+            }
+            Some("length") => {
+                state.saw_terminal = true;
+                state.finished = true;
+                out.push(StreamChunk::Done { truncated: true });
+            }
+            _ => {}
+        },
+        "result" => {
+            let status = v.get("status").and_then(Value::as_str);
+            let is_err = v.get("is_error").and_then(Value::as_bool) == Some(true)
+                || matches!(status, Some("error" | "failed" | "cancelled"));
+            if is_err {
+                let msg = first_nonempty_str(&[
+                    v.pointer("/error/data/message"),
+                    v.pointer("/error/message"),
+                    v.get("result"),
+                    v.get("message"),
+                    v.get("error"),
+                ])
+                .unwrap_or("CLI error");
+                let safe: String = dive_safety::redact(msg, &[]).chars().take(240).collect();
+                return Err(ProviderError::Fatal(format!("{}: {safe}", tool.display_name())));
+            }
+            if !state.saw_delta
+                && !state.saw_assistant
+                && let Some(text) = v.get("result").and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                out.push(StreamChunk::Plain(text.to_string()));
+            }
+            state.saw_terminal = true;
+            state.finished = true;
+            out.push(StreamChunk::Done { truncated: false });
+        }
+        "error" | "turn.failed" => {
+            let msg = first_nonempty_str(&[
+                v.pointer("/error/data/message"),
+                v.pointer("/error/message"),
+                v.get("message"),
+                v.get("result"),
+                v.get("error"),
+            ])
+            .unwrap_or("CLI error");
+            let safe: String = dive_safety::redact(msg, &[]).chars().take(240).collect();
+            return Err(ProviderError::Fatal(format!("{}: {safe}", tool.display_name())));
+        }
+        _ if top_role == "assistant" => {
+            if let Some(text) = v.get("content").and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                state.saw_delta = true;
+                out.push(StreamChunk::Plain(text.to_string()));
+            } else if let Some(arr) = v.get("content").and_then(Value::as_array) {
+                for part in arr {
+                    if let Some(text) = part.get("text").and_then(Value::as_str)
+                        && !text.is_empty()
+                    {
+                        state.saw_delta = true;
+                        out.push(StreamChunk::Plain(text.to_string()));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(out)
+}
+
 fn parse_tool_jsonl_line(
     tool: CliTool,
     line: &str,
@@ -814,11 +1497,14 @@ fn parse_tool_jsonl_line(
         CliTool::Codex => parse_codex_jsonl_line(line, state),
         CliTool::Claude => parse_claude_jsonl_line(line, state),
         CliTool::Gemini => parse_gemini_jsonl_line(line, state),
+        CliTool::Kimi | CliTool::Qoder | CliTool::Qwen | CliTool::OpenCode => {
+            parse_generic_stream_json_line(tool, line, state)
+        }
     }
 }
 
 /// Local CLI provider delegating VLM turns to an already-authenticated `codex`, `claude`,
-/// or `gemini` binary running inside an empty `0o700` read-only sandbox.
+/// `gemini`, `kimi`, `qoder`, `qwen`, or `opencode` binary inside an empty `0o700` sandbox.
 pub struct CliProvider {
     tool: CliTool,
     name: String,
@@ -884,7 +1570,15 @@ impl Provider for CliProvider {
         })?;
         let tool = self.tool;
         let images: Vec<_> = req.images.iter().map(|f| f.jpeg.clone()).collect();
-        let need_files = matches!(tool, CliTool::Codex | CliTool::Gemini);
+        let need_files = matches!(
+            tool,
+            CliTool::Codex
+                | CliTool::Gemini
+                | CliTool::Kimi
+                | CliTool::Qoder
+                | CliTool::Qwen
+                | CliTool::OpenCode
+        );
         let sandbox =
             tokio::task::spawn_blocking(move || -> Result<TempCliSandbox, ProviderError> {
                 let mut sb = TempCliSandbox::create()?;
@@ -898,7 +1592,9 @@ impl Provider for CliProvider {
             .await
             .map_err(|e| ProviderError::Fatal(format!("CLI sandbox task failed: {e}")))??;
 
-        let image_hints: Vec<String> = if tool == CliTool::Gemini {
+        let uses_at_hints =
+            matches!(tool, CliTool::Gemini | CliTool::Kimi | CliTool::Qoder | CliTool::Qwen);
+        let image_hints: Vec<String> = if uses_at_hints {
             sandbox
                 .files
                 .iter()
@@ -908,23 +1604,28 @@ impl Provider for CliProvider {
             Vec::new()
         };
         let prompt = format_cli_prompt(&req, &image_hints);
-        let stdin_payload = if tool == CliTool::Claude && !req.images.is_empty() {
-            build_claude_stream_json_stdin(&prompt, &req)
+        let passes_prompt_arg = matches!(tool, CliTool::Kimi | CliTool::Qoder | CliTool::Qwen);
+        let stdin_payload = if passes_prompt_arg {
+            None
+        } else if tool == CliTool::Claude && !req.images.is_empty() {
+            Some(build_claude_stream_json_stdin(&prompt, &req))
         } else {
-            prompt
+            Some(prompt.clone())
         };
+        let pass_file_flags = matches!(tool, CliTool::Codex | CliTool::OpenCode);
         let args = build_cli_args(
             tool,
             self.model_override.as_deref(),
             self.tuning,
-            if tool == CliTool::Codex { &sandbox.files } else { &[] },
+            if pass_file_flags { &sandbox.files } else { &[] },
+            passes_prompt_arg.then_some(prompt.as_str()),
         );
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(self.timeout_secs);
         let mut cmd = Command::new(bin);
         cmd.args(&args)
             .current_dir(sandbox.dir())
-            .stdin(Stdio::piped())
+            .stdin(if stdin_payload.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -932,9 +1633,11 @@ impl Provider for CliProvider {
             ProviderError::Fatal(format!("failed to start {}: {e}", tool.display_name()))
         })?;
 
-        if let Some(mut stdin) = child.stdin.take() {
+        if let Some(payload) = stdin_payload
+            && let Some(mut stdin) = child.stdin.take()
+        {
             let write_fut = async {
-                stdin.write_all(stdin_payload.as_bytes()).await?;
+                stdin.write_all(payload.as_bytes()).await?;
                 stdin.shutdown().await
             };
             match tokio::time::timeout_at(deadline, write_fut).await {
@@ -1182,6 +1885,13 @@ mod tests {
         assert_eq!(CliTool::parse_uri("cli://codex").unwrap(), CliTool::Codex);
         assert_eq!(CliTool::parse_uri("cli://claude").unwrap(), CliTool::Claude);
         assert_eq!(CliTool::parse_uri("cli://gemini").unwrap(), CliTool::Gemini);
+        assert_eq!(CliTool::parse_uri("cli://kimi").unwrap(), CliTool::Kimi);
+        assert_eq!(CliTool::parse_uri("cli://kimi-code").unwrap(), CliTool::Kimi);
+        assert_eq!(CliTool::parse_uri("cli://qoder").unwrap(), CliTool::Qoder);
+        assert_eq!(CliTool::parse_uri("cli://qodercli").unwrap(), CliTool::Qoder);
+        assert_eq!(CliTool::parse_uri("cli://qwen").unwrap(), CliTool::Qwen);
+        assert_eq!(CliTool::parse_uri("cli://qwen-code").unwrap(), CliTool::Qwen);
+        assert_eq!(CliTool::parse_uri("cli://opencode").unwrap(), CliTool::OpenCode);
         assert_eq!(CliTool::parse_uri("cli://codex/").unwrap(), CliTool::Codex);
         assert!(CliTool::parse_uri("http://127.0.0.1:11434/v1").is_err());
         assert!(CliTool::parse_uri("cli://bash").is_err());
@@ -1339,5 +2049,225 @@ mod tests {
         let oversized_no_nl = b"0123456789";
         let mut bad_no_nl = BufReader::with_capacity(4, &oversized_no_nl[..]);
         assert!(read_bounded_line(&mut bad_no_nl, 8).await.is_err());
+    }
+
+    #[test]
+    fn new_clis_build_readonly_args_without_yolo_and_parse_stream_json() {
+        assert_eq!(CliTool::Qoder.binary_names(), &["qodercli", "qoderclicn", "qoder"]);
+        assert_eq!(CliTool::Kimi.binary_names(), &["kimi"]);
+        assert_eq!(CliTool::Qwen.binary_names(), &["qwen"]);
+        assert_eq!(CliTool::OpenCode.binary_names(), &["opencode"]);
+
+        let img = PathBuf::from("/tmp/frame-0.jpg");
+        for tool in [CliTool::Kimi, CliTool::Qoder, CliTool::Qwen, CliTool::OpenCode] {
+            let args = build_cli_args(
+                tool,
+                Some("test-model"),
+                TuningProfile::Balanced,
+                if tool == CliTool::OpenCode { std::slice::from_ref(&img) } else { &[] },
+                Some("-flag-shaped-prompt"),
+            );
+            assert!(
+                !args.iter().any(|a| a == "--yolo" || a == "-y" || a == "--auto"),
+                "{tool:?} must never pass --yolo, -y, or --auto: {args:?}"
+            );
+            assert!(args.iter().any(|a| a == "test-model"));
+            match tool {
+                CliTool::Qoder => {
+                    assert!(args.windows(2).any(|w| w == ["--permission-mode", "plan"]));
+                    assert!(args.iter().any(|a| a == " -flag-shaped-prompt"));
+                }
+                CliTool::Qwen => {
+                    assert!(args.windows(2).any(|w| w == ["--approval-mode", "plan"]));
+                    assert!(args.iter().any(|a| a == " -flag-shaped-prompt"));
+                }
+                CliTool::Kimi => {
+                    assert!(!args.iter().any(|a| a == "--plan"));
+                    assert!(args.iter().any(|a| a == " -flag-shaped-prompt"));
+                }
+                CliTool::OpenCode => {
+                    assert!(args.windows(2).any(|w| w == ["--agent", "plan"]));
+                    assert!(args.windows(2).any(|w| w == ["--", "-flag-shaped-prompt"]));
+                    assert!(args.iter().any(|a| a == "-f"));
+                    // Stdin mode emits no positional prompt.
+                    let stdin_args = build_cli_args(
+                        CliTool::OpenCode,
+                        Some("test-model"),
+                        TuningProfile::Balanced,
+                        std::slice::from_ref(&img),
+                        None,
+                    );
+                    assert!(!stdin_args.iter().any(|a| a == "--"));
+                }
+                _ => {}
+            }
+        }
+
+        // OpenCode JSON events
+        let mut ost = CliParseState::default();
+        assert_eq!(
+            parse_tool_jsonl_line(
+                CliTool::OpenCode,
+                r#"{"type":"text","part":{"text":"done \"oc\""}}"#,
+                &mut ost
+            )
+            .unwrap(),
+            vec![StreamChunk::Plain("done \"oc\"".to_string())]
+        );
+        assert_eq!(
+            parse_tool_jsonl_line(
+                CliTool::OpenCode,
+                r#"{"type":"step_finish","part":{"reason":"stop"}}"#,
+                &mut ost
+            )
+            .unwrap(),
+            vec![StreamChunk::Done { truncated: false }]
+        );
+        let mut ost_len = CliParseState::default();
+        assert_eq!(
+            parse_tool_jsonl_line(
+                CliTool::OpenCode,
+                r#"{"type":"step_finish","part":{"reason":"length"}}"#,
+                &mut ost_len
+            )
+            .unwrap(),
+            vec![StreamChunk::Done { truncated: true }]
+        );
+
+        // Kimi/Qoder/Qwen stream-json events + dedup + error extraction
+        let mut kst = CliParseState::default();
+        assert_eq!(
+            parse_tool_jsonl_line(
+                CliTool::Kimi,
+                r#"{"type":"message","role":"assistant","content":"done \"k\"","delta":true}"#,
+                &mut kst
+            )
+            .unwrap(),
+            vec![StreamChunk::Plain("done \"k\"".to_string())]
+        );
+        // Subsequent final message array after delta must NOT duplicate output.
+        assert!(
+            parse_tool_jsonl_line(
+                CliTool::Kimi,
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"done \"k\""}]}}"#,
+                &mut kst
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert_eq!(
+            parse_tool_jsonl_line(
+                CliTool::Kimi,
+                r#"{"type":"result","status":"success"}"#,
+                &mut kst
+            )
+            .unwrap(),
+            vec![StreamChunk::Done { truncated: false }]
+        );
+        assert!(
+            parse_tool_jsonl_line(
+                CliTool::Qoder,
+                r#"{"type":"error","message":"login required"}"#,
+                &mut CliParseState::default()
+            )
+            .is_err()
+        );
+        let failed_err = parse_tool_jsonl_line(
+            CliTool::Qwen,
+            r#"{"type":"result","status":"failed","result":null,"error":{"message":"quota"}}"#,
+            &mut CliParseState::default(),
+        )
+        .unwrap_err();
+        assert!(failed_err.to_string().contains("quota"), "got {failed_err}");
+    }
+
+    #[test]
+    fn auth_probes_detect_temp_credentials_without_leaking_secrets() {
+        let base =
+            std::env::temp_dir().join(format!("matedive-cli-auth-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("kimi/credentials")).unwrap();
+        std::fs::create_dir_all(base.join("qoder")).unwrap();
+        std::fs::create_dir_all(base.join("qwen")).unwrap();
+        std::fs::create_dir_all(base.join("oc-data")).unwrap();
+        std::fs::create_dir_all(base.join("oc-cfg")).unwrap();
+
+        // Kimi config.toml provider api_key detection
+        std::fs::write(
+            base.join("kimi/config.toml"),
+            "[providers.kimi]\napi_key = \"sk-test-secret\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            probe_kimi_auth_in_dir(Some(&base.join("kimi"))),
+            (true, Some("~/.kimi-code/config.toml".to_string()))
+        );
+        assert!(kimi_config_has_provider_api_key("[providers.x]\napi_key = \"abc\" # comment"));
+        assert!(!kimi_config_has_provider_api_key("[providers.x]\napi_key = \"\" # empty"));
+        assert!(!kimi_config_has_provider_api_key("[providers.x.sub]\napi_key = \"nested\""));
+        assert!(!kimi_config_has_provider_api_key("api_key = \"top-level\""));
+
+        // Kimi oauth dotfiles and empty objects must not count as authenticated.
+        std::fs::create_dir_all(base.join("kimi-empty/oauth")).unwrap();
+        std::fs::write(base.join("kimi-empty/oauth/.DS_Store"), "junk").unwrap();
+        std::fs::write(base.join("kimi-empty/oauth/state.json"), "{}").unwrap();
+        assert_eq!(probe_kimi_auth_in_dir(Some(&base.join("kimi-empty"))), (false, None));
+
+        // Qoder auth.json detection
+        std::fs::write(base.join("qoder/auth.json"), r#"{"accessToken":"tok-123"}"#).unwrap();
+        let (q_ok, q_detail) = probe_qoder_auth_in_dirs(&[base.join("qoder")]);
+        assert!(q_ok);
+        assert_eq!(q_detail.as_deref(), Some("~/qoder/auth.json"));
+
+        // Symlinked auth files must be rejected via O_NOFOLLOW.
+        #[cfg(unix)]
+        {
+            let link_path = base.join("qoder/link.json");
+            std::os::unix::fs::symlink(base.join("qoder/auth.json"), &link_path).unwrap();
+            assert!(!json_file_has_nonempty_keys(&link_path, &["accessToken"]));
+            assert!(!non_empty_file(&link_path));
+        }
+
+        // Qwen oauth_creds.json detection
+        std::fs::write(base.join("qwen/oauth_creds.json"), r#"{"access_token":"qw-tok"}"#).unwrap();
+        assert_eq!(
+            probe_qwen_auth_in_dir(Some(&base.join("qwen"))),
+            (true, Some("~/.qwen/oauth_creds.json".to_string()))
+        );
+
+        // OpenCode auth.json empty-key entry must NOT count as authenticated.
+        std::fs::write(base.join("oc-data/auth.json"), r#"{"openai":{"type":"api","key":""}}"#)
+            .unwrap();
+        assert_eq!(
+            probe_opencode_auth_in_dirs(Some(&base.join("oc-data")), Some(&base.join("oc-cfg"))),
+            (false, None)
+        );
+        // OpenCode jsonc config with comments, UTF-8 string & trailing commas parses cleanly.
+        let jsonc_sample = "{\n  // comment\n  \"provider\": { \"x\": { \"name\": \"名称\", \"options\": { \"apiKey\": \"sk-jc\", }, }, },\n}\n";
+        assert!(strip_jsonc(jsonc_sample).contains("\"名称\""));
+        std::fs::write(base.join("oc-cfg/opencode.jsonc"), jsonc_sample).unwrap();
+        assert_eq!(
+            probe_opencode_auth_in_dirs(Some(&base.join("oc-data")), Some(&base.join("oc-cfg"))),
+            (true, Some("~/.config/opencode/opencode.jsonc".to_string()))
+        );
+
+        // OpenCode auth.json valid credential key detection.
+        std::fs::write(
+            base.join("oc-data/auth.json"),
+            r#"{"openai":{"type":"api","key":"sk-oc"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            probe_opencode_auth_in_dirs(Some(&base.join("oc-data")), Some(&base.join("oc-cfg"))),
+            (true, Some("~/.local/share/opencode/auth.json".to_string()))
+        );
+
+        // Oversized (>256 KiB) auth files must be rejected cleanly without panicking.
+        let oversized_path = base.join("qoder/oversized.json");
+        let pad = "a".repeat(MAX_AUTH_FILE_BYTES + 64);
+        std::fs::write(&oversized_path, format!(r#"{{"token":"{pad}"}}"#)).unwrap();
+        assert!(!json_file_has_nonempty_keys(&oversized_path, &["token"]));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

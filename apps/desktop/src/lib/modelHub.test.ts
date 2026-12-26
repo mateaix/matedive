@@ -6,12 +6,14 @@ import {
   filterPresetsByRegion,
   inferPresetIdFromApiKey,
   isProfileBlockedByPolicy,
+  nextAutoScanDelayMs,
   pickPreferredBrainModel,
   probeStageLabel,
   profileSupportsLive,
   profileSupportsStt,
   rolesForProfile,
   secretSourceLabelKey,
+  shouldAutoScanModels,
   slugifyProfileId,
 } from './modelHub';
 import type { ModelRoutes, ProviderPreset, ProviderProfileView } from './types';
@@ -294,5 +296,30 @@ describe('modelHub helpers', () => {
 
     expect(probeStageLabel('websocket')).toBe('WS');
     expect(probeStageLabel('timeout')).toBe('TIMEOUT');
+  });
+
+  it('schedules model auto-scans strictly by interval and cache timestamp', () => {
+    const now = 10_000_000;
+    // Manual-only (0) or invalid intervals never auto-scan.
+    expect(shouldAutoScanModels(null, 0, now)).toBe(false);
+    expect(shouldAutoScanModels(0, 0, now)).toBe(false);
+    expect(shouldAutoScanModels(null, Number.NaN, now)).toBe(false);
+    expect(shouldAutoScanModels(null, -30, now)).toBe(false);
+    expect(nextAutoScanDelayMs(null, 0, now)).toBeNull();
+
+    // Missing or zero timestamp triggers immediate scan in timed modes.
+    expect(shouldAutoScanModels(null, 60, now)).toBe(true);
+    expect(shouldAutoScanModels(0, 60, now)).toBe(true);
+    expect(nextAutoScanDelayMs(null, 60, now)).toBe(0);
+
+    // Fresh cache suppresses scan and returns exact remaining delay.
+    const freshTs = now - 10 * 60_000;
+    expect(shouldAutoScanModels(freshTs, 60, now)).toBe(false);
+    expect(nextAutoScanDelayMs(freshTs, 60, now)).toBe(50 * 60_000);
+
+    // Stale cache triggers scan immediately.
+    const staleTs = now - 60 * 60_000;
+    expect(shouldAutoScanModels(staleTs, 60, now)).toBe(true);
+    expect(nextAutoScanDelayMs(staleTs, 60, now)).toBe(0);
   });
 });

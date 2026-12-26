@@ -190,6 +190,7 @@ export interface DiscoveryReport {
   local_engines: LocalEngineDiscovery[];
   cli_tools: CliToolDiscovery[];
   env_presets: EnvPresetHint[];
+  scanned_at_ms?: number;
 }
 
 export type ProbeStatus = 'ok' | 'auth_required' | 'failed';
@@ -241,6 +242,8 @@ export interface ModelHubState {
   keep_local: boolean;
   allowed_providers: string[] | null;
   budget: BudgetStatus;
+  scan_interval_mins?: number;
+  last_discovery?: DiscoveryReport | null;
 }
 
 export interface UpsertProviderInput {
