@@ -1,4 +1,4 @@
-use crate::{EnergyVad, SILENCE_DBFS, VadEvent, rms_dbfs};
+use crate::{SILENCE_DBFS, SpeechGateVad, VadEvent, rms_dbfs};
 
 /// Maps PCM16-LE RMS energy from `[SILENCE_DBFS, -10 dBFS]` onto `[0.0, 1.0]` for UI/cursor metering.
 pub fn normalized_mic_level(pcm16_le: &[u8]) -> f64 {
@@ -9,12 +9,12 @@ pub fn normalized_mic_level(pcm16_le: &[u8]) -> f64 {
     ((db - SILENCE_DBFS) / (-10.0 - SILENCE_DBFS)).clamp(0.0, 1.0)
 }
 
-/// Tracks live `EnergyVad` state across incoming push-to-talk PCM chunks to fire
+/// Tracks live `SpeechGateVad` state across incoming push-to-talk PCM chunks to fire
 /// a single speculative STT request on a clean hangover speech pause (>= 300ms voiced audio).
 /// Uses monotonic `spec_id` keys and invalidates immediately on ANY subsequent voiced 30ms chunk.
 pub struct EarlyTranscriber {
     sample_rate: u32,
-    vad: EnergyVad,
+    vad: SpeechGateVad,
     in_speech: bool,
     voiced_bytes: usize,
     min_speech_bytes: usize,
@@ -30,7 +30,7 @@ impl EarlyTranscriber {
         let min_speech_bytes = ((rate as usize * 300) / 1000) * 2;
         Self {
             sample_rate: rate,
-            vad: EnergyVad::new(rate),
+            vad: SpeechGateVad::new(rate),
             in_speech: false,
             voiced_bytes: 0,
             min_speech_bytes,
@@ -41,7 +41,7 @@ impl EarlyTranscriber {
     }
 
     pub fn reset(&mut self) {
-        self.vad = EnergyVad::new(self.sample_rate);
+        self.vad = SpeechGateVad::new(self.sample_rate);
         self.in_speech = false;
         self.voiced_bytes = 0;
         self.next_spec_id = self.next_spec_id.wrapping_add(1);
@@ -63,15 +63,14 @@ impl EarlyTranscriber {
                 break;
             }
             let slice = &chunk[..even];
-            let threshold = (-45.0f64).max(self.vad.noise_db + 12.0);
-            let chunk_voiced = rms_dbfs(slice) > threshold;
+            let (chunk_voiced, vad_ev) = self.vad.feed_with_voiced(slice);
             // Invalidate immediately on ANY voiced 30ms chunk after speculation (catches <90ms words).
             if chunk_voiced && self.active_spec_id.is_some() {
                 self.active_spec_id = None;
                 self.speculated_text = None;
                 should_speculate = false;
             }
-            match self.vad.feed(slice) {
+            match vad_ev {
                 Some(VadEvent::Start) => {
                     self.in_speech = true;
                     // Include the ~90ms onset window that triggered VadEvent::Start.
@@ -115,9 +114,12 @@ impl EarlyTranscriber {
         self.active_spec_id.is_some()
     }
 
-    pub fn store_result(&mut self, spec_id: u64, text: String) {
+    pub fn store_result(&mut self, spec_id: u64, text: String) -> bool {
         if self.active_spec_id == Some(spec_id) {
             self.speculated_text = Some(text);
+            true
+        } else {
+            false
         }
     }
 
@@ -142,15 +144,20 @@ impl EarlyTranscriber {
 mod tests {
     use super::*;
 
-    fn tone_pcm(amp: f32, ms: usize, rate: u32) -> Vec<u8> {
+    fn sine_pcm(freq_hz: f32, amp: f32, ms: usize, rate: u32) -> Vec<u8> {
         let count = (rate as usize * ms) / 1000;
         let mut out = Vec::with_capacity(count * 2);
         for i in 0..count {
-            let v = ((i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin() * amp * 32767.0)
-                as i16;
+            let v = ((i as f32 * freq_hz * std::f32::consts::TAU / rate as f32).sin()
+                * amp
+                * 32767.0) as i16;
             out.extend_from_slice(&v.to_le_bytes());
         }
         out
+    }
+
+    fn tone_pcm(amp: f32, ms: usize, rate: u32) -> Vec<u8> {
+        sine_pcm(440.0, amp, ms, rate)
     }
 
     #[test]
@@ -168,7 +175,14 @@ mod tests {
     fn early_transcriber_speculates_on_hangover_and_invalidates_on_short_burst() {
         let rate = 16_000u32;
         let mut et = EarlyTranscriber::new(rate);
+        // Low-frequency rumble (100 Hz) and high-frequency hiss (5200 Hz) must NOT speculate.
+        assert!(!et.feed(&sine_pcm(100.0, 0.5, 450, rate)));
+        assert!(!et.feed(&vec![0u8; (rate as usize * 6 / 10) * 2]));
+        assert!(!et.feed(&sine_pcm(5200.0, 0.5, 450, rate)));
+        assert!(!et.feed(&vec![0u8; (rate as usize * 6 / 10) * 2]));
+
         // Short audio (< 300ms) followed by silence must NOT speculate.
+        et.reset();
         assert!(!et.feed(&tone_pcm(0.5, 180, rate)));
         assert!(!et.feed(&vec![0u8; (rate as usize * 6 / 10) * 2]));
         // Another short click after pause must NOT accumulate across pauses.
@@ -207,7 +221,7 @@ mod tests {
         let rate = 16_000u32;
         let mut et = EarlyTranscriber::new(rate);
         let _ = et.feed(&tone_pcm(0.5, 400, rate));
-        // Steady fan tone >= 10dB below peak for > 750ms triggers noise_escape, NOT hangover.
+        // Steady fan tone >= 10dB below peak for > 750ms triggers steady_noise, NOT hangover.
         assert!(!et.feed(&tone_pcm(0.08, 1_200, rate)));
     }
 }

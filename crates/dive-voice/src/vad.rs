@@ -119,17 +119,40 @@ impl SpeechGateVad {
         (0.45 * energy_score + 0.30 * band_ratio + 0.25 * zcr_score).clamp(0.0, 1.0)
     }
 
-    /// Feeds PCM16-LE mono audio into the speech gate state machine.
-    pub fn feed(&mut self, pcm16_le: &[u8]) -> Option<VadEvent> {
+    /// Returns `true` when the chunk meets the same energy + speech-band criteria as onset.
+    pub fn is_voiced_chunk(&self, pcm16_le: &[u8]) -> bool {
+        let db = rms_dbfs(pcm16_le);
+        let threshold_db = MIN_NEAR_FIELD_DBFS.max(self.noise_db + 10.0);
+        db >= threshold_db && self.speech_score(pcm16_le) >= MIN_SPEECH_SCORE
+    }
+
+    /// Feeds PCM16-LE mono audio into the speech gate state machine and returns
+    /// `(chunk_voiced, event)` in a single DSP pass.
+    pub fn feed_with_voiced(&mut self, pcm16_le: &[u8]) -> (bool, Option<VadEvent>) {
         let samples = pcm16_le.len() / 2;
         if samples == 0 {
-            return None;
+            return (false, None);
         }
         let db = rms_dbfs(pcm16_le);
         let score = self.speech_score(pcm16_le);
         let threshold_db = MIN_NEAR_FIELD_DBFS.max(self.noise_db + 10.0);
         let voiced = db >= threshold_db && score >= MIN_SPEECH_SCORE;
+        let ev = self.advance_state(samples, db, threshold_db, voiced);
+        (voiced, ev)
+    }
 
+    /// Feeds PCM16-LE mono audio into the speech gate state machine.
+    pub fn feed(&mut self, pcm16_le: &[u8]) -> Option<VadEvent> {
+        self.feed_with_voiced(pcm16_le).1
+    }
+
+    fn advance_state(
+        &mut self,
+        samples: usize,
+        db: f64,
+        threshold_db: f64,
+        voiced: bool,
+    ) -> Option<VadEvent> {
         if !self.active {
             if !voiced {
                 // Track ambient floor slowly so brief pauses don't pull noise floor up.

@@ -178,6 +178,7 @@ export function FloatingAssistant() {
   const [sessionScrollSignal, setSessionScrollSignal] = useState(0);
   const [running, setRunning] = useState(false);
   const [liveProgress, setLiveProgress] = useState<LiveProgress | null>(null);
+  const [voicePartial, setVoicePartial] = useState('');
   const firstConnectionRef = useRef(true);
   const autoScanAttemptedAtRef = useRef<number | null>(null);
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
@@ -516,6 +517,7 @@ export function FloatingAssistant() {
         talkStopRequestedRef.current = false;
         talkCancelDiscardRef.current = false;
         talkStoppingRef.current = false;
+        setVoicePartial('');
         setVisualState((previous) => previous === 'listening' ? 'idle' : previous);
       }
       void refreshMicrophone();
@@ -534,9 +536,11 @@ export function FloatingAssistant() {
     if (!isTauriHost()) return;
     let cancelled = false;
     let unlistenTr: (() => void) | undefined;
+    let unlistenPartial: (() => void) | undefined;
     let unlistenErr: (() => void) | undefined;
     void listen<TranscriptResult>('voice://transcript', (ev) => {
       if (cancelled) return;
+      setVoicePartial('');
       const tr = ev.payload;
       if (!tr.cancelled && !tr.silence && !tr.stopped && tr.transcript.trim()) {
         setPrompt(tr.transcript);
@@ -546,8 +550,34 @@ export function FloatingAssistant() {
       if (cancelled) fn();
       else unlistenTr = fn;
     });
+    void listen<{ source?: string; token?: string; text?: string } | string>(
+      'voice://partial',
+      (ev) => {
+        if (cancelled) return;
+        if (typeof ev.payload === 'string') {
+          setVoicePartial(ev.payload);
+          return;
+        }
+        const { source, token, text } = ev.payload ?? {};
+        if (source === 'clear' || !text) {
+          setVoicePartial('');
+          return;
+        }
+        if (source === 'ui') {
+          if (token && token === talkTokenRef.current) setVoicePartial(text);
+          return;
+        }
+        if (source === 'hotkey' && !talkTokenRef.current) {
+          setVoicePartial(text);
+        }
+      },
+    ).then((fn) => {
+      if (cancelled) fn();
+      else unlistenPartial = fn;
+    });
     void listen<string>('voice://error', (ev) => {
       if (cancelled) return;
+      setVoicePartial('');
       showError(ev.payload);
       setSessionScrollSignal((n) => n + 1);
     }).then((fn) => {
@@ -557,6 +587,7 @@ export function FloatingAssistant() {
     return () => {
       cancelled = true;
       unlistenTr?.();
+      unlistenPartial?.();
       unlistenErr?.();
     };
   }, []);
@@ -1230,6 +1261,7 @@ export function FloatingAssistant() {
     talkStopRequestedRef.current = false;
     talkCancelDiscardRef.current = false;
     talkStoppingRef.current = true;
+    setVoicePartial('');
     setVisualState((previous) =>
       restoreVisualStateAfterVoice(
         previous,
@@ -1254,6 +1286,7 @@ export function FloatingAssistant() {
     talkStopRequestedRef.current = false;
     talkCancelDiscardRef.current = false;
     talkStoppingRef.current = true;
+    setVoicePartial('');
     playSoundCue('listen-end', soundCuesRef.current);
     void refreshMicrophone();
     try {
@@ -1331,6 +1364,7 @@ export function FloatingAssistant() {
       talkDownAtRef.current = Date.now();
       talkTokenRef.current = null;
       talkStoppingRef.current = false;
+      setVoicePartial('');
       try {
         const token = await invoke<string>('voice_start_listening');
         const cancelled = (BigInt(token) >> 2n) <= talkCancelledThroughRef.current;
@@ -1574,7 +1608,7 @@ export function FloatingAssistant() {
     }
   };
 
-  const openPrivacy = (pane: 'screen' | 'accessibility' | 'input' | 'microphone') => {
+  const openPrivacy = (pane: 'screen' | 'accessibility' | 'input' | 'microphone' | 'speech') => {
     if (isTauriHost()) {
       void invoke('open_macos_privacy_pane', { pane }).catch((err) => showError(err));
     }
@@ -1888,6 +1922,7 @@ export function FloatingAssistant() {
       await invoke('cancel_active_task');
       setRunning(false);
       setLiveProgress(null);
+      setVoicePartial('');
       setVisualState('idle');
       showInfo(t('hud.stoppedGracefully'), 'stopped');
     } catch (err) {
@@ -1933,6 +1968,7 @@ export function FloatingAssistant() {
               if (
                 status?.platform === 'macos' &&
                 pane !== 'microphone' &&
+                pane !== 'speech' &&
                 !hasBlockingAlert &&
                 (!perms || computePermissionGuideSteps(perms).some((s) => !s.granted))
               ) {
@@ -1988,6 +2024,7 @@ export function FloatingAssistant() {
         liveProgress={liveProgress}
         killed={Boolean(status?.killed)}
         listening={microphoneOn}
+        voicePartial={voicePartial}
         uiState={uiState}
         micLevel={micLevel}
         stateLabel={t(`deck.state.${uiState}`)}

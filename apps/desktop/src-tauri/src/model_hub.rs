@@ -949,7 +949,11 @@ pub async fn discover_local_models(
             return Ok(cached.unwrap_or_default());
         }
     }
-    let (local_engines, cli_tools) = tokio::join!(discover_local_engines(), discover_local_clis());
+    let (local_engines, cli_tools, ()) = tokio::join!(
+        discover_local_engines(),
+        discover_local_clis(),
+        state.voice.refresh_auto_local_stt()
+    );
     let env_presets = detect_env_presets();
     let report =
         DiscoveryReport { local_engines, cli_tools, env_presets, scanned_at_ms: now_unix_ms() };

@@ -1,6 +1,6 @@
 import type { AgentRunResult, TranslateFn } from './types';
 
-export type PrivacyPane = 'screen' | 'accessibility' | 'input' | 'microphone';
+export type PrivacyPane = 'screen' | 'accessibility' | 'input' | 'microphone' | 'speech';
 
 export type OutputActionSpec =
   | { kind: 'privacy'; pane: PrivacyPane; labelKey: string }
@@ -65,6 +65,20 @@ export function matchKnownErrorGuide(
     return {
       tone: 'error',
       text: t('command.errMicrophonePermission'),
+      action: privacyAction(platform, 'microphone', 'command.openMicrophoneSettings'),
+    };
+  }
+  if (lower.includes('speech recognition') && (lower.includes('permission') || lower.includes('denied'))) {
+    return {
+      tone: 'error',
+      text: t('command.errSpeechPermission'),
+      action: privacyAction(platform, 'speech', 'command.openSpeechSettings'),
+    };
+  }
+  if (lower.includes('delivered only silence')) {
+    return {
+      tone: 'error',
+      text: t('command.errMicSilent'),
       action: privacyAction(platform, 'microphone', 'command.openMicrophoneSettings'),
     };
   }

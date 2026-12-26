@@ -62,6 +62,9 @@ pub fn privacy_pane_url(pane: &str) -> Option<&'static str> {
         "microphone" => {
             Some("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
         }
+        "speech" => Some(
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition",
+        ),
         _ => None,
     }
 }

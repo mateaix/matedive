@@ -198,10 +198,27 @@ fn register_parsed_bundle(
                     if !talk.is_current(token) || session.kill_switch.is_killed() {
                         return;
                     }
-                    match voice.start_listening_with_hooks(
+                    let app_partial = app_handle.clone();
+                    let talk_partial = talk.clone();
+                    let on_partial: std::sync::Arc<dyn Fn(String) + Send + Sync> =
+                        std::sync::Arc::new(move |text| {
+                            if !talk_partial.is_current(token) {
+                                return;
+                            }
+                            let safe = crate::voice::sanitize_partial_transcript(&text);
+                            if !safe.is_empty() {
+                                let _ = app_partial.emit_to(
+                                    "main",
+                                    "voice://partial",
+                                    serde_json::json!({ "source": "hotkey", "token": token.to_string(), "text": safe }),
+                                );
+                            }
+                        });
+                    match voice.start_listening_with_callbacks(
                         session,
                         overlay.clone(),
                         expected_generation,
+                        on_partial,
                     ) {
                         Ok(generation) => {
                             let killed =
@@ -232,6 +249,11 @@ fn register_parsed_bundle(
                     return;
                 };
                 let expected_epoch = token >> 2;
+                let _ = app.emit_to(
+                    "main",
+                    "voice://partial",
+                    serde_json::json!({ "source": "clear", "token": "", "text": "" }),
+                );
                 state.overlay.end_listening();
                 let app_handle = app.clone();
                 let voice = state.voice.clone();

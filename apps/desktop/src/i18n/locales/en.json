@@ -411,5 +411,8 @@
   "models.scanInterval.1h": "Every 1 hour",
   "models.scanInterval.6h": "Every 6 hours",
   "models.scanInterval.24h": "Every 24 hours",
-  "models.showMoreDetected": "+{count} more"
+  "models.showMoreDetected": "+{count} more",
+  "command.errSpeechPermission": "Speech Recognition permission is required for built-in voice input. Enable MateDive in System Settings → Privacy & Security → Speech Recognition and retry.",
+  "command.openSpeechSettings": "Open Speech Settings",
+  "command.errMicSilent": "The microphone only delivered silence. Check your mute switch or select another input device in System Settings → Sound → Input."
 }

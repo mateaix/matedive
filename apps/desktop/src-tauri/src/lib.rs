@@ -25,7 +25,7 @@ use serde::Serialize;
 use servers::{ControlPlaneManager, ControlPlaneStatus, GovStartInfo, McpStartInfo};
 use std::sync::Arc;
 use storage::{PersistedLive, PersistedProvider, PersistedSettings, PersistedStt, SecretSlot};
-use tauri::{AppHandle, Manager, State, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 #[cfg(target_os = "macos")]
 use tauri_plugin_opener::OpenerExt;
 use voice::{SttConfigInput, TranscriptResult, VoiceController, VoiceStatus};
@@ -680,6 +680,11 @@ pub fn emergency_stop(app: &AppHandle, reason: &str) {
     state.overlay.clear_chord_toast();
     state.overlay.clear_subtitle();
     state.overlay.set_state(BuddyVisualState::Error, Some("Emergency stop".into()));
+    let _ = app.emit_to(
+        "main",
+        "voice://partial",
+        serde_json::json!({ "source": "clear", "token": "", "text": "" }),
+    );
     emit_session_progress(app, 0, "", "done", &[]);
     reset_click_through(app);
     let sess = state.session.clone();
@@ -2163,6 +2168,7 @@ fn set_stt_config(
 #[tauri::command]
 async fn voice_start_listening(
     window: WebviewWindow,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
     require_window(&window, "main")?;
@@ -2179,8 +2185,23 @@ async fn voice_start_listening(
     let voice = state.voice.clone();
     let session = state.session.clone();
     let overlay = state.overlay.clone();
+    let app_partial = app.clone();
+    let talk_partial = state.talk.clone();
+    let on_partial: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |text| {
+        if !talk_partial.is_current(token) {
+            return;
+        }
+        let safe = voice::sanitize_partial_transcript(&text);
+        if !safe.is_empty() {
+            let _ = app_partial.emit_to(
+                "main",
+                "voice://partial",
+                serde_json::json!({ "source": "ui", "token": token.to_string(), "text": safe }),
+            );
+        }
+    });
     let open_res = tauri::async_runtime::spawn_blocking(move || {
-        voice.start_listening_with_hooks(session, overlay, expected_generation)
+        voice.start_listening_with_callbacks(session, overlay, expected_generation, on_partial)
     })
     .await;
     let generation = match open_res {
@@ -2232,6 +2253,11 @@ async fn voice_stop_and_transcribe(
         });
     };
     let expected_epoch = token >> 2;
+    let _ = app.emit_to(
+        "main",
+        "voice://partial",
+        serde_json::json!({ "source": "clear", "token": "", "text": "" }),
+    );
     let mut res =
         state.voice.stop_and_transcribe_for_generation(&state.session, expected_generation).await?;
     if res.cancelled
@@ -2257,6 +2283,7 @@ async fn voice_stop_and_transcribe(
 #[tauri::command]
 fn voice_cancel_listening(
     window: WebviewWindow,
+    app: AppHandle,
     state: State<'_, AppState>,
     token: String,
 ) -> Result<(), String> {
@@ -2266,6 +2293,11 @@ fn voice_cancel_listening(
     if state.talk.release_token(TALK_UI, token).is_none() {
         return Ok(());
     }
+    let _ = app.emit_to(
+        "main",
+        "voice://partial",
+        serde_json::json!({ "source": "clear", "token": "", "text": "" }),
+    );
     if state.voice.stop_all_if_generation(expected_generation) {
         state.overlay.end_listening();
     }
@@ -3166,6 +3198,12 @@ pub fn run() {
             configure_assistant_window(&handle);
             overlay::configure_overlay_window(&handle, &overlay);
             overlay::spawn_overlay_loop(handle.clone(), overlay.clone());
+            {
+                let voice_bg = voice.clone();
+                tauri::async_runtime::spawn(async move {
+                    voice_bg.refresh_auto_local_stt().await;
+                });
+            }
             if let Err(err) = tray::setup_tray(&handle) {
                 eprintln!("MateDive tray setup warning: {err}");
             }

@@ -39,6 +39,26 @@ fn is_valid_loopback_base(raw: &str) -> bool {
     url.scheme() == "http" && url.host().as_ref().is_some_and(is_loopback_host)
 }
 
+fn is_stt_models_json(body: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    val.get("data").is_some_and(serde_json::Value::is_array)
+        || val.get("models").is_some_and(serde_json::Value::is_array)
+}
+
+fn is_stt_health_json(body: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    let lower = val.to_string().to_ascii_lowercase();
+    lower.contains("whisper")
+        || lower.contains("sensevoice")
+        || lower.contains("asr")
+        || lower.contains("stt")
+        || lower.contains("transcri")
+}
+
 async fn probe_loopback_url(client: &reqwest::Client, base_url: &str) -> bool {
     if !is_valid_loopback_base(base_url) {
         return false;
@@ -46,11 +66,16 @@ async fn probe_loopback_url(client: &reqwest::Client, base_url: &str) -> bool {
     let root = base_url.trim_end_matches('/');
     let models_url = format!("{root}/models");
     let health_url = format!("{}/health", root.strip_suffix("/v1").unwrap_or(root));
-    for target in [models_url, health_url] {
+    for (target, is_models) in [(models_url, true), (health_url, false)] {
         if let Ok(resp) = client.get(&target).send().await
-            && (resp.status().is_success() || resp.status().as_u16() == 401)
+            && resp.status().is_success()
+            && let Ok(bytes) = resp.bytes().await
+            && bytes.len() <= 64 * 1024
         {
-            return true;
+            let body = String::from_utf8_lossy(&bytes);
+            if if is_models { is_stt_models_json(&body) } else { is_stt_health_json(&body) } {
+                return true;
+            }
         }
     }
     false

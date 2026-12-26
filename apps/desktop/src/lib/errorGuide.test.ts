@@ -48,6 +48,24 @@ describe('errorGuide', () => {
       pane: 'input',
       labelKey: 'command.openInputSettings',
     });
+
+    const macSpeech = classifyErrorGuide('speech recognition permission denied', 'macos', t);
+    expect(macSpeech).toEqual({
+      tone: 'error',
+      text: 'command.errSpeechPermission',
+      action: { kind: 'privacy', pane: 'speech', labelKey: 'command.openSpeechSettings' },
+    });
+
+    const silentMic = classifyErrorGuide(
+      'microphone delivered only silence — check input device',
+      'macos',
+      t,
+    );
+    expect(silentMic).toEqual({
+      tone: 'error',
+      text: 'command.errMicSilent',
+      action: { kind: 'privacy', pane: 'microphone', labelKey: 'command.openMicrophoneSettings' },
+    });
   });
 
   it('maps execution wiring errors accurately', () => {

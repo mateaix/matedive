@@ -27,6 +27,7 @@ export interface HudPillProps {
   liveProgress?: LiveProgress | null;
   killed: boolean;
   listening: boolean;
+  voicePartial?: string;
   expanded: boolean;
   prompt: string;
   setPrompt: (value: string) => void;
@@ -44,7 +45,7 @@ const WAVE_FACTORS = [0.45, 0.8, 1.0, 0.72, 0.4];
 
 export function HudPill({
   modeLabel, stateLabel, uiState, micLevel = 0, disabled, liveConnected, agentBusy, working = false,
-  liveProgress = null, listening, expanded, prompt, setPrompt, onSubmit, onTalk, onTalkCancel,
+  liveProgress = null, listening, voicePartial = '', expanded, prompt, setPrompt, onSubmit, onTalk, onTalkCancel,
   onCancelTask, onResetKill, onRecenter, onToggleExpand, t,
 }: HudPillProps) {
   const composing = useRef(false);
@@ -97,7 +98,12 @@ export function HudPill({
               />
             ))}
           </span>
-          <span className="truncate text-[12px] text-emerald-100">{t('hud.listeningHint')}</span>
+          <span
+            className="truncate text-[12px] text-emerald-100"
+            title={voicePartial.trim() || undefined}
+          >
+            {voicePartial.trim() || t('hud.listeningHint')}
+          </span>
           <kbd className="hud-kbd">Esc</kbd>
         </div>
       ) : (

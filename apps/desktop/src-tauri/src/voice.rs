@@ -1,7 +1,8 @@
 use dive_voice::{
     DEFAULT_CAPTURE_RATE, EarlyTranscriber, MAX_UTTERANCE_BYTES, MicCapture, NativeTts,
-    OpenAISttConfig, OpenAISttProvider, SttProvider, SttSecret, clean_transcript, has_default_mic,
-    heard_speech, is_stop, normalized_mic_level, trim_silence_with_vad,
+    OpenAISttConfig, OpenAISttProvider, SttProvider, SttSecret, clean_and_filter_transcript,
+    discover_local_stt, has_default_mic, heard_speech, is_stop, normalized_mic_level,
+    trim_silence_with_vad,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,7 @@ pub struct VoiceStatus {
     pub stt_model: Option<String>,
     pub stt_base_url: Option<String>,
     pub has_api_key: bool,
+    pub stt_source: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -56,8 +58,49 @@ fn locale_stt_language(locale: dive_protocol::Locale) -> &'static str {
     }
 }
 
+/// Strips control/bidi chars, collapses whitespace, and caps length for live HUD partials.
+pub fn sanitize_partial_transcript(raw: &str) -> String {
+    let filtered = clean_and_filter_transcript(raw);
+    if filtered.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(filtered.len().min(200));
+    let mut last_space = false;
+    let mut count = 0usize;
+    for ch in filtered.chars() {
+        if ch.is_control()
+            || matches!(
+                ch,
+                '\u{061c}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{feff}'
+            )
+        {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !last_space && !out.is_empty() {
+                out.push(' ');
+                count += 1;
+                last_space = true;
+            }
+        } else {
+            out.push(ch);
+            count += 1;
+            last_space = false;
+        }
+        if count >= 200 {
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
 /// Manages real microphone capture, bounded PCM buffering, instant-interruptible
-/// native TTS playback (barge-in & kill-switch), and OpenAI-compatible STT.
+/// native TTS playback (barge-in & kill-switch), OpenAI-compatible STT, auto-discovered
+/// loopback STT servers, and native macOS on-device-first `SFSpeechRecognizer` fallback.
 /// Uses an atomic generation counter so concurrent `stop_all()` / kill-switch events
 /// always supersede in-flight capture open or STT requests cleanly.
 pub struct VoiceController {
@@ -74,6 +117,9 @@ pub struct VoiceController {
     pcm_buf: Arc<Mutex<Vec<u8>>>,
     tts: NativeTts,
     stt: Arc<Mutex<Option<SttHolder>>>,
+    auto_local_stt: Arc<Mutex<Option<SttHolder>>>,
+    #[cfg(target_os = "macos")]
+    native_speech: Arc<Mutex<Option<Arc<dive_macos::MacSpeechSession>>>>,
 }
 
 impl Default for VoiceController {
@@ -108,20 +154,83 @@ impl VoiceController {
             pcm_buf: Arc::new(Mutex::new(Vec::new())),
             tts: NativeTts::new(),
             stt: Arc::new(Mutex::new(init_stt)),
+            auto_local_stt: Arc::new(Mutex::new(None)),
+            #[cfg(target_os = "macos")]
+            native_speech: Arc::new(Mutex::new(None)),
         }
     }
 
+    /// Probes loopback STT servers (`whisper.cpp`, `Faster-Whisper`, `SenseVoice`) without
+    /// touching any explicitly configured STT slot.
+    pub async fn refresh_auto_local_stt(&self) {
+        let next = discover_local_stt().await.and_then(|cfg| {
+            let p = OpenAISttProvider::new(cfg.clone()).ok()?;
+            Some(SttHolder { cfg, provider: Arc::new(p) })
+        });
+        *self.auto_local_stt.lock() = next;
+    }
+
+    fn effective_http_stt(&self) -> Option<(Arc<dyn SttProvider>, String, String)> {
+        if let Some(h) = self.stt.lock().as_ref() {
+            return Some((
+                h.provider.clone(),
+                format!("openai-stt:{}", h.cfg.model),
+                h.cfg.effective_base_url().to_string(),
+            ));
+        }
+        self.auto_local_stt.lock().as_ref().map(|h| {
+            (
+                h.provider.clone(),
+                format!("openai-stt:{}", h.cfg.model),
+                h.cfg.effective_base_url().to_string(),
+            )
+        })
+    }
+
     pub fn status(&self) -> VoiceStatus {
-        let stt_guard = self.stt.lock();
-        let (stt_configured, stt_model, stt_base_url, has_api_key) = match stt_guard.as_ref() {
-            Some(h) => (
-                true,
-                Some(h.cfg.model.clone()),
-                Some(h.cfg.effective_base_url().to_string()),
+        let explicit = self.stt.lock().as_ref().map(|h| {
+            (
+                h.cfg.model.clone(),
+                h.cfg.effective_base_url().to_string(),
                 h.cfg.api_key.as_ref().is_some_and(|k| !k.is_empty()),
-            ),
-            None => (false, None, None, false),
-        };
+            )
+        });
+        let (stt_configured, stt_model, stt_base_url, has_api_key, stt_source) =
+            if let Some((m, u, k)) = explicit {
+                (true, Some(m), Some(u), k, Some("configured".to_string()))
+            } else if let Some(h) = self.auto_local_stt.lock().as_ref() {
+                (
+                    true,
+                    Some(h.cfg.model.clone()),
+                    Some(h.cfg.effective_base_url().to_string()),
+                    false,
+                    Some("local-auto".to_string()),
+                )
+            } else {
+                #[cfg(target_os = "macos")]
+                {
+                    let auth = dive_macos::speech_auth_status();
+                    if !matches!(
+                        auth,
+                        dive_macos::SpeechAuthStatus::Denied
+                            | dive_macos::SpeechAuthStatus::Restricted
+                    ) {
+                        (
+                            true,
+                            Some("macOS Speech".to_string()),
+                            None,
+                            false,
+                            Some("macos-speech".to_string()),
+                        )
+                    } else {
+                        (false, None, None, false, None)
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    (false, None, None, false, None)
+                }
+            };
         VoiceStatus {
             mic_available: has_default_mic(),
             listening: self.mic.lock().is_some(),
@@ -130,6 +239,7 @@ impl VoiceController {
             stt_model,
             stt_base_url,
             has_api_key,
+            stt_source,
         }
     }
 
@@ -215,13 +325,24 @@ impl VoiceController {
         self.status()
     }
 
-    /// Immediately stops TTS (barge-in) and starts real channel-0 microphone capture
-    /// with throttled (~15 Hz) RMS mic-level metering and speculative pause pre-transcription.
+    /// Immediately stops TTS (barge-in) and starts real channel-0/active-channel microphone capture
+    /// with throttled (~15 Hz) RMS mic-level metering, speculative pause pre-transcription,
+    /// and native macOS `SFSpeechRecognizer` streaming fallback when no HTTP STT is active.
     pub fn start_listening_with_hooks(
         &self,
         session: Arc<dive_runtime::Session>,
         overlay: Arc<crate::overlay::OverlayController>,
         expected_generation: u64,
+    ) -> Result<u64, String> {
+        self.start_listening_with_callbacks(session, overlay, expected_generation, Arc::new(|_| {}))
+    }
+
+    pub fn start_listening_with_callbacks(
+        &self,
+        session: Arc<dive_runtime::Session>,
+        overlay: Arc<crate::overlay::OverlayController>,
+        expected_generation: u64,
+        on_partial: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Result<u64, String> {
         #[cfg(target_os = "macos")]
         {
@@ -237,19 +358,135 @@ impl VoiceController {
             }
         }
         let (my_gen, my_cap_gen, cancel) = self.prepare_capture(expected_generation)?;
-        let (mut cap, rx) = MicCapture::start(DEFAULT_CAPTURE_RATE)?;
+        let has_http_stt = self.effective_http_stt().is_some();
+        #[cfg(target_os = "macos")]
+        let speech_opt = if !has_http_stt {
+            // Check governance allowlist & egress STRICTLY BEFORE starting SFSpeechRecognizer
+            // so blocked audio never streams to Apple servers or triggers an unwanted TCC prompt.
+            let rt_handle = tauri::async_runtime::handle().inner().clone();
+            let policy = rt_handle
+                .block_on(dive_governance::PolicyEngine::effective_policy(&*session.governance));
+            let allowed_by_policy = policy.allowed_providers.as_ref().is_none_or(|allowed| {
+                allowed
+                    .iter()
+                    .any(|p| dive_safety::EgressPolicy::provider_matches(p, "macos-speech"))
+            });
+            if !allowed_by_policy {
+                rt_handle.block_on(
+                    session
+                        .record_egress_blocked("macos-speech", "disallowed by allowed_providers"),
+                );
+                self.stop_all_if_generation(my_gen);
+                return Err("STT provider disallowed by governance policy".to_string());
+            }
+            let gen_cb = self.generation.clone();
+            let cap_gen_cb = self.capture_gen.clone();
+            let partial_cb = on_partial.clone();
+            let last_sent = Arc::new(Mutex::new(String::new()));
+            let last_cb = last_sent.clone();
+            let wrapped: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |raw| {
+                if gen_cb.load(Ordering::SeqCst) != my_gen
+                    || cap_gen_cb.load(Ordering::SeqCst) != my_cap_gen
+                {
+                    return;
+                }
+                let safe = sanitize_partial_transcript(&raw);
+                if safe.is_empty() {
+                    return;
+                }
+                let mut prev = last_cb.lock();
+                if *prev != safe {
+                    *prev = safe.clone();
+                    drop(prev);
+                    partial_cb(safe);
+                }
+            });
+            let sess_egress = session.clone();
+            let egress_rt = rt_handle.clone();
+            let check_egress = move |on_device: bool| -> Result<(), String> {
+                let endpoint = (!on_device).then_some("https://speech.apple.com");
+                if let Err(reason) =
+                    sess_egress.check_egress_with_offline("macos-speech", endpoint, on_device)
+                {
+                    egress_rt.block_on(sess_egress.record_egress_blocked("macos-speech", &reason));
+                    return Err(format!("STT blocked by privacy policy: {reason}"));
+                }
+                Ok(())
+            };
+            match dive_macos::MacSpeechSession::start(
+                session.locale(),
+                DEFAULT_CAPTURE_RATE,
+                session.keep_local(),
+                allowed_by_policy,
+                check_egress,
+                wrapped,
+            ) {
+                Ok(s) => Some(Arc::new(s)),
+                Err(err) => {
+                    self.stop_all_if_generation(my_gen);
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "macos"))]
+        let _ = has_http_stt;
+
         if self.generation.load(Ordering::SeqCst) != my_gen {
-            cap.stop();
+            #[cfg(target_os = "macos")]
+            if let Some(s) = speech_opt {
+                s.cancel();
+            }
             return Err("listening cancelled".to_string());
         }
-        let task = self.spawn_pcm_drain(my_gen, my_cap_gen, cancel, rx, session, move |lvl, dt| {
-            overlay.set_mic_level(lvl, dt);
-        });
+        let (mut cap, rx) = match MicCapture::start(DEFAULT_CAPTURE_RATE) {
+            Ok(pair) => pair,
+            Err(err) => {
+                #[cfg(target_os = "macos")]
+                if let Some(s) = speech_opt {
+                    s.cancel();
+                }
+                self.stop_all_if_generation(my_gen);
+                return Err(err);
+            }
+        };
+        if self.generation.load(Ordering::SeqCst) != my_gen {
+            cap.stop();
+            #[cfg(target_os = "macos")]
+            if let Some(s) = speech_opt {
+                s.cancel();
+            }
+            return Err("listening cancelled".to_string());
+        }
+        #[cfg(target_os = "macos")]
+        let speech_for_drain = speech_opt.clone();
+        let task = self.spawn_pcm_drain(
+            my_gen,
+            my_cap_gen,
+            cancel,
+            rx,
+            session,
+            move |lvl, dt| {
+                overlay.set_mic_level(lvl, dt);
+            },
+            on_partial,
+            #[cfg(target_os = "macos")]
+            speech_for_drain,
+        );
         let mut mic_slot = self.mic.lock();
         if self.generation.load(Ordering::SeqCst) != my_gen {
             task.abort();
             cap.stop();
+            #[cfg(target_os = "macos")]
+            if let Some(s) = speech_opt {
+                s.cancel();
+            }
             return Err("listening cancelled".to_string());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            *self.native_speech.lock() = speech_opt;
         }
         *mic_slot = Some(cap);
         *self.capture_started_at.lock() = Some(Instant::now());
@@ -265,7 +502,17 @@ impl VoiceController {
     ) {
         let (my_gen, my_cap_gen, cancel) = self.prepare_capture(self.capture_generation()).unwrap();
         self.drained_bytes.store(0, Ordering::SeqCst);
-        let task = self.spawn_pcm_drain(my_gen, my_cap_gen, cancel, rx, session, |_, _| {});
+        let task = self.spawn_pcm_drain(
+            my_gen,
+            my_cap_gen,
+            cancel,
+            rx,
+            session,
+            |_, _| {},
+            Arc::new(|_| {}),
+            #[cfg(target_os = "macos")]
+            None,
+        );
         if self.generation.load(Ordering::SeqCst) != my_gen {
             task.abort();
             return;
@@ -298,6 +545,7 @@ impl VoiceController {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_pcm_drain<F>(
         &self,
         my_gen: u64,
@@ -306,6 +554,8 @@ impl VoiceController {
         mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
         session: Arc<dive_runtime::Session>,
         on_meter: F,
+        on_partial: Arc<dyn Fn(String) + Send + Sync>,
+        #[cfg(target_os = "macos")] native_speech: Option<Arc<dive_macos::MacSpeechSession>>,
     ) -> tokio::task::JoinHandle<()>
     where
         F: Fn(f64, f64) + Send + 'static,
@@ -313,6 +563,7 @@ impl VoiceController {
         let buf = self.pcm_buf.clone();
         let early = self.early.clone();
         let stt_ref = self.stt.clone();
+        let auto_stt_ref = self.auto_local_stt.clone();
         let spec_slot = self.spec_task.clone();
         let gen_ref = self.generation.clone();
         let cap_gen_ref = self.capture_gen.clone();
@@ -328,7 +579,7 @@ impl VoiceController {
                 {
                     break;
                 }
-                let (take_len, should_spec) = {
+                let (take_len, should_spec, forward_chunk) = {
                     let mut g = buf.lock();
                     if cap_gen_ref.load(Ordering::SeqCst) != my_cap_gen {
                         break;
@@ -343,9 +594,26 @@ impl VoiceController {
                     }
                     let slice = &chunk[..take];
                     g.extend_from_slice(slice);
+                    #[cfg(target_os = "macos")]
+                    let fire = if native_speech.is_some() {
+                        false
+                    } else {
+                        early.lock().feed(slice)
+                    };
+                    #[cfg(not(target_os = "macos"))]
                     let fire = early.lock().feed(slice);
-                    (take, fire)
+                    #[cfg(target_os = "macos")]
+                    let fwd = native_speech.is_some().then(|| slice.to_vec());
+                    #[cfg(not(target_os = "macos"))]
+                    let fwd: Option<Vec<u8>> = None;
+                    (take, fire, fwd)
                 };
+                #[cfg(target_os = "macos")]
+                if let (Some(speech), Some(pcm)) = (native_speech.as_ref(), forward_chunk) {
+                    speech.append_pcm16(&pcm);
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = forward_chunk;
                 #[cfg(test)]
                 drained_ref.fetch_add(take_len, Ordering::SeqCst);
                 let now = Instant::now();
@@ -366,13 +634,25 @@ impl VoiceController {
                     {
                         continue;
                     }
-                    let stt_info = stt_ref.lock().as_ref().map(|h| {
-                        (
-                            h.provider.clone(),
-                            format!("openai-stt:{}", h.cfg.model),
-                            h.cfg.effective_base_url().to_string(),
-                        )
-                    });
+                    let stt_info = stt_ref
+                        .lock()
+                        .as_ref()
+                        .map(|h| {
+                            (
+                                h.provider.clone(),
+                                format!("openai-stt:{}", h.cfg.model),
+                                h.cfg.effective_base_url().to_string(),
+                            )
+                        })
+                        .or_else(|| {
+                            auto_stt_ref.lock().as_ref().map(|h| {
+                                (
+                                    h.provider.clone(),
+                                    format!("openai-stt:{}", h.cfg.model),
+                                    h.cfg.effective_base_url().to_string(),
+                                )
+                            })
+                        });
                     let Some((provider, provider_name, endpoint)) = stt_info else {
                         continue;
                     };
@@ -402,7 +682,9 @@ impl VoiceController {
                     let s_clone = session.clone();
                     let e_clone = early.clone();
                     let g_clone = gen_ref.clone();
+                    let cg_clone = cap_gen_ref.clone();
                     let c_clone = cancel.clone();
+                    let partial_clone = on_partial.clone();
                     let jh = tokio::spawn(async move {
                         let policy =
                             dive_governance::PolicyEngine::effective_policy(&*s_clone.governance)
@@ -448,7 +730,14 @@ impl VoiceController {
                         };
                         match res {
                             Ok(raw) if g_clone.load(Ordering::SeqCst) == my_gen => {
-                                e_clone.lock().store_result(spec_id, clean_transcript(&raw));
+                                let cleaned = clean_and_filter_transcript(&raw);
+                                let stored = e_clone.lock().store_result(spec_id, cleaned.clone());
+                                if stored && cg_clone.load(Ordering::SeqCst) == my_cap_gen {
+                                    let safe = sanitize_partial_transcript(&cleaned);
+                                    if !safe.is_empty() {
+                                        partial_clone(safe);
+                                    }
+                                }
                             }
                             _ => {
                                 if g_clone.load(Ordering::SeqCst) == my_gen {
@@ -509,61 +798,78 @@ impl VoiceController {
             }
             (mic_slot.take(), self.drain_task.lock().take(), self.capture_started_at.lock().take())
         };
-        let (had_real_mic, cap_err, frames, audio) = if let Some(mut cap) = cap_opt {
-            cap.stop();
-            let err = cap.take_error();
-            let frames = cap.received_frames();
-            if let Some(mut task) = drain_opt {
-                let abort = task.abort_handle();
-                let notified = cancel.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if self.generation.load(Ordering::SeqCst) != my_gen {
-                    abort.abort();
-                    return cancelled(0, 0, None);
-                }
-                tokio::select! {
-                    biased;
-                    _ = &mut notified => {
+        let (had_real_mic, cap_err, frames, zero_silence, audio, native_speech_opt) =
+            if let Some(mut cap) = cap_opt {
+                cap.stop();
+                let err = cap.take_error();
+                let frames = cap.received_frames();
+                let zero_sil = cap.is_delivering_zero_silence();
+                if let Some(mut task) = drain_opt {
+                    let abort = task.abort_handle();
+                    let notified = cancel.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if self.generation.load(Ordering::SeqCst) != my_gen {
                         abort.abort();
                         return cancelled(0, 0, None);
                     }
-                    res = tokio::time::timeout(Duration::from_millis(150), &mut task) => {
-                        if res.is_err() {
+                    tokio::select! {
+                        biased;
+                        _ = &mut notified => {
                             abort.abort();
+                            return cancelled(0, 0, None);
+                        }
+                        res = tokio::time::timeout(Duration::from_millis(150), &mut task) => {
+                            if res.is_err() {
+                                abort.abort();
+                            }
                         }
                     }
                 }
-            }
-            let mic_slot = self.mic.lock();
-            if self.generation.load(Ordering::SeqCst) != my_gen {
+                let mic_slot = self.mic.lock();
+                if self.generation.load(Ordering::SeqCst) != my_gen {
+                    drop(mic_slot);
+                    return cancelled(0, 0, None);
+                }
+                // Bump capture_gen after draining buffered CoreAudio chunks so late polls
+                // cannot mutate early/on_meter/spec_task. Take native_speech under mic lock
+                // so a newly started session's handle can never be stolen.
+                self.capture_gen.fetch_add(1, Ordering::SeqCst);
+                let buf = std::mem::take(&mut *self.pcm_buf.lock());
+                #[cfg(target_os = "macos")]
+                let speech = self.native_speech.lock().take();
+                #[cfg(not(target_os = "macos"))]
+                let speech: Option<()> = None;
                 drop(mic_slot);
-                return cancelled(0, 0, None);
-            }
-            // Bump capture_gen after draining buffered CoreAudio chunks so late polls
-            // cannot mutate early/on_meter/spec_task.
-            self.capture_gen.fetch_add(1, Ordering::SeqCst);
-            let buf = std::mem::take(&mut *self.pcm_buf.lock());
-            drop(mic_slot);
-            (true, err, frames, buf)
-        } else {
-            let mic_slot = self.mic.lock();
-            if self.generation.load(Ordering::SeqCst) != my_gen {
+                (true, err, frames, zero_sil, buf, speech)
+            } else {
+                let mic_slot = self.mic.lock();
+                if self.generation.load(Ordering::SeqCst) != my_gen {
+                    if let Some(task) = drain_opt {
+                        task.abort();
+                    }
+                    return cancelled(0, 0, None);
+                }
+                self.capture_gen.fetch_add(1, Ordering::SeqCst);
                 if let Some(task) = drain_opt {
                     task.abort();
                 }
-                return cancelled(0, 0, None);
-            }
-            self.capture_gen.fetch_add(1, Ordering::SeqCst);
-            if let Some(task) = drain_opt {
-                task.abort();
-            }
-            let buf = std::mem::take(&mut *self.pcm_buf.lock());
-            drop(mic_slot);
-            (false, None, 0, buf)
-        };
+                let buf = std::mem::take(&mut *self.pcm_buf.lock());
+                #[cfg(target_os = "macos")]
+                let speech = self.native_speech.lock().take();
+                #[cfg(not(target_os = "macos"))]
+                let speech: Option<()> = None;
+                drop(mic_slot);
+                (false, None, 0, false, buf, speech)
+            };
+        #[cfg(not(target_os = "macos"))]
+        let _ = native_speech_opt;
         let raw_ms = ((audio.len() / 2) as u64 * 1000 / DEFAULT_CAPTURE_RATE as u64) as u32;
         if !heard_speech(&audio, DEFAULT_CAPTURE_RATE) {
+            #[cfg(target_os = "macos")]
+            if let Some(s) = native_speech_opt {
+                s.cancel();
+            }
             if self.generation.load(Ordering::SeqCst) == my_gen {
                 if let Some(st) = self.spec_task.lock().take() {
                     st.abort();
@@ -572,6 +878,12 @@ impl VoiceController {
             }
             if let Some(err) = cap_err {
                 return Err(format!("microphone stream interrupted: {err}"));
+            }
+            if had_real_mic && zero_silence {
+                return Err(
+                    "microphone delivered only silence — check mute switch or input device in System Settings → Sound → Input"
+                        .to_string(),
+                );
             }
             let open_elapsed = started_at.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
             if had_real_mic
@@ -606,13 +918,85 @@ impl VoiceController {
         let (trimmed_audio, vad_end_reason) = trim_silence_with_vad(&audio, DEFAULT_CAPTURE_RATE);
         let sent_ms =
             ((trimmed_audio.len() / 2) as u64 * 1000 / DEFAULT_CAPTURE_RATE as u64) as u32;
-        let stt_opt = self.stt.lock().as_ref().map(|h| {
-            (
-                h.provider.clone(),
-                format!("openai-stt:{}", h.cfg.model),
-                h.cfg.effective_base_url().to_string(),
-            )
-        });
+        let stt_opt = self.effective_http_stt();
+        #[cfg(target_os = "macos")]
+        if stt_opt.is_none()
+            && let Some(speech) = native_speech_opt
+        {
+            let on_device = speech.is_on_device();
+            let provider_name = "macos-speech";
+            let endpoint = (!on_device).then_some("https://speech.apple.com");
+            if let Err(reason) =
+                session.check_egress_with_offline(provider_name, endpoint, on_device)
+            {
+                speech.cancel();
+                session.record_egress_blocked(provider_name, &reason).await;
+                return Err(format!("STT blocked by privacy policy: {reason}"));
+            }
+            let policy =
+                dive_governance::PolicyEngine::effective_policy(&*session.governance).await;
+            if self.generation.load(Ordering::SeqCst) != my_gen {
+                speech.cancel();
+                return cancelled(raw_ms, sent_ms, vad_end_reason);
+            }
+            if let Some(allowed) = &policy.allowed_providers
+                && !allowed
+                    .iter()
+                    .any(|p| dive_safety::EgressPolicy::provider_matches(p, provider_name))
+            {
+                speech.cancel();
+                session
+                    .record_egress_blocked(provider_name, "disallowed by allowed_providers")
+                    .await;
+                return Err("STT provider disallowed by governance policy".to_string());
+            }
+            let speech_fin = speech.clone();
+            let mut fin_task =
+                tokio::task::spawn_blocking(move || speech_fin.finish(Duration::from_millis(2500)));
+            let raw = tokio::select! {
+                biased;
+                _ = cancel.notified() => {
+                    speech.cancel();
+                    return cancelled(raw_ms, sent_ms, vad_end_reason);
+                }
+                res = &mut fin_task => match res {
+                    Ok(Ok(txt)) => txt,
+                    Ok(Err(err)) => return Err(err),
+                    Err(e) => return Err(format!("macOS speech task failed: {e}")),
+                }
+            };
+            if self.generation.load(Ordering::SeqCst) != my_gen {
+                return cancelled(raw_ms, sent_ms, vad_end_reason);
+            }
+            let cleaned = clean_and_filter_transcript(&raw);
+            if cleaned.is_empty() {
+                return Ok(TranscriptResult {
+                    transcript: String::new(),
+                    stopped: false,
+                    silence: true,
+                    cancelled: false,
+                    raw_ms,
+                    sent_ms,
+                    vad_end_reason: vad_end_reason.map(str::to_string),
+                    speculative_hit: false,
+                });
+            }
+            let stopped = is_stop(&cleaned);
+            return Ok(TranscriptResult {
+                transcript: cleaned,
+                stopped,
+                silence: false,
+                cancelled: false,
+                raw_ms,
+                sent_ms,
+                vad_end_reason: vad_end_reason.map(str::to_string),
+                speculative_hit: false,
+            });
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(s) = native_speech_opt {
+            s.cancel();
+        }
         let Some((provider, provider_name, endpoint)) = stt_opt else {
             if self.generation.load(Ordering::SeqCst) == my_gen {
                 if let Some(st) = self.spec_task.lock().take() {
@@ -765,7 +1149,7 @@ impl VoiceController {
         if self.generation.load(Ordering::SeqCst) != my_gen {
             return cancelled(raw_ms, sent_ms, vad_end_reason);
         }
-        let cleaned = clean_transcript(&raw);
+        let cleaned = clean_and_filter_transcript(&raw);
         if cleaned.is_empty() {
             return Ok(TranscriptResult {
                 transcript: String::new(),
@@ -811,7 +1195,30 @@ impl VoiceController {
         self.generation.load(Ordering::SeqCst)
     }
 
-    fn clear_capture_locked(&self, mic_slot: &mut Option<MicCapture>) {
+    #[cfg(target_os = "macos")]
+    fn clear_capture_locked(
+        &self,
+        mic_slot: &mut Option<MicCapture>,
+    ) -> Option<Arc<dive_macos::MacSpeechSession>> {
+        if let Some(mut cap) = mic_slot.take() {
+            cap.stop();
+        }
+        let speech = self.native_speech.lock().take();
+        *self.capture_started_at.lock() = None;
+        if let Some(task) = self.drain_task.lock().take() {
+            task.abort();
+        }
+        if let Some(st) = self.spec_task.lock().take() {
+            st.abort();
+        }
+        self.early.lock().reset();
+        self.pcm_buf.lock().clear();
+        self.tts.stop();
+        speech
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn clear_capture_locked(&self, mic_slot: &mut Option<MicCapture>) -> Option<()> {
         if let Some(mut cap) = mic_slot.take() {
             cap.stop();
         }
@@ -825,6 +1232,7 @@ impl VoiceController {
         self.early.lock().reset();
         self.pcm_buf.lock().clear();
         self.tts.stop();
+        None
     }
 
     /// Prepare under the same lock used by conditional stop. Never hold it while
@@ -834,33 +1242,50 @@ impl VoiceController {
         &self,
         expected: u64,
     ) -> Result<(u64, u64, Arc<tokio::sync::Notify>), String> {
-        let mut mic = self.mic.lock();
-        let generation = expected.checked_add(1).ok_or("capture generation exhausted")?;
-        self.generation
-            .compare_exchange(expected, generation, Ordering::SeqCst, Ordering::SeqCst)
-            .map_err(|_| "listening cancelled".to_string())?;
-        let capture_gen = self.capture_gen.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-        self.cancel_notify.lock().notify_waiters();
-        self.clear_capture_locked(&mut mic);
-        let cancel = Arc::new(tokio::sync::Notify::new());
-        *self.cancel_notify.lock() = cancel.clone();
+        let (generation, capture_gen, cancel, old_speech) = {
+            let mut mic = self.mic.lock();
+            let generation = expected.checked_add(1).ok_or("capture generation exhausted")?;
+            self.generation
+                .compare_exchange(expected, generation, Ordering::SeqCst, Ordering::SeqCst)
+                .map_err(|_| "listening cancelled".to_string())?;
+            let capture_gen = self.capture_gen.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+            self.cancel_notify.lock().notify_waiters();
+            let old_speech = self.clear_capture_locked(&mut mic);
+            let cancel = Arc::new(tokio::sync::Notify::new());
+            *self.cancel_notify.lock() = cancel.clone();
+            (generation, capture_gen, cancel, old_speech)
+        };
+        #[cfg(target_os = "macos")]
+        if let Some(s) = old_speech {
+            s.cancel();
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = old_speech;
         Ok((generation, capture_gen, cancel))
     }
 
     /// Conditional UI/hotkey cleanup can never close a later generation's stream.
     pub fn stop_all_if_generation(&self, expected: u64) -> bool {
-        let mut mic = self.mic.lock();
-        let Some(next) = expected.checked_add(1) else { return false };
-        if self
-            .generation
-            .compare_exchange(expected, next, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return false;
+        let old_speech = {
+            let mut mic = self.mic.lock();
+            let Some(next) = expected.checked_add(1) else { return false };
+            if self
+                .generation
+                .compare_exchange(expected, next, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return false;
+            }
+            self.capture_gen.fetch_add(1, Ordering::SeqCst);
+            self.cancel_notify.lock().notify_waiters();
+            self.clear_capture_locked(&mut mic)
+        };
+        #[cfg(target_os = "macos")]
+        if let Some(s) = old_speech {
+            s.cancel();
         }
-        self.capture_gen.fetch_add(1, Ordering::SeqCst);
-        self.cancel_notify.lock().notify_waiters();
-        self.clear_capture_locked(&mut mic);
+        #[cfg(not(target_os = "macos"))]
+        let _ = old_speech;
         true
     }
 
@@ -870,8 +1295,16 @@ impl VoiceController {
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.capture_gen.fetch_add(1, Ordering::SeqCst);
         self.cancel_notify.lock().notify_waiters();
-        let mut mic = self.mic.lock();
-        self.clear_capture_locked(&mut mic);
+        let old_speech = {
+            let mut mic = self.mic.lock();
+            self.clear_capture_locked(&mut mic)
+        };
+        #[cfg(target_os = "macos")]
+        if let Some(s) = old_speech {
+            s.cancel();
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = old_speech;
     }
 }
 
@@ -1385,5 +1818,58 @@ mod tests {
             &bodies[0][..bodies[0].len().min(400)]
         );
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn auto_local_stt_fallback_and_filler_filtering() {
+        let (local_url, _st_l, srv_l) = spawn_mock_stt(vec!["嗯。"], 0).await;
+        let (explicit_url, _st_e, srv_e) = spawn_mock_stt(vec!["explicit wins"], 0).await;
+        let (session, _gov) = make_session();
+        let voice = VoiceController::new();
+
+        // Populate auto_local_stt directly: filler transcript must become silence=true.
+        let local_cfg = OpenAISttConfig {
+            base_url: Some(local_url),
+            model: "local-whisper".into(),
+            api_key: None,
+            language: None,
+            timeout_secs: 15,
+        };
+        let local_p = OpenAISttProvider::new(local_cfg.clone()).unwrap();
+        *voice.auto_local_stt.lock() =
+            Some(SttHolder { cfg: local_cfg, provider: Arc::new(local_p) });
+        assert_eq!(voice.status().stt_source.as_deref(), Some("local-auto"));
+
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let speech = tone_pcm(0.5, 450);
+        let total = speech.len();
+        voice.start_with_test_rx(session.clone(), rx);
+        tx.send(speech).await.unwrap();
+        voice.wait_for_drained_bytes(total).await;
+        let res = voice.stop_and_transcribe(&session).await.unwrap();
+        assert!(res.silence);
+        assert!(res.transcript.is_empty());
+
+        // Explicit configured STT takes priority over auto_local_stt.
+        voice
+            .hydrate_stt_config(SttConfigInput {
+                model: "explicit-whisper".into(),
+                base_url: Some(explicit_url),
+                api_key: None,
+            })
+            .unwrap();
+        assert_eq!(voice.status().stt_source.as_deref(), Some("configured"));
+        let (tx2, rx2) = tokio::sync::mpsc::channel(16);
+        let speech2 = tone_pcm(0.5, 450);
+        let total2 = speech2.len();
+        voice.start_with_test_rx(session.clone(), rx2);
+        tx2.send(speech2).await.unwrap();
+        voice.wait_for_drained_bytes(total2).await;
+        let res2 = voice.stop_and_transcribe(&session).await.unwrap();
+        assert_eq!(res2.transcript, "explicit wins");
+        assert!(!res2.silence);
+
+        srv_l.abort();
+        srv_e.abort();
     }
 }

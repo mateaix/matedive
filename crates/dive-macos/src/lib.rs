@@ -14,6 +14,7 @@ pub mod clipboard;
 pub mod input;
 pub mod permissions;
 pub mod process;
+pub mod speech;
 pub mod tap;
 pub mod window;
 pub mod windows;
@@ -32,6 +33,10 @@ pub use permissions::{
 };
 pub use process::{
     FrontmostApp, MacProcessProbe, activate_app_pid, frontmost_app, yield_focus_to_foreign_app,
+};
+pub use speech::{
+    MacSpeechSession, SpeechAuthStatus, request_speech_authorization, speech_auth_status,
+    speech_locale_identifier,
 };
 pub use tap::{
     BareModifierTrigger, DoubleModifierDetector, MacInputTap, ModifierFlags, SummonCallback,

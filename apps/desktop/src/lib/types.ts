@@ -299,6 +299,7 @@ export interface VoiceStatus {
   stt_model: string | null;
   stt_base_url: string | null;
   has_api_key: boolean;
+  stt_source?: string | null;
 }
 
 export interface TranscriptResult {

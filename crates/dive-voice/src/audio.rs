@@ -4,12 +4,103 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::mpsc;
 
 pub const DEFAULT_CAPTURE_RATE: u32 = 16_000;
 const MAX_PLAYBACK_SECS: usize = 5;
 const MAX_RESAMPLED_SAMPLES: usize = 192_000 * 60;
+const CHANNEL_PROBE_FRAMES: usize = 128;
+const ZERO_SILENCE_CALLBACK_THRESHOLD: u64 = 35;
+const CHANNEL_ACTIVE_PEAK: f32 = 1e-4;
+
+/// Picks an active microphone channel from per-channel peaks while keeping `prev_ch`
+/// sticky so stereo/multi-channel interfaces never jitter between callbacks.
+pub fn select_active_channel(channels: usize, prev_ch: usize, peaks: &[f32]) -> (usize, bool) {
+    if channels <= 1 {
+        return (0, peaks.first().copied().unwrap_or(0.0) > CHANNEL_ACTIVE_PEAK);
+    }
+    if prev_ch < channels && peaks.get(prev_ch).copied().unwrap_or(0.0) > CHANNEL_ACTIVE_PEAK {
+        return (prev_ch, true);
+    }
+    let mut best_ch = prev_ch.min(channels - 1);
+    let mut best_peak = CHANNEL_ACTIVE_PEAK;
+    for ch in 0..channels {
+        let p = peaks.get(ch).copied().unwrap_or(0.0);
+        if p > best_peak {
+            best_peak = p;
+            best_ch = ch;
+        }
+    }
+    (best_ch, best_peak > CHANNEL_ACTIVE_PEAK)
+}
+
+fn update_zero_silence_state(
+    active: bool,
+    consecutive_zeros: &AtomicU64,
+    saw_nonzero: &AtomicBool,
+) {
+    if active {
+        saw_nonzero.store(true, Ordering::Relaxed);
+        consecutive_zeros.store(0, Ordering::Relaxed);
+    } else {
+        consecutive_zeros.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+struct ChannelPicker {
+    channels: usize,
+    active_ch: usize,
+    peaks: Vec<f32>,
+    consecutive_zeros: Arc<AtomicU64>,
+    saw_nonzero: Arc<AtomicBool>,
+}
+
+impl ChannelPicker {
+    fn new(
+        channels: usize,
+        consecutive_zeros: Arc<AtomicU64>,
+        saw_nonzero: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            channels,
+            active_ch: 0,
+            peaks: vec![0.0f32; channels],
+            consecutive_zeros,
+            saw_nonzero,
+        }
+    }
+
+    fn copy_mono<T: Copy>(
+        &mut self,
+        data: &[T],
+        scratch: &mut Vec<f32>,
+        to_f32: impl Fn(T) -> f32,
+    ) {
+        self.peaks.fill(0.0);
+        for frame in data.chunks(self.channels).take(CHANNEL_PROBE_FRAMES) {
+            for (ch, &raw) in frame.iter().enumerate() {
+                if let Some(slot) = self.peaks.get_mut(ch) {
+                    let s = to_f32(raw);
+                    let abs = if s.is_finite() { s.abs() } else { 0.0 };
+                    if abs > *slot {
+                        *slot = abs;
+                    }
+                }
+            }
+        }
+        let (chosen, active) = select_active_channel(self.channels, self.active_ch, &self.peaks);
+        self.active_ch = chosen;
+        update_zero_silence_state(active, &self.consecutive_zeros, &self.saw_nonzero);
+        scratch.clear();
+        scratch.reserve(data.len() / self.channels + 1);
+        for frame in data.chunks(self.channels) {
+            let raw = frame.get(chosen).copied().unwrap_or(frame[0]);
+            let s = to_f32(raw);
+            scratch.push(if s.is_finite() { s } else { 0.0 });
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioDeviceInfo {
@@ -165,6 +256,8 @@ pub struct MicCapture {
     pub sample_rate: u32,
     stream_error: Arc<Mutex<Option<String>>>,
     received_frames: Arc<AtomicU64>,
+    consecutive_zero_callbacks: Arc<AtomicU64>,
+    saw_nonzero_audio: Arc<AtomicBool>,
 }
 
 // `cpal::Stream` on macOS wraps CoreAudio handles; dropping it stops capture cleanly.
@@ -189,6 +282,8 @@ impl MicCapture {
         let dst_rate = target_rate.max(8_000);
         let stream_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let received_frames = Arc::new(AtomicU64::new(0));
+        let consecutive_zero_callbacks = Arc::new(AtomicU64::new(0));
+        let saw_nonzero_audio = Arc::new(AtomicBool::new(false));
         let err_slot = stream_error.clone();
         let err_fn = move |err| {
             // Store first sanitized error only; never log raw audio data or panic on CoreAudio thread.
@@ -201,20 +296,18 @@ impl MicCapture {
         };
 
         let frames_cb = received_frames.clone();
+        let zeros_cb = consecutive_zero_callbacks.clone();
+        let nonzero_cb = saw_nonzero_audio.clone();
         let stream = match sample_format {
             SampleFormat::F32 => {
                 let tx_cb = tx.clone();
                 let mut resampler = StreamingResampler::new(src_rate, dst_rate);
                 let mut scratch = Vec::<f32>::new();
+                let mut picker = ChannelPicker::new(channels, zeros_cb, nonzero_cb);
                 device.build_input_stream(
                     config,
                     move |data: &[f32], _| {
-                        scratch.clear();
-                        scratch.reserve(data.len() / channels + 1);
-                        for frame in data.chunks(channels) {
-                            let s = if frame[0].is_finite() { frame[0] } else { 0.0 };
-                            scratch.push(s);
-                        }
+                        picker.copy_mono(data, &mut scratch, |v| v);
                         if !scratch.is_empty() {
                             frames_cb.fetch_add(scratch.len() as u64, Ordering::Relaxed);
                             let mut out = Vec::new();
@@ -232,14 +325,11 @@ impl MicCapture {
                 let tx_cb = tx.clone();
                 let mut resampler = StreamingResampler::new(src_rate, dst_rate);
                 let mut scratch = Vec::<f32>::new();
+                let mut picker = ChannelPicker::new(channels, zeros_cb, nonzero_cb);
                 device.build_input_stream(
                     config,
                     move |data: &[i16], _| {
-                        scratch.clear();
-                        scratch.reserve(data.len() / channels + 1);
-                        for frame in data.chunks(channels) {
-                            scratch.push(frame[0] as f32 / 32768.0);
-                        }
+                        picker.copy_mono(data, &mut scratch, |v| v as f32 / 32768.0);
                         if !scratch.is_empty() {
                             frames_cb.fetch_add(scratch.len() as u64, Ordering::Relaxed);
                             let mut out = Vec::new();
@@ -257,14 +347,11 @@ impl MicCapture {
                 let tx_cb = tx.clone();
                 let mut resampler = StreamingResampler::new(src_rate, dst_rate);
                 let mut scratch = Vec::<f32>::new();
+                let mut picker = ChannelPicker::new(channels, zeros_cb, nonzero_cb);
                 device.build_input_stream(
                     config,
                     move |data: &[u16], _| {
-                        scratch.clear();
-                        scratch.reserve(data.len() / channels + 1);
-                        for frame in data.chunks(channels) {
-                            scratch.push((frame[0] as f32 - 32768.0) / 32768.0);
-                        }
+                        picker.copy_mono(data, &mut scratch, |v| (v as f32 - 32768.0) / 32768.0);
                         if !scratch.is_empty() {
                             frames_cb.fetch_add(scratch.len() as u64, Ordering::Relaxed);
                             let mut out = Vec::new();
@@ -282,14 +369,12 @@ impl MicCapture {
                 let tx_cb = tx.clone();
                 let mut resampler = StreamingResampler::new(src_rate, dst_rate);
                 let mut scratch = Vec::<f32>::new();
+                let mut picker = ChannelPicker::new(channels, zeros_cb, nonzero_cb);
                 device.build_input_stream(
                     config,
                     move |data: &[i32], _| {
-                        scratch.clear();
-                        scratch.reserve(data.len() / channels + 1);
-                        for frame in data.chunks(channels) {
-                            scratch.push((frame[0] as f64 / 2_147_483_648.0) as f32);
-                        }
+                        picker
+                            .copy_mono(data, &mut scratch, |v| (v as f64 / 2_147_483_648.0) as f32);
                         if !scratch.is_empty() {
                             frames_cb.fetch_add(scratch.len() as u64, Ordering::Relaxed);
                             let mut out = Vec::new();
@@ -307,15 +392,11 @@ impl MicCapture {
                 let tx_cb = tx.clone();
                 let mut resampler = StreamingResampler::new(src_rate, dst_rate);
                 let mut scratch = Vec::<f32>::new();
+                let mut picker = ChannelPicker::new(channels, zeros_cb, nonzero_cb);
                 device.build_input_stream(
                     config,
                     move |data: &[f64], _| {
-                        scratch.clear();
-                        scratch.reserve(data.len() / channels + 1);
-                        for frame in data.chunks(channels) {
-                            let s = if frame[0].is_finite() { frame[0] as f32 } else { 0.0 };
-                            scratch.push(s);
-                        }
+                        picker.copy_mono(data, &mut scratch, |v| v as f32);
                         if !scratch.is_empty() {
                             frames_cb.fetch_add(scratch.len() as u64, Ordering::Relaxed);
                             let mut out = Vec::new();
@@ -335,7 +416,14 @@ impl MicCapture {
 
         stream.play().map_err(|e| format!("failed to start mic stream: {e}"))?;
         Ok((
-            Self { stream: Some(stream), sample_rate: dst_rate, stream_error, received_frames },
+            Self {
+                stream: Some(stream),
+                sample_rate: dst_rate,
+                stream_error,
+                received_frames,
+                consecutive_zero_callbacks,
+                saw_nonzero_audio,
+            },
             rx,
         ))
     }
@@ -346,6 +434,15 @@ impl MicCapture {
 
     pub fn received_frames(&self) -> u64 {
         self.received_frames.load(Ordering::Relaxed)
+    }
+
+    /// Returns `true` when the microphone delivered >= 35 callbacks containing only silence
+    /// (common when macOS virtual audio drivers or muted interfaces emit zero buffers).
+    pub fn is_delivering_zero_silence(&self) -> bool {
+        self.received_frames.load(Ordering::Relaxed) > 0
+            && !self.saw_nonzero_audio.load(Ordering::Relaxed)
+            && self.consecutive_zero_callbacks.load(Ordering::Relaxed)
+                >= ZERO_SILENCE_CALLBACK_THRESHOLD
     }
 
     pub fn stop(&mut self) {
@@ -538,5 +635,17 @@ mod tests {
         let mut zero_out = Vec::new();
         r_zero.push_f32(&[0.5, -0.5], &mut zero_out);
         assert!(zero_out.is_empty());
+    }
+
+    #[test]
+    fn select_active_channel_handles_multichannel_and_sticky_retention() {
+        assert_eq!(select_active_channel(1, 0, &[0.2]), (0, true));
+        assert_eq!(select_active_channel(1, 0, &[0.0]), (0, false));
+        // Channel 0 silent, channel 1 active -> switches to channel 1.
+        assert_eq!(select_active_channel(2, 0, &[0.0, 0.25]), (1, true));
+        // Sticky retention: keeps channel 1 while active even if channel 0 is louder.
+        assert_eq!(select_active_channel(2, 1, &[0.8, 0.05]), (1, true));
+        // All-zero buffers report inactive without jittering.
+        assert_eq!(select_active_channel(4, 2, &[0.0, 0.0, 0.0, 0.0]), (2, false));
     }
 }

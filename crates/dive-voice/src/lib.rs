@@ -219,10 +219,12 @@ impl EnergyVad {
     }
 }
 
-/// Trims leading and trailing silence/steady-fan air using `EnergyVad` while keeping
-/// the ~300ms pre-roll + onset frames before the first `VadEvent::Start` and preserving
-/// ALL speech across mid-sentence pauses (>500ms).
-/// Falls back cleanly to the original PCM if speech was too brief to trip `EnergyVad`.
+/// Trims leading and trailing silence/steady-fan air using `SpeechGateVad` (Goertzel
+/// 300–3400 Hz speech band + ZCR + adaptive noise floor) while keeping the ~300ms pre-roll
+/// + onset frames before the first `VadEvent::Start` and preserving ALL speech across
+///   mid-sentence pauses (>450ms).
+///
+/// Falls back cleanly to the original PCM if speech was too brief to trip `SpeechGateVad`.
 pub fn trim_silence_with_vad(pcm16_le: &[u8], sample_rate: u32) -> (Vec<u8>, Option<&'static str>) {
     let rate = sample_rate.max(8000);
     let chunk_bytes = ((rate as usize * 30) / 1000) * 2;
@@ -230,7 +232,7 @@ pub fn trim_silence_with_vad(pcm16_le: &[u8], sample_rate: u32) -> (Vec<u8>, Opt
     if chunk_bytes == 0 || pcm16_le.len() < chunk_bytes {
         return (pcm16_le.to_vec(), None);
     }
-    let mut vad = EnergyVad::new(rate);
+    let mut vad = SpeechGateVad::new(rate);
     let mut first_start: Option<usize> = None;
     let mut last_end: Option<usize> = None;
     let mut last_reason: Option<&'static str> = None;
@@ -267,13 +269,90 @@ pub fn trim_silence_with_vad(pcm16_le: &[u8], sample_rate: u32) -> (Vec<u8>, Opt
     (pcm16_le[start..end].to_vec(), reason)
 }
 
+fn strip_angle_pipe_tags(raw: &str) -> String {
+    // Strips SenseVoice / ASR metadata tags like `<|zh|>`, `<|NEUTRAL|>`, `<|Speech|>` in O(n).
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("<|") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find("|>") {
+            rest = &after[end + 2..];
+        } else {
+            out.push_str(&rest[start..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 pub fn clean_transcript(raw: &str) -> String {
-    let mut s = raw.trim().to_string();
-    for tag in ["[BLANK_AUDIO]", "(silence)", "(coughing)", "*laughs*", "♪", "♫"] {
+    let mut s = strip_angle_pipe_tags(raw.trim());
+    for tag in [
+        "[BLANK_AUDIO]",
+        "[MUSIC]",
+        "[APPLAUSE]",
+        "(silence)",
+        "(music)",
+        "(applause)",
+        "(coughing)",
+        "*laughs*",
+        "♪",
+        "♫",
+    ] {
         s = s.replace(tag, "");
     }
     let cleaned = s.trim().to_string();
     if cleaned.chars().any(char::is_alphanumeric) { cleaned } else { String::new() }
+}
+
+const VOICE_FILLERS: &[&str] = &[
+    "嗯", "啊", "呃", "哦", "唉", "喂", "嗯嗯", "啊啊", "ん", "あ", "えー", "음", "어", "아", "uh",
+    "um", "hm", "hmm", "ah", "oh", "er", "mm",
+];
+
+fn is_target_script_char(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || ('\u{00C0}'..='\u{024F}').contains(&c) // Latin extended (Spanish accents, etc.)
+        || ('\u{3400}'..='\u{4DBF}').contains(&c) // CJK Ext A
+        || ('\u{4E00}'..='\u{9FFF}').contains(&c) // CJK Unified
+        || ('\u{3040}'..='\u{30FF}').contains(&c) // Hiragana / Katakana
+        || ('\u{1100}'..='\u{11FF}').contains(&c) // Hangul Jamo
+        || ('\u{3130}'..='\u{318F}').contains(&c) // Hangul Compatibility Jamo
+        || ('\u{AC00}'..='\u{D7AF}').contains(&c) // Hangul Syllables
+        || ('\u{FF10}'..='\u{FF19}').contains(&c) // Fullwidth digits
+        || ('\u{FF21}'..='\u{FF5A}').contains(&c) // Fullwidth Latin
+}
+
+/// Returns `true` for hesitation-only fillers or short non-target-script ASR hallucinations
+/// induced by background music/noise. Preserves valid short commands (`ok`, `yes`, `停`, `はい`, `네`).
+pub fn is_voice_filler_or_hallucination(text: &str) -> bool {
+    let trimmed = text.trim().trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '。' | '，' | '！' | '？' | ',' | '.' | '!' | '?' | '…' | '~' | '～' | '、' | '·'
+            )
+    });
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    if VOICE_FILLERS.contains(&lower.as_str()) {
+        return true;
+    }
+    trimmed.chars().count() <= 18 && !trimmed.chars().any(is_target_script_char)
+}
+
+/// Cleans ASR tags and discards pure fillers / background-music hallucinations.
+pub fn clean_and_filter_transcript(raw: &str) -> String {
+    let cleaned = clean_transcript(raw);
+    if cleaned.is_empty() || is_voice_filler_or_hallucination(&cleaned) {
+        String::new()
+    } else {
+        cleaned
+    }
 }
 
 const STOP_WORDS: &[&str] = &[
@@ -413,6 +492,18 @@ mod tests {
         assert!(is_stop("취소"));
         assert!(!is_stop("stop the timer in 5 minutes"));
         assert_eq!(clean_transcript("[BLANK_AUDIO]  "), "");
+        assert_eq!(clean_transcript("<|zh|><|NEUTRAL|>打开设置<|EMO_UNKNOWN|>"), "打开设置");
+        assert_eq!(clean_transcript("[MUSIC] hello (applause)"), "hello");
+        assert_eq!(clean_and_filter_transcript("嗯。"), "");
+        assert_eq!(clean_and_filter_transcript("uh..."), "");
+        assert_eq!(clean_and_filter_transcript("नमस्ते"), "");
+        assert_eq!(clean_and_filter_transcript("ok"), "ok");
+        assert_eq!(clean_and_filter_transcript("yes"), "yes");
+        assert_eq!(clean_and_filter_transcript("停"), "停");
+        assert_eq!(clean_and_filter_transcript("sí"), "sí");
+        assert_eq!(clean_and_filter_transcript("はい"), "はい");
+        assert_eq!(clean_and_filter_transcript("うん"), "うん");
+        assert_eq!(clean_and_filter_transcript("네"), "네");
     }
 
     struct MockStt(String);

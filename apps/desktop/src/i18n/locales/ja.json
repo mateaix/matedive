@@ -411,5 +411,8 @@
   "models.scanInterval.1h": "1時間ごと",
   "models.scanInterval.6h": "6時間ごと",
   "models.scanInterval.24h": "24時間ごと",
-  "models.showMoreDetected": "他 {count} 件"
+  "models.showMoreDetected": "他 {count} 件",
+  "command.errSpeechPermission": "内蔵音声認識には音声認識の権限が必要です。システム設定 → プライバシーとセキュリティ → 音声認識で MateDive を許可してください。",
+  "command.openSpeechSettings": "音声認識設定を開く",
+  "command.errMicSilent": "マイクが無音のみを返しています。ミュート状態またはシステム設定 → サウンド → 入力のデバイスを確認してください。"
 }
