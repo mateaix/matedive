@@ -125,8 +125,7 @@ impl TuningProfile {
 
     pub fn reasoning_effort(&self) -> &'static str {
         match self {
-            Self::Fast => "low",
-            Self::Balanced => "medium",
+            Self::Fast | Self::Balanced => "low",
             Self::Detailed => "high",
         }
     }
@@ -322,6 +321,8 @@ pub fn is_valid_ip_literal(s: &str) -> bool {
 pub fn build_http_client(url: &Url, timeout_secs: u64) -> Result<reqwest::Client, ProviderError> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .tcp_nodelay(true)
+        .pool_idle_timeout(Duration::from_secs(90))
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(timeout_secs.clamp(5, 300)));
     if is_loopback_url(url) {

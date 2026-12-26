@@ -190,9 +190,26 @@ impl ContextMemory {
 
     /// Builds the full outbound message list starting with `sys_prompt`.
     pub fn messages_with_system(&self, sys_prompt: String) -> Vec<Message> {
+        self.messages_with_system_and_turn_context(sys_prompt, None)
+    }
+
+    /// Builds the outbound message list with an immutable `sys_prompt` and optional ephemeral
+    /// `turn_context` (e.g. current AX elements) appended only to the final `User` message.
+    /// Never mutates `self.turns`, keeping historical prefix bytes 100% KV-cache-stable.
+    pub fn messages_with_system_and_turn_context(
+        &self,
+        sys_prompt: String,
+        turn_context: Option<&str>,
+    ) -> Vec<Message> {
         let mut out = Vec::with_capacity(self.turns.len() + 1);
         out.push(Message { role: Role::System, content: sys_prompt });
         out.extend(self.turns.iter().cloned());
+        if let Some(ctx) = turn_context.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(last_user) = out.iter_mut().rev().find(|m| m.role == Role::User)
+        {
+            last_user.content.push_str("\n\n");
+            last_user.content.push_str(ctx);
+        }
         out
     }
 
@@ -298,5 +315,21 @@ mod tests {
             assert_eq!(mem.turns[2].content, prev_summary);
         }
         assert_strict_alternation(&mem.turns);
+    }
+
+    #[test]
+    fn ephemeral_turn_context_preserves_history_prefix_and_does_not_mutate_turns() {
+        let mut mem = ContextMemory::new("goal".into());
+        mem.push_turn_pair("act 1".into(), "obs 1".into());
+        let before = mem.turns.clone();
+        let m1 = mem.messages_with_system_and_turn_context("sys".into(), Some("<AX>v1</AX>"));
+        let m2 = mem.messages_with_system_and_turn_context("sys".into(), Some("<AX>v2</AX>"));
+        assert_eq!(mem.turns, before, "ephemeral context must never mutate self.turns");
+        assert_eq!(m1[0].content, m2[0].content);
+        assert_eq!(m1[1].content, m2[1].content);
+        assert_eq!(m1[2].content, m2[2].content);
+        assert!(m1.last().unwrap().content.contains("<AX>v1</AX>"));
+        assert!(m2.last().unwrap().content.contains("<AX>v2</AX>"));
+        assert!(!m2.last().unwrap().content.contains("<AX>v1</AX>"));
     }
 }

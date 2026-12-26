@@ -105,8 +105,7 @@ impl GeminiProvider {
         let thinking_budget =
             if model_lower.contains("gemini-2.5-flash") && !model_lower.contains("lite") {
                 Some(match self.tuning {
-                    TuningProfile::Fast => 0u32,
-                    TuningProfile::Balanced => 1024u32,
+                    TuningProfile::Fast | TuningProfile::Balanced => 0u32,
                     TuningProfile::Detailed => 2048u32,
                 })
             } else {
@@ -223,6 +222,14 @@ mod tests {
         assert_eq!(p_fast.vision_max_edge(), Some(1024));
         assert_eq!(
             p_fast.build_payload(&req)["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            0
+        );
+
+        let mut bal = ProviderConfig::new(ProviderKind::Gemini, "gemini-2.5-flash");
+        bal.tuning = TuningProfile::Balanced;
+        let p_bal = GeminiProvider::new(bal).unwrap();
+        assert_eq!(
+            p_bal.build_payload(&req)["generationConfig"]["thinkingConfig"]["thinkingBudget"],
             0
         );
 

@@ -320,6 +320,12 @@ mod tests {
         let body = p_o3.build_payload(&sample_req());
         assert_eq!(body["prompt_cache_key"], "matedive-o3");
         assert_eq!(body["reasoning_effort"], "low");
+        let mut o3_bal = ProviderConfig::new(ProviderKind::Openai, "o3");
+        o3_bal.tuning = TuningProfile::Balanced;
+        assert_eq!(
+            OpenAIProvider::new(o3_bal).unwrap().build_payload(&sample_req())["reasoning_effort"],
+            "low"
+        );
         assert!(body.get("max_tokens").is_none());
         assert!(body["max_completion_tokens"].as_u64().unwrap() >= 2048);
 

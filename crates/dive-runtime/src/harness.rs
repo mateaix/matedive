@@ -1,5 +1,5 @@
 use crate::instant::match_instant;
-use crate::prompt::build_system_prompt_with_frame;
+use crate::prompt::{build_static_system_prompt, format_turn_context_block};
 use crate::session::{DispatchRecord, Session};
 use dive_governance::PolicyEngine;
 use dive_grounding::{ElementTable, GroundingError, Resolver};
@@ -2244,33 +2244,43 @@ impl Brain {
                     .or_else(|| latest_table.as_ref().and_then(|t| t.display.as_ref()))
                     .map(|d| (d, sf.width, sf.height))
             });
-            let mut sys_prompt = build_system_prompt_with_frame(
+            let frame_dims = send_frame_opt.as_ref().map(|sf| (sf.width, sf.height));
+            let custom_block = self.session.custom_instructions_prompt_block();
+            // Byte-invariant static system prompt maximizes provider prompt-cache / KV-cache hits.
+            let sys_prompt = build_static_system_prompt(
                 self.session.mode(),
                 self.session.platform,
                 self.provider.coordinate_space(),
                 self.session.locale(),
-                &els,
-                frame_map,
+                None,
+                screen_unavailable,
+                custom_block.as_deref(),
             );
-            if screen_unavailable {
-                sys_prompt.push_str("\n\n");
-                sys_prompt.push_str(crate::prompt::SCREEN_UNAVAILABLE_PROMPT_NOTE);
-            } else if let Some(notes_block) =
-                self.session.notes.prompt_block(&self.session.active_app_key())
-            {
-                sys_prompt.push_str("\n\n");
-                sys_prompt.push_str(&notes_block);
-            }
-            if let Some(custom_block) = self.session.custom_instructions_prompt_block() {
-                sys_prompt.push_str("\n\n");
-                sys_prompt.push_str(&custom_block);
-            }
-            // Static visual-feedback legend in system prompt keeps the KV-cache prefix invariant
-            // across turns even when markers toggle on and off.
-            sys_prompt.push_str(
-                "\n\nVisual feedback legend (when drawn on a screenshot): red dual-ring crosshair = previous turn's pointer target (dashed line = drag origin); colored outlines = active screen overlays excluded from OS capture.",
-            );
-            let messages = context.messages_with_system(sys_prompt);
+            let turn_context = if screen_unavailable {
+                None
+            } else {
+                let notes_block = self.session.notes.prompt_block(&self.session.active_app_key());
+                let mut ctx_block = format_turn_context_block(
+                    &els,
+                    self.provider.coordinate_space(),
+                    frame_map,
+                    notes_block.as_deref(),
+                );
+                if self.provider.coordinate_space() == CoordinateSpace::Pixel
+                    && let Some((fw, fh)) = frame_dims
+                    && fw > 0
+                    && fh > 0
+                {
+                    ctx_block = format!(
+                        "Screenshot dimensions: {fw}x{fh} pixels (x in [0..{}], y in [0..{}]).\n\n{ctx_block}",
+                        fw - 1,
+                        fh - 1
+                    );
+                }
+                Some(ctx_block)
+            };
+            let messages =
+                context.messages_with_system_and_turn_context(sys_prompt, turn_context.as_deref());
 
             let mut images = Vec::new();
             if let Some(send_frame) = send_frame_opt.as_ref() {
