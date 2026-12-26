@@ -410,6 +410,7 @@
   "result.awaitingApproval": "请在上方审批后继续执行。",
   "result.blockedAction": "已被安全策略拦截：{reason}",
   "result.partialDenied": "有 {count} 步操作被安全策略拦截。",
+  "result.stuckSummary": "执行 {turns} 轮后检测到重复操作，已自动暂停。你可以换个指令或点按重试。",
   "models.scanInterval": "自动扫描",
   "models.scanInterval.manual": "仅手动",
   "models.scanInterval.30m": "每 30 分钟",

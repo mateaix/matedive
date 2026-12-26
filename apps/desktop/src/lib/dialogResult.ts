@@ -398,7 +398,43 @@ export function buildRunDialogResult(
     };
   }
 
-  // Stuck or unexpected status
+  if (res.status === 'Stuck') {
+    const joined = (res.summary_lines ?? []).join('; ');
+    const guided = joined ? matchKnownErrorGuide(joined, platform, t) : null;
+    if (guided) {
+      return {
+        id,
+        kind: 'error',
+        tone: 'error',
+        text: sanitizeResultText(guided.text),
+        prompt,
+        details: steps,
+        meta,
+        action: guided.action,
+        autoDismissMs: null,
+        createdAt: now,
+      };
+    }
+    const text = hasReply
+      ? replyClean
+      : steps.length > 0
+        ? sanitizeResultText(t('result.stuckSummary', { turns: res.turns }))
+        : sanitizeResultText(outcome.text);
+    return {
+      id,
+      kind: 'error',
+      tone: 'error',
+      text,
+      prompt,
+      details: steps,
+      meta,
+      action: steps.length === 0 && !hasReply ? outcome.action : null,
+      autoDismissMs: null,
+      createdAt: now,
+    };
+  }
+
+  // Unexpected status
   const text = sanitizeResultText(outcome.text);
   const kind: DialogResultKind = outcome.tone === 'error' ? 'error' : 'reply';
   return {

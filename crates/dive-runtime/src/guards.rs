@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const DEFAULT_REPEAT_ACTION_LIMIT: usize = 4;
 pub const DEFAULT_REPEAT_BATCH_LIMIT: usize = 3;
+pub const DEFAULT_PROGRESSIVE_NAV_WARN_TURNS: usize = 8;
+pub const DEFAULT_PROGRESSIVE_NAV_HARD_LIMIT: usize = 16;
 pub const DEFAULT_REPEAT_CLICK_TOLERANCE_PX: f64 = 8.0;
 pub const DEFAULT_PROGRESS_STALL_LIMIT: u32 = 3;
 const MAX_BATCH_HISTORY: usize = 8;
@@ -130,11 +132,41 @@ fn batch_command_fingerprint(cmd: &Command) -> String {
     }
 }
 
+/// Returns `true` for unmodified, non-activating, non-printable keyboard navigation / scroll
+/// actions that legitimately repeat while the screen keeps advancing (e.g. 2048 arrow moves,
+/// multi-screen scrolling, paging). Excludes activating keys (`space`, `tab`, `return`) and
+/// printable letters (`wasd`, `hjkl`).
+pub fn is_progressive_nav_command(cmd: &Command) -> bool {
+    match cmd {
+        Command::Scroll { .. } => true,
+        Command::Press { combo } => {
+            combo.modifiers.is_empty()
+                && matches!(
+                    combo.key.as_str(),
+                    "up" | "down" | "left" | "right" | "pageup" | "pagedown" | "home" | "end"
+                )
+        }
+        _ => false,
+    }
+}
+
+/// Outcome of evaluating a turn's mutating actions in `BatchRepeatGuard`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchLoopVerdict {
+    Continue,
+    WarnLoop,
+    Stuck,
+}
+
 /// Detects repeated multi-command turn batches (`[A, A, A]`) and 2-turn oscillating loops
 /// (`[A, B, A, B]` where `A != B`) without storing raw typed text.
+/// Unmodified navigation/scroll turns that produce observable screen/AX progress are tracked
+/// separately with a higher warn/hard ceiling so games (e.g. 2048) and multi-screen scrolling
+/// do not trip false-positive `Stuck` stops.
 #[derive(Debug, Default)]
 pub struct BatchRepeatGuard {
     history: VecDeque<String>,
+    progressive_nav_streak: usize,
 }
 
 impl BatchRepeatGuard {
@@ -144,20 +176,36 @@ impl BatchRepeatGuard {
 
     pub fn reset(&mut self) {
         self.history.clear();
+        self.progressive_nav_streak = 0;
     }
 
-    /// Records a turn's executed commands (filtering to mutating commands only) and returns
-    /// `true` when either 3 consecutive identical batches or an `[A, B, A, B]` oscillation occurs.
-    pub fn record_turn_and_blocks(&mut self, cmds: &[Command]) -> bool {
+    /// Evaluates a turn's executed mutating commands alongside whether the turn made observable
+    /// screen/AX progress. Emits `WarnLoop` one turn before hard-stopping on `Stuck`.
+    pub fn evaluate_turn(&mut self, cmds: &[Command], progressed: bool) -> BatchLoopVerdict {
+        let mut mutating = Vec::new();
         let mut parts = Vec::new();
         for cmd in cmds {
             if cmd.is_mutating() {
                 parts.push(batch_command_fingerprint(cmd));
+                mutating.push(cmd);
             }
         }
-        if parts.is_empty() {
-            return false;
+        if mutating.is_empty() {
+            return BatchLoopVerdict::Continue;
         }
+        if progressed && mutating.iter().all(|c| is_progressive_nav_command(c)) {
+            self.progressive_nav_streak = self.progressive_nav_streak.saturating_add(1);
+            self.history.clear();
+            if self.progressive_nav_streak >= DEFAULT_PROGRESSIVE_NAV_HARD_LIMIT {
+                return BatchLoopVerdict::Stuck;
+            }
+            if self.progressive_nav_streak.is_multiple_of(DEFAULT_PROGRESSIVE_NAV_WARN_TURNS) {
+                return BatchLoopVerdict::WarnLoop;
+            }
+            return BatchLoopVerdict::Continue;
+        }
+
+        self.progressive_nav_streak = 0;
         let sig = parts.join(";");
         if self.history.len() >= MAX_BATCH_HISTORY {
             self.history.pop_front();
@@ -170,7 +218,7 @@ impl BatchRepeatGuard {
             let all_same =
                 (2..=DEFAULT_REPEAT_BATCH_LIMIT).all(|offset| self.history[len - offset] == *tail);
             if all_same {
-                return true;
+                return BatchLoopVerdict::Stuck;
             }
         }
         if len >= 4 {
@@ -179,10 +227,27 @@ impl BatchRepeatGuard {
             let a2 = &self.history[len - 2];
             let b2 = &self.history[len - 1];
             if a1 != b1 && a1 == a2 && b1 == b2 {
-                return true;
+                return BatchLoopVerdict::Stuck;
             }
         }
-        false
+        if len >= 3 {
+            let a1 = &self.history[len - 3];
+            let b1 = &self.history[len - 2];
+            let a2 = &self.history[len - 1];
+            if a1 != b1 && a1 == a2 {
+                return BatchLoopVerdict::WarnLoop;
+            }
+        }
+        if len >= 2 && self.history[len - 2] == self.history[len - 1] {
+            return BatchLoopVerdict::WarnLoop;
+        }
+        BatchLoopVerdict::Continue
+    }
+
+    /// Records a turn's executed commands (filtering to mutating commands only) and returns
+    /// `true` when either 3 consecutive identical batches or an `[A, B, A, B]` oscillation occurs.
+    pub fn record_turn_and_blocks(&mut self, cmds: &[Command]) -> bool {
+        matches!(self.evaluate_turn(cmds, false), BatchLoopVerdict::Stuck)
     }
 }
 
@@ -692,6 +757,67 @@ mod tests {
         assert!(!g.record_turn_and_blocks(&batch_b));
         assert!(!g.record_turn_and_blocks(&batch_a));
         assert!(g.record_turn_and_blocks(&batch_b));
+    }
+
+    #[test]
+    fn progressive_nav_guard_allows_advancing_2048_loops_and_blocks_stalled_or_non_nav() {
+        let down = vec![Command::Press {
+            combo: dive_protocol::parse_combo("down", dive_protocol::Platform::Macos).unwrap(),
+        }];
+        let left = vec![Command::Press {
+            combo: dive_protocol::parse_combo("left", dive_protocol::Platform::Macos).unwrap(),
+        }];
+        let cmd_down = [Command::Press {
+            combo: dive_protocol::parse_combo("command+down", dive_protocol::Platform::Macos)
+                .unwrap(),
+        }];
+        let scroll = [Command::Scroll { x: 400.0, y: 400.0, dx: 0.0, dy: -200.0 }];
+        let click_a = vec![click(100.0, 100.0, MouseButton::Left, 1)];
+        let click_b = vec![click(200.0, 200.0, MouseButton::Left, 1)];
+
+        assert!(is_progressive_nav_command(&down[0]));
+        assert!(is_progressive_nav_command(&left[0]));
+        assert!(is_progressive_nav_command(&scroll[0]));
+        assert!(!is_progressive_nav_command(&cmd_down[0]));
+        assert!(!is_progressive_nav_command(&click_a[0]));
+        for blocked_key in ["space", "tab", "return", "w", "a", "s", "d", "h", "j", "k", "l"] {
+            let cmd = Command::Press {
+                combo: dive_protocol::parse_combo(blocked_key, dive_protocol::Platform::Macos)
+                    .unwrap(),
+            };
+            assert!(
+                !is_progressive_nav_command(&cmd),
+                "{blocked_key} must not be classified as progressive nav"
+            );
+        }
+
+        // Advancing 2048 sequence continues, warns at 8, and caps at 16.
+        let mut g = BatchRepeatGuard::new();
+        for turn in 1..=DEFAULT_PROGRESSIVE_NAV_HARD_LIMIT {
+            let cmd = if turn % 2 == 1 { &down } else { &left };
+            let v = g.evaluate_turn(cmd, true);
+            if turn == DEFAULT_PROGRESSIVE_NAV_HARD_LIMIT {
+                assert_eq!(v, BatchLoopVerdict::Stuck);
+            } else if turn == DEFAULT_PROGRESSIVE_NAV_WARN_TURNS {
+                assert_eq!(v, BatchLoopVerdict::WarnLoop);
+            } else {
+                assert_eq!(v, BatchLoopVerdict::Continue, "unexpected verdict on turn {turn}");
+            }
+        }
+
+        // Stalled nav (progressed = false) still warns on [A, B, A] and blocks on [A, B, A, B].
+        g.reset();
+        assert_eq!(g.evaluate_turn(&down, false), BatchLoopVerdict::Continue);
+        assert_eq!(g.evaluate_turn(&left, false), BatchLoopVerdict::Continue);
+        assert_eq!(g.evaluate_turn(&down, false), BatchLoopVerdict::WarnLoop);
+        assert_eq!(g.evaluate_turn(&left, false), BatchLoopVerdict::Stuck);
+
+        // Pointer click oscillation still warns on [A, B, A] and blocks on [A, B, A, B] even with progress.
+        g.reset();
+        assert_eq!(g.evaluate_turn(&click_a, true), BatchLoopVerdict::Continue);
+        assert_eq!(g.evaluate_turn(&click_b, true), BatchLoopVerdict::Continue);
+        assert_eq!(g.evaluate_turn(&click_a, true), BatchLoopVerdict::WarnLoop);
+        assert_eq!(g.evaluate_turn(&click_b, true), BatchLoopVerdict::Stuck);
     }
 
     #[test]

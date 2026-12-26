@@ -251,6 +251,40 @@ describe('dialogResult', () => {
     expect(stuckEmpty.kind).toBe('error');
     expect(stuckEmpty.text).toBe('command.errModelEmptyReply');
 
+    const stuckLoop = buildRunDialogResult(
+      {
+        status: 'Stuck',
+        mode: 'drive',
+        used_instant_channel: false,
+        turns: 4,
+        summary_lines: [
+          'press(down) [Allow] executed=true',
+          'press(left) [Allow] executed=true',
+        ],
+        reply_text: null,
+      },
+      { t, id: 'st2' },
+    );
+    expect(stuckLoop.kind).toBe('error');
+    expect(stuckLoop.text).toBe('result.stuckSummary:turns=4');
+    expect(stuckLoop.details).toEqual(['press(down)', 'press(left)']);
+    expect(stuckLoop.autoDismissMs).toBeNull();
+
+    const stuckGuided = buildRunDialogResult(
+      {
+        status: 'Stuck',
+        mode: 'drive',
+        used_instant_channel: false,
+        turns: 2,
+        summary_lines: ['screen recording permission required'],
+        reply_text: null,
+      },
+      { platform: 'macos', t, id: 'st3' },
+    );
+    expect(stuckGuided.kind).toBe('error');
+    expect(stuckGuided.text).toBe('command.errScreenPermission');
+    expect(stuckGuided.action?.kind).toBe('privacy');
+
     const singleStep = buildRunDialogResult(
       {
         status: 'Completed',

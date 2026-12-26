@@ -410,6 +410,7 @@
   "result.awaitingApproval": "Esperando tu aprobación arriba para continuar.",
   "result.blockedAction": "Bloqueado por seguridad: {reason}",
   "result.partialDenied": "{count} acción(es) fueron bloqueadas por seguridad.",
+  "result.stuckSummary": "En pausa tras {turns} turnos por un bucle repetitivo. Prueba otro enfoque o reintenta.",
   "models.scanInterval": "Escaneo automático",
   "models.scanInterval.manual": "Solo manual",
   "models.scanInterval.30m": "Cada 30 min",

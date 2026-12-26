@@ -1438,7 +1438,13 @@ impl Brain {
                 state.retype_guard.note_typed(text);
             }
             if rec.command.is_mutating() {
-                state.turn_mutating_cmds.push(rec.command.clone());
+                let recorded = match &rec.command {
+                    Command::Press { combo } => Command::Press {
+                        combo: crate::guards::merge_held_modifiers(combo, &held_keys_before),
+                    },
+                    other => other.clone(),
+                };
+                state.turn_mutating_cmds.push(recorded);
             }
             let is_real_effect = !matches!(
                 rec.via,
@@ -1723,7 +1729,16 @@ impl Brain {
                                     state.retype_guard.note_typed(text);
                                 }
                                 if is_mut {
-                                    state.turn_mutating_cmds.push(resolved.command.clone());
+                                    let recorded = match &resolved.command {
+                                        Command::Press { combo } => Command::Press {
+                                            combo: crate::guards::merge_held_modifiers(
+                                                combo,
+                                                &held_keys_before,
+                                            ),
+                                        },
+                                        other => other.clone(),
+                                    };
+                                    state.turn_mutating_cmds.push(recorded);
                                 }
                                 let is_real_effect = !matches!(
                                     resolved.via,
@@ -3114,9 +3129,18 @@ impl Brain {
 
                 let el_changed = el_count != prev_el_count;
                 prev_el_count = el_count;
+                let made_progress = changed || el_changed;
+                if made_progress
+                    && turn_mutating_cmds.len() == 1
+                    && crate::guards::is_progressive_nav_command(&turn_mutating_cmds[0])
+                {
+                    repeat_guard.reset();
+                }
                 let progress_blocked =
-                    any_mutating && progress_guard.record_and_blocks(changed || el_changed);
-                let batch_blocked = batch_repeat_guard.record_turn_and_blocks(&turn_mutating_cmds);
+                    any_mutating && progress_guard.record_and_blocks(made_progress);
+                let batch_verdict =
+                    batch_repeat_guard.evaluate_turn(&turn_mutating_cmds, made_progress);
+                let batch_blocked = matches!(batch_verdict, crate::guards::BatchLoopVerdict::Stuck);
                 retype_guard.finish_turn();
 
                 if stall_streak >= MAX_STALL_TURNS || progress_blocked || batch_blocked {
@@ -3130,6 +3154,19 @@ impl Brain {
                     });
                 }
 
+                let ineffective = progress_guard.ineffective();
+                let loop_note = if ineffective
+                    == crate::guards::DEFAULT_PROGRESS_STALL_LIMIT.saturating_sub(1)
+                {
+                    format!(
+                        " WARNING: the last {ineffective} mutating turns produced no visible screen or element-count change; verify window focus/target and switch strategy or emit done \"summary\"."
+                    )
+                } else if matches!(batch_verdict, crate::guards::BatchLoopVerdict::WarnLoop) {
+                    " WARNING: repeating action pattern detected; confirm the screen is still progressing toward the goal, or switch strategy / emit done \"summary\".".to_string()
+                } else {
+                    String::new()
+                };
+
                 let assistant_msg = if turn_summaries.is_empty() {
                     "(no commands emitted)".to_string()
                 } else {
@@ -3138,7 +3175,7 @@ impl Brain {
                 context.push_turn_pair(
                     assistant_msg,
                     format!(
-                        "Observation after turn {turns}: executed={executed_count}, screen_changed={changed}, elements={el_count}.{extra_note} Continue or emit done \"summary\"."
+                        "Observation after turn {turns}: executed={executed_count}, screen_changed={changed}, elements={el_count}.{extra_note}{loop_note} Continue or emit done \"summary\"."
                     ),
                 );
             }
@@ -6655,6 +6692,51 @@ mod tests {
         .unwrap();
         assert_eq!(rep.status, RunStatus::Stuck);
         assert_eq!(rep.turns, 4);
+    }
+
+    #[tokio::test]
+    async fn progressive_nav_oscillation_with_screen_changes_completes_instead_of_stuck() {
+        let mut backends = fake_backends();
+        backends.capture = Box::new(ChangingCapture { seq: std::sync::atomic::AtomicU64::new(0) });
+        let gov = Arc::new(LocalGovernance::new(None));
+        let session = Arc::new(Session::new(backends, gov));
+        session.set_mode_with_consent(Mode::Drive, true).await.unwrap();
+
+        struct Game2048Provider {
+            turn: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl Provider for Game2048Provider {
+            fn name(&self) -> &str {
+                "game2048"
+            }
+            async fn stream(&self, _req: StreamRequest) -> Result<ProviderStream, ProviderError> {
+                let t = self.turn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let line = if t >= 6 {
+                    "done \"2048 progress!\"\n"
+                } else if t.is_multiple_of(2) {
+                    "press down\n"
+                } else {
+                    "press left\n"
+                };
+                Ok(Box::pin(futures_util::stream::iter(vec![
+                    Ok(StreamChunk::Plain(line.to_string())),
+                    Ok(StreamChunk::Done { truncated: false }),
+                ])))
+            }
+        }
+
+        let rep = Brain::new(
+            session,
+            Arc::new(Game2048Provider { turn: std::sync::atomic::AtomicUsize::new(0) }),
+            10,
+        )
+        .with_settle_delay(Duration::ZERO)
+        .run("play 2048")
+        .await
+        .unwrap();
+        assert_eq!(rep.status, RunStatus::Completed);
+        assert_eq!(rep.turns, 7);
     }
 
     #[tokio::test]

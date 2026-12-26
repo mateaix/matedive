@@ -410,6 +410,7 @@
   "result.awaitingApproval": "계속하려면 위에서 승인해 주세요.",
   "result.blockedAction": "보안 정책으로 차단됨: {reason}",
   "result.partialDenied": "{count}개 작업이 보안 정책으로 차단되었습니다.",
+  "result.stuckSummary": "{turns}턴 실행 후 반복 동작이 감지되어 일시 중지했습니다. 다른 지시를 입력하거나 다시 시도하세요.",
   "models.scanInterval": "자동 스캔",
   "models.scanInterval.manual": "수동만",
   "models.scanInterval.30m": "30분마다",

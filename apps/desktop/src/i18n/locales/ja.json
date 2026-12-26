@@ -410,6 +410,7 @@
   "result.awaitingApproval": "続行するには上で承認してください。",
   "result.blockedAction": "安全ポリシーによりブロック：{reason}",
   "result.partialDenied": "{count} 件の操作が安全ポリシーによりブロックされました。",
+  "result.stuckSummary": "{turns} ターン後に繰り返し操作を検出したため一時停止しました。別の指示を試すか再試行してください。",
   "models.scanInterval": "自動スキャン",
   "models.scanInterval.manual": "手動のみ",
   "models.scanInterval.30m": "30分ごと",

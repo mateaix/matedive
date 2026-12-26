@@ -410,6 +410,7 @@
   "result.awaitingApproval": "Waiting for your approval above to continue.",
   "result.blockedAction": "Blocked by safety policy: {reason}",
   "result.partialDenied": "{count} action(s) were blocked by safety policy.",
+  "result.stuckSummary": "Paused after {turns} turns due to a repeated loop. Try another approach or click retry.",
   "models.scanInterval": "Auto-scan",
   "models.scanInterval.manual": "Manual only",
   "models.scanInterval.30m": "Every 30 min",

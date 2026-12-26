@@ -26,8 +26,10 @@ pub use diagnostics::{
     run_core_diagnostics,
 };
 pub use guards::{
-    BudgetGuard, DEFAULT_PROGRESS_STALL_LIMIT, DEFAULT_REPEAT_ACTION_LIMIT,
-    DEFAULT_REPEAT_CLICK_TOLERANCE_PX, ProgressGuard, RepeatGuard,
+    BatchLoopVerdict, BudgetGuard, DEFAULT_PROGRESS_STALL_LIMIT,
+    DEFAULT_PROGRESSIVE_NAV_HARD_LIMIT, DEFAULT_PROGRESSIVE_NAV_WARN_TURNS,
+    DEFAULT_REPEAT_ACTION_LIMIT, DEFAULT_REPEAT_CLICK_TOLERANCE_PX, ProgressGuard, RepeatGuard,
+    is_progressive_nav_command,
 };
 pub use harness::{
     Brain, BusyGuard, ConfirmHandler, HarnessEvent, HarnessObserver, MAX_MUTATING_PER_TURN,
