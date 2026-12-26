@@ -139,6 +139,137 @@ pub fn match_instant(
             let chord = if platform == Platform::Macos { "cmd+z" } else { "ctrl+z" };
             return Some(Command::Press { combo: parse_combo(chord, platform).ok()? });
         }
+        if matches!(trimmed_punct, "redo" | "重做" | "やり直す" | "rehacer" | "다시 실행")
+        {
+            let chord = if platform == Platform::Macos { "cmd+shift+z" } else { "ctrl+y" };
+            return Some(Command::Press { combo: parse_combo(chord, platform).ok()? });
+        }
+        if matches!(
+            trimmed_punct,
+            "refresh"
+                | "reload"
+                | "reload page"
+                | "refresh page"
+                | "刷新"
+                | "刷新页面"
+                | "重新加载"
+                | "再読み込み"
+                | "recargar"
+                | "새로고침"
+                | "다시 로드"
+        ) {
+            let chord = if platform == Platform::Macos { "cmd+r" } else { "ctrl+r" };
+            return Some(Command::Press { combo: parse_combo(chord, platform).ok()? });
+        }
+        if matches!(
+            trimmed_punct,
+            "go back"
+                | "back"
+                | "后退"
+                | "返回上一页"
+                | "戻る"
+                | "atrás"
+                | "volver"
+                | "뒤로"
+                | "뒤로 가기"
+        ) {
+            let chord = if platform == Platform::Macos { "cmd+[" } else { "alt+left" };
+            return Some(Command::Press { combo: parse_combo(chord, platform).ok()? });
+        }
+        if matches!(
+            trimmed_punct,
+            "go forward" | "forward" | "前进" | "進む" | "adelante" | "앞으로" | "앞으로 가기"
+        ) {
+            let chord = if platform == Platform::Macos { "cmd+]" } else { "alt+right" };
+            return Some(Command::Press { combo: parse_combo(chord, platform).ok()? });
+        }
+        if matches!(
+            trimmed_punct,
+            "new tab" | "新建标签页" | "新标签页" | "新しいタブ" | "nueva pestaña" | "새 탭"
+        ) {
+            let chord = if platform == Platform::Macos { "cmd+t" } else { "ctrl+t" };
+            return Some(Command::Press { combo: parse_combo(chord, platform).ok()? });
+        }
+        if matches!(
+            trimmed_punct,
+            "select all" | "全选" | "すべて選択" | "seleccionar todo" | "모두 선택"
+        ) {
+            let chord = if platform == Platform::Macos { "cmd+a" } else { "ctrl+a" };
+            return Some(Command::Press { combo: parse_combo(chord, platform).ok()? });
+        }
+        if matches!(trimmed_punct, "find" | "查找" | "検索" | "buscar" | "찾기") {
+            let chord = if platform == Platform::Macos { "cmd+f" } else { "ctrl+f" };
+            return Some(Command::Press { combo: parse_combo(chord, platform).ok()? });
+        }
+        if matches!(
+            trimmed_punct,
+            "scroll to top"
+                | "go to top"
+                | "top"
+                | "回到顶部"
+                | "滚到顶部"
+                | "返回顶部"
+                | "先頭へ"
+                | "一番上へ"
+                | "ir al inicio"
+                | "맨 위로"
+        ) {
+            let chord = if platform == Platform::Macos { "cmd+up" } else { "ctrl+home" };
+            return Some(Command::Press { combo: parse_combo(chord, platform).ok()? });
+        }
+        if matches!(
+            trimmed_punct,
+            "scroll to bottom"
+                | "go to bottom"
+                | "bottom"
+                | "滚到底部"
+                | "直达底部"
+                | "回到底部"
+                | "末尾へ"
+                | "一番下へ"
+                | "ir al final"
+                | "맨 아래로"
+        ) {
+            let chord = if platform == Platform::Macos { "cmd+down" } else { "ctrl+end" };
+            return Some(Command::Press { combo: parse_combo(chord, platform).ok()? });
+        }
+        if matches!(
+            trimmed_punct,
+            "往下多滚一点" | "向下多滚一点" | "多往下滚" | "scroll down more"
+        ) {
+            return Some(Command::Scroll { x: center_x, y: center_y, dx: 0.0, dy: NOTCH_PX * 3.0 });
+        }
+        if matches!(trimmed_punct, "往上多滚一点" | "向上多滚一点" | "多往上滚" | "scroll up more")
+        {
+            return Some(Command::Scroll {
+                x: center_x,
+                y: center_y,
+                dx: 0.0,
+                dy: -NOTCH_PX * 3.0,
+            });
+        }
+        if let Some(n_str) = trimmed_punct.strip_prefix("scroll down ")
+            && let Ok(n) = n_str.trim().parse::<u32>()
+            && (1..=10).contains(&n)
+        {
+            return Some(Command::Scroll {
+                x: center_x,
+                y: center_y,
+                dx: 0.0,
+                dy: NOTCH_PX * f64::from(n),
+            });
+        }
+        if let Some(n_str) = trimmed_punct.strip_prefix("scroll up ")
+            && let Ok(n) = n_str.trim().parse::<u32>()
+            && (1..=10).contains(&n)
+        {
+            return Some(Command::Scroll {
+                x: center_x,
+                y: center_y,
+                dx: 0.0,
+                dy: -NOTCH_PX * f64::from(n),
+            });
+        }
     }
     if let Some((target, is_cjk_prefix)) = extract_instant_open_target(text, &lower)
         && let Ok(resolved) = resolve_app_alias(target, platform)
@@ -326,5 +457,63 @@ mod tests {
             match_instant("SIGUIENTE PESTAÑA", Platform::Linux, 100.0, 200.0),
             Some(Command::Press { .. })
         ));
+        // Expanded Round 3 instant commands.
+        for cmd_text in
+            ["refresh", "reload", "刷新", "刷新页面", "再読み込み", "recargar", "새로고침"]
+        {
+            assert!(matches!(
+                match_instant(cmd_text, Platform::Macos, 100.0, 200.0),
+                Some(Command::Press { .. })
+            ));
+        }
+        for cmd_text in [
+            "go back",
+            "后退",
+            "戻る",
+            "atrás",
+            "뒤로",
+            "forward",
+            "前进",
+            "進む",
+            "adelante",
+            "앞으로",
+        ] {
+            assert!(matches!(
+                match_instant(cmd_text, Platform::Macos, 100.0, 200.0),
+                Some(Command::Press { .. })
+            ));
+        }
+        for cmd_text in ["new tab", "新建标签页", "新しいタブ", "nueva pestaña", "새 탭"]
+        {
+            assert!(matches!(
+                match_instant(cmd_text, Platform::Macos, 100.0, 200.0),
+                Some(Command::Press { .. })
+            ));
+        }
+        for cmd_text in
+            ["redo", "重做", "select all", "全选", "find", "查找", "回到顶部", "滚到底部"]
+        {
+            assert!(matches!(
+                match_instant(cmd_text, Platform::Macos, 100.0, 200.0),
+                Some(Command::Press { .. })
+            ));
+        }
+        assert!(matches!(
+            match_instant("scroll down 3", Platform::Macos, 100.0, 200.0),
+            Some(Command::Scroll { dy, .. }) if (dy - 360.0).abs() < 1e-6
+        ));
+        assert!(matches!(
+            match_instant("scroll up 2", Platform::Macos, 100.0, 200.0),
+            Some(Command::Scroll { dy, .. }) if (dy + 240.0).abs() < 1e-6
+        ));
+        assert!(matches!(
+            match_instant("往下多滚一点", Platform::Macos, 100.0, 200.0),
+            Some(Command::Scroll { dy, .. }) if (dy - 360.0).abs() < 1e-6
+        ));
+        assert!(match_instant("scroll down 99", Platform::Macos, 100.0, 200.0).is_none());
+        assert!(match_instant("刷新？", Platform::Macos, 100.0, 200.0).is_none());
+        assert!(match_instant("复制然后总结", Platform::Macos, 100.0, 200.0).is_none());
+        assert!(match_instant("更新", Platform::Macos, 100.0, 200.0).is_none());
+        assert!(match_instant("actualizar", Platform::Macos, 100.0, 200.0).is_none());
     }
 }

@@ -20,7 +20,9 @@ pub use catalog::{
     is_loopback_base_url, matches_trusted_origin, probe_provider, validate_credential_name,
     validate_env_var_name, validate_profile_id,
 };
-pub use cli::{CliProvider, CliTool, CliToolDiscovery, discover_local_clis};
+pub use cli::{
+    CliProvider, CliTool, CliToolDiscovery, discover_local_clis, shutdown_codex_app_servers,
+};
 pub use config::{
     ProviderConfig, ProviderKind, RedactedSecret, TuningProfile, build_provider, scrub_secret,
 };
@@ -98,6 +100,8 @@ pub trait Provider: Send + Sync {
     fn vision_max_edge(&self) -> Option<u32> {
         None
     }
+    /// Optional background pre-warm hook (e.g. starting a persistent `codex app-server`).
+    async fn warm(&self) {}
     async fn stream(&self, req: StreamRequest) -> Result<ProviderStream, ProviderError>;
 }
 

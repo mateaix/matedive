@@ -833,8 +833,10 @@ fn commit_prepared_routes(state: &AppState, prepared: PreparedRoutes) -> Result<
     }
     match prepared.brain {
         Some((cfg, provider)) => {
+            let warm_prov = provider.clone();
             *state.provider_cfg.lock() = Some(cfg);
             *state.provider.lock() = Some(provider);
+            crate::maybe_warm_provider(&state.session, warm_prov);
         }
         None => {
             *state.provider_cfg.lock() = None;

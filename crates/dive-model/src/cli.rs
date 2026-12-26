@@ -20,22 +20,54 @@ use dive_protocol::CoordinateSpace;
 use futures_util::stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
+use tokio::sync::{mpsc, oneshot};
 use url::Url;
 
 const CLI_PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
+const CODEX_LOCKDOWN_TTL: Duration = Duration::from_secs(300);
+const CODEX_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_STDERR_BYTES: usize = 4096;
 const MAX_STDOUT_LINE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_MODEL_NAME_LEN: usize = 128;
 const PURE_VLM_FOOTER: &str = "IMPORTANT: Do NOT call any tools, shell commands, or file operations. Reply ONLY with MateDive command lines following the system instructions above.";
+
+const CODEX_DISABLE_FEATURES: &[&str] = &[
+    "shell_tool",
+    "unified_exec",
+    "apps",
+    "plugins",
+    "browser_use",
+    "browser_use_external",
+    "computer_use",
+    "in_app_browser",
+    "image_generation",
+    "view_image",
+    "multi_agent",
+    "multi_agent_v2",
+    "memories",
+    "hooks",
+    "goals",
+    "sleep_tool",
+    "tool_suggest",
+    "web_search_request",
+    "web_search_cached",
+    "standalone_web_search",
+    "skill_mcp_dependency_install",
+    "request_permissions_tool",
+];
+const CODEX_REQUIRED_DISABLED: &[&str] = &["shell_tool"];
+const CODEX_ALLOWED_ITEMS: &[&str] =
+    &["userMessage", "agentMessage", "reasoning", "plan", "contextCompaction"];
 
 static SANDBOX_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -1031,9 +1063,13 @@ fn build_cli_args(
                 "-p".to_string(),
                 "--output-format".to_string(),
                 "stream-json".to_string(),
+                "--include-partial-messages".to_string(),
                 "--verbose".to_string(),
                 "--tools".to_string(),
                 String::new(),
+                "--strict-mcp-config".to_string(),
+                "--mcp-config".to_string(),
+                r#"{"mcpServers":{}}"#.to_string(),
                 "--permission-mode".to_string(),
                 "plan".to_string(),
                 "--no-session-persistence".to_string(),
@@ -1503,6 +1539,755 @@ fn parse_tool_jsonl_line(
     }
 }
 
+fn is_bare_config_key(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+#[derive(Debug, Clone)]
+struct CodexLockdown {
+    disable_flags: Vec<String>,
+    mcp_overrides: Vec<String>,
+    disabled_mcp_names: HashSet<String>,
+    has_required_disabled: bool,
+    fetched_at: Instant,
+}
+
+impl CodexLockdown {
+    fn app_server_args(&self) -> Vec<String> {
+        let mut args = vec!["app-server".to_string()];
+        args.extend(self.disable_flags.iter().cloned());
+        args.push("-c".to_string());
+        args.push(r#"web_search="disabled""#.to_string());
+        args.extend(self.mcp_overrides.iter().cloned());
+        args
+    }
+
+    fn exec_lockdown_args(&self) -> Vec<String> {
+        let mut args = self.disable_flags.clone();
+        args.push("-c".to_string());
+        args.push(r#"web_search="disabled""#.to_string());
+        args.extend(self.mcp_overrides.iter().cloned());
+        args
+    }
+}
+
+fn parse_codex_feature_names(stdout: &str) -> HashSet<String> {
+    stdout
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|tok| !tok.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn build_codex_disable_flags(available: &HashSet<String>) -> (Vec<String>, bool) {
+    let required_ok = CODEX_REQUIRED_DISABLED.iter().all(|f| available.contains(*f));
+    let mut flags = Vec::new();
+    for feat in CODEX_DISABLE_FEATURES {
+        if available.contains(*feat) {
+            flags.push("--disable".to_string());
+            flags.push((*feat).to_string());
+        }
+    }
+    (flags, required_ok)
+}
+
+fn build_codex_mcp_overrides(json_stdout: &str) -> Result<(Vec<String>, HashSet<String>), String> {
+    let val: Value = serde_json::from_str(json_stdout)
+        .map_err(|_| "could not parse Codex MCP server list JSON".to_string())?;
+    let arr =
+        val.as_array().ok_or_else(|| "Codex MCP server list was not a JSON array".to_string())?;
+    let mut overrides = Vec::new();
+    let mut names = HashSet::new();
+    for item in arr {
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Codex MCP list contained an unnamed server entry".to_string())?;
+        if !is_bare_config_key(name) {
+            return Err(format!(
+                "cannot disable Codex MCP server {name:?} (unsupported characters in server name)"
+            ));
+        }
+        overrides.push("-c".to_string());
+        overrides.push(format!("mcp_servers.{name}.enabled=false"));
+        names.insert(name.to_string());
+    }
+    Ok((overrides, names))
+}
+
+async fn run_codex_query(bin: &Path, args: &[String]) -> Option<std::process::Output> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    tokio::time::timeout(CODEX_DISCOVERY_TIMEOUT, cmd.output()).await.ok().and_then(Result::ok)
+}
+
+fn codex_lockdown_cache() -> &'static parking_lot::Mutex<HashMap<PathBuf, CodexLockdown>> {
+    static CACHE: OnceLock<parking_lot::Mutex<HashMap<PathBuf, CodexLockdown>>> = OnceLock::new();
+    CACHE.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
+async fn discover_codex_lockdown_strict_mcp(bin: &Path) -> Result<CodexLockdown, ProviderError> {
+    if let Some(cached) = codex_lockdown_cache().lock().get(bin).cloned()
+        && cached.fetched_at.elapsed() < CODEX_LOCKDOWN_TTL
+        && cached.has_required_disabled
+    {
+        return Ok(cached);
+    }
+    let feat_out = run_codex_query(bin, &["features".to_string(), "list".to_string()]).await;
+    let available = feat_out
+        .filter(|o| o.status.success())
+        .map(|o| parse_codex_feature_names(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default();
+    let (disable_flags, has_required_disabled) = build_codex_disable_flags(&available);
+    if !has_required_disabled {
+        return Err(ProviderError::Fatal(
+            "Codex CLI cannot disable shell_tool; refusing to run fail-closed".to_string(),
+        ));
+    }
+    let mut mcp_args = disable_flags.clone();
+    mcp_args.extend(["mcp".to_string(), "list".to_string(), "--json".to_string()]);
+    let out = run_codex_query(bin, &mcp_args).await.ok_or_else(|| {
+        ProviderError::Fatal("could not list Codex MCP servers to verify lockdown".to_string())
+    })?;
+    if !out.status.success() {
+        return Err(ProviderError::Fatal(
+            "could not list Codex MCP servers to verify lockdown".to_string(),
+        ));
+    }
+    let (mcp_overrides, disabled_mcp_names) =
+        build_codex_mcp_overrides(&String::from_utf8_lossy(&out.stdout))
+            .map_err(ProviderError::Fatal)?;
+    let updated = CodexLockdown {
+        disable_flags,
+        mcp_overrides,
+        disabled_mcp_names,
+        has_required_disabled: true,
+        fetched_at: Instant::now(),
+    };
+    codex_lockdown_cache().lock().insert(bin.to_path_buf(), updated.clone());
+    Ok(updated)
+}
+
+enum AppServerErr {
+    /// Spawn/handshake unsupported on this CLI build -> safe to fall back to locked-down `codex exec`.
+    Unavailable,
+    /// Fail-closed policy/auth/tool violation -> NEVER fall back.
+    Fatal(ProviderError),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AppServerAction {
+    Ignore,
+    Emit(Vec<StreamChunk>),
+    DenyAndFail { reply_id: Value, is_approval: bool, error: String },
+    Unauthorized(String),
+    Fail(String),
+}
+
+fn mcp_server_has_tools(val: Option<&Value>) -> bool {
+    match val {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(m)) => !m.is_empty(),
+        Some(_) => true,
+    }
+}
+
+fn parse_codex_app_server_message(msg: &Value) -> AppServerAction {
+    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = msg.get("params").unwrap_or(&Value::Null);
+    if let Some(id) = msg.get("id")
+        && !method.is_empty()
+    {
+        let is_approval = matches!(
+            method,
+            "execCommandApproval"
+                | "applyPatchApproval"
+                | "item/commandExecution/requestApproval"
+                | "item/fileChange/requestApproval"
+        );
+        return AppServerAction::DenyAndFail {
+            reply_id: id.clone(),
+            is_approval,
+            error: format!(
+                "Codex requested unauthorized operation `{method}`; stopped fail-closed"
+            ),
+        };
+    }
+    match method {
+        "item/started" => {
+            let kind = params
+                .get("item")
+                .and_then(|i| i.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !CODEX_ALLOWED_ITEMS.contains(&kind) {
+                return AppServerAction::Unauthorized(format!(
+                    "Codex started unauthorized item `{kind}`; stopped fail-closed"
+                ));
+            }
+            AppServerAction::Ignore
+        }
+        "item/agentMessage/delta" => {
+            if let Some(delta) = params.get("delta").and_then(Value::as_str)
+                && !delta.is_empty()
+            {
+                return AppServerAction::Emit(vec![StreamChunk::Plain(delta.to_string())]);
+            }
+            AppServerAction::Ignore
+        }
+        "error" => {
+            if params.get("willRetry").and_then(Value::as_bool) == Some(true) {
+                return AppServerAction::Ignore;
+            }
+            let raw = params
+                .get("error")
+                .and_then(|e| e.get("message").or(Some(e)))
+                .and_then(Value::as_str)
+                .unwrap_or("Codex app-server error");
+            let safe: String = dive_safety::redact(raw, &[]).chars().take(240).collect();
+            AppServerAction::Fail(safe)
+        }
+        "turn/completed" => {
+            let turn = params.get("turn").unwrap_or(&Value::Null);
+            let status = turn.get("status").and_then(Value::as_str).unwrap_or("");
+            if status == "failed" {
+                let raw = turn
+                    .get("error")
+                    .and_then(|e| e.get("message").or(Some(e)))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Codex turn failed");
+                let safe: String = dive_safety::redact(raw, &[]).chars().take(240).collect();
+                return AppServerAction::Fail(safe);
+            }
+            if matches!(status, "interrupted" | "cancelled") {
+                return AppServerAction::Fail(format!("Codex turn {status}"));
+            }
+            AppServerAction::Emit(vec![StreamChunk::Done { truncated: false }])
+        }
+        _ => AppServerAction::Ignore,
+    }
+}
+
+struct CodexAppServerClient {
+    stdin: Arc<tokio::sync::Mutex<tokio::process::ChildStdin>>,
+    child: Arc<tokio::sync::Mutex<Child>>,
+    pending: Arc<parking_lot::Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    threads: Arc<parking_lot::Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>>,
+    next_id: AtomicU64,
+    closed: Arc<AtomicBool>,
+    sandbox: TempCliSandbox,
+    stderr_tail: Arc<parking_lot::Mutex<String>>,
+    _reader_task: tokio::task::JoinHandle<()>,
+    _stderr_task: tokio::task::JoinHandle<()>,
+}
+
+impl CodexAppServerClient {
+    async fn send_json(&self, msg: &Value) -> Result<(), ProviderError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(ProviderError::Transient("Codex app-server is closed".to_string()));
+        }
+        let mut line = serde_json::to_string(msg)
+            .map_err(|e| ProviderError::Fatal(format!("JSON encode failed: {e}")))?;
+        line.push('\n');
+        let mut stdin = self.stdin.lock().await;
+        if let Err(e) = stdin.write_all(line.as_bytes()).await {
+            self.closed.store(true, Ordering::SeqCst);
+            return Err(ProviderError::Transient(format!("Codex app-server write failed: {e}")));
+        }
+        if let Err(e) = stdin.flush().await {
+            self.closed.store(true, Ordering::SeqCst);
+            return Err(ProviderError::Transient(format!("Codex app-server flush failed: {e}")));
+        }
+        Ok(())
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, ProviderError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(ProviderError::Transient("Codex app-server is closed".to_string()));
+        }
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().insert(id, tx);
+        let msg = json!({ "id": id, "method": method, "params": params });
+        if let Err(e) = self.send_json(&msg).await {
+            self.pending.lock().remove(&id);
+            return Err(e);
+        }
+        let resp = match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(v)) => v,
+            Ok(Err(_)) => {
+                self.pending.lock().remove(&id);
+                let tail = self.stderr_tail.lock().clone();
+                let extra = if tail.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        ": {}",
+                        dive_safety::redact(tail.trim(), &[]).chars().take(180).collect::<String>()
+                    )
+                };
+                return Err(ProviderError::Transient(format!("Codex app-server stopped{extra}")));
+            }
+            Err(_) => {
+                self.pending.lock().remove(&id);
+                return Err(ProviderError::Transient(format!(
+                    "Codex app-server timed out on `{method}`"
+                )));
+            }
+        };
+        if let Some(err) = resp.get("error") {
+            let raw =
+                err.get("message").and_then(Value::as_str).unwrap_or("Codex app-server RPC error");
+            let safe: String = dive_safety::redact(raw, &[]).chars().take(240).collect();
+            return Err(ProviderError::Fatal(format!("Codex {method} failed: {safe}")));
+        }
+        Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    async fn reply_deny(&self, id: Value, is_approval: bool) {
+        let body = if is_approval {
+            json!({ "id": id, "result": { "decision": "cancel" } })
+        } else {
+            json!({ "id": id, "error": { "code": -32601, "message": "not supported by MateDive" } })
+        };
+        let _ = self.send_json(&body).await;
+    }
+
+    async fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.pending.lock().clear();
+        self.threads.lock().clear();
+        let mut child = self.child.lock().await;
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+
+    async fn start(bin: &Path, lockdown: &CodexLockdown) -> Result<Arc<Self>, AppServerErr> {
+        let sandbox = TempCliSandbox::create().map_err(|_| AppServerErr::Unavailable)?;
+        let args = lockdown.app_server_args();
+        let mut cmd = Command::new(bin);
+        cmd.args(&args)
+            .current_dir(sandbox.dir())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().map_err(|_| AppServerErr::Unavailable)?;
+        let stdin = child.stdin.take().ok_or(AppServerErr::Unavailable)?;
+        let stdout = child.stdout.take().ok_or(AppServerErr::Unavailable)?;
+        let stderr = child.stderr.take();
+
+        let stdin_arc = Arc::new(tokio::sync::Mutex::new(stdin));
+        let child_arc = Arc::new(tokio::sync::Mutex::new(child));
+        let pending: Arc<parking_lot::Mutex<HashMap<u64, oneshot::Sender<Value>>>> =
+            Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let threads: Arc<parking_lot::Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>> =
+            Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let stderr_tail = Arc::new(parking_lot::Mutex::new(String::new()));
+
+        let err_tail_clone = stderr_tail.clone();
+        let stderr_task = tokio::spawn(async move {
+            let Some(mut err) = stderr else { return };
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = err.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                let text = String::from_utf8_lossy(&buf[..n]);
+                let mut t = err_tail_clone.lock();
+                t.push_str(&text);
+                if t.len() > 1024 {
+                    let keep = t.len() - 1024;
+                    let start = t.ceil_char_boundary(keep);
+                    t.drain(0..start);
+                }
+            }
+        });
+
+        let pending_r = pending.clone();
+        let threads_r = threads.clone();
+        let closed_r = closed.clone();
+        let stdin_r = stdin_arc.clone();
+        let reader_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(stdout);
+            while let Ok(Some(line)) = read_bounded_line(&mut reader, MAX_STDOUT_LINE_BYTES).await {
+                let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+                if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                    let tid =
+                        msg.get("params").and_then(|p| p.get("threadId")).and_then(Value::as_str);
+                    if let Some(tid) = tid
+                        && let Some(tx) = threads_r.lock().get(tid).cloned()
+                    {
+                        let _ = tx.send(msg);
+                    } else if let Some(id) = msg.get("id") {
+                        let _ = method;
+                        let body = json!({
+                            "id": id,
+                            "error": { "code": -32601, "message": "not supported by MateDive" }
+                        });
+                        if let Ok(mut s) = serde_json::to_string(&body) {
+                            s.push('\n');
+                            let mut g = stdin_r.lock().await;
+                            let _ = g.write_all(s.as_bytes()).await;
+                            let _ = g.flush().await;
+                        }
+                    }
+                } else if let Some(id) = msg.get("id").and_then(Value::as_u64)
+                    && let Some(tx) = pending_r.lock().remove(&id)
+                {
+                    let _ = tx.send(msg);
+                }
+            }
+            closed_r.store(true, Ordering::SeqCst);
+            pending_r.lock().clear();
+            threads_r.lock().clear();
+        });
+
+        let client = Arc::new(Self {
+            stdin: stdin_arc,
+            child: child_arc,
+            pending,
+            threads,
+            next_id: AtomicU64::new(0),
+            closed,
+            sandbox,
+            stderr_tail,
+            _reader_task: reader_task,
+            _stderr_task: stderr_task,
+        });
+
+        if client
+            .request(
+                "initialize",
+                json!({
+                    "clientInfo": {
+                        "name": "matedive",
+                        "title": "MateDive",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                    "capabilities": {}
+                }),
+                Duration::from_secs(20),
+            )
+            .await
+            .is_err()
+        {
+            client.close().await;
+            return Err(AppServerErr::Unavailable);
+        }
+        let _ = client.send_json(&json!({ "method": "initialized" })).await;
+
+        let acct = match client.request("account/read", json!({}), Duration::from_secs(20)).await {
+            Ok(v) => v,
+            Err(e) => {
+                client.close().await;
+                return Err(AppServerErr::Fatal(e));
+            }
+        };
+        if acct.get("account").is_none_or(Value::is_null) {
+            client.close().await;
+            return Err(AppServerErr::Fatal(ProviderError::Fatal(format!(
+                "Codex CLI is not signed in. {}",
+                CliTool::Codex.login_hint()
+            ))));
+        }
+
+        // Fail-closed MCP verification: every reported server must be in disabled_mcp_names with zero tools.
+        let mut cursor: Option<String> = None;
+        let mut verified_all_pages = false;
+        for _ in 0..50 {
+            let mut params = json!({ "detail": "toolsAndAuthOnly" });
+            if let Some(ref c) = cursor {
+                params["cursor"] = json!(c);
+            }
+            let page =
+                match client.request("mcpServerStatus/list", params, Duration::from_secs(20)).await
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        client.close().await;
+                        return Err(AppServerErr::Fatal(ProviderError::Fatal(format!(
+                            "could not verify Codex MCP servers are disabled: {e}"
+                        ))));
+                    }
+                };
+            let Some(data) = page.get("data").and_then(Value::as_array) else {
+                client.close().await;
+                return Err(AppServerErr::Fatal(ProviderError::Fatal(
+                    "unexpected response while verifying Codex MCP lockdown".to_string(),
+                )));
+            };
+            for srv in data {
+                let name = srv.get("name").and_then(Value::as_str).unwrap_or("");
+                let has_tools = mcp_server_has_tools(srv.get("tools"));
+                if !lockdown.disabled_mcp_names.contains(name) || has_tools {
+                    client.close().await;
+                    return Err(AppServerErr::Fatal(ProviderError::Fatal(format!(
+                        "Codex MCP server `{name}` remained active; disable it in ~/.codex/config.toml"
+                    ))));
+                }
+            }
+            cursor = page
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            if cursor.is_none() {
+                verified_all_pages = true;
+                break;
+            }
+        }
+        if !verified_all_pages {
+            client.close().await;
+            return Err(AppServerErr::Fatal(ProviderError::Fatal(
+                "could not verify all Codex MCP server pages (too many pages)".to_string(),
+            )));
+        }
+        Ok(client)
+    }
+
+    async fn stream_turn(
+        self: &Arc<Self>,
+        req: &StreamRequest,
+        model_override: Option<&str>,
+        tuning: TuningProfile,
+        timeout_secs: u64,
+    ) -> Result<ProviderStream, ProviderError> {
+        let mut sys_parts = Vec::new();
+        let mut convo_parts = Vec::new();
+        for m in &req.messages {
+            match m.role {
+                Role::System => sys_parts.push(m.content.as_str()),
+                Role::User => convo_parts.push(format!("[USER]\n{}", m.content)),
+                Role::Assistant => convo_parts.push(format!("[ASSISTANT]\n{}", m.content)),
+            }
+        }
+        sys_parts.push(PURE_VLM_FOOTER);
+        let instructions = sys_parts.join("\n\n");
+        let text = if convo_parts.is_empty() {
+            "Look at the screen and emit the next command line.".to_string()
+        } else {
+            convo_parts.join("\n\n")
+        };
+
+        let mut input = Vec::with_capacity(req.images.len() + 1);
+        for img in &req.images {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&img.jpeg);
+            input.push(json!({
+                "type": "image",
+                "url": format!("data:image/jpeg;base64,{b64}")
+            }));
+        }
+        input.push(json!({ "type": "text", "text": text, "text_elements": [] }));
+
+        let mut thread_params = json!({
+            "baseInstructions": instructions,
+            "sandbox": "read-only",
+            "approvalPolicy": "never",
+            "ephemeral": true,
+            "cwd": self.sandbox.dir().to_string_lossy(),
+            "config": { "web_search": "disabled" },
+            "serviceName": "matedive",
+        });
+        if let Some(m) = model_override {
+            thread_params["model"] = json!(m);
+        }
+        let started = self.request("thread/start", thread_params, Duration::from_secs(20)).await?;
+        let thread_id = started
+            .get("thread")
+            .and_then(|t| t.get("id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ProviderError::Transient("Codex thread/start returned no id".into()))?
+            .to_string();
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.threads.lock().insert(thread_id.clone(), tx);
+
+        let effort = match tuning {
+            TuningProfile::Fast | TuningProfile::Balanced => "low",
+            TuningProfile::Detailed => "medium",
+        };
+        let turn_started = match self
+            .request(
+                "turn/start",
+                json!({ "threadId": thread_id, "input": input, "effort": effort }),
+                Duration::from_secs(20),
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                self.threads.lock().remove(&thread_id);
+                return Err(e);
+            }
+        };
+        let turn_id = turn_started
+            .get("turn")
+            .and_then(|t| t.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+
+        struct TurnGuard {
+            client: Arc<CodexAppServerClient>,
+            thread_id: String,
+            turn_id: String,
+            turn_completed: bool,
+            terminated: bool,
+        }
+        impl Drop for TurnGuard {
+            fn drop(&mut self) {
+                self.client.threads.lock().remove(&self.thread_id);
+                if !self.turn_completed
+                    && !self.turn_id.is_empty()
+                    && !self.client.closed.load(Ordering::SeqCst)
+                    && let Ok(handle) = tokio::runtime::Handle::try_current()
+                {
+                    let c = self.client.clone();
+                    let tid = self.thread_id.clone();
+                    let turn_id = self.turn_id.clone();
+                    handle.spawn(async move {
+                        let _ = c
+                            .request(
+                                "turn/interrupt",
+                                json!({ "threadId": tid, "turnId": turn_id }),
+                                Duration::from_secs(5),
+                            )
+                            .await;
+                    });
+                }
+            }
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+        let guard = TurnGuard {
+            client: Arc::clone(self),
+            thread_id,
+            turn_id,
+            turn_completed: false,
+            terminated: false,
+        };
+        let s = stream::unfold(
+            (rx, guard, deadline, VecDeque::<Result<StreamChunk, ProviderError>>::new()),
+            |(mut rx, mut guard, deadline, mut queue)| async move {
+                loop {
+                    if let Some(item) = queue.pop_front() {
+                        return Some((item, (rx, guard, deadline, queue)));
+                    }
+                    if guard.terminated {
+                        return None;
+                    }
+                    match tokio::time::timeout_at(deadline, rx.recv()).await {
+                        Ok(Some(msg)) => match parse_codex_app_server_message(&msg) {
+                            AppServerAction::Ignore => {}
+                            AppServerAction::Emit(chunks) => {
+                                if chunks.iter().any(|c| matches!(c, StreamChunk::Done { .. })) {
+                                    guard.turn_completed = true;
+                                    guard.terminated = true;
+                                }
+                                queue.extend(chunks.into_iter().map(Ok));
+                            }
+                            AppServerAction::DenyAndFail { reply_id, is_approval, error } => {
+                                guard.terminated = true;
+                                guard.client.reply_deny(reply_id, is_approval).await;
+                                return Some((
+                                    Err(ProviderError::Fatal(error)),
+                                    (rx, guard, deadline, queue),
+                                ));
+                            }
+                            AppServerAction::Unauthorized(err) => {
+                                guard.terminated = true;
+                                // Leave turn_completed = false so TurnGuard interrupts, and kill client.
+                                guard.client.close().await;
+                                return Some((
+                                    Err(ProviderError::Fatal(err)),
+                                    (rx, guard, deadline, queue),
+                                ));
+                            }
+                            AppServerAction::Fail(err) => {
+                                guard.turn_completed = true;
+                                guard.terminated = true;
+                                return Some((
+                                    Err(ProviderError::Fatal(err)),
+                                    (rx, guard, deadline, queue),
+                                ));
+                            }
+                        },
+                        Ok(None) => {
+                            guard.turn_completed = true;
+                            guard.terminated = true;
+                            return Some((
+                                Err(ProviderError::Transient(
+                                    "Codex app-server disconnected mid-turn".to_string(),
+                                )),
+                                (rx, guard, deadline, queue),
+                            ));
+                        }
+                        Err(_) => {
+                            guard.terminated = true;
+                            return Some((
+                                Err(ProviderError::Transient(
+                                    "Codex app-server turn timed out".to_string(),
+                                )),
+                                (rx, guard, deadline, queue),
+                            ));
+                        }
+                    }
+                }
+            },
+        );
+        Ok(Box::pin(s))
+    }
+}
+
+type SharedCodexMap = HashMap<(PathBuf, Vec<String>), Arc<CodexAppServerClient>>;
+
+fn codex_app_servers() -> &'static tokio::sync::Mutex<SharedCodexMap> {
+    static SERVERS: OnceLock<tokio::sync::Mutex<SharedCodexMap>> = OnceLock::new();
+    SERVERS.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+}
+
+/// Gracefully stops and reaps all cached `codex app-server` subprocesses so their
+/// `0o700` temp sandboxes and child processes exit cleanly (e.g. on `keep_local` or app exit).
+pub async fn shutdown_codex_app_servers() {
+    let clients: Vec<Arc<CodexAppServerClient>> = {
+        let mut map = codex_app_servers().lock().await;
+        map.drain().map(|(_, c)| c).collect()
+    };
+    for client in clients {
+        client.close().await;
+    }
+}
+
+async fn get_or_start_codex_app_server(
+    bin: &Path,
+) -> Result<Arc<CodexAppServerClient>, AppServerErr> {
+    let lockdown = discover_codex_lockdown_strict_mcp(bin).await.map_err(AppServerErr::Fatal)?;
+    let key = (bin.to_path_buf(), lockdown.app_server_args());
+    let mut map = codex_app_servers().lock().await;
+    map.retain(|_, c| !c.closed.load(Ordering::SeqCst));
+    if let Some(existing) = map.get(&key) {
+        return Ok(Arc::clone(existing));
+    }
+    let client = CodexAppServerClient::start(bin, &lockdown).await?;
+    map.insert(key, Arc::clone(&client));
+    Ok(client)
+}
+
 /// Local CLI provider delegating VLM turns to an already-authenticated `codex`, `claude`,
 /// `gemini`, `kimi`, `qoder`, `qwen`, or `opencode` binary inside an empty `0o700` sandbox.
 pub struct CliProvider {
@@ -1560,6 +2345,15 @@ impl Provider for CliProvider {
         Some(self.vision_max_edge)
     }
 
+    async fn warm(&self) {
+        if self.tool != CliTool::Codex {
+            return;
+        }
+        if let Some(bin) = resolve_cli_binary_async(CliTool::Codex).await {
+            let _ = get_or_start_codex_app_server(&bin).await;
+        }
+    }
+
     async fn stream(&self, req: StreamRequest) -> Result<ProviderStream, ProviderError> {
         let bin = resolve_cli_binary_async(self.tool).await.ok_or_else(|| {
             ProviderError::Fatal(format!(
@@ -1569,6 +2363,32 @@ impl Provider for CliProvider {
             ))
         })?;
         let tool = self.tool;
+        let mut codex_exec_lockdown: Option<Vec<String>> = None;
+        if tool == CliTool::Codex {
+            match get_or_start_codex_app_server(&bin).await {
+                Ok(client) => {
+                    match client
+                        .stream_turn(
+                            &req,
+                            self.model_override.as_deref(),
+                            self.tuning,
+                            self.timeout_secs,
+                        )
+                        .await
+                    {
+                        Ok(stream) => return Ok(stream),
+                        Err(e @ ProviderError::Fatal(_)) => return Err(e),
+                        Err(_) => {
+                            // Fall through to strictly locked-down `codex exec` on transient error.
+                        }
+                    }
+                }
+                Err(AppServerErr::Fatal(e)) => return Err(e),
+                Err(AppServerErr::Unavailable) => {}
+            }
+            codex_exec_lockdown =
+                Some(discover_codex_lockdown_strict_mcp(&bin).await?.exec_lockdown_args());
+        }
         let images: Vec<_> = req.images.iter().map(|f| f.jpeg.clone()).collect();
         let need_files = matches!(
             tool,
@@ -1613,13 +2433,20 @@ impl Provider for CliProvider {
             Some(prompt.clone())
         };
         let pass_file_flags = matches!(tool, CliTool::Codex | CliTool::OpenCode);
-        let args = build_cli_args(
+        let mut args = build_cli_args(
             tool,
             self.model_override.as_deref(),
             self.tuning,
             if pass_file_flags { &sandbox.files } else { &[] },
             passes_prompt_arg.then_some(prompt.as_str()),
         );
+        if tool == CliTool::Codex
+            && let Some(lock_args) = codex_exec_lockdown
+            && !lock_args.is_empty()
+        {
+            // Insert lockdown flags immediately after `exec`.
+            args.splice(1..1, lock_args);
+        }
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(self.timeout_secs);
         let mut cmd = Command::new(bin);
@@ -2269,5 +3096,118 @@ mod tests {
         assert!(!json_file_has_nonempty_keys(&oversized_path, &["token"]));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn codex_lockdown_and_app_server_parser_fail_closed() {
+        let feats = parse_codex_feature_names("shell_tool stable true\napps stable true\n");
+        let (flags, ok) = build_codex_disable_flags(&feats);
+        assert!(ok);
+        assert_eq!(flags, vec!["--disable", "shell_tool", "--disable", "apps"]);
+
+        let missing_shell = parse_codex_feature_names("apps stable true\n");
+        assert!(!build_codex_disable_flags(&missing_shell).1);
+
+        let (ov, names) =
+            build_codex_mcp_overrides(r#"[{"name":"computer-use"},{"name":"node_repl"}]"#).unwrap();
+        assert_eq!(
+            ov,
+            vec![
+                "-c",
+                "mcp_servers.computer-use.enabled=false",
+                "-c",
+                "mcp_servers.node_repl.enabled=false"
+            ]
+        );
+        assert!(names.contains("computer-use") && names.contains("node_repl"));
+        assert!(build_codex_mcp_overrides(r#"[{"name":"bad.key"}]"#).is_err());
+        assert!(build_codex_mcp_overrides(r#"[{"name":"a b"}]"#).is_err());
+
+        // App-server deltas stream cleanly; unauthorized items & requests fail closed.
+        assert_eq!(
+            parse_codex_app_server_message(&json!({
+                "method": "item/agentMessage/delta",
+                "params": { "delta": "click 10 20\n" }
+            })),
+            AppServerAction::Emit(vec![StreamChunk::Plain("click 10 20\n".into())])
+        );
+        assert_eq!(
+            parse_codex_app_server_message(&json!({
+                "method": "item/started",
+                "params": { "item": { "type": "agentMessage" } }
+            })),
+            AppServerAction::Ignore
+        );
+        assert!(matches!(
+            parse_codex_app_server_message(&json!({
+                "method": "item/started",
+                "params": { "item": { "type": "commandExecution" } }
+            })),
+            AppServerAction::Unauthorized(_)
+        ));
+        assert!(matches!(
+            parse_codex_app_server_message(&json!({
+                "method": "turn/completed",
+                "params": { "turn": { "status": "interrupted" } }
+            })),
+            AppServerAction::Fail(_)
+        ));
+        assert!(!mcp_server_has_tools(None));
+        assert!(!mcp_server_has_tools(Some(&json!([]))));
+        assert!(!mcp_server_has_tools(Some(&json!({}))));
+        assert!(mcp_server_has_tools(Some(&json!([{"name":"x"}]))));
+        assert!(mcp_server_has_tools(Some(&json!({"x":{}}))));
+        assert!(mcp_server_has_tools(Some(&json!("unexpected"))));
+        assert!(matches!(
+            parse_codex_app_server_message(&json!({
+                "id": 9,
+                "method": "item/commandExecution/requestApproval",
+                "params": {}
+            })),
+            AppServerAction::DenyAndFail { is_approval: true, .. }
+        ));
+        assert_eq!(
+            parse_codex_app_server_message(&json!({
+                "method": "turn/completed",
+                "params": { "turn": { "status": "completed" } }
+            })),
+            AppServerAction::Emit(vec![StreamChunk::Done { truncated: false }])
+        );
+        assert!(matches!(
+            parse_codex_app_server_message(&json!({
+                "method": "turn/completed",
+                "params": { "turn": { "status": "failed", "error": { "message": "boom" } } }
+            })),
+            AppServerAction::Fail(_)
+        ));
+
+        // Claude partial stream args & dedup against trailing assistant/result messages.
+        let claude_args = build_cli_args(CliTool::Claude, None, TuningProfile::Balanced, &[], None);
+        assert!(claude_args.contains(&"--include-partial-messages".to_string()));
+        assert!(claude_args.contains(&"--strict-mcp-config".to_string()));
+        assert!(claude_args.contains(&r#"{"mcpServers":{}}"#.to_string()));
+
+        let mut cst = CliParseState::default();
+        assert_eq!(
+            parse_claude_jsonl_line(
+                r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"say \"hi\"\n"}}}"#,
+                &mut cst
+            )
+            .unwrap(),
+            vec![StreamChunk::Plain("say \"hi\"\n".into())]
+        );
+        assert!(
+            parse_claude_jsonl_line(
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"say \"hi\"\n"}]}}"#,
+                &mut cst
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert_eq!(
+            parse_claude_jsonl_line(r#"{"type":"result","result":"say \"hi\"\n"}"#, &mut cst)
+                .unwrap(),
+            vec![StreamChunk::Done { truncated: false }]
+        );
     }
 }

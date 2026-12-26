@@ -763,6 +763,30 @@ fn trigger_kill_switch(window: WebviewWindow, app: AppHandle) -> Result<(), Stri
     Ok(())
 }
 
+/// Pre-warms `provider` (e.g. persistent `codex app-server`) strictly when `keep_local`
+/// egress policy and governance `allowed_providers` permit it.
+pub(crate) fn maybe_warm_provider(session: &Arc<Session>, provider: Arc<dyn Provider>) {
+    if session
+        .check_egress_with_offline(provider.name(), provider.endpoint_url(), provider.is_offline())
+        .is_err()
+    {
+        return;
+    }
+    let sess = session.clone();
+    tauri::async_runtime::spawn(async move {
+        use dive_governance::PolicyEngine;
+        let policy = sess.governance.effective_policy().await;
+        if let Some(allowed) = &policy.allowed_providers
+            && !allowed
+                .iter()
+                .any(|p| dive_safety::EgressPolicy::provider_matches(p, provider.name()))
+        {
+            return;
+        }
+        provider.warm().await;
+    });
+}
+
 #[tauri::command]
 fn set_keep_local(
     window: WebviewWindow,
@@ -773,6 +797,9 @@ fn set_keep_local(
     state.session.set_keep_local(enabled);
     if enabled {
         state.live.stop_if_non_loopback();
+        tauri::async_runtime::spawn(async {
+            dive_model::shutdown_codex_app_servers().await;
+        });
     }
     {
         let mut s = state.settings.lock();
@@ -969,7 +996,9 @@ fn set_provider_config(
         let _ = storage::save_settings(&s);
     }
     *state.provider_cfg.lock() = Some(cfg);
+    let warm_prov = provider.clone();
     *state.provider.lock() = Some(provider);
+    maybe_warm_provider(&state.session, warm_prov);
     Ok(status)
 }
 
@@ -1319,16 +1348,23 @@ async fn run_agent_prompt(
     state.session.set_paused_prompt(Some(trimmed.to_string()));
     #[cfg(target_os = "macos")]
     if state.session.mode() == Mode::Drive {
-        let preferred_pid = match state.session.scope() {
-            CaptureScope::Private(b) => Some(b.pid),
-            CaptureScope::FullScreen => None,
-        };
-        if let Ok(Some(_)) = tauri::async_runtime::spawn_blocking(move || {
-            dive_macos::yield_focus_to_foreign_app(preferred_pid)
-        })
-        .await
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        let (cx, cy, _) = instant_center_and_frame(&state.session);
+        let is_instant_open = matches!(
+            match_instant(trimmed, state.session.platform, cx, cy),
+            Some(dive_protocol::Command::Open { .. })
+        );
+        if !is_instant_open {
+            let preferred_pid = match state.session.scope() {
+                CaptureScope::Private(b) => Some(b.pid),
+                CaptureScope::FullScreen => None,
+            };
+            if let Ok(Some(_)) = tauri::async_runtime::spawn_blocking(move || {
+                dive_macos::yield_focus_to_foreign_app(preferred_pid)
+            })
+            .await
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
         }
     }
     let settle_delay = state.settings.lock().cursor_speed.settle_delay();
@@ -3064,8 +3100,10 @@ fn set_assistant_preferences(
         .summon_trigger
         .store(summon_tag_to_u8(&normalized_trigger), std::sync::atomic::Ordering::Relaxed);
     if let Some((cfg, provider)) = rebuilt_brain {
+        let warm_prov = provider.clone();
         *state.provider_cfg.lock() = Some(cfg);
         *state.provider.lock() = Some(provider);
+        maybe_warm_provider(&state.session, warm_prov);
     }
     Ok(AssistantPreferences {
         cursor_speed: prefs.cursor_speed,
@@ -3257,7 +3295,11 @@ pub fn run() {
     if let Some(live_in) = init_live_in {
         let _ = live.replace_config(live_in);
     }
+    let warm_init = init_prov_arc.clone();
     let init_provider = Arc::new(Mutex::new(init_prov_arc));
+    if let Some(prov) = warm_init {
+        maybe_warm_provider(&session, prov);
+    }
     let servers = Arc::new(ControlPlaneManager::new(audit_path_str));
 
     overlay.set_cursor_speed(persisted.cursor_speed.multiplier());
@@ -3661,6 +3703,9 @@ pub fn run() {
         .expect("error while building MateDive desktop")
         .run(|app, event| match event {
             tauri::RunEvent::Ready => branding::sync(app),
+            tauri::RunEvent::Exit => {
+                tauri::async_runtime::block_on(dive_model::shutdown_codex_app_servers());
+            }
             #[cfg(target_os = "macos")]
             // The overlay is always visible, so macOS's has_visible_windows flag
             // cannot represent the assistant. Use the main-window toggle shared
