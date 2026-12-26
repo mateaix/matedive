@@ -89,6 +89,7 @@ pub struct AgentRunResult {
     pub turns: u32,
     pub summary_lines: Vec<String>,
     pub reply_text: Option<String>,
+    pub spoke_during_run: bool,
 }
 
 /// Extracts redacted assistant conversational text from executed, allowed `Say` and `Done`
@@ -976,7 +977,9 @@ async fn run_agent_prompt(
     window: WebviewWindow,
     state: State<'_, AppState>,
     text: String,
+    suppress_tts: Option<bool>,
 ) -> Result<AgentRunResult, String> {
+    let suppress_tts = suppress_tts.unwrap_or(false);
     require_window(&window, "main")?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -1088,6 +1091,7 @@ async fn run_agent_prompt(
             turns: 0,
             summary_lines: vec![summary_line],
             reply_text: extract_reply_text(std::slice::from_ref(&rec), &extra_secrets),
+            spoke_during_run: false,
         });
     };
 
@@ -1098,6 +1102,8 @@ async fn run_agent_prompt(
     let obs_secure = state.secure_rects.clone();
     let obs_secrets = Arc::new(extra_secrets.clone());
     let obs_turn = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let obs_spoke = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let obs_spoke_cb = obs_spoke.clone();
     let observer: dive_runtime::HarnessObserver = Arc::new(move |ev| match ev {
         HarnessEvent::Status { status, .. } => {
             let bubble = overlay.is_spatial_active().then(|| status.to_string());
@@ -1205,13 +1211,26 @@ async fn run_agent_prompt(
             {
                 let safe_text = dive_safety::redact(&text, &obs_secrets);
                 overlay.show_subtitle(&safe_text, true);
-                let v = obs_voice.clone();
-                let s = obs_session.clone();
-                tauri::async_runtime::spawn_blocking(move || {
-                    if !s.kill_switch.is_killed() && !s.is_interrupted() {
-                        let _ = v.speak_with_locale(&safe_text, Some(s.locale()));
-                    }
-                });
+                if !suppress_tts && !obs_voice.is_tts_muted() {
+                    let my_tts_epoch = obs_voice.tts_epoch();
+                    let pending = obs_voice.reserve_tts_pending();
+                    let v = obs_voice.clone();
+                    let s = obs_session.clone();
+                    let spoke_flag = obs_spoke_cb.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let _pending = pending;
+                        if !s.kill_switch.is_killed()
+                            && !s.is_interrupted()
+                            && let Ok(true) = v.speak_with_locale_if_current(
+                                &safe_text,
+                                Some(s.locale()),
+                                my_tts_epoch,
+                            )
+                        {
+                            spoke_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    });
+                }
             }
         }
         HarnessEvent::Steered { .. } => {
@@ -1490,6 +1509,7 @@ async fn run_agent_prompt(
         turns: rep.turns,
         summary_lines,
         reply_text,
+        spoke_during_run: obs_spoke.load(std::sync::atomic::Ordering::SeqCst),
     })
 }
 
@@ -1796,7 +1816,7 @@ async fn resume_agent_task(
     // Brief MouseMove-only grace window so post-click hand inertia after shrinking the alert
     // card doesn't immediately re-trigger takeover; Escape/clicks/keys/scroll still stop instantly.
     state.input_arbiter.arm_resume_pointer_grace(std::time::Duration::from_millis(350));
-    match run_agent_prompt(window, state.clone(), prompt.clone()).await {
+    match run_agent_prompt(window, state.clone(), prompt.clone(), None).await {
         Ok(res) => Ok(res),
         Err(e) => {
             state.input_arbiter.arm_resume_pointer_grace(std::time::Duration::ZERO);
@@ -2171,7 +2191,9 @@ async fn voice_start_listening(
     window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
+    auto_endpoint: Option<bool>,
 ) -> Result<String, String> {
+    let auto_endpoint = auto_endpoint.unwrap_or(false);
     require_window(&window, "main")?;
     if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(true) {
         return Err("assistant is hidden".to_string());
@@ -2201,8 +2223,31 @@ async fn voice_start_listening(
             );
         }
     });
+    let app_vad = app.clone();
+    let talk_vad = state.talk.clone();
+    let on_vad: voice::VadEventCallback = Arc::new(move |ev_state, reason| {
+        if !auto_endpoint || !talk_vad.is_current(token) {
+            return;
+        }
+        let _ = app_vad.emit_to(
+            "main",
+            "voice://vad",
+            serde_json::json!({
+                "token": token.to_string(),
+                "state": ev_state,
+                "reason": reason,
+            }),
+        );
+    });
     let open_res = tauri::async_runtime::spawn_blocking(move || {
-        voice.start_listening_with_callbacks(session, overlay, expected_generation, on_partial)
+        voice.start_listening_with_options(
+            session,
+            overlay,
+            expected_generation,
+            auto_endpoint,
+            on_partial,
+            on_vad,
+        )
     })
     .await;
     let generation = match open_res {
@@ -2345,7 +2390,20 @@ fn voice_speak(
     if state.session.kill_switch.is_killed() {
         return Err("kill switch active".to_string());
     }
-    state.voice.speak_with_locale(&text, Some(state.session.locale()))
+    let my_tts_epoch = state.voice.tts_epoch();
+    state.voice.speak_with_locale_if_current(&text, Some(state.session.locale()), my_tts_epoch)?;
+    Ok(())
+}
+
+#[tauri::command]
+fn voice_set_tts_muted(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    muted: bool,
+) -> Result<(), String> {
+    require_window(&window, "main")?;
+    state.voice.set_tts_muted(muted);
+    Ok(())
 }
 
 #[tauri::command]
@@ -3515,6 +3573,7 @@ pub fn run() {
             voice_stop_and_transcribe,
             voice_cancel_listening,
             voice_speak,
+            voice_set_tts_muted,
             voice_stop_speaking,
             get_live_status,
             set_live_config,

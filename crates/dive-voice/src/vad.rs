@@ -49,6 +49,7 @@ fn goertzel_power(samples: &[f32], freq_hz: f64, sample_rate: f64) -> f64 {
 /// Adaptive speech-gate VAD combining RMS energy, ZCR, and Goertzel band ratio.
 pub struct SpeechGateVad {
     sample_rate: u32,
+    hangover_ms: usize,
     pub noise_db: f64,
     active: bool,
     voiced_samples: usize,
@@ -62,8 +63,13 @@ pub struct SpeechGateVad {
 
 impl SpeechGateVad {
     pub fn new(sample_rate: u32) -> Self {
+        Self::with_hangover_ms(sample_rate, 450)
+    }
+
+    pub fn with_hangover_ms(sample_rate: u32, hangover_ms: usize) -> Self {
         Self {
             sample_rate: sample_rate.clamp(8_000, 192_000),
+            hangover_ms: hangover_ms.clamp(250, 4_000),
             noise_db: -60.0,
             active: false,
             voiced_samples: 0,
@@ -209,7 +215,7 @@ impl SpeechGateVad {
         } else {
             self.steady_samples = 0;
             self.silence_samples += samples;
-            if self.silence_samples >= self.samples_for_ms(450) {
+            if self.silence_samples >= self.samples_for_ms(self.hangover_ms) {
                 self.reset();
                 return Some(VadEvent::End { reason: "hangover" });
             }
@@ -256,6 +262,44 @@ mod tests {
         let mut ended = None;
         for _ in 0..20 {
             if let Some(ev) = vad.feed(&silence) {
+                ended = Some(ev);
+                break;
+            }
+        }
+        assert_eq!(ended, Some(VadEvent::End { reason: "hangover" }));
+        assert!(!vad.is_active());
+    }
+
+    #[test]
+    fn custom_hangover_tolerates_mid_sentence_pause_then_ends() {
+        let mut vad = SpeechGateVad::with_hangover_ms(16_000, 1150);
+        let speech_chunk = sine_pcm(900.0, 0.25, 30, 16_000);
+        let silence_chunk = vec![0u8; 16_000 * 2 * 30 / 1000];
+
+        let mut started = false;
+        for _ in 0..5 {
+            if vad.feed(&speech_chunk) == Some(VadEvent::Start) {
+                started = true;
+            }
+        }
+        assert!(started && vad.is_active());
+
+        // 600ms mid-sentence pause (20 * 30ms) must NOT end a 1150ms conversational VAD.
+        for i in 0..20 {
+            assert_eq!(
+                vad.feed(&silence_chunk),
+                None,
+                "unexpected end at {}ms pause",
+                (i + 1) * 30
+            );
+        }
+        // Resume speaking — resets silence hangover cleanly.
+        assert_eq!(vad.feed(&speech_chunk), None);
+
+        // 1200ms silence (40 * 30ms) must emit End("hangover").
+        let mut ended = None;
+        for _ in 0..40 {
+            if let Some(ev) = vad.feed(&silence_chunk) {
                 ended = Some(ev);
                 break;
             }

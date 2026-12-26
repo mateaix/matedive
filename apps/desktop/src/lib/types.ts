@@ -289,6 +289,7 @@ export interface AgentRunResult {
   turns: number;
   summary_lines: string[];
   reply_text?: string | null;
+  spoke_during_run?: boolean;
 }
 
 export interface VoiceStatus {

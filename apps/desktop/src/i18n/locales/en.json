@@ -420,5 +420,16 @@
   "command.errSpeechPermission": "Speech Recognition permission is required for built-in voice input. Enable MateDive in System Settings → Privacy & Security → Speech Recognition and retry.",
   "command.openSpeechSettings": "Open Speech Settings",
   "command.errMicSilent": "The microphone only delivered silence. Check your mute switch or select another input device in System Settings → Sound → Input.",
-  "models.routeLocalStt": "Built-in / Auto (local)"
+  "models.routeLocalStt": "Built-in / Auto (local)",
+  "voiceCall.start": "Voice conversation",
+  "voiceCall.end": "End voice conversation (Esc)",
+  "voiceCall.listening": "Listening… just speak",
+  "voiceCall.hearing": "Listening to you…",
+  "voiceCall.thinking": "Thinking…",
+  "voiceCall.speaking": "Speaking · Space to interrupt",
+  "voiceCall.paused": "Paused · click orb to resume",
+  "voiceCall.mute": "Mute spoken replies",
+  "voiceCall.unmute": "Unmute spoken replies",
+  "voiceCall.interrupt": "Interrupt and speak (Space)",
+  "voiceCall.resume": "Resume listening (Space)"
 }

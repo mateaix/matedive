@@ -2,17 +2,21 @@ import { useEffect, useRef, useState } from 'react';
 import { defersIntentSubmit } from '../lib/intentComposition';
 import {
   ArrowUp,
+  AudioLines,
   ChevronDown,
   Loader2,
   Mic,
   RotateCcw,
   SlidersHorizontal,
   Square,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import { formatLiveProgress, hudPillAction, type InteractionState } from '../lib/interactionState';
 import { isTauriHost } from '../lib/overlayMath';
 import { formatElapsedSeconds } from '../lib/talkGesture';
+import type { VoiceCallPhase } from '../lib/voiceSession';
 import type { LiveProgress, TranslateFn } from '../lib/types';
 import { BrandIcon } from './BrandIcon';
 
@@ -33,12 +37,20 @@ export interface HudPillProps {
   listeningMode?: VoiceListeningMode;
   transcribing?: boolean;
   voicePartial?: string;
+  voiceCallPhase?: VoiceCallPhase;
+  voiceCallMuted?: boolean;
+  voiceCallBlockedByAlert?: boolean;
   expanded: boolean;
   prompt: string;
   setPrompt: (value: string) => void;
   onSubmit: (text: string) => void;
   onTalk: (active: boolean) => void;
   onTalkCancel?: (discardLatched?: boolean) => void;
+  onStartVoiceCall?: () => void;
+  onExitVoiceCall?: () => void;
+  onInterruptVoiceCall?: () => void;
+  onToggleVoiceCallMute?: () => void;
+  onSendVoiceCallEarly?: () => void;
   onCancelTask: () => void;
   onResetKill: () => void;
   onRecenter?: () => void;
@@ -50,18 +62,24 @@ const WAVE_FACTORS = [0.45, 0.8, 1.0, 0.72, 0.4];
 
 export function HudPill({
   modeLabel, stateLabel, uiState, micLevel = 0, disabled, liveConnected, agentBusy, working = false,
-  liveProgress = null, listening, listeningMode, transcribing = false, voicePartial = '', expanded, prompt,
-  setPrompt, onSubmit, onTalk, onTalkCancel, onCancelTask, onResetKill, onRecenter, onToggleExpand, t,
+  liveProgress = null, listening, listeningMode, transcribing = false, voicePartial = '',
+  voiceCallPhase = 'off', voiceCallMuted = false, voiceCallBlockedByAlert = false, expanded, prompt,
+  setPrompt, onSubmit, onTalk, onTalkCancel, onStartVoiceCall, onExitVoiceCall,
+  onInterruptVoiceCall, onToggleVoiceCallMute, onSendVoiceCallEarly,
+  onCancelTask, onResetKill, onRecenter, onToggleExpand, t,
 }: HudPillProps) {
   const composing = useRef(false);
   const isWorking = Boolean(working || agentBusy);
   const progressText = isWorking ? formatLiveProgress(liveProgress, t) : null;
+  const inVoiceCall = voiceCallPhase !== 'off';
   const effectiveListeningMode: VoiceListeningMode =
     listeningMode ?? (listening ? 'record' : 'none');
   const isRecordingMode = effectiveListeningMode === 'record';
   const isExternalListening =
     effectiveListeningMode === 'hotkey' || effectiveListeningMode === 'live';
-  const showTimer = isRecordingMode || effectiveListeningMode === 'hotkey';
+  const showTimer =
+    (!inVoiceCall && (isRecordingMode || effectiveListeningMode === 'hotkey')) ||
+    voiceCallPhase === 'hearing';
   const [elapsedMs, setElapsedMs] = useState(0);
 
   useEffect(() => {
@@ -103,6 +121,129 @@ export function HudPill({
     if (!prompt.trim()) return;
     onSubmit(prompt);
   };
+  if (inVoiceCall) {
+    const canInterruptOrb =
+      !voiceCallBlockedByAlert && (voiceCallPhase === 'speaking' || voiceCallPhase === 'paused');
+    const orbScale =
+      voiceCallPhase === 'hearing' ? (1 + clampedLevel * 0.24).toFixed(3) : '1';
+    const orbLabel =
+      voiceCallBlockedByAlert
+        ? t('deck.state.paused')
+        : voiceCallPhase === 'speaking'
+          ? t('voiceCall.interrupt')
+          : voiceCallPhase === 'paused'
+            ? t('voiceCall.resume')
+            : t('brand.name');
+    const centerText =
+      voiceCallPhase === 'hearing'
+        ? voicePartial.trim() || t('voiceCall.hearing')
+        : voiceCallPhase === 'transcribing'
+          ? t('hud.transcribing')
+          : voiceCallPhase === 'thinking'
+            ? progressText || t('voiceCall.thinking')
+            : voiceCallPhase === 'speaking'
+              ? t('voiceCall.speaking')
+              : voiceCallPhase === 'paused'
+                ? voiceCallBlockedByAlert
+                  ? t('deck.state.paused')
+                  : t('voiceCall.paused')
+                : t('voiceCall.listening');
+    return (
+      <div
+        data-tauri-drag-region
+        className={`intent-bar intent-bar--voice-call intent-bar--voice-${voiceCallPhase}`}
+      >
+        <button
+          type="button"
+          className={`voice-orb voice-orb--${voiceCallPhase}`}
+          style={{ transform: `scale(${orbScale})` }}
+          title={orbLabel}
+          aria-label={orbLabel}
+          disabled={!canInterruptOrb}
+          onClick={() => onInterruptVoiceCall?.()}
+        >
+          <span className="voice-orb-core" aria-hidden="true" />
+        </button>
+        <div className="hud-voice-inline" role="status" aria-live="polite">
+          {voiceCallPhase === 'hearing' ? (
+            <span className="hud-voice-wave" aria-hidden="true">
+              {WAVE_FACTORS.map((f, idx) => (
+                <span
+                  key={idx}
+                  className="hud-voice-bar"
+                  style={{ height: `${Math.round(5 + Math.max(0.14, clampedLevel) * f * 14)}px` }}
+                />
+              ))}
+            </span>
+          ) : voiceCallPhase === 'speaking' ? (
+            <span className="voice-speak-wave" aria-hidden="true">
+              <span /><span /><span /><span />
+            </span>
+          ) : voiceCallPhase === 'transcribing' || voiceCallPhase === 'thinking' ? (
+            <Loader2 aria-hidden="true" size={14} className="shrink-0 motion-safe:animate-spin text-sky-200" />
+          ) : voiceCallPhase === 'listening' ? (
+            <span className="hud-voice-wave hud-voice-wave--idle" aria-hidden="true">
+              {WAVE_FACTORS.map((_, idx) => (
+                <span key={idx} className="hud-voice-bar" />
+              ))}
+            </span>
+          ) : null}
+          <span
+            className="truncate text-[12px] text-slate-100"
+            title={voiceCallPhase === 'hearing' ? voicePartial.trim() || undefined : undefined}
+          >
+            {centerText}
+          </span>
+          {showTimer && (
+            <span className="hud-voice-timer" aria-hidden="true">
+              {formatElapsedSeconds(elapsedMs)}
+            </span>
+          )}
+        </div>
+        {voiceCallPhase === 'hearing' && voicePartial.trim() && (
+          <button
+            type="button"
+            className="intent-send"
+            title={t('hud.finishVoice')}
+            aria-label={t('hud.finishVoice')}
+            onClick={() => onSendVoiceCallEarly?.()}
+          >
+            <ArrowUp aria-hidden="true" size={14} strokeWidth={2.4} />
+          </button>
+        )}
+        <button
+          type="button"
+          className={`intent-tool ${voiceCallMuted ? 'intent-tool--muted' : ''}`}
+          title={voiceCallMuted ? t('voiceCall.unmute') : t('voiceCall.mute')}
+          aria-label={voiceCallMuted ? t('voiceCall.unmute') : t('voiceCall.mute')}
+          aria-pressed={voiceCallMuted}
+          onClick={() => onToggleVoiceCallMute?.()}
+        >
+          {voiceCallMuted ? <VolumeX aria-hidden="true" size={15} /> : <Volume2 aria-hidden="true" size={15} />}
+        </button>
+        <button
+          type="button"
+          className="intent-tool intent-tool--hangup"
+          title={t('voiceCall.end')}
+          aria-label={t('voiceCall.end')}
+          onClick={() => onExitVoiceCall?.()}
+        >
+          <X aria-hidden="true" size={15} strokeWidth={2.4} />
+        </button>
+        <button
+          type="button"
+          className={`intent-tool ${expanded ? 'intent-tool--selected' : ''}`}
+          title={expandLabel}
+          aria-label={expandLabel}
+          aria-expanded={expanded}
+          onClick={onToggleExpand}
+        >
+          {expanded ? <ChevronDown aria-hidden="true" size={16} /> : <SlidersHorizontal aria-hidden="true" size={16} />}
+        </button>
+      </div>
+    );
+  }
+
   return (
     <div data-tauri-drag-region className={`intent-bar intent-bar--${effectiveState}`}>
       <div
@@ -322,6 +463,19 @@ export function HudPill({
           disabled={!isTauriHost()}
         >
           <RotateCcw aria-hidden="true" size={16} />
+        </button>
+      )}
+      {!listening && !transcribing && effectiveState !== 'stopped' && onStartVoiceCall && (
+        <button
+          id="hud-voice-call-btn"
+          type="button"
+          className="intent-tool intent-tool--voice-call"
+          title={t('voiceCall.start')}
+          aria-label={t('voiceCall.start')}
+          disabled={disabled}
+          onClick={() => onStartVoiceCall()}
+        >
+          <AudioLines aria-hidden="true" size={16} />
         </button>
       )}
       <button type="button" className={`intent-tool ${expanded ? 'intent-tool--selected' : ''}`} title={expandLabel} aria-label={expandLabel} aria-expanded={expanded} onClick={onToggleExpand}>

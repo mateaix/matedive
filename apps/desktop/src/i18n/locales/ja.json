@@ -420,5 +420,16 @@
   "command.errSpeechPermission": "内蔵音声認識には音声認識の権限が必要です。システム設定 → プライバシーとセキュリティ → 音声認識で MateDive を許可してください。",
   "command.openSpeechSettings": "音声認識設定を開く",
   "command.errMicSilent": "マイクが無音のみを返しています。ミュート状態またはシステム設定 → サウンド → 入力のデバイスを確認してください。",
-  "models.routeLocalStt": "内蔵 / 自動ローカル"
+  "models.routeLocalStt": "内蔵 / 自動ローカル",
+  "voiceCall.start": "対話型音声モード",
+  "voiceCall.end": "音声対話を終了 (Esc)",
+  "voiceCall.listening": "話しかけてください…",
+  "voiceCall.hearing": "聞き取り中…",
+  "voiceCall.thinking": "思考中…",
+  "voiceCall.speaking": "読み上げ中 · Space で中断",
+  "voiceCall.paused": "一時停止中 · オーブを押して再開",
+  "voiceCall.mute": "音声読み上げをミュート",
+  "voiceCall.unmute": "音声読み上げをオン",
+  "voiceCall.interrupt": "中断して話す (Space)",
+  "voiceCall.resume": "聞き取りを再開 (Space)"
 }

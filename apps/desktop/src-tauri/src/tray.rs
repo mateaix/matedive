@@ -27,6 +27,9 @@ pub fn cancel_ui_talk(app: &AppHandle, invalidate_pending: bool) {
     // Snapshot before releasing the reservation; a late notification must not
     // invalidate a new gesture that acquired the microphone after this cleanup.
     let through_epoch = cancellation.map(|token| token >> 2).unwrap_or_else(|| state.talk.epoch());
+    if cancellation.is_some() || invalidate_pending {
+        state.voice.stop_speaking();
+    }
     if let Some(token) = cancellation {
         if state.voice.stop_all_if_generation(generation) {
             state.overlay.end_listening();

@@ -420,5 +420,16 @@
   "command.errSpeechPermission": "Se requiere permiso de reconocimiento de voz para la entrada integrada. Activa MateDive en Ajustes del Sistema → Privacidad y seguridad → Reconocimiento de voz y reintenta.",
   "command.openSpeechSettings": "Abrir ajustes de voz",
   "command.errMicSilent": "El micrófono solo envió silencio. Revisa el botón de silencio o cambia el dispositivo de entrada en Ajustes del Sistema → Sonido → Entrada.",
-  "models.routeLocalStt": "Integrado / Auto (local)"
+  "models.routeLocalStt": "Integrado / Auto (local)",
+  "voiceCall.start": "Conversación de voz",
+  "voiceCall.end": "Finalizar voz (Esc)",
+  "voiceCall.listening": "Escuchando… solo habla",
+  "voiceCall.hearing": "Te escucho…",
+  "voiceCall.thinking": "Pensando…",
+  "voiceCall.speaking": "Hablando · Espacio para interrumpir",
+  "voiceCall.paused": "En pausa · pulsa el orbe para seguir",
+  "voiceCall.mute": "Silenciar respuestas",
+  "voiceCall.unmute": "Activar respuestas de voz",
+  "voiceCall.interrupt": "Interrumpir y hablar (Espacio)",
+  "voiceCall.resume": "Reanudar escucha (Espacio)"
 }
