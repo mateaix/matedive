@@ -248,6 +248,23 @@ describe('modelHub helpers', () => {
     ).toBe(false);
     expect(profileSupportsStt(OPENAI_PROFILE)).toBe(true);
     expect(profileSupportsStt({ ...OPENAI_PROFILE, kind: 'anthropic' })).toBe(false);
+    expect(profileSupportsStt(LOCAL_PROFILE)).toBe(false);
+    expect(
+      profileSupportsStt({
+        ...LOCAL_PROFILE,
+        preset_id: 'lmstudio',
+        base_url: 'http://localhost:1234/v1',
+        effective_base_url: 'http://localhost:1234/v1',
+      }),
+    ).toBe(false);
+    expect(
+      profileSupportsStt({
+        ...LOCAL_PROFILE,
+        preset_id: null,
+        base_url: 'http://127.0.0.1:8178/v1',
+        effective_base_url: 'http://127.0.0.1:8178/v1',
+      }),
+    ).toBe(true);
 
     expect(slugifyProfileId('My OpenAI', ['my-openai'])).toBe('my-openai-2');
     expect(slugifyProfileId('sk-bad-name', [])).toBe('p-sk-bad-name');

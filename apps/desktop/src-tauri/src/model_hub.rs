@@ -270,6 +270,70 @@ pub fn derive_live_kind(profile: &ProviderProfile) -> Option<LiveKind> {
     }
 }
 
+fn extract_url_port(base_url: &str) -> Option<u16> {
+    let trimmed = base_url.trim();
+    let after_scheme = trimmed.split_once("://").map(|(_, rest)| rest).unwrap_or(trimmed);
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map(|(_, hp)| hp).unwrap_or(authority);
+    let port_str = if let Some(rest) = host_port.strip_prefix('[') {
+        let (_, tail) = rest.split_once(']')?;
+        tail.strip_prefix(':')?
+    } else {
+        host_port.rsplit_once(':')?.1
+    };
+    port_str.parse::<u16>().ok()
+}
+
+fn is_non_stt_local_llm_url(base_url: &str) -> bool {
+    is_loopback_base_url(base_url) && matches!(extract_url_port(base_url), Some(11434 | 1234))
+}
+
+/// Returns `false` for providers that do not implement OpenAI-compatible
+/// `/v1/audio/transcriptions` (Anthropic, Gemini, CLI wrappers, Ollama, and LM Studio).
+pub fn profile_supports_stt(prof: &ProviderProfile) -> bool {
+    if matches!(prof.kind, ProviderKind::Anthropic | ProviderKind::Gemini | ProviderKind::Cli) {
+        return false;
+    }
+    if prof
+        .preset_id
+        .as_deref()
+        .is_some_and(|p| p.eq_ignore_ascii_case("ollama") || p.eq_ignore_ascii_case("lmstudio"))
+    {
+        return false;
+    }
+    !is_non_stt_local_llm_url(prof.effective_base_url())
+}
+
+/// Self-heals persisted settings whose STT route points to a non-STT provider (such as
+/// Ollama/LM Studio) by falling back to `RoleRoute::Local` so built-in macOS Speech and
+/// auto-discovered local STT servers take effect instead of hitting HTTP 404.
+pub fn sanitize_incompatible_stt_route(settings: &mut PersistedSettings) -> bool {
+    let mut changed = false;
+    if let RoleRoute::Profile { provider_id, .. } = &settings.routes.stt {
+        let ok = settings
+            .providers
+            .iter()
+            .find(|p| &p.id == provider_id)
+            .is_some_and(profile_supports_stt);
+        if !ok {
+            settings.routes.stt = RoleRoute::Local;
+            settings.stt = None;
+            changed = true;
+        }
+    }
+    if settings.providers.is_empty()
+        && settings
+            .stt
+            .as_ref()
+            .and_then(|s| s.base_url.as_deref())
+            .is_some_and(is_non_stt_local_llm_url)
+    {
+        settings.stt = None;
+        changed = true;
+    }
+    changed
+}
+
 /// Strictly resolves the WebSocket URL for a Live route.
 /// Security invariant: NEVER silently fall back to the public OpenAI/Google cloud WS endpoint
 /// when the profile points at a custom non-default HTTP(S) proxy or loopback host.
@@ -641,14 +705,10 @@ fn prepare_routes(
             if eff_model.is_empty() || eff_model.len() > 128 {
                 return Err("STT model name must be 1..=128 characters".to_string());
             }
-            if prof.kind == ProviderKind::Anthropic
-                || prof.kind == ProviderKind::Gemini
-                || prof.kind == ProviderKind::Cli
-            {
+            if !profile_supports_stt(prof) {
                 return Err(format!(
-                    "provider '{}' ({}) does not support OpenAI-compatible STT",
-                    prof.id,
-                    prof.kind.as_str()
+                    "provider '{}' does not support OpenAI-compatible /v1/audio/transcriptions STT; select Local built-in speech or a dedicated STT endpoint",
+                    prof.id
                 ));
             }
             check_policy_allowed(
@@ -880,10 +940,7 @@ pub fn hydrate_routes_on_startup(settings: &PersistedSettings, keep_local: bool)
     let stt = match &settings.routes.stt {
         RoleRoute::Profile { provider_id, model } => {
             settings.providers.iter().find(|p| &p.id == provider_id).and_then(|prof| {
-                if prof.kind == ProviderKind::Anthropic
-                    || prof.kind == ProviderKind::Gemini
-                    || prof.kind == ProviderKind::Cli
-                {
+                if !profile_supports_stt(prof) {
                     return None;
                 }
                 if keep_local && !is_loopback_base_url(prof.effective_base_url()) {
@@ -2248,5 +2305,88 @@ mod tests {
             assert_eq!(std::fs::metadata(&tmp).unwrap().permissions().mode() & 0o777, 0o600);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_ollama_and_lmstudio_for_stt_and_self_heals_settings() {
+        let ollama = ProviderProfile {
+            id: "ollama".into(),
+            name: "Ollama".into(),
+            preset_id: Some("ollama".into()),
+            kind: ProviderKind::OpenaiCompat,
+            base_url: Some("http://127.0.0.1:11434/v1".into()),
+            default_model: "gemma4:latest".into(),
+            models: vec!["gemma4:latest".into()],
+            credential_name: None,
+            api_key_env: None,
+            is_local: true,
+            coordinate_space: None,
+            tuning: TuningProfile::default(),
+            vision_max_edge: None,
+            prompt_caching: None,
+            timeout_secs: None,
+        };
+        let lmstudio = ProviderProfile {
+            id: "lm".into(),
+            preset_id: Some("lmstudio".into()),
+            base_url: Some("http://localhost:1234/v1".into()),
+            ..ollama.clone()
+        };
+        let custom_ollama_port = ProviderProfile {
+            id: "custom-11434".into(),
+            preset_id: None,
+            base_url: Some("http://127.0.0.1:11434/v1".into()),
+            ..ollama.clone()
+        };
+        let whisper_local = ProviderProfile {
+            id: "whisper".into(),
+            preset_id: None,
+            base_url: Some("http://127.0.0.1:8178/v1".into()),
+            default_model: "whisper-1".into(),
+            models: vec!["whisper-1".into()],
+            ..ollama.clone()
+        };
+        assert!(!profile_supports_stt(&ollama));
+        assert!(!profile_supports_stt(&lmstudio));
+        assert!(!profile_supports_stt(&custom_ollama_port));
+        assert!(profile_supports_stt(&whisper_local));
+        assert!(profile_supports_stt(&sample_openai()));
+
+        let routes = ModelRoutes {
+            brain: RoleRoute::Disabled,
+            live: RoleRoute::Disabled,
+            stt: RoleRoute::Profile {
+                provider_id: "ollama".into(),
+                model: Some("gemma4:latest".into()),
+            },
+            decider: RoleRoute::Local,
+        };
+        assert!(
+            prepare_routes(
+                &routes,
+                std::slice::from_ref(&ollama),
+                false,
+                None,
+                false,
+                None,
+                storage::ModelSpeedPreset::Default,
+            )
+            .is_err()
+        );
+
+        let mut settings = PersistedSettings {
+            providers: vec![ollama],
+            routes,
+            stt: Some(PersistedStt {
+                model: "gemma4:latest".into(),
+                base_url: Some("http://127.0.0.1:11434/v1".into()),
+            }),
+            ..PersistedSettings::default()
+        };
+        assert!(sanitize_incompatible_stt_route(&mut settings));
+        assert_eq!(settings.routes.stt, RoleRoute::Local);
+        assert!(settings.stt.is_none());
+        assert!(!sanitize_incompatible_stt_route(&mut settings));
+        assert!(hydrate_routes_on_startup(&settings, false).stt.is_none());
     }
 }

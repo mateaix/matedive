@@ -414,5 +414,6 @@
   "models.showMoreDetected": "+{count} more",
   "command.errSpeechPermission": "Speech Recognition permission is required for built-in voice input. Enable MateDive in System Settings → Privacy & Security → Speech Recognition and retry.",
   "command.openSpeechSettings": "Open Speech Settings",
-  "command.errMicSilent": "The microphone only delivered silence. Check your mute switch or select another input device in System Settings → Sound → Input."
+  "command.errMicSilent": "The microphone only delivered silence. Check your mute switch or select another input device in System Settings → Sound → Input.",
+  "models.routeLocalStt": "Built-in / Auto (local)"
 }

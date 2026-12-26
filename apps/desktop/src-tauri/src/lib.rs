@@ -3085,9 +3085,15 @@ pub fn run() {
     let voice = Arc::new(VoiceController::new());
     let live = Arc::new(LiveController::new());
     let (init_cfg, init_prov_arc, init_live_in, init_stt_in) = if !persisted.providers.is_empty() {
+        if model_hub::sanitize_incompatible_stt_route(&mut persisted) {
+            let _ = storage::save_settings(&persisted);
+        }
         let sr = model_hub::hydrate_routes_on_startup(&persisted, persisted.keep_local);
         (sr.brain_cfg, sr.brain_provider, sr.live, sr.stt)
     } else {
+        if model_hub::sanitize_incompatible_stt_route(&mut persisted) {
+            let _ = storage::save_settings(&persisted);
+        }
         let stt_in = persisted.stt.as_ref().map(|ps| SttConfigInput {
             model: ps.model.clone(),
             base_url: ps.base_url.clone(),

@@ -414,5 +414,6 @@
   "models.showMoreDetected": "其余 {count} 项",
   "command.errSpeechPermission": "内置语音识别需要语音识别权限。请在系统设置 → 隐私与安全性 → 语音识别中允许 MateDive 后重试。",
   "command.openSpeechSettings": "打开语音识别设置",
-  "command.errMicSilent": "麦克风仅录到静音信号。请检查静音开关，或在系统设置 → 声音 → 输入中切换输入设备。"
+  "command.errMicSilent": "麦克风仅录到静音信号。请检查静音开关，或在系统设置 → 声音 → 输入中切换输入设备。",
+  "models.routeLocalStt": "内置 / 自动本地"
 }

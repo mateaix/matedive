@@ -911,7 +911,11 @@ export function ProviderPanel({
             className="min-w-0 flex-1 rounded-md border border-white/10 bg-white/[0.04] px-1.5 py-1 text-[10px] text-slate-100"
           >
             {includeDisabled && <option value="disabled">{t('models.routeDisabled')}</option>}
-            {includeLocal && <option value="local">{t('models.routeLocal')}</option>}
+            {includeLocal && (
+              <option value="local">
+                {t(role === 'stt' ? 'models.routeLocalStt' : 'models.routeLocal')}
+              </option>
+            )}
             {includePassthrough && (
               <option value="passthrough">{t('models.routePassthrough')}</option>
             )}
@@ -1778,7 +1782,7 @@ export function ProviderPanel({
                     t('models.roleStt'),
                     sttProviders,
                     true,
-                    false,
+                    true,
                     liveActiveRoute || routes.stt.type === 'passthrough',
                   )}
                   <button

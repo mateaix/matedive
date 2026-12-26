@@ -414,5 +414,6 @@
   "models.showMoreDetected": "+{count}개 더 보기",
   "command.errSpeechPermission": "내장 음성 인식을 사용하려면 음성 인식 권한이 필요합니다. 시스템 설정 → 개인정보 보호 및 보안 → 음성 인식에서 MateDive를 허용하세요.",
   "command.openSpeechSettings": "음성 인식 설정 열기",
-  "command.errMicSilent": "마이크에서 무음만 수신되었습니다. 음소거 상태를 확인하거나 시스템 설정 → 사운드 → 입력에서 장치를 변경하세요."
+  "command.errMicSilent": "마이크에서 무음만 수신되었습니다. 음소거 상태를 확인하거나 시스템 설정 → 사운드 → 입력에서 장치를 변경하세요.",
+  "models.routeLocalStt": "내장 / 자동 로컬"
 }

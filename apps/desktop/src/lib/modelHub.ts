@@ -147,8 +147,23 @@ export function profileSupportsLive(profile: ProviderProfileView): boolean {
   return false;
 }
 
+function isNonSttLocalLlmUrl(baseUrl: string): boolean {
+  try {
+    const u = new URL(baseUrl.trim());
+    const host = u.hostname.replace(/\.+$/, '').toLowerCase();
+    const isLoopback =
+      host === 'localhost' || host.startsWith('127.') || host === '::1' || host === '[::1]';
+    return isLoopback && (u.port === '11434' || u.port === '1234');
+  } catch {
+    return false;
+  }
+}
+
 export function profileSupportsStt(profile: ProviderProfileView): boolean {
-  return profile.kind === 'openai' || profile.kind === 'openai-compat';
+  if (profile.kind !== 'openai' && profile.kind !== 'openai-compat') return false;
+  const preset = profile.preset_id?.toLowerCase();
+  if (preset === 'ollama' || preset === 'lmstudio') return false;
+  return !isNonSttLocalLlmUrl(profile.effective_base_url);
 }
 
 function looksSecretShaped(id: string): boolean {

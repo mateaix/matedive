@@ -2859,3 +2859,15 @@ Independent reviewer subagent (`R57 Grand Final Adversarial Reviewer`) initially
   - `cargo test -p dive-voice -p dive-macos -p matedive-desktop --lib`: **16 + 35 + 35 passed (0 failed)**.
   - `cargo run -p dive-runtime --bin matedive-cli -- smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
   - **Signed Install & Relaunch**: `/Applications/MateDive.app` (`Developer ID Application: Beijing Daotiandi Technology Co., Ltd.`, `TeamIdentifier=5C8T5KLB8W`, `SHA-256: eaf92d58dd96fe8edabc159de860afd21390903332b2f70d933eb31b783aed3a`), relaunched cleanly as PID `76156`.
+
+### Live Voice Test Fix — Reject Ollama/LM Studio for STT & Startup Self-Heal
+- **Root Cause**: Local `settings.json` still had `routes.stt` wired to `ollama` (`http://127.0.0.1:11434/v1`, `gemma4:latest`), causing HTTP 404 on `/v1/audio/transcriptions` and shadowing native macOS `SFSpeechRecognizer` / `auto_local_stt`.
+- **Changes**:
+  - `apps/desktop/src-tauri/src/{model_hub,lib}.rs`: Added zero-dependency `extract_url_port` + `is_non_stt_local_llm_url` (`11434`/`1234` loopback), `profile_supports_stt` (rejecting `ollama`/`lmstudio` presets and `:11434`/`:1234` loopback URLs plus `anthropic`/`gemini`/`cli`), `sanitize_incompatible_stt_route` (resets broken/dangling STT routes to `RoleRoute::Local` and clears `settings.stt`), enforced inside `prepare_routes` and `hydrate_routes_on_startup`, and invoked automatically on startup before hydrating routes.
+  - `apps/desktop/src/lib/{modelHub,modelHub.test}.ts`, `apps/desktop/src/components/panels/ProviderPanel.tsx`, and 5 locale JSONs: Mirrored `profileSupportsStt` (`127.*` + multi-dot trailing dot parity), enabled `includeLocal = true` in the STT role selector, and added role-appropriate `models.routeLocalStt` across all 5 locales (**417 keys × 5 locales**).
+- **Independent Adversarial Review (`3992c7a1-95c1-46f3-bd8b-678f0df961a1`)**: **`GO`** (0 P0 / 0 P1; applied P2 `models.routeLocalStt` label + `127.*`/multi-dot loopback parity).
+- **Verification**:
+  - `cd apps/desktop && npm test && npm run build`: **11 files / 70 passed**, `tsc --noEmit && vite build` OK (`dist/assets/index-XVJCKox8.js` 538.42 kB).
+  - `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings`: **PASS**.
+  - `cargo test -p matedive-desktop --lib`: **36 passed (0 failed)**; `matedive-cli smoke`: **PASS**.
+  - **Signed Install, Relaunch & Live Self-Heal**: `/Applications/MateDive.app` (`Developer ID Application: Beijing Daotiandi Technology Co., Ltd.`, `TeamIdentifier=5C8T5KLB8W`, `SHA-256: d057b2dbd47f443f46828ddbfda57980261368088083fabf24d1e01d074c2256`), running PID `90005`; verified `~/Library/Application Support/MateDive/settings.json` auto-healed to `routes.stt: {'type': 'local'} | legacy stt: None`.
