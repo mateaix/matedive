@@ -179,6 +179,8 @@ export function FloatingAssistant() {
   const [running, setRunning] = useState(false);
   const [liveProgress, setLiveProgress] = useState<LiveProgress | null>(null);
   const [voicePartial, setVoicePartial] = useState('');
+  const [uiVoiceActive, setUiVoiceActive] = useState(false);
+  const [voiceTranscribing, setVoiceTranscribing] = useState(false);
   const firstConnectionRef = useRef(true);
   const autoScanAttemptedAtRef = useRef<number | null>(null);
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
@@ -208,6 +210,7 @@ export function FloatingAssistant() {
   const talkCancelledThroughRef = useRef(-1n);
   const talkStoppingRef = useRef(false);
   const handleTalkCancelRef = useRef<() => void>(() => {});
+  const handleTalkFinishRef = useRef<() => void>(() => {});
   const prevVisualStateRef = useRef<BuddyVisualState>('idle');
   const statusRef = useRef<RuntimeStatus | null>(null);
   const lastLayoutKeyRef = useRef<string>('pill');
@@ -499,6 +502,21 @@ export function FloatingAssistant() {
     }
   }, []);
 
+  const resetUiTalkState = useCallback(() => {
+    talkGestureRef.current += 1;
+    talkTokenRef.current = null;
+    talkHeldRef.current = false;
+    talkLatchedRef.current = false;
+    talkDownAtRef.current = null;
+    talkStopRequestedRef.current = false;
+    talkCancelDiscardRef.current = false;
+    talkStoppingRef.current = false;
+    setVoicePartial('');
+    setUiVoiceActive(false);
+    setVoiceTranscribing(false);
+    setVoiceStatus((prev) => (prev ? { ...prev, listening: false } : prev));
+  }, []);
+
   useEffect(() => {
     if (!isTauriHost()) return;
     let disposed = false;
@@ -506,24 +524,26 @@ export function FloatingAssistant() {
     void listen<string>('voice://ui-cancelled', ({ payload }) => {
       if (disposed || !/^\d{1,20}$/.test(payload)) return;
       const through = BigInt(payload);
-      if (through > talkCancelledThroughRef.current) talkCancelledThroughRef.current = through;
+      const isNewCancel = through > talkCancelledThroughRef.current;
+      if (isNewCancel) talkCancelledThroughRef.current = through;
       const token = talkTokenRef.current;
       if (token && (BigInt(token) >> 2n) <= through) {
-        talkGestureRef.current += 1;
-        talkTokenRef.current = null;
-        talkHeldRef.current = false;
-        talkLatchedRef.current = false;
-        talkDownAtRef.current = null;
-        talkStopRequestedRef.current = false;
-        talkCancelDiscardRef.current = false;
-        talkStoppingRef.current = false;
+        resetUiTalkState();
+        setVisualState((previous) => (previous === 'listening' ? 'idle' : previous));
+      } else if (isNewCancel && !token && !talkHeldRef.current) {
         setVoicePartial('');
-        setVisualState((previous) => previous === 'listening' ? 'idle' : previous);
+        setUiVoiceActive(false);
+        setVoiceTranscribing(false);
+        setVoiceStatus((prev) => (prev ? { ...prev, listening: false } : prev));
+        setVisualState((previous) => (previous === 'listening' ? 'idle' : previous));
+      } else if (isNewCancel && !token && talkStoppingRef.current) {
+        resetUiTalkState();
+        setVisualState((previous) => (previous === 'listening' ? 'idle' : previous));
       }
       void refreshMicrophone();
     }).then((stop) => { if (disposed) stop(); else unlisten = stop; });
     return () => { disposed = true; unlisten?.(); };
-  }, [refreshMicrophone]);
+  }, [refreshMicrophone, resetUiTalkState]);
 
   useEffect(() => {
     if (!attached || !(voiceStatus?.listening || liveStatus?.mic_streaming || visualState === 'listening')) return;
@@ -1262,6 +1282,9 @@ export function FloatingAssistant() {
     talkCancelDiscardRef.current = false;
     talkStoppingRef.current = true;
     setVoicePartial('');
+    setUiVoiceActive(false);
+    setVoiceTranscribing(false);
+    setVoiceStatus((prev) => (prev ? { ...prev, listening: false } : prev));
     setVisualState((previous) =>
       restoreVisualStateAfterVoice(
         previous,
@@ -1287,8 +1310,10 @@ export function FloatingAssistant() {
     talkCancelDiscardRef.current = false;
     talkStoppingRef.current = true;
     setVoicePartial('');
+    setUiVoiceActive(false);
+    setVoiceTranscribing(true);
+    setVoiceStatus((prev) => (prev ? { ...prev, listening: false } : prev));
     playSoundCue('listen-end', soundCuesRef.current);
-    void refreshMicrophone();
     try {
       const res = await invoke<TranscriptResult>('voice_stop_and_transcribe', { token });
       if (
@@ -1298,6 +1323,11 @@ export function FloatingAssistant() {
       ) {
         return;
       }
+      // Clear transcription & talk lock BEFORE awaiting refresh()/handleRun() so live
+      // progress, steer input, and voice steering are immediately available during the run.
+      talkStoppingRef.current = false;
+      talkTokenRef.current = null;
+      setVoiceTranscribing(false);
       if (res.stopped) {
         showInfo(t('voice.stopped'));
         setVisualState('error');
@@ -1332,6 +1362,7 @@ export function FloatingAssistant() {
       if (gesture === talkGestureRef.current) {
         talkStoppingRef.current = false;
         talkTokenRef.current = null;
+        setVoiceTranscribing(false);
       }
       void refreshMicrophone();
     }
@@ -1365,6 +1396,7 @@ export function FloatingAssistant() {
       talkTokenRef.current = null;
       talkStoppingRef.current = false;
       setVoicePartial('');
+      setUiVoiceActive(true);
       try {
         const token = await invoke<string>('voice_start_listening');
         const cancelled = (BigInt(token) >> 2n) <= talkCancelledThroughRef.current;
@@ -1379,6 +1411,7 @@ export function FloatingAssistant() {
             talkCancelDiscardRef.current = false;
             talkTokenRef.current = null;
             talkStoppingRef.current = false;
+            setUiVoiceActive(false);
             void refreshMicrophone();
             setVisualState((previous) =>
               restoreVisualStateAfterVoice(
@@ -1402,6 +1435,7 @@ export function FloatingAssistant() {
         talkStopRequestedRef.current = false;
         talkCancelDiscardRef.current = false;
         talkTokenRef.current = null;
+        setUiVoiceActive(false);
         void refreshMicrophone();
         if (discarded) {
           setVisualState((previous) =>
@@ -1464,6 +1498,17 @@ export function FloatingAssistant() {
 
   useEffect(() => {
     handleTalkCancelRef.current = () => handleTalkCancel(true);
+    handleTalkFinishRef.current = () => {
+      if (!isTauriHost() || talkStoppingRef.current) return;
+      if (!talkHeldRef.current || !talkLatchedRef.current) return;
+      const gesture = talkGestureRef.current;
+      const token = talkTokenRef.current;
+      if (!token) {
+        talkStopRequestedRef.current = true;
+        return;
+      }
+      void stopAndTranscribe(gesture, token);
+    };
   });
 
   useEffect(() => {
@@ -1486,8 +1531,36 @@ export function FloatingAssistant() {
         }
         return;
       }
+      if (
+        e.key === 'Enter' &&
+        !e.repeat &&
+        !e.isComposing &&
+        e.keyCode !== 229 &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        talkHeldRef.current &&
+        talkLatchedRef.current &&
+        !talkStoppingRef.current
+      ) {
+        const tag = active?.tagName;
+        if (
+          tag === 'BUTTON' ||
+          tag === 'INPUT' ||
+          tag === 'TEXTAREA' ||
+          tag === 'SELECT' ||
+          tag === 'A'
+        ) {
+          return;
+        }
+        e.preventDefault();
+        handleTalkFinishRef.current();
+        return;
+      }
       if (e.key !== 'Escape') return;
       if (talkHeldRef.current && !talkStoppingRef.current) {
+        e.preventDefault();
         handleTalkCancelRef.current();
         return;
       }
@@ -1920,9 +1993,9 @@ export function FloatingAssistant() {
     if (!isTauriHost()) return;
     try {
       await invoke('cancel_active_task');
+      resetUiTalkState();
       setRunning(false);
       setLiveProgress(null);
-      setVoicePartial('');
       setVisualState('idle');
       showInfo(t('hud.stoppedGracefully'), 'stopped');
     } catch (err) {
@@ -1935,6 +2008,7 @@ export function FloatingAssistant() {
     if (!isTauriHost()) return;
     try {
       await invoke('reset_kill_switch');
+      resetUiTalkState();
       setLiveProgress(null);
       setVisualState('idle');
     } catch (err) {
@@ -1952,7 +2026,18 @@ export function FloatingAssistant() {
     }
   };
 
-  const microphoneOn = attached && Boolean(voiceStatus?.listening || liveStatus?.mic_streaming);
+  const voiceListening = attached && Boolean(voiceStatus?.listening);
+  const liveMicStreaming = attached && Boolean(liveStatus?.mic_streaming);
+  const microphoneOn = !voiceTranscribing && (voiceListening || liveMicStreaming);
+  const listeningMode: 'none' | 'record' | 'hotkey' | 'live' = voiceTranscribing
+    ? 'none'
+    : voiceListening
+      ? uiVoiceActive
+        ? 'record'
+        : 'hotkey'
+      : liveMicStreaming
+        ? 'live'
+        : 'none';
   const uiState = interactionState(attached, status, microphoneOn);
   const targetLabel = windows.find((w) => String(w.pid) === targetPid)?.owner_name ?? t('deck.targetNone');
 
@@ -2024,6 +2109,8 @@ export function FloatingAssistant() {
         liveProgress={liveProgress}
         killed={Boolean(status?.killed)}
         listening={microphoneOn}
+        listeningMode={listeningMode}
+        transcribing={voiceTranscribing}
         voicePartial={voicePartial}
         uiState={uiState}
         micLevel={micLevel}

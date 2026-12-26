@@ -25,3 +25,15 @@ export function decideTalkRelease(
   }
   return 'latch';
 }
+
+/**
+ * Formats an elapsed duration in milliseconds as `M:SS`, clamping negative
+ * or non-finite values to `0:00`.
+ */
+export function formatElapsedSeconds(elapsedMs: number): string {
+  if (!Number.isFinite(elapsedMs) || elapsedMs <= 0) return '0:00';
+  const totalSeconds = Math.floor(elapsedMs / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${minutes}:${String(seconds).padStart(2, '0')}`;
+}

@@ -1,4 +1,4 @@
-import { useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { defersIntentSubmit } from '../lib/intentComposition';
 import {
   ArrowUp,
@@ -12,8 +12,11 @@ import {
 } from 'lucide-react';
 import { formatLiveProgress, hudPillAction, type InteractionState } from '../lib/interactionState';
 import { isTauriHost } from '../lib/overlayMath';
+import { formatElapsedSeconds } from '../lib/talkGesture';
 import type { LiveProgress, TranslateFn } from '../lib/types';
 import { BrandIcon } from './BrandIcon';
+
+export type VoiceListeningMode = 'none' | 'record' | 'hotkey' | 'live';
 
 export interface HudPillProps {
   modeLabel: string;
@@ -27,6 +30,8 @@ export interface HudPillProps {
   liveProgress?: LiveProgress | null;
   killed: boolean;
   listening: boolean;
+  listeningMode?: VoiceListeningMode;
+  transcribing?: boolean;
   voicePartial?: string;
   expanded: boolean;
   prompt: string;
@@ -45,18 +50,52 @@ const WAVE_FACTORS = [0.45, 0.8, 1.0, 0.72, 0.4];
 
 export function HudPill({
   modeLabel, stateLabel, uiState, micLevel = 0, disabled, liveConnected, agentBusy, working = false,
-  liveProgress = null, listening, voicePartial = '', expanded, prompt, setPrompt, onSubmit, onTalk, onTalkCancel,
-  onCancelTask, onResetKill, onRecenter, onToggleExpand, t,
+  liveProgress = null, listening, listeningMode, transcribing = false, voicePartial = '', expanded, prompt,
+  setPrompt, onSubmit, onTalk, onTalkCancel, onCancelTask, onResetKill, onRecenter, onToggleExpand, t,
 }: HudPillProps) {
   const composing = useRef(false);
   const isWorking = Boolean(working || agentBusy);
   const progressText = isWorking ? formatLiveProgress(liveProgress, t) : null;
+  const effectiveListeningMode: VoiceListeningMode =
+    listeningMode ?? (listening ? 'record' : 'none');
+  const isRecordingMode = effectiveListeningMode === 'record';
+  const isExternalListening =
+    effectiveListeningMode === 'hotkey' || effectiveListeningMode === 'live';
+  const showTimer = isRecordingMode || effectiveListeningMode === 'hotkey';
+  const [elapsedMs, setElapsedMs] = useState(0);
+
+  useEffect(() => {
+    if (!showTimer) {
+      setElapsedMs(0);
+      return;
+    }
+    const startedAt = Date.now();
+    setElapsedMs(0);
+    const id = window.setInterval(() => {
+      setElapsedMs(Date.now() - startedAt);
+    }, 500);
+    return () => window.clearInterval(id);
+  }, [showTimer]);
+
   const effectiveState: InteractionState =
     uiState === 'ready' && isWorking && !listening ? 'working' : uiState;
   const action = hudPillAction(effectiveState);
   const submitLabel = isWorking ? t('hud.steer') : t('command.run');
   const expandLabel = expanded ? t('hud.collapse') : t('hud.expand');
   const clampedLevel = Number.isFinite(micLevel) ? Math.max(0, Math.min(1, micLevel)) : 0;
+  const listeningHint =
+    effectiveListeningMode === 'hotkey'
+      ? t('hud.listeningHotkeyHint')
+      : effectiveListeningMode === 'live'
+        ? t('deck.state.listening')
+        : t('hud.listeningHint');
+  const talkBtnLabel = isRecordingMode
+    ? t('hud.finishVoice')
+    : effectiveListeningMode === 'hotkey'
+      ? t('hud.listeningHotkeyHint')
+      : effectiveListeningMode === 'live'
+        ? t('deck.state.listening')
+        : t('command.talk');
   const triggerSubmit = (forceFromButton = false) => {
     if (disabled) return;
     if (forceFromButton) composing.current = false;
@@ -87,7 +126,14 @@ export function HudPill({
         <BrandIcon active className="h-9 w-9" label={t('brand.name')} />
         <span className="sr-only" role="status">{stateLabel} · {modeLabel}</span>
       </div>
-      {listening ? (
+      {transcribing ? (
+        <div className="hud-voice-inline" role="status" aria-live="polite">
+          <Loader2 aria-hidden="true" size={14} className="shrink-0 motion-safe:animate-spin text-teal-200" />
+          <span className="truncate text-[12px] text-teal-100">
+            {t('hud.transcribing')}
+          </span>
+        </div>
+      ) : listening ? (
         <div className="hud-voice-inline" role="status" aria-live="polite">
           <span className="hud-voice-wave" aria-hidden="true">
             {WAVE_FACTORS.map((f, idx) => (
@@ -102,9 +148,13 @@ export function HudPill({
             className="truncate text-[12px] text-emerald-100"
             title={voicePartial.trim() || undefined}
           >
-            {voicePartial.trim() || t('hud.listeningHint')}
+            {voicePartial.trim() || listeningHint}
           </span>
-          <kbd className="hud-kbd">Esc</kbd>
+          {showTimer && (
+            <span className="hud-voice-timer" aria-hidden="true">
+              {formatElapsedSeconds(elapsedMs)}
+            </span>
+          )}
         </div>
       ) : (
         <div className="intent-input">
@@ -160,14 +210,41 @@ export function HudPill({
           ) : null}
         </div>
       )}
+      {action === 'cancel-voice' && (isRecordingMode || effectiveListeningMode === 'live') && (
+        <button
+          type="button"
+          className="intent-tool intent-tool--cancel"
+          title={isRecordingMode ? t('hud.cancelVoiceHint') : t('hud.cancelVoice')}
+          aria-label={isRecordingMode ? t('hud.cancelVoiceHint') : t('hud.cancelVoice')}
+          onClick={() => onTalkCancel?.(true)}
+          disabled={!isTauriHost()}
+        >
+          <X aria-hidden="true" size={15} />
+        </button>
+      )}
       <button
+        id="hud-talk-btn"
+        key="hud-talk-btn"
         type="button"
-        className={`intent-tool ${listening ? 'intent-tool--listening' : ''}`}
-        title={t('command.talk')}
-        aria-label={t('command.talk')}
-        aria-pressed={listening}
-        disabled={disabled && !listening}
+        className={`intent-tool ${
+          isRecordingMode
+            ? 'intent-tool--finish'
+            : isExternalListening
+              ? 'intent-tool--listening'
+              : ''
+        }`}
+        title={talkBtnLabel}
+        aria-label={talkBtnLabel}
+        aria-pressed={isRecordingMode ? undefined : effectiveListeningMode !== 'none'}
+        disabled={
+          isExternalListening
+            ? true
+            : isRecordingMode
+              ? disabled && !listening
+              : disabled || transcribing
+        }
         onPointerDown={(e) => {
+          if (e.button !== 0) return;
           e.stopPropagation();
           try {
             e.currentTarget.setPointerCapture(e.pointerId);
@@ -177,6 +254,7 @@ export function HudPill({
           onTalk(true);
         }}
         onPointerUp={(e) => {
+          if (e.button !== 0) return;
           e.stopPropagation();
           onTalk(false);
         }}
@@ -184,30 +262,44 @@ export function HudPill({
           onTalkCancel?.(false);
         }}
         onKeyDown={(e) => {
-          if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) {
+          if (
+            (e.key === ' ' || e.key === 'Enter') &&
+            !e.repeat &&
+            !e.nativeEvent.isComposing &&
+            e.nativeEvent.keyCode !== 229 &&
+            !e.metaKey &&
+            !e.ctrlKey &&
+            !e.altKey &&
+            !e.shiftKey
+          ) {
             e.preventDefault();
             onTalk(true);
           }
         }}
         onKeyUp={(e) => {
-          if (e.key === ' ' || e.key === 'Enter') {
+          if (
+            (e.key === ' ' || e.key === 'Enter') &&
+            !e.nativeEvent.isComposing &&
+            e.nativeEvent.keyCode !== 229 &&
+            !e.metaKey &&
+            !e.ctrlKey &&
+            !e.altKey &&
+            !e.shiftKey
+          ) {
             e.preventDefault();
             onTalk(false);
           }
         }}
-      ><Mic aria-hidden="true" size={16} /></button>
-      {action === 'cancel-voice' && (
-        <button
-          type="button"
-          className="intent-tool intent-tool--cancel"
-          title={t('hud.cancelVoice')}
-          aria-label={t('hud.cancelVoice')}
-          onClick={() => onTalkCancel?.(true)}
-          disabled={!isTauriHost()}
-        >
-          <X aria-hidden="true" size={15} />
-        </button>
-      )}
+      >
+        {isRecordingMode ? (
+          <>
+            <ArrowUp aria-hidden="true" size={14} strokeWidth={2.4} />
+            <span>{t('hud.finishVoiceShort')}</span>
+          </>
+        ) : (
+          <Mic aria-hidden="true" size={16} />
+        )}
+      </button>
       {action === 'stop-task' && (
         <button
           type="button"

@@ -321,7 +321,7 @@ impl TalkGuard {
         }
     }
 
-    pub fn force_clear(&self) {
+    pub fn force_clear(&self) -> u64 {
         let mut cur = self.state.load(std::sync::atomic::Ordering::SeqCst);
         loop {
             let next = (cur >> 2).wrapping_add(1) << 2;
@@ -331,7 +331,7 @@ impl TalkGuard {
                 std::sync::atomic::Ordering::SeqCst,
                 std::sync::atomic::Ordering::SeqCst,
             ) {
-                Ok(_) => return,
+                Ok(_) => return next >> 2,
                 Err(obs) => cur = obs,
             }
         }
@@ -669,7 +669,7 @@ fn set_drive_consent(
 /// Runs `emergency_stop_sync` strictly once on the caller thread, then spawns ONLY the async audit write.
 pub fn emergency_stop(app: &AppHandle, reason: &str) {
     let state = app.state::<AppState>();
-    state.talk.force_clear();
+    let through_epoch = state.talk.force_clear();
     state.session.emergency_stop_sync(reason);
     state.session.governance.clear_queued_tasks();
     state.live.stop_sync();
@@ -680,6 +680,7 @@ pub fn emergency_stop(app: &AppHandle, reason: &str) {
     state.overlay.clear_chord_toast();
     state.overlay.clear_subtitle();
     state.overlay.set_state(BuddyVisualState::Error, Some("Emergency stop".into()));
+    let _ = app.emit_to("main", "voice://ui-cancelled", through_epoch.to_string());
     let _ = app.emit_to(
         "main",
         "voice://partial",
@@ -2312,9 +2313,15 @@ fn cancel_active_task(
 ) -> Result<(), String> {
     require_window(&window, "main")?;
     state.session.cancel_active_run();
-    state.talk.force_clear();
+    let through_epoch = state.talk.force_clear();
     state.voice.stop_all();
     state.live.stop_sync();
+    let _ = app.emit_to("main", "voice://ui-cancelled", through_epoch.to_string());
+    let _ = app.emit_to(
+        "main",
+        "voice://partial",
+        serde_json::json!({ "source": "clear", "token": "", "text": "" }),
+    );
     state.overlay.cancel_confirm("Cancelled");
     state.overlay.clear_annotations();
     state.overlay.clear_interactive_rects();
@@ -3241,7 +3248,7 @@ pub fn run() {
                         // on the tap thread so a hung main thread can never delay emergency stop.
                         sess.emergency_stop_sync("Esc pressed twice");
                         sess.governance.clear_queued_tasks();
-                        talk_tap.force_clear();
+                        let through_epoch = talk_tap.force_clear();
                         voice_tap.stop_all();
                         let h3 = h2.clone();
                         let sess2 = sess.clone();
@@ -3253,6 +3260,16 @@ pub fn run() {
                             st.overlay.set_state(
                                 BuddyVisualState::Error,
                                 Some("Emergency stop (Esc ×2)".into()),
+                            );
+                            let _ = h3.emit_to(
+                                "main",
+                                "voice://ui-cancelled",
+                                through_epoch.to_string(),
+                            );
+                            let _ = h3.emit_to(
+                                "main",
+                                "voice://partial",
+                                serde_json::json!({ "source": "clear", "token": "", "text": "" }),
                             );
                             reset_click_through(&h3);
                             tauri::async_runtime::spawn(async move {
@@ -3314,7 +3331,7 @@ pub fn run() {
                     dive_safety::InterruptAction::KillAll => {
                         sess.emergency_stop_sync("Esc pressed twice");
                         sess.governance.clear_queued_tasks();
-                        talk_tap.force_clear();
+                        let through_epoch = talk_tap.force_clear();
                         voice_tap.stop_all();
                         let h3 = h2.clone();
                         let sess2 = sess.clone();
@@ -3326,6 +3343,16 @@ pub fn run() {
                             st.overlay.set_state(
                                 BuddyVisualState::Error,
                                 Some("Emergency stop (Esc ×2)".into()),
+                            );
+                            let _ = h3.emit_to(
+                                "main",
+                                "voice://ui-cancelled",
+                                through_epoch.to_string(),
+                            );
+                            let _ = h3.emit_to(
+                                "main",
+                                "voice://partial",
+                                serde_json::json!({ "source": "clear", "token": "", "text": "" }),
                             );
                             reset_click_through(&h3);
                             tauri::async_runtime::spawn(async move {
@@ -3372,7 +3399,7 @@ pub fn run() {
                             dive_safety::InterruptAction::KillAll => {
                                 sess.emergency_stop_sync("Esc pressed twice");
                                 sess.governance.clear_queued_tasks();
-                                talk_tap.force_clear();
+                                let through_epoch = talk_tap.force_clear();
                                 voice_tap.stop_all();
                                 let h3 = h2.clone();
                                 let sess2 = sess.clone();
@@ -3384,6 +3411,20 @@ pub fn run() {
                                     st.overlay.set_state(
                                         BuddyVisualState::Error,
                                         Some("Emergency stop (Esc ×2)".into()),
+                                    );
+                                    let _ = h3.emit_to(
+                                        "main",
+                                        "voice://ui-cancelled",
+                                        through_epoch.to_string(),
+                                    );
+                                    let _ = h3.emit_to(
+                                        "main",
+                                        "voice://partial",
+                                        serde_json::json!({
+                                            "source": "clear",
+                                            "token": "",
+                                            "text": ""
+                                        }),
                                     );
                                     reset_click_through(&h3);
                                     tauri::async_runtime::spawn(async move {

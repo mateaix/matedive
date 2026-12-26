@@ -2871,3 +2871,25 @@ Independent reviewer subagent (`R57 Grand Final Adversarial Reviewer`) initially
   - `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings`: **PASS**.
   - `cargo test -p matedive-desktop --lib`: **36 passed (0 failed)**; `matedive-cli smoke`: **PASS**.
   - **Signed Install, Relaunch & Live Self-Heal**: `/Applications/MateDive.app` (`Developer ID Application: Beijing Daotiandi Technology Co., Ltd.`, `TeamIdentifier=5C8T5KLB8W`, `SHA-256: d057b2dbd47f443f46828ddbfda57980261368088083fabf24d1e01d074c2256`), running PID `90005`; verified `~/Library/Application Support/MateDive/settings.json` auto-healed to `routes.stt: {'type': 'local'} | legacy stt: None`.
+
+### Voice Recording HUD UX Upgrade (Unmistakable Send vs Cancel, Timer, Transcribing State & `Enter` Finish)
+- **User Feedback**: After tapping the mic button to start recording (tap-to-latch), the button kept the `<Mic />` icon next to `<X />` and `<kbd>Esc</kbd>`, making it unclear which button stops & sends vs cancels.
+- **Changes**:
+  - `apps/desktop/src/lib/{talkGesture,talkGesture.test}.ts`: Added `formatElapsedSeconds(elapsedMs)` (`M:SS`, clamping negative/non-finite to `0:00`) with 3 unit test blocks.
+  - `apps/desktop/src/components/{HudPill,FloatingAssistant}.tsx` & `apps/desktop/src/index.css`:
+    - Added `listeningMode` (`none` | `record` | `hotkey` | `live`), live `elapsedMs` timer (500ms interval, tabular-nums `.hud-voice-timer`), and `voiceTranscribing` spinner phase (`hud.transcribing`). Removed cryptic bare `<kbd>Esc</kbd>`.
+    - Placed secondary Cancel `[X]` button before the anchored `<button id="hud-talk-btn" key="hud-talk-btn">` so React preserves pointer capture (`setPointerCapture`) across hold-to-talk (`>= 300ms`) and tap-to-latch (`< 300ms`).
+    - Transformed `#hud-talk-btn` into a high-contrast mint `↑ Send` pill (`.intent-tool--finish`, `aria-label={t('hud.finishVoice')}`, `aria-pressed` omitted for action mode) when recording; disabled green `<Mic />` during hotkey/Live sessions; added `e.button === 0` pointer guard and IME/modifier guards on keyboard handlers.
+    - Added `Enter` key shortcut to finish & send a latched recording (guarded against IME/repeat/modifiers/focused interactive controls) and `e.preventDefault()` on `Escape` cancel.
+    - Added `resetUiTalkState()` helper, optimistic `voiceStatus.listening = false` on stop/discard (removing premature `refreshMicrophone()` before `voice_stop_and_transcribe` returns), `transcribing`-first precedence in `HudPill`, and early clear of `talkStoppingRef` / `talkTokenRef` / `voiceTranscribing` right after `voice_stop_and_transcribe` resolves (before `await refresh()` / `await handleRun(...)`) so live progress and mid-flight voice steering stay unlocked.
+  - `apps/desktop/src-tauri/src/lib.rs`: Changed `TalkGuard::force_clear(&self) -> u64` to atomically return `next >> 2`; emitted `voice://ui-cancelled` (snapshotted `through_epoch`) + `voice://partial` clear from `emergency_stop`, `cancel_active_task`, and all 3 `Esc ×2` handlers.
+  - `apps/desktop/src/i18n/locales/{en,zh-CN,ja,es,ko}.json`: Shortened `hud.listeningHint`, reused `hud.cancelVoice` for Live mode, and added `hud.listeningHotkeyHint`, `hud.finishVoice`, `hud.finishVoiceShort`, `hud.cancelVoiceHint`, and `hud.transcribing` (**422 keys × 5 locales**, 100% parity).
+- **Independent Adversarial Review (`f9742ecc-20bc-4fc6-b27a-567ece6ed1ef`)**:
+  - Round 1 `NO-GO` (P1-1 `'hotkey'` flash on Send/X, P1-2 stale refs on `emergency_stop`/`Esc ×2`/`cancel_active_task`/`handleCancelTask`/`handleResetKill`, P2 IME/Live label/`aria-pressed`) → fixed.
+  - Round 2 `NO-GO` (P1-3 `voiceTranscribing` stayed `true` during `await handleRun(...)`, hiding progress/steer and disabling voice steering) → fixed + `isNewCancel` & atomic `force_clear() -> u64`.
+  - Round 3 **`GO`** (0 P0 / 0 P1 / 0 P2 remaining).
+- **Verification**:
+  - `cd apps/desktop && npm test && npm run build`: **11 files / 73 passed**, `tsc --noEmit && vite build` OK (`dist/assets/index-Cy26_VKB.js` 541.92 kB).
+  - `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings`: **PASS**.
+  - `cargo test -p matedive-desktop --lib`: **36 passed (0 failed)**; `matedive-cli smoke`: **PASS** (`instant=pass | planner=pass (3 cmds) | safety_deny=pass | audit_events=5`).
+  - **Signed Install**: `/Applications/MateDive.app` (`Developer ID Application: Beijing Daotiandi Technology Co., Ltd.`, `TeamIdentifier=5C8T5KLB8W`, `SHA-256: dd0c055f393e208cfccddb0d262718f75619031e17719c6aa4e1c0c493b0069a`).
