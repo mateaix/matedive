@@ -14,6 +14,93 @@ pub fn quartz_to_appkit_y(main_height: f64, y: f64, height: f64) -> f64 {
     main_height - (y + height)
 }
 
+/// macOS window level for the floating assistant HUD (`NSStatusWindowLevel = 25`),
+/// kept above normal/floating/modal app windows and strictly below `NSPopUpMenuWindowLevel`
+/// (`101`, used by native `<select>`, CJK IME, and menu-bar popups) as well as `OverlayLayer::Draw` (`999`).
+pub const ASSISTANT_HUD_LEVEL: isize = 25;
+
+/// Returns the primary display's menu-bar top inset in logical points (clamped `24.0..=56.0`),
+/// falling back to `28.0` off main thread or if `NSScreen` is unavailable.
+#[cfg(target_os = "macos")]
+pub fn primary_menu_bar_inset() -> f64 {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSScreen;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return 28.0;
+    };
+    let Some(screen) = NSScreen::screens(mtm).firstObject() else {
+        return 28.0;
+    };
+    let frame = screen.frame();
+    let visible = screen.visibleFrame();
+    let top_inset = frame.size.height - (visible.origin.y - frame.origin.y + visible.size.height);
+    if top_inset.is_finite() { top_inset.clamp(24.0, 56.0) } else { 28.0 }
+}
+
+/// Returns the menu-bar top inset in logical points for the macOS display matching the given
+/// Quartz top-left geometry (`origin`, `width_pt`, `height_pt`). Falls back to
+/// `primary_menu_bar_inset()` if unmatched or off the main thread.
+#[cfg(target_os = "macos")]
+pub fn menu_bar_inset_for_display(origin: Point, width_pt: f64, height_pt: f64) -> f64 {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSScreen;
+
+    if !origin.x.is_finite()
+        || !origin.y.is_finite()
+        || !width_pt.is_finite()
+        || !height_pt.is_finite()
+        || width_pt <= 0.0
+        || height_pt <= 0.0
+    {
+        return primary_menu_bar_inset();
+    }
+    let Some(mtm) = MainThreadMarker::new() else {
+        return primary_menu_bar_inset();
+    };
+    let screens = NSScreen::screens(mtm);
+    let Some(first) = screens.firstObject() else {
+        return 28.0;
+    };
+    let main_h = first.frame().size.height;
+    let target = Rect::new(origin.x, origin.y, width_pt, height_pt);
+    let mut best_overlap = 0.0_f64;
+    let mut best_inset: Option<f64> = None;
+
+    for i in 0..screens.count() {
+        let screen = screens.objectAtIndex(i);
+        let frame = screen.frame();
+        let visible = screen.visibleFrame();
+        let qx = frame.origin.x;
+        let qy = main_h - (frame.origin.y + frame.size.height);
+        let qw = frame.size.width;
+        let qh = frame.size.height;
+        let top_inset =
+            frame.size.height - (visible.origin.y - frame.origin.y + visible.size.height);
+        if !top_inset.is_finite() || top_inset < 0.0 {
+            continue;
+        }
+        let clamped = top_inset.clamp(0.0, 56.0);
+        if (qx - origin.x).abs() <= 2.0
+            && (qy - origin.y).abs() <= 2.0
+            && (qw - width_pt).abs() <= 2.0
+            && (qh - height_pt).abs() <= 2.0
+        {
+            return clamped;
+        }
+        let ix0 = target.x.max(qx);
+        let iy0 = target.y.max(qy);
+        let ix1 = (target.x + target.w).min(qx + qw);
+        let iy1 = (target.y + target.h).min(qy + qh);
+        let area = (ix1 - ix0).max(0.0) * (iy1 - iy0).max(0.0);
+        if area > best_overlap {
+            best_overlap = area;
+            best_inset = Some(clamped);
+        }
+    }
+    best_inset.unwrap_or_else(primary_menu_bar_inset)
+}
+
 /// Computes a notch-safe floating panel origin (in top-left logical coordinates).
 /// Guards against non-finite anchors and narrow screens.
 pub fn notch_safe_panel_origin(
@@ -26,7 +113,7 @@ pub fn notch_safe_panel_origin(
     let centered_x = visible.x + (visible.w - panel_w) / 2.0;
     let min_x = visible.x + 8.0;
     let max_x = visible.x + visible.w - panel_w - 8.0;
-    let y = (visible.y + 12.0).min((visible.y + visible.h - panel_h - 8.0).max(visible.y));
+    let y = (visible.y + 4.0).min((visible.y + visible.h - panel_h - 8.0).max(visible.y));
     let notch_half = 110.0;
     let screen_mid = screen.x + screen.w / 2.0;
 
@@ -118,11 +205,13 @@ pub unsafe fn configure_assistant_nswindow(
     }
     let obj = unsafe { &*(ns_window_ptr as *const AnyObject) };
     if !obj.class().responds_to(objc2::sel!(setCollectionBehavior:))
+        || !obj.class().responds_to(objc2::sel!(setLevel:))
         || !unsafe { objc2::msg_send![obj, isKindOfClass: NSWindow::class()] }
     {
         return Err("pointer is not an NSWindow instance".to_string());
     }
     let window = unsafe { &*(ns_window_ptr as *const NSWindow) };
+    window.setLevel(ASSISTANT_HUD_LEVEL);
     window.setCollectionBehavior(
         NSWindowCollectionBehavior::CanJoinAllSpaces
             | NSWindowCollectionBehavior::FullScreenAuxiliary,
@@ -395,7 +484,7 @@ mod tests {
         let visible = Rect::new(0.0, 38.0, 1512.0, 944.0);
         let centered = notch_safe_panel_origin(screen, visible, Some(756.0), 400.0, 560.0);
         assert!((centered.x - 556.0).abs() < 0.1);
-        assert!((centered.y - 50.0).abs() < 0.1);
+        assert!((centered.y - 42.0).abs() < 0.1);
         let nan_safe = notch_safe_panel_origin(screen, visible, Some(f64::NAN), 400.0, 560.0);
         assert!(nan_safe.x.is_finite());
     }

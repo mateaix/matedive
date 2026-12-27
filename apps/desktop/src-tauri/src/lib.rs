@@ -2695,7 +2695,7 @@ pub(crate) fn should_mirror_done_to_subtitle(text: &str) -> bool {
 
 pub(crate) fn hud_size_for_mode(mode: &str) -> Result<(f64, f64), String> {
     match mode {
-        "pill" => Ok((480.0, 76.0)),
+        "pill" => Ok((440.0, 62.0)),
         "pill-result" => Ok((480.0, PILL_RESULT_DEFAULT_HEIGHT)),
         "pill-alert" => Ok((480.0, PILL_ALERT_DEFAULT_HEIGHT)),
         "permission-dock" => Ok((460.0, 124.0)),
@@ -2828,7 +2828,7 @@ fn position_hud_top_center(
         {
             let screen =
                 Rect::new(primary.origin.x, primary.origin.y, primary.width_pt, primary.height_pt);
-            let menu_bar_inset = 38.0;
+            let menu_bar_inset = dive_macos::window::primary_menu_bar_inset();
             let visible = Rect::new(
                 primary.origin.x,
                 primary.origin.y + menu_bar_inset,
@@ -2901,7 +2901,7 @@ fn hud_recenter_origin(
         let x = if max_x < min_x { centered_x } else { centered_x.clamp(min_x, max_x) };
         let min_y = mon_y + top_inset;
         let max_y = (mon_y + mon_h - win_h - 8.0).max(min_y);
-        let y = (mon_y + top_inset + 12.0).clamp(min_y, max_y);
+        let y = (mon_y + top_inset + 4.0).clamp(min_y, max_y);
         Some((x, y))
     }
 }
@@ -2928,8 +2928,15 @@ fn recenter_hud(window: WebviewWindow) -> Result<(), String> {
         .map(|s| s.to_logical::<f64>(win_scale))
         .filter(|s| s.width.is_finite() && s.height.is_finite() && s.width > 0.0 && s.height > 0.0)
         .map(|s| (s.width, s.height))
-        .unwrap_or((480.0, 76.0));
-    let top_inset = if cfg!(target_os = "macos") { 38.0 } else { 28.0 };
+        .unwrap_or((440.0, 62.0));
+    #[cfg(target_os = "macos")]
+    let top_inset = dive_macos::window::menu_bar_inset_for_display(
+        dive_protocol::Point::new(mp.x, mp.y),
+        ms.width,
+        ms.height,
+    );
+    #[cfg(not(target_os = "macos"))]
+    let top_inset = 28.0;
     let (x, y) = hud_recenter_origin(mp.x, mp.y, ms.width, ms.height, win_w, win_h, top_inset)
         .ok_or_else(|| "invalid monitor geometry".to_string())?;
     window.set_position(tauri::LogicalPosition::new(x, y)).map_err(|e| e.to_string())?;
@@ -2964,7 +2971,7 @@ fn set_hud_layout(window: WebviewWindow, mode: String, height: Option<f64>) -> R
         window.set_size(tauri::LogicalSize::new(target_w, target_h)).map_err(|e| e.to_string())?;
         let _ = window.set_min_size(Some(tauri::LogicalSize::new(420.0, 460.0)));
     } else {
-        let _ = window.set_min_size(Some(tauri::LogicalSize::new(380.0, 72.0)));
+        let _ = window.set_min_size(Some(tauri::LogicalSize::new(360.0, 58.0)));
         window.set_size(tauri::LogicalSize::new(target_w, target_h)).map_err(|e| e.to_string())?;
         let _ = window.set_resizable(false);
     }
@@ -2983,7 +2990,14 @@ fn set_hud_layout(window: WebviewWindow, mode: String, height: Option<f64>) -> R
             {
                 let min_x = mp.x + 8.0;
                 let max_x = (mp.x + ms.width - target_w - 8.0).max(min_x);
-                let top_inset = if cfg!(target_os = "macos") { 38.0 } else { 28.0 };
+                #[cfg(target_os = "macos")]
+                let top_inset = dive_macos::window::menu_bar_inset_for_display(
+                    dive_protocol::Point::new(mp.x, mp.y),
+                    ms.width,
+                    ms.height,
+                );
+                #[cfg(not(target_os = "macos"))]
+                let top_inset = 28.0;
                 let min_y = mp.y + top_inset;
                 let max_y = (mp.y + ms.height - target_h - 8.0).max(min_y);
                 next_x = next_x.clamp(min_x, max_x);
@@ -3405,7 +3419,7 @@ pub fn run() {
 
             app.manage(branding::BrandState::default());
             let handle = app.handle().clone();
-            position_hud_top_center(&handle, 480.0, 76.0);
+            position_hud_top_center(&handle, 440.0, 62.0);
             configure_assistant_window(&handle);
             overlay::configure_overlay_window(&handle, &overlay);
             overlay::spawn_overlay_loop(handle.clone(), overlay.clone());
@@ -3858,7 +3872,7 @@ mod tests {
 
     #[test]
     fn hud_layout_modes_validate_strictly() {
-        assert_eq!(hud_size_for_mode("pill").unwrap(), (480.0, 76.0));
+        assert_eq!(hud_size_for_mode("pill").unwrap(), (440.0, 62.0));
         assert_eq!(hud_size_for_mode("pill-result").unwrap(), (480.0, 220.0));
         assert_eq!(hud_size_for_mode("pill-alert").unwrap(), (480.0, 232.0));
         assert_eq!(hud_size_for_mode("permission-dock").unwrap(), (460.0, 124.0));
@@ -3888,7 +3902,7 @@ mod tests {
         );
         assert_eq!(
             super::hud_size_for_mode_with_height("pill", Some(320.0)).unwrap(),
-            (480.0, 76.0)
+            (440.0, 62.0)
         );
         assert_eq!(
             super::hud_size_for_mode_with_height("pill-alert", Some(80.0)).unwrap(),
@@ -3930,23 +3944,23 @@ mod tests {
     fn hud_recenter_origin_handles_secondary_narrow_and_non_finite() {
         // Primary display 1440x900
         let (x, y) =
-            super::hud_recenter_origin(0.0, 0.0, 1440.0, 900.0, 480.0, 76.0, 38.0).unwrap();
-        assert_eq!((x, y), (480.0, 50.0));
+            super::hud_recenter_origin(0.0, 0.0, 1440.0, 900.0, 440.0, 62.0, 38.0).unwrap();
+        assert_eq!((x, y), (500.0, 42.0));
         // Secondary display left of primary (-1920..0)
         let (sx, sy) =
-            super::hud_recenter_origin(-1920.0, 0.0, 1920.0, 1080.0, 480.0, 76.0, 38.0).unwrap();
-        assert_eq!((sx, sy), (-1200.0, 50.0));
+            super::hud_recenter_origin(-1920.0, 0.0, 1920.0, 1080.0, 440.0, 62.0, 38.0).unwrap();
+        assert_eq!((sx, sy), (-1180.0, 42.0));
         // Narrow display still centers cleanly
         let (nx, ny) =
-            super::hud_recenter_origin(0.0, 0.0, 400.0, 600.0, 480.0, 76.0, 38.0).unwrap();
-        assert_eq!((nx, ny), (-40.0, 50.0));
+            super::hud_recenter_origin(0.0, 0.0, 400.0, 600.0, 440.0, 62.0, 38.0).unwrap();
+        assert_eq!((nx, ny), (-20.0, 42.0));
         // Invalid geometry fails closed with None
         assert!(
-            super::hud_recenter_origin(f64::NAN, 0.0, 1440.0, 900.0, 480.0, 76.0, 38.0).is_none()
+            super::hud_recenter_origin(f64::NAN, 0.0, 1440.0, 900.0, 440.0, 62.0, 38.0).is_none()
         );
-        assert!(super::hud_recenter_origin(0.0, 0.0, 0.0, 900.0, 480.0, 76.0, 38.0).is_none());
-        assert!(super::hud_recenter_origin(0.0, 0.0, 1440.0, 900.0, -1.0, 76.0, 38.0).is_none());
-        assert!(super::hud_recenter_origin(0.0, 0.0, 1440.0, 900.0, 480.0, 76.0, -1.0).is_none());
+        assert!(super::hud_recenter_origin(0.0, 0.0, 0.0, 900.0, 440.0, 62.0, 38.0).is_none());
+        assert!(super::hud_recenter_origin(0.0, 0.0, 1440.0, 900.0, -1.0, 62.0, 38.0).is_none());
+        assert!(super::hud_recenter_origin(0.0, 0.0, 1440.0, 900.0, 440.0, 62.0, -1.0).is_none());
     }
 
     #[test]

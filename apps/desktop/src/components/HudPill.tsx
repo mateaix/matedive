@@ -264,7 +264,7 @@ export function HudPill({
         }}
         onDoubleClick={() => onRecenter?.()}
       >
-        <BrandIcon active className="h-9 w-9" label={t('brand.name')} />
+        <BrandIcon active className="h-7 w-7" label={t('brand.name')} />
         <span className="sr-only" role="status">{stateLabel} · {modeLabel}</span>
       </div>
       {transcribing ? (
@@ -469,7 +469,9 @@ export function HudPill({
         <button
           id="hud-voice-call-btn"
           type="button"
-          className="intent-tool intent-tool--voice-call"
+          className={`intent-tool intent-tool--voice-call${
+            !expanded && !isWorking && !prompt.trim() ? ' intent-tool--secondary' : ''
+          }`}
           title={t('voiceCall.start')}
           aria-label={t('voiceCall.start')}
           disabled={disabled}
@@ -478,7 +480,18 @@ export function HudPill({
           <AudioLines aria-hidden="true" size={16} />
         </button>
       )}
-      <button type="button" className={`intent-tool ${expanded ? 'intent-tool--selected' : ''}`} title={expandLabel} aria-label={expandLabel} aria-expanded={expanded} onClick={onToggleExpand}>
+      <button
+        type="button"
+        className={`intent-tool ${expanded ? 'intent-tool--selected' : ''}${
+          !expanded && !isWorking && !prompt.trim() && !listening && !transcribing
+            ? ' intent-tool--secondary'
+            : ''
+        }`}
+        title={expandLabel}
+        aria-label={expandLabel}
+        aria-expanded={expanded}
+        onClick={onToggleExpand}
+      >
         {expanded ? <ChevronDown aria-hidden="true" size={16} /> : <SlidersHorizontal aria-hidden="true" size={16} />}
       </button>
     </div>

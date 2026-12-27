@@ -347,8 +347,8 @@ export function FloatingAssistant() {
     const measure = () => {
       const naturalCardHeight = measureCardOuterHeight(node, '.result-card-body');
       if (naturalCardHeight > 0) {
-        // main has 8px top + 8px bottom padding (16px) + 52px HudPill + 8px gap = 76px chrome.
-        const next = clampPillResultHeight(76 + naturalCardHeight);
+        // main has 8px top + 8px bottom padding (16px) + 44px HudPill + 8px gap = 68px chrome.
+        const next = clampPillResultHeight(68 + naturalCardHeight);
         setMeasuredPillResult((prev) =>
           prev && prev.id === currentId && prev.height === next
             ? prev
@@ -383,8 +383,8 @@ export function FloatingAssistant() {
     const measure = () => {
       const naturalCardHeight = measureCardOuterHeight(node, '.alert-card-body');
       if (naturalCardHeight > 0) {
-        // main has 8px top + 8px bottom padding (16px) + 52px HudPill + 8px gap = 76px chrome.
-        const next = clampPillAlertHeight(76 + naturalCardHeight);
+        // main has 8px top + 8px bottom padding (16px) + 44px HudPill + 8px gap = 68px chrome.
+        const next = clampPillAlertHeight(68 + naturalCardHeight);
         setMeasuredPillAlert((prev) =>
           prev && prev.key === floatingAlertKey && prev.height === next
             ? prev
@@ -2680,7 +2680,7 @@ export function FloatingAssistant() {
       {showFloatingResult && dialogResult && (
         <div
           ref={floatingResultRef}
-          className="flex min-h-0 max-h-[calc(100vh-76px)] shrink flex-col"
+          className="flex min-h-0 max-h-[calc(100vh-68px)] shrink flex-col"
         >
           <ResultCard
             result={dialogResult}
@@ -2705,7 +2705,7 @@ export function FloatingAssistant() {
           className={
             expanded
               ? 'flex min-h-0 shrink-0 max-h-[min(260px,35vh)] flex-col'
-              : 'flex min-h-0 max-h-[calc(100vh-76px)] shrink flex-col'
+              : 'flex min-h-0 max-h-[calc(100vh-68px)] shrink flex-col'
           }
         >
           {status?.pending_approval ? (
