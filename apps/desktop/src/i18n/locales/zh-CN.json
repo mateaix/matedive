@@ -134,6 +134,8 @@
   "hud.steerPlaceholder": "动态调整当前任务...",
   "hud.steer": "调整",
   "hud.stepTurn": "第 {turn} 步",
+  "hud.stageObserving": "正在查看屏幕…",
+  "hud.stagePlanning": "正在思考…",
   "hud.listeningHint": "正在聆听…",
   "hud.listeningHotkeyHint": "正在聆听… 松开快捷键发送",
   "hud.finishVoice": "结束并发送 (Enter)",

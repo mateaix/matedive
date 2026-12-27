@@ -67,6 +67,8 @@ export function formatLiveProgress(
     .replace(/\s+/g, ' ')
     .trim();
   if (cleaned) return cleaned;
+  if (progress.phase === 'observing') return t('hud.stageObserving');
+  if (progress.phase === 'thinking') return t('hud.stagePlanning');
   if (progress.turn > 0) return t('hud.stepTurn', { turn: progress.turn });
   return null;
 }

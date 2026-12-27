@@ -187,6 +187,8 @@ export function FloatingAssistant() {
   const [deckTab, setDeckTab] = useState<DeckTab>('session');
   const [sessionScrollSignal, setSessionScrollSignal] = useState(0);
   const [running, setRunning] = useState(false);
+  const [submitPulse, setSubmitPulse] = useState(false);
+  const submitPulseTimerRef = useRef<number | null>(null);
   const [liveProgress, setLiveProgress] = useState<LiveProgress | null>(null);
   const [voicePartial, setVoicePartial] = useState('');
   const [uiVoiceActive, setUiVoiceActive] = useState(false);
@@ -264,12 +266,27 @@ export function FloatingAssistant() {
   const liveOpenRef = useRef(false);
   const expandedRef = useRef(false);
   const runningRef = useRef(false);
+  const promptRef = useRef('');
+  const showFloatingResultRef = useRef(false);
+  const hasBlockingAlertRef = useRef(false);
+  const voiceListeningRef = useRef(false);
+  const voiceTranscribingRef = useRef(false);
   const handleRunRef = useRef<(text: string) => Promise<void>>(async () => {});
   const tRef = useRef(t);
 
   useEffect(() => {
     expandedRef.current = expanded;
   }, [expanded]);
+  useEffect(() => {
+    promptRef.current = prompt;
+  }, [prompt]);
+  useEffect(() => {
+    return () => {
+      if (submitPulseTimerRef.current !== null) {
+        window.clearTimeout(submitPulseTimerRef.current);
+      }
+    };
+  }, []);
   useEffect(() => {
     runningRef.current = running;
   }, [running]);
@@ -336,6 +353,13 @@ export function FloatingAssistant() {
   useEffect(() => {
     dockActiveRef.current = dockActive;
   }, [dockActive]);
+  useEffect(() => {
+    showFloatingResultRef.current = showFloatingResult;
+    hasBlockingAlertRef.current = hasBlockingAlert;
+    voiceListeningRef.current =
+      attached && !voiceTranscribing && Boolean(voiceStatus?.listening || liveStatus?.mic_streaming);
+    voiceTranscribingRef.current = voiceTranscribing;
+  }, [showFloatingResult, hasBlockingAlert, attached, voiceTranscribing, voiceStatus?.listening, liveStatus?.mic_streaming]);
   useEffect(() => {
     resultPausedRef.current = resultPaused;
   }, [resultPaused]);
@@ -806,6 +830,7 @@ export function FloatingAssistant() {
     let unlisten: (() => void) | undefined;
     let unlistenTakeover: (() => void) | undefined;
     let unlistenProgress: (() => void) | undefined;
+    let unlistenBlur: (() => void) | undefined;
     let prevHasConfirm = false;
     void listen<{ buddy: { state: BuddyVisualState; mic_level?: number }; confirm: unknown }>(
       'overlay://snapshot',
@@ -863,11 +888,48 @@ export function FloatingAssistant() {
       if (cancelled) fn();
       else unlistenProgress = fn;
     });
+    void listen<boolean>('hud://blurred', () => {
+      if (cancelled) return;
+      if (
+        !expandedRef.current ||
+        providerOpenRef.current ||
+        voiceOpenRef.current ||
+        liveOpenRef.current ||
+        runningRef.current ||
+        runBusyRef.current ||
+        statusRef.current?.agent_busy ||
+        statusRef.current?.killed ||
+        talkHeldRef.current ||
+        talkStoppingRef.current ||
+        voiceListeningRef.current ||
+        voiceTranscribingRef.current ||
+        voiceCallPhaseRef.current !== 'off' ||
+        dockActiveRef.current ||
+        statusRef.current?.pending_approval ||
+        statusRef.current?.user_interrupted
+      ) {
+        return;
+      }
+      const active = document.activeElement;
+      if (
+        active &&
+        (active.tagName === 'SELECT' ||
+          active.tagName === 'TEXTAREA' ||
+          (active.tagName === 'INPUT' && active.id !== 'matedive-intent'))
+      ) {
+        return;
+      }
+      setExpanded(false);
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenBlur = fn;
+    });
     return () => {
       cancelled = true;
       unlisten?.();
       unlistenTakeover?.();
       unlistenProgress?.();
+      unlistenBlur?.();
     };
   }, [refresh]);
 
@@ -1123,6 +1185,15 @@ export function FloatingAssistant() {
     setRunning(true);
     if (!preserveDraftOnSteer) setPrompt('');
     setVisualState('working');
+    setLiveProgress({ turn: 0, phase: 'observing', summary: '' });
+    if (submitPulseTimerRef.current !== null) {
+      window.clearTimeout(submitPulseTimerRef.current);
+    }
+    setSubmitPulse(true);
+    submitPulseTimerRef.current = window.setTimeout(() => {
+      submitPulseTimerRef.current = null;
+      setSubmitPulse(false);
+    }, 460);
     setResultPaused(false);
     setDialogResult(null);
     if (expandedRef.current) {
@@ -2109,6 +2180,31 @@ export function FloatingAssistant() {
         }
         e.preventDefault();
         setExpanded(false);
+        return;
+      }
+      if (
+        !e.repeat &&
+        !e.isComposing &&
+        e.keyCode !== 229 &&
+        !expandedRef.current &&
+        !showFloatingResultRef.current &&
+        !hasBlockingAlertRef.current &&
+        !runningRef.current &&
+        !runBusyRef.current &&
+        !statusRef.current?.agent_busy &&
+        !statusRef.current?.killed &&
+        voiceCallPhaseRef.current === 'off' &&
+        !talkHeldRef.current &&
+        !talkStoppingRef.current &&
+        !voiceListeningRef.current &&
+        !voiceTranscribingRef.current
+      ) {
+        e.preventDefault();
+        if (promptRef.current.length > 0) {
+          setPrompt('');
+        } else if (isTauriHost()) {
+          void invoke('hide_assistant_window').catch(() => undefined);
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -2646,6 +2742,7 @@ export function FloatingAssistant() {
         liveConnected={Boolean(liveStatus?.connected)}
         agentBusy={Boolean(status?.agent_busy)}
         working={isWorking}
+        submitPulse={submitPulse}
         liveProgress={liveProgress}
         killed={Boolean(status?.killed)}
         listening={microphoneOn}

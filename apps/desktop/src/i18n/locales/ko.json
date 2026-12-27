@@ -134,6 +134,8 @@
   "hud.steerPlaceholder": "실행 중인 작업 방향 전환...",
   "hud.steer": "지시",
   "hud.stepTurn": "{turn}단계",
+  "hud.stageObserving": "화면 확인 중…",
+  "hud.stagePlanning": "생각 중…",
   "hud.listeningHint": "듣는 중…",
   "hud.listeningHotkeyHint": "듣는 중… 단축키를 놓아 전송",
   "hud.finishVoice": "종료 후 전송 (Enter)",

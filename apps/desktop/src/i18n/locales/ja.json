@@ -134,6 +134,8 @@
   "hud.steerPlaceholder": "実行中タスクに指示を追加...",
   "hud.steer": "指示",
   "hud.stepTurn": "ステップ {turn}",
+  "hud.stageObserving": "画面を確認中…",
+  "hud.stagePlanning": "思考中…",
   "hud.listeningHint": "聞き取り中…",
   "hud.listeningHotkeyHint": "聞き取り中… キーを離して送信",
   "hud.finishVoice": "終了して送信 (Enter)",

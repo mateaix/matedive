@@ -89,6 +89,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
   background-size: 200% 100%;
   animation: hud-shimmer 1.6s linear infinite;
 }
+.intent-bar--submitted {
+  animation: hud-submit-pulse 460ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
 .intent-bar--approval, .intent-bar--paused { border-color: rgba(251, 191, 36, 0.56); box-shadow: 0 2px 6px rgba(2, 6, 14, 0.36), 0 0 0 1px rgba(251, 191, 36, 0.16), inset 0 1px 0 rgba(254, 243, 199, 0.10); }
 .intent-bar--stopped { border-color: rgba(244, 63, 94, 0.62); box-shadow: 0 2px 6px rgba(2, 6, 14, 0.36), 0 0 0 1px rgba(244, 63, 94, 0.20), inset 0 1px 0 rgba(254, 205, 211, 0.10); }
 .intent-bar-identity { display: flex; flex-shrink: 0; align-items: center; gap: 1px; min-width: 0; }
@@ -587,6 +590,16 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
   0% { background-position: 200% 0; }
   100% { background-position: -200% 0; }
 }
+@keyframes hud-submit-pulse {
+  0% { box-shadow: 0 2px 6px rgba(2, 6, 14, 0.34), 0 0 0 0 rgba(128, 244, 232, 0.55); }
+  45% { box-shadow: 0 2px 6px rgba(2, 6, 14, 0.34), 0 0 0 3px rgba(128, 244, 232, 0.28); }
+  100% { box-shadow: 0 2px 6px rgba(2, 6, 14, 0.34), 0 0 0 0 rgba(128, 244, 232, 0); }
+}
+@keyframes hud-submit-pulse-light {
+  0% { box-shadow: 0 2px 6px rgba(15, 23, 42, 0.12), 0 0 0 0 rgba(15, 118, 110, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.95); }
+  45% { box-shadow: 0 2px 6px rgba(15, 23, 42, 0.12), 0 0 0 3px rgba(15, 118, 110, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.95); }
+  100% { box-shadow: 0 2px 6px rgba(15, 23, 42, 0.12), 0 0 0 0 rgba(15, 118, 110, 0), inset 0 1px 0 rgba(255, 255, 255, 0.95); }
+}
 @keyframes voice-orb-breathe {
   0%, 100% { transform: scale(0.95); opacity: 0.9; }
   50% { transform: scale(1.05); opacity: 1; }
@@ -622,6 +635,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
  * result/alert cards). Expanded ControlDeck keeps its cohesive dark glass surface so its
  * hardcoded dark-mode Tailwind panels never suffer contrast regressions. */
 @media (prefers-color-scheme: light) {
+  .intent-bar :focus-visible,
+  .result-card--floating :focus-visible,
+  .alert-card--floating :focus-visible { outline-color: #0f766e; }
   .intent-bar {
     border-color: rgba(15, 23, 42, 0.14);
     background: linear-gradient(180deg, rgba(252, 253, 255, 0.92) 0%, rgba(241, 245, 250, 0.90) 100%);
@@ -631,6 +647,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
   .intent-bar--listening { border-color: rgba(4, 120, 87, 0.56); box-shadow: 0 2px 6px rgba(15, 23, 42, 0.12), 0 0 0 1px rgba(16, 185, 129, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.9); }
   .intent-bar--working { border-color: rgba(3, 105, 161, 0.54); box-shadow: 0 2px 6px rgba(15, 23, 42, 0.12), 0 0 0 1px rgba(2, 132, 199, 0.20), inset 0 1px 0 rgba(255, 255, 255, 0.9); }
   .intent-bar--working::after { background: linear-gradient(90deg, transparent 0%, rgba(15, 118, 110, 0.88) 50%, transparent 100%); }
+  .intent-bar--submitted { animation-name: hud-submit-pulse-light; }
   .intent-bar--approval, .intent-bar--paused { border-color: rgba(180, 83, 9, 0.54); }
   .intent-bar--stopped { border-color: rgba(190, 18, 60, 0.58); }
   .intent-bar--voice-call { border-color: rgba(15, 118, 110, 0.54); box-shadow: 0 2px 6px rgba(15, 23, 42, 0.12), 0 0 0 1px rgba(15, 118, 110, 0.20), inset 0 1px 0 rgba(255, 255, 255, 0.9); }
@@ -654,6 +671,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
   .intent-tool--voice-call { color: #115e59; }
   .intent-tool--voice-call:hover:not(:disabled) { background: rgba(15, 118, 110, 0.12); color: #134e4a; }
   .intent-tool--muted { color: #991b1b; background: rgba(254, 226, 226, 0.92); }
+  .intent-tool--hangup { background: #be123c; border-color: #9f1239; color: #ffffff; }
+  .intent-tool--hangup:hover:not(:disabled) { background: #9f1239; color: #ffffff; }
   .hud-voice-inline .text-slate-100, .hud-voice-inline .text-emerald-100, .hud-voice-inline .text-teal-100 { color: #0f172a; }
   .hud-voice-inline .text-teal-200 { color: #0f766e; }
   .hud-voice-inline .text-sky-200 { color: #0369a1; }
@@ -717,6 +736,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
   .control-deck { animation: none; }
   .intent-bar { transition: none; }
   .intent-bar--working::after { animation: none; opacity: 0.7; }
+  .intent-bar--submitted { animation: none; }
   .voice-orb, .voice-orb--listening, .voice-orb--transcribing, .voice-orb--thinking, .voice-orb--speaking, .hud-voice-wave--idle .hud-voice-bar, .voice-speak-wave span { animation: none; transition: none; }
   .intent-tool, .intent-send, .hud-voice-bar, .deck-output-action, .result-icon-btn, .result-action-btn, .alert-btn { transition: none; }
   .result-card--floating, .alert-card--floating { animation: none; }

@@ -134,6 +134,8 @@
   "hud.steerPlaceholder": "Redirigir tarea activa...",
   "hud.steer": "Guiar",
   "hud.stepTurn": "Paso {turn}",
+  "hud.stageObserving": "Viendo pantalla…",
+  "hud.stagePlanning": "Pensando…",
   "hud.listeningHint": "Escuchando…",
   "hud.listeningHotkeyHint": "Escuchando… suelta el atajo para enviar",
   "hud.finishVoice": "Finalizar y enviar (Enter)",

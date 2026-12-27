@@ -134,6 +134,8 @@
   "hud.steerPlaceholder": "Steer active task...",
   "hud.steer": "Steer",
   "hud.stepTurn": "Step {turn}",
+  "hud.stageObserving": "Looking at screen…",
+  "hud.stagePlanning": "Thinking…",
   "hud.listeningHint": "Listening…",
   "hud.listeningHotkeyHint": "Listening… release hotkey to send",
   "hud.finishVoice": "Finish & send (Enter)",

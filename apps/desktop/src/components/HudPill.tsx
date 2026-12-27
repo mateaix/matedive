@@ -31,6 +31,7 @@ export interface HudPillProps {
   liveConnected: boolean;
   agentBusy: boolean;
   working?: boolean;
+  submitPulse?: boolean;
   liveProgress?: LiveProgress | null;
   killed: boolean;
   listening: boolean;
@@ -62,7 +63,7 @@ const WAVE_FACTORS = [0.45, 0.8, 1.0, 0.72, 0.4];
 
 export function HudPill({
   modeLabel, stateLabel, uiState, micLevel = 0, disabled, liveConnected, agentBusy, working = false,
-  liveProgress = null, listening, listeningMode, transcribing = false, voicePartial = '',
+  submitPulse = false, liveProgress = null, listening, listeningMode, transcribing = false, voicePartial = '',
   voiceCallPhase = 'off', voiceCallMuted = false, voiceCallBlockedByAlert = false, expanded, prompt,
   setPrompt, onSubmit, onTalk, onTalkCancel, onStartVoiceCall, onExitVoiceCall,
   onInterruptVoiceCall, onToggleVoiceCallMute, onSendVoiceCallEarly,
@@ -245,7 +246,10 @@ export function HudPill({
   }
 
   return (
-    <div data-tauri-drag-region className={`intent-bar intent-bar--${effectiveState}`}>
+    <div
+      data-tauri-drag-region
+      className={`intent-bar intent-bar--${effectiveState}${submitPulse ? ' intent-bar--submitted' : ''}`}
+    >
       <div
         data-tauri-drag-region
         className="intent-bar-identity"

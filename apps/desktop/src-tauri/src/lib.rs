@@ -1272,7 +1272,6 @@ async fn run_agent_prompt(
         }
         HarnessEvent::TurnObserved { turn, .. } => {
             obs_turn.store(turn, std::sync::atomic::Ordering::Relaxed);
-            emit_session_progress(&obs_app, turn, "", "observing", &obs_secrets);
             if let Some(frame) = obs_session.frames.latest()
                 && let Some(disp) = &frame.display
                 && let Some(host_disp) = overlay::resolve_host_display(disp)
@@ -1280,6 +1279,8 @@ async fn run_agent_prompt(
                 overlay::sync_overlay_display(&obs_app, &overlay, host_disp);
             }
             overlay.set_state(BuddyVisualState::Working, None);
+            // Observation is complete; transition pill to "Thinking…" while awaiting LLM TTFT.
+            emit_session_progress(&obs_app, turn, "", "thinking", &obs_secrets);
         }
         HarnessEvent::DrawRequested { cmd } => {
             if obs_session.kill_switch.is_killed() || obs_session.is_interrupted() {
@@ -3185,6 +3186,17 @@ fn toggle_assistant_window(window: WebviewWindow, app: AppHandle) -> Result<(), 
     Ok(())
 }
 
+#[tauri::command]
+fn hide_assistant_window(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
+    require_window(&window, "main")?;
+    tray::hide_assistant(&app).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    tauri::async_runtime::spawn_blocking(|| {
+        let _ = dive_macos::yield_focus_to_foreign_app(None);
+    });
+    Ok(())
+}
+
 fn is_pid_alive_os(pid: u32) -> bool {
     if pid == 0 || pid > i32::MAX as u32 {
         return false;
@@ -3758,6 +3770,7 @@ pub fn run() {
             start_app_bundle_drag,
             recenter_hud,
             toggle_assistant_window,
+            hide_assistant_window,
             updater::check_desktop_update,
             updater::install_desktop_update
         ])
@@ -3790,6 +3803,7 @@ pub fn run() {
                     if let Some(state) = app.try_state::<AppState>() {
                         state.input_arbiter.set_hud_focused(false);
                     }
+                    let _ = app.emit_to("main", "hud://blurred", true);
                     branding::sync(app);
                 }
                 tauri::WindowEvent::Moved(_) | tauri::WindowEvent::ScaleFactorChanged { .. } => {
