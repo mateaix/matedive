@@ -3003,3 +3003,13 @@ Independent reviewer subagent (`R57 Grand Final Adversarial Reviewer`) initially
 - **Independent Adversarial Review (`75620baa-cb77-4995-a7d2-dabbc0dd57e9`)**: Round 1 `NO-GO` (3 P1: OFF toggle contrast, `sky-200`/`emerald-300` tint contrast, floating error `.deck-output-action`) → all fixed → Round 2 **`GO`** (0 same-line fg/bg text contrast failures `<4.5:1` across all 16 components).
 - **Verification**: `npm test` (`83/83`), `vite build` (`dist/assets/index-80dIPDjH.css` `86.20 kB`, `dist/assets/index-Dxyra-9n.js` `562.33 kB`), `cargo fmt --check`, `clippy --workspace --all-targets -- -D warnings`.
 - **Signed Install**: `/Applications/MateDive.app` (`Developer ID Application: Beijing Daotiandi Technology Co., Ltd.`, `TeamIdentifier=5C8T5KLB8W`, `codesign --verify --deep --strict` OK, `SHA-256: bd1d91eab26b7c620fe5c094a19df53ab5e1110e065d291082555052a0a142d4`, live PID `17518`).
+
+### Liquid Glass `LocalePicker` Component
+- **User Request**: Replace the awkward native `<select>` border around the selected locale label in `ControlDeck` with a cohesive componentized picker.
+- **Changes**:
+  - `apps/desktop/src/components/{LocalePicker.tsx,LocalePicker.test.ts}`: Built accessible ARIA listbox `LocalePicker` component (unified single-pill trigger + floating Liquid Glass menu, `tabIndex={-1}` options, synchronous open focus via `activeIndexRef`, IME-guarded Arrow/Home/End/Escape/Tab handling, outside `pointerdown` & `window.blur` dismissal, and `nextLocaleOptionIndex` unit tests).
+  - `apps/desktop/src/components/FloatingAssistant.tsx`: Replaced raw `<label> + <Globe> + <select>` with `<LocalePicker>` and removed unused `Globe` import.
+  - `apps/desktop/src/index.css`: Added `.deck-header { position: relative; z-index: 20 }`, `.locale-picker*` Dark/Light Liquid Glass styles (incl. `.is-selected:hover`/`:focus-visible`), and `prefers-reduced-motion: reduce` support.
+- **Independent Adversarial Review (`ebb24db6-3596-4a42-89a5-bcbbfba817ef`)**: Round 1 `NO-GO` (1 P1 `Tab` focus collapse on options) → fixed + 3 P2s → Round 2 **`GO`**.
+- **Verification**: `npm test` (`13 files / 87 passed`), `vite build` (`dist/assets/index-lBvRvgpQ.css` `89.49 kB`, `dist/assets/index-NOeP69mu.js` `564.26 kB`), `cargo fmt --check`, `clippy --workspace --all-targets -- -D warnings`.
+- **Signed Install**: `/Applications/MateDive.app` (`Developer ID Application: Beijing Daotiandi Technology Co., Ltd.`, `TeamIdentifier=5C8T5KLB8W`, `codesign --verify --deep --strict` OK, `SHA-256: a6a2fcc26f4d7ebf9eb8b2601fe7eb29e8413411f63f5de544612b8e393800bd`, live PID `24654`).

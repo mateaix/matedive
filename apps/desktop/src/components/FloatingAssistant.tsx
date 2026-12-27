@@ -4,12 +4,11 @@ import { listen } from '@tauri-apps/api/event';
 import {
   ArrowUpRight,
   Eraser,
-  Globe,
   MousePointerClick,
   ShieldAlert,
   Square,
 } from 'lucide-react';
-import { useI18n, type LocaleCode } from '../i18n';
+import { useI18n } from '../i18n';
 import {
   buildErrorDialogResult,
   buildInfoDialogResult,
@@ -85,6 +84,7 @@ import type {
   WindowInfo,
 } from '../lib/types';
 import { HudPill } from './HudPill';
+import { LocalePicker } from './LocalePicker';
 import { PermissionDock } from './PermissionDock';
 import { ResultCard } from './ResultCard';
 import { ControlDeck, type DeckTab } from './deck/ControlDeck';
@@ -2830,21 +2830,14 @@ export function FloatingAssistant() {
 
       {expanded && (
         <ControlDeck
-          localeControl={<label className="flex items-center gap-1 rounded-md border border-slate-800 bg-slate-900 px-1.5 py-1 text-[11px]">
-              <Globe className="h-3.5 w-3.5 text-sky-400" />
-              <span className="sr-only">{t('locale.label')}</span>
-              <select
-                value={locale}
-                onChange={(e) => setLocale(e.target.value as LocaleCode)}
-                className="bg-transparent text-slate-100 focus:outline-none"
-              >
-                {locales.map((l) => (
-                  <option key={l.code} value={l.code} className="bg-slate-900">
-                    {l.displayName}
-                  </option>
-                ))}
-              </select>
-            </label>}
+          localeControl={
+            <LocalePicker
+              value={locale}
+              options={locales}
+              label={t('locale.label')}
+              onChange={setLocale}
+            />
+          }
           state={uiState}
           microphoneOn={microphoneOn}
           attached={attached}

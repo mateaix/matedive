@@ -159,7 +159,88 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 .voice-speak-wave span:nth-child(4) { animation-delay: 0.45s; }
 .control-deck { display: flex; flex: 1; min-height: 0; flex-direction: column; overflow: hidden; border: 1px solid rgba(148, 187, 210, 0.20); border-radius: 24px; background: linear-gradient(180deg, rgba(11, 20, 34, 0.96) 0%, rgba(8, 15, 26, 0.97) 100%); backdrop-filter: blur(24px) saturate(115%); -webkit-backdrop-filter: blur(24px) saturate(115%); color: var(--deck-ink); box-shadow: 0 4px 10px rgba(2, 6, 14, 0.42), 0 1px 3px rgba(2, 6, 14, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.08), inset 0 -1px 0 rgba(0, 0, 0, 0.24); animation: deck-reveal 320ms cubic-bezier(.2,.8,.2,1); }
 .deck-header-actions { display: flex; gap: 6px; align-items: center; }
-.deck-header { display: flex; flex-shrink: 0; align-items: center; justify-content: space-between; gap: 10px; padding: 15px 18px 12px 12px; }
+.deck-header { position: relative; z-index: 20; display: flex; flex-shrink: 0; align-items: center; justify-content: space-between; gap: 10px; padding: 15px 18px 12px 12px; }
+.locale-picker { position: relative; flex-shrink: 0; }
+.control-deck .locale-picker-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 9px 0 8px;
+  border: 1px solid rgba(148, 187, 210, 0.22);
+  border-radius: 999px;
+  background: rgba(16, 31, 48, 0.85);
+  color: #e7f2f8;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  transition: background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+}
+.control-deck .locale-picker-trigger:hover {
+  background: rgba(24, 45, 68, 0.92);
+  border-color: rgba(148, 187, 210, 0.36);
+}
+.control-deck .locale-picker-trigger.is-open {
+  background: rgba(24, 45, 68, 0.96);
+  border-color: rgba(128, 244, 232, 0.48);
+}
+.locale-picker-trigger:focus-visible { outline-offset: 2px; }
+.locale-picker-globe { flex-shrink: 0; color: #67c9d1; }
+.locale-picker-chevron { flex-shrink: 0; color: #8aa4b8; transition: transform 160ms ease; }
+.locale-picker-chevron.is-open { transform: rotate(180deg); }
+.locale-picker-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 40;
+  min-width: 148px;
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+  border: 1px solid rgba(148, 187, 210, 0.24);
+  border-radius: 14px;
+  background: rgba(13, 24, 39, 0.97);
+  backdrop-filter: blur(24px) saturate(135%);
+  -webkit-backdrop-filter: blur(24px) saturate(135%);
+  box-shadow: 0 10px 28px rgba(2, 6, 14, 0.48), 0 2px 6px rgba(2, 6, 14, 0.30), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  animation: deck-reveal 140ms cubic-bezier(.2, .8, .2, 1);
+}
+.control-deck .locale-picker-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-height: 30px;
+  padding: 5px 9px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: #d6e8f4;
+  font-size: 12px;
+  font-weight: 450;
+  text-align: start;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.control-deck .locale-picker-option:hover,
+.control-deck .locale-picker-option:focus-visible {
+  background: rgba(30, 52, 71, 0.85);
+  color: #f0f9ff;
+  outline-offset: -2px;
+}
+.control-deck .locale-picker-option.is-selected {
+  background: #173744;
+  color: #9ff1e7;
+  font-weight: 550;
+}
+.control-deck .locale-picker-option.is-selected:hover,
+.control-deck .locale-picker-option.is-selected:focus-visible {
+  background: #1e4656;
+  color: #c2fbf3;
+}
+.locale-picker-check { flex-shrink: 0; color: #80f4e8; }
 .deck-identity { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .deck-identity h1 { margin: 0 0 4px; font-size: 23px; font-weight: 600; letter-spacing: -.9px; line-height: 1.1; }
 .deck-wordmark-dot { color: var(--deck-cyan); }
@@ -736,6 +817,43 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
     color: #0f172a;
     box-shadow: 0 6px 20px rgba(15, 23, 42, 0.13), 0 1px 3px rgba(15, 23, 42, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.96);
   }
+  .control-deck .locale-picker-trigger {
+    border-color: rgba(15, 23, 42, 0.12);
+    background: rgba(255, 255, 255, 0.86);
+    color: #0f172a;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+  }
+  .control-deck .locale-picker-trigger:hover {
+    border-color: rgba(15, 23, 42, 0.22);
+    background: #ffffff;
+  }
+  .control-deck .locale-picker-trigger.is-open {
+    border-color: rgba(15, 118, 110, 0.45);
+    background: #ffffff;
+  }
+  .control-deck .locale-picker-globe { color: #0f766e; }
+  .control-deck .locale-picker-chevron { color: #475569; }
+  .control-deck .locale-picker-menu {
+    border-color: rgba(15, 23, 42, 0.12);
+    background: rgba(255, 255, 255, 0.97);
+    box-shadow: 0 10px 28px rgba(15, 23, 42, 0.16), 0 2px 6px rgba(15, 23, 42, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  }
+  .control-deck .locale-picker-option { color: #1e293b; }
+  .control-deck .locale-picker-option:hover,
+  .control-deck .locale-picker-option:focus-visible {
+    background: rgba(15, 23, 42, 0.06);
+    color: #0f172a;
+  }
+  .control-deck .locale-picker-option.is-selected {
+    background: rgba(204, 251, 241, 0.62);
+    color: #115e59;
+  }
+  .control-deck .locale-picker-option.is-selected:hover,
+  .control-deck .locale-picker-option.is-selected:focus-visible {
+    background: rgba(153, 246, 228, 0.72);
+    color: #0f4c49;
+  }
+  .control-deck .locale-picker-check { color: #0f766e; }
   .control-deck .sound-toggle-track--off { background-color: #64748b; }
   .control-deck .deck-state { color: #475569; }
   .control-deck .deck-state > span { background: #64748b; }
@@ -846,6 +964,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 }
 @media (prefers-reduced-motion: reduce) {
   .control-deck { animation: none; }
+  .locale-picker-trigger, .locale-picker-chevron, .locale-picker-menu, .locale-picker-option { transition: none; animation: none; }
   .intent-bar { transition: none; }
   .intent-bar--working::after { animation: none; opacity: 0.7; }
   .intent-bar--submitted { animation: none; }
