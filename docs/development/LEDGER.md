@@ -2993,3 +2993,13 @@ Independent reviewer subagent (`R57 Grand Final Adversarial Reviewer`) initially
   - **Idle RSS (main + WebKit XPC)**: `~605M` → **`273.8M`** (**-331.2M / ↓54.7%**).
   - **Idle CPU / Wakeups (`IDLEW`)**: **`0.0% / 0`**.
   - **Window State (`CGWindowList`)**: `MateDive Overlay` (`id=698`, `layer=1000`) **`onscreen=false`**; `MateDive` HUD (`id=697`) **`layer=25`** (`NSStatusWindowLevel`). (Note: live `displays count=0` during check prevented post-install screenshot / primary-display bounds check at `Y≈28–34`.)
+
+### Unified Adaptive Light/Dark Liquid Glass for ControlDeck, Inner Panels & PermissionDock
+- **User Request**: Unify the expanded `ControlDeck` drawer below the Light Mode HUD capsule so both surfaces share cohesive Light Mode Liquid Glass.
+- **Changes**:
+  - `apps/desktop/src/components/panels/AssistantPreferencesPanel.tsx`: Kept sound-cue toggle knob pure white (`bg-[#ffffff]`) and added `sound-toggle-track--off` (`#64748b` in Light Mode for `4.76:1` knob / `4.51:1` track contrast).
+  - `apps/desktop/src/components/PermissionDock.tsx`: Extracted hardcoded `bg-[#0a121e]/94` & shadow utilities into `.permission-dock` (byte-for-byte identical in Dark Mode, Liquid Glass in Light Mode).
+  - `apps/desktop/src/index.css`: Under `@media (prefers-color-scheme: light)`, added `color-scheme: light` and remapped Tailwind v4 `--color-*` tokens (`white`, `black`, `slate`, `sky`, `emerald`, `teal`, `cyan`, `amber`, `rose`) strictly on `.control-deck, .permission-dock` (preserving `OverlayStage` isolation), tuned `sky-100/200/300` (`#0c4a6e`/`#075985`) and `emerald-300/400` (`#065f46`) for WCAG AA, and extended `.result-card`/`.alert-card`/`.deck-output-action` rules to both floating and embedded variants.
+- **Independent Adversarial Review (`75620baa-cb77-4995-a7d2-dabbc0dd57e9`)**: Round 1 `NO-GO` (3 P1: OFF toggle contrast, `sky-200`/`emerald-300` tint contrast, floating error `.deck-output-action`) → all fixed → Round 2 **`GO`** (0 same-line fg/bg text contrast failures `<4.5:1` across all 16 components).
+- **Verification**: `npm test` (`83/83`), `vite build` (`dist/assets/index-80dIPDjH.css` `86.20 kB`, `dist/assets/index-Dxyra-9n.js` `562.33 kB`), `cargo fmt --check`, `clippy --workspace --all-targets -- -D warnings`.
+- **Signed Install**: `/Applications/MateDive.app` (`Developer ID Application: Beijing Daotiandi Technology Co., Ltd.`, `TeamIdentifier=5C8T5KLB8W`, `codesign --verify --deep --strict` OK, `SHA-256: bd1d91eab26b7c620fe5c094a19df53ab5e1110e065d291082555052a0a142d4`, live PID `17518`).

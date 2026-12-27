@@ -298,11 +298,11 @@ export function AssistantPreferencesPanel({
         </span>
         <span
           className={`h-4 w-7 rounded-full p-0.5 transition-colors ${
-            current.sound_cues_enabled ? 'bg-sky-500' : 'bg-slate-700'
+            current.sound_cues_enabled ? 'bg-sky-500' : 'sound-toggle-track--off bg-slate-700'
           }`}
         >
           <span
-            className={`block h-3 w-3 rounded-full bg-white transition-transform ${
+            className={`block h-3 w-3 rounded-full bg-[#ffffff] transition-transform ${
               current.sound_cues_enabled ? 'translate-x-3' : 'translate-x-0'
             }`}
           />
