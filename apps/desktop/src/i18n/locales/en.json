@@ -434,5 +434,9 @@
   "voiceCall.mute": "Mute spoken replies",
   "voiceCall.unmute": "Unmute spoken replies",
   "voiceCall.interrupt": "Interrupt and speak (Space)",
-  "voiceCall.resume": "Resume listening (Space)"
+  "voiceCall.resume": "Resume listening (Space)",
+  "voiceCall.muteMic": "Mute microphone (Space)",
+  "voiceCall.unmuteMic": "Unmute microphone (Space)",
+  "voiceCall.micMuted": "Mic muted · click orb or Space",
+  "voiceCall.micSilent": "No mic audio · check Sound Input"
 }

@@ -434,5 +434,9 @@
   "voiceCall.mute": "Silenciar respuestas",
   "voiceCall.unmute": "Activar respuestas de voz",
   "voiceCall.interrupt": "Interrumpir y hablar (Espacio)",
-  "voiceCall.resume": "Reanudar escucha (Espacio)"
+  "voiceCall.resume": "Reanudar escucha (Espacio)",
+  "voiceCall.muteMic": "Silenciar micrófono (Espacio)",
+  "voiceCall.unmuteMic": "Activar micrófono (Espacio)",
+  "voiceCall.micMuted": "Micrófono silenciado · clic o Espacio",
+  "voiceCall.micSilent": "Sin audio del mic · revisa la entrada"
 }

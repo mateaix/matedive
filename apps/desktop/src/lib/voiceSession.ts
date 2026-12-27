@@ -7,6 +7,27 @@ export type VoiceCallPhase =
   | 'speaking'
   | 'paused';
 
+export type VoiceOrbAction =
+  | 'mute-mic'
+  | 'interrupt-and-listen'
+  | 'resume-listening'
+  | 'none';
+
+/**
+ * Maps the current interactive voice phase to the primary action triggered by
+ * clicking the voice orb (or pressing Space where enabled).
+ */
+export function voiceOrbAction(
+  phase: VoiceCallPhase,
+  blockedByAlert: boolean,
+): VoiceOrbAction {
+  if (blockedByAlert) return 'none';
+  if (phase === 'listening' || phase === 'hearing') return 'mute-mic';
+  if (phase === 'speaking') return 'interrupt-and-listen';
+  if (phase === 'paused') return 'resume-listening';
+  return 'none';
+}
+
 export const VOICE_CALL_ECHO_TAIL_MS = 350;
 export const VOICE_CALL_REARM_SILENCE_MS = 250;
 export const VOICE_CALL_TTS_POLL_MS = 180;

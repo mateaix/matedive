@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { defersIntentSubmit } from '../lib/intentComposition';
 import {
+  AlertTriangle,
   ArrowUp,
   AudioLines,
   ChevronDown,
   Loader2,
   Mic,
+  MicOff,
   RotateCcw,
   SlidersHorizontal,
   Square,
@@ -16,7 +18,7 @@ import {
 import { formatLiveProgress, hudPillAction, type InteractionState } from '../lib/interactionState';
 import { isTauriHost } from '../lib/overlayMath';
 import { formatElapsedSeconds } from '../lib/talkGesture';
-import type { VoiceCallPhase } from '../lib/voiceSession';
+import { voiceOrbAction, type VoiceCallPhase } from '../lib/voiceSession';
 import type { LiveProgress, TranslateFn } from '../lib/types';
 import { BrandIcon } from './BrandIcon';
 
@@ -40,7 +42,9 @@ export interface HudPillProps {
   voicePartial?: string;
   voiceCallPhase?: VoiceCallPhase;
   voiceCallMuted?: boolean;
+  voiceCallMicMuted?: boolean;
   voiceCallBlockedByAlert?: boolean;
+  micSilentWarning?: boolean;
   expanded: boolean;
   prompt: string;
   setPrompt: (value: string) => void;
@@ -64,7 +68,7 @@ const WAVE_FACTORS = [0.45, 0.8, 1.0, 0.72, 0.4];
 export function HudPill({
   modeLabel, stateLabel, uiState, micLevel = 0, disabled, liveConnected, agentBusy, working = false,
   submitPulse = false, liveProgress = null, listening, listeningMode, transcribing = false, voicePartial = '',
-  voiceCallPhase = 'off', voiceCallMuted = false, voiceCallBlockedByAlert = false, expanded, prompt,
+  voiceCallPhase = 'off', voiceCallMuted = false, voiceCallMicMuted = false, voiceCallBlockedByAlert = false, micSilentWarning = false, expanded, prompt,
   setPrompt, onSubmit, onTalk, onTalkCancel, onStartVoiceCall, onExitVoiceCall,
   onInterruptVoiceCall, onToggleVoiceCallMute, onSendVoiceCallEarly,
   onCancelTask, onResetKill, onRecenter, onToggleExpand, t,
@@ -123,17 +127,20 @@ export function HudPill({
     onSubmit(prompt);
   };
   if (inVoiceCall) {
-    const canInterruptOrb =
-      !voiceCallBlockedByAlert && (voiceCallPhase === 'speaking' || voiceCallPhase === 'paused');
+    const orbAction = voiceOrbAction(voiceCallPhase, voiceCallBlockedByAlert);
+    const orbInteractive = orbAction !== 'none';
     const orbScale =
       voiceCallPhase === 'hearing' ? (1 + clampedLevel * 0.24).toFixed(3) : '1';
-    const orbLabel =
-      voiceCallBlockedByAlert
-        ? t('deck.state.paused')
-        : voiceCallPhase === 'speaking'
+    const orbLabel = voiceCallBlockedByAlert
+      ? t('deck.state.paused')
+      : orbAction === 'mute-mic'
+        ? t('voiceCall.muteMic')
+        : orbAction === 'interrupt-and-listen'
           ? t('voiceCall.interrupt')
-          : voiceCallPhase === 'paused'
-            ? t('voiceCall.resume')
+          : orbAction === 'resume-listening'
+            ? voiceCallMicMuted
+              ? t('voiceCall.unmuteMic')
+              : t('voiceCall.resume')
             : t('brand.name');
     const centerText =
       voiceCallPhase === 'hearing'
@@ -147,8 +154,12 @@ export function HudPill({
               : voiceCallPhase === 'paused'
                 ? voiceCallBlockedByAlert
                   ? t('deck.state.paused')
-                  : t('voiceCall.paused')
-                : t('voiceCall.listening');
+                  : voiceCallMicMuted
+                    ? t('voiceCall.micMuted')
+                    : t('voiceCall.paused')
+                : micSilentWarning
+                  ? t('voiceCall.micSilent')
+                  : t('voiceCall.listening');
     return (
       <div
         data-tauri-drag-region
@@ -156,14 +167,18 @@ export function HudPill({
       >
         <button
           type="button"
-          className={`voice-orb voice-orb--${voiceCallPhase}`}
+          className={`voice-orb voice-orb--${voiceCallPhase}${orbInteractive ? ' voice-orb--interactive' : ''}`}
           style={{ transform: `scale(${orbScale})` }}
           title={orbLabel}
           aria-label={orbLabel}
-          disabled={!canInterruptOrb}
+          disabled={!orbInteractive}
           onClick={() => onInterruptVoiceCall?.()}
         >
-          <span className="voice-orb-core" aria-hidden="true" />
+          {voiceCallPhase === 'paused' ? (
+            <MicOff aria-hidden="true" size={14} strokeWidth={2.3} className="voice-orb-icon" />
+          ) : (
+            <span className="voice-orb-core" aria-hidden="true" />
+          )}
         </button>
         <div className="hud-voice-inline" role="status" aria-live="polite">
           {voiceCallPhase === 'hearing' ? (
@@ -183,15 +198,30 @@ export function HudPill({
           ) : voiceCallPhase === 'transcribing' || voiceCallPhase === 'thinking' ? (
             <Loader2 aria-hidden="true" size={14} className="shrink-0 motion-safe:animate-spin text-sky-200" />
           ) : voiceCallPhase === 'listening' ? (
-            <span className="hud-voice-wave hud-voice-wave--idle" aria-hidden="true">
-              {WAVE_FACTORS.map((_, idx) => (
-                <span key={idx} className="hud-voice-bar" />
-              ))}
-            </span>
+            micSilentWarning ? (
+              <AlertTriangle aria-hidden="true" size={14} className="hud-voice-silent-icon shrink-0" />
+            ) : (
+              <span className="hud-voice-wave hud-voice-wave--idle" aria-hidden="true">
+                {WAVE_FACTORS.map((_, idx) => (
+                  <span key={idx} className="hud-voice-bar" />
+                ))}
+              </span>
+            )
           ) : null}
           <span
-            className="truncate text-[12px] text-slate-100"
-            title={voiceCallPhase === 'hearing' ? voicePartial.trim() || undefined : undefined}
+            className={
+              voiceCallPhase === 'listening' && micSilentWarning
+                ? 'hud-voice-silent-text truncate text-[12px]'
+                : 'truncate text-[12px] text-slate-100'
+            }
+            title={
+              voiceCallPhase === 'hearing'
+                ? voicePartial.trim() || undefined
+                : voiceCallPhase === 'paused' ||
+                    (voiceCallPhase === 'listening' && micSilentWarning)
+                  ? centerText
+                  : undefined
+            }
           >
             {centerText}
           </span>
@@ -280,21 +310,35 @@ export function HudPill({
         </div>
       ) : listening ? (
         <div className="hud-voice-inline" role="status" aria-live="polite">
-          <span className="hud-voice-wave" aria-hidden="true">
-            {WAVE_FACTORS.map((f, idx) => (
+          {isRecordingMode && micSilentWarning && !voicePartial.trim() ? (
+            <>
+              <AlertTriangle aria-hidden="true" size={14} className="hud-voice-silent-icon shrink-0" />
               <span
-                key={idx}
-                className="hud-voice-bar"
-                style={{ height: `${Math.round(5 + Math.max(0.12, clampedLevel) * f * 13)}px` }}
-              />
-            ))}
-          </span>
-          <span
-            className="truncate text-[12px] text-emerald-100"
-            title={voicePartial.trim() || undefined}
-          >
-            {voicePartial.trim() || listeningHint}
-          </span>
+                className="hud-voice-silent-text truncate text-[12px]"
+                title={t('voiceCall.micSilent')}
+              >
+                {t('voiceCall.micSilent')}
+              </span>
+            </>
+          ) : (
+            <>
+              <span className="hud-voice-wave" aria-hidden="true">
+                {WAVE_FACTORS.map((f, idx) => (
+                  <span
+                    key={idx}
+                    className="hud-voice-bar"
+                    style={{ height: `${Math.round(5 + Math.max(0.12, clampedLevel) * f * 13)}px` }}
+                  />
+                ))}
+              </span>
+              <span
+                className="truncate text-[12px] text-emerald-100"
+                title={voicePartial.trim() || undefined}
+              >
+                {voicePartial.trim() || listeningHint}
+              </span>
+            </>
+          )}
           {showTimer && (
             <span className="hud-voice-timer" aria-hidden="true">
               {formatElapsedSeconds(elapsedMs)}

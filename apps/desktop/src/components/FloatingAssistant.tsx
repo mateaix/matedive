@@ -45,6 +45,7 @@ import {
   VOICE_CALL_TTS_POLL_MS,
   extractSpokenSummary,
   shouldAutoResumeVoiceCall,
+  voiceOrbAction,
   type VoiceCallPhase,
 } from '../lib/voiceSession';
 import type {
@@ -195,6 +196,8 @@ export function FloatingAssistant() {
   const [voiceTranscribing, setVoiceTranscribing] = useState(false);
   const [voiceCallPhase, setVoiceCallPhaseState] = useState<VoiceCallPhase>('off');
   const [voiceCallMuted, setVoiceCallMutedState] = useState(false);
+  const [voiceCallMicMuted, setVoiceCallMicMutedState] = useState(false);
+  const [micSilentWarning, setMicSilentWarning] = useState(false);
   const firstConnectionRef = useRef(true);
   const autoScanAttemptedAtRef = useRef<number | null>(null);
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
@@ -227,6 +230,7 @@ export function FloatingAssistant() {
   const handleTalkFinishRef = useRef<() => void>(() => {});
   const voiceCallPhaseRef = useRef<VoiceCallPhase>('off');
   const voiceCallMutedRef = useRef(false);
+  const voiceCallMicMutedRef = useRef(false);
   const voiceCallSeqRef = useRef(0);
   const voiceCallErrorsRef = useRef(0);
   const voiceCallReArmTimerRef = useRef<number | null>(null);
@@ -240,6 +244,10 @@ export function FloatingAssistant() {
   const setVoiceCallMuted = useCallback((next: boolean) => {
     voiceCallMutedRef.current = next;
     setVoiceCallMutedState(next);
+  }, []);
+  const setVoiceCallMicMuted = useCallback((next: boolean) => {
+    voiceCallMicMutedRef.current = next;
+    setVoiceCallMicMutedState(next);
   }, []);
   const clearVoiceCallTimer = useCallback(() => {
     if (voiceCallReArmTimerRef.current !== null) {
@@ -570,6 +578,7 @@ export function FloatingAssistant() {
     talkCancelDiscardRef.current = false;
     talkStoppingRef.current = false;
     setVoicePartial('');
+    setMicSilentWarning(false);
     setUiVoiceActive(false);
     setVoiceTranscribing(false);
     setVoiceStatus((prev) => (prev ? { ...prev, listening: false } : prev));
@@ -589,6 +598,7 @@ export function FloatingAssistant() {
         if (voiceCallPhaseRef.current !== 'off') {
           voiceCallSeqRef.current += 1;
           clearVoiceCallTimer();
+          setVoiceCallMicMuted(false);
           setVoiceCallPhase('off');
           voiceCallErrorsRef.current = 0;
           void invoke('voice_stop_speaking').catch(() => undefined);
@@ -600,6 +610,7 @@ export function FloatingAssistant() {
         if (voiceCallPhaseRef.current !== 'off') {
           voiceCallSeqRef.current += 1;
           clearVoiceCallTimer();
+          setVoiceCallMicMuted(false);
           setVoiceCallPhase('off');
           voiceCallErrorsRef.current = 0;
           void invoke('voice_stop_speaking').catch(() => undefined);
@@ -610,6 +621,7 @@ export function FloatingAssistant() {
           setVisualState((previous) => (previous === 'listening' ? 'idle' : previous));
         } else if (!talkHeldRef.current) {
           setVoicePartial('');
+          setMicSilentWarning(false);
           setUiVoiceActive(false);
           setVoiceTranscribing(false);
           setVoiceStatus((prev) => (prev ? { ...prev, listening: false } : prev));
@@ -619,7 +631,7 @@ export function FloatingAssistant() {
       void refreshMicrophone();
     }).then((stop) => { if (disposed) stop(); else unlisten = stop; });
     return () => { disposed = true; unlisten?.(); };
-  }, [refreshMicrophone, resetUiTalkState, clearVoiceCallTimer, setVoiceCallPhase]);
+  }, [refreshMicrophone, resetUiTalkState, clearVoiceCallTimer, setVoiceCallPhase, setVoiceCallMicMuted]);
 
   useEffect(() => clearVoiceCallTimer, [clearVoiceCallTimer]);
 
@@ -1468,6 +1480,7 @@ export function FloatingAssistant() {
     talkCancelDiscardRef.current = false;
     talkStoppingRef.current = true;
     setVoicePartial('');
+    setMicSilentWarning(false);
     setUiVoiceActive(false);
     setVoiceTranscribing(false);
     setVoiceStatus((prev) => (prev ? { ...prev, listening: false } : prev));
@@ -1499,6 +1512,7 @@ export function FloatingAssistant() {
     talkCancelDiscardRef.current = false;
     talkStoppingRef.current = true;
     setVoicePartial('');
+    setMicSilentWarning(false);
     setUiVoiceActive(false);
     setVoiceTranscribing(true);
     if (inVoiceCall && callSeq === voiceCallSeqRef.current) {
@@ -1622,6 +1636,8 @@ export function FloatingAssistant() {
     voiceCallSeqRef.current += 1;
     clearVoiceCallTimer();
     voiceCallErrorsRef.current = 0;
+    setVoiceCallMicMuted(false);
+    setMicSilentWarning(false);
     setVoiceCallPhase('off');
     if (isTauriHost()) {
       void invoke('voice_stop_speaking').catch(() => undefined);
@@ -1677,6 +1693,8 @@ export function FloatingAssistant() {
     talkDownAtRef.current = null;
     talkTokenRef.current = null;
     talkStoppingRef.current = false;
+    setVoiceCallMicMuted(false);
+    setMicSilentWarning(false);
     setVoicePartial('');
     setUiVoiceActive(true);
     setVoiceCallPhase('listening');
@@ -1722,6 +1740,7 @@ export function FloatingAssistant() {
       talkStopRequestedRef.current = false;
       talkCancelDiscardRef.current = false;
       talkTokenRef.current = null;
+      setMicSilentWarning(false);
       setUiVoiceActive(false);
       void refreshMicrophone();
       if (discarded || callSeq !== voiceCallSeqRef.current) return;
@@ -1799,6 +1818,8 @@ export function FloatingAssistant() {
     voiceCallErrorsRef.current = 0;
     const seq = ++voiceCallSeqRef.current;
     setVoiceCallMuted(false);
+    setVoiceCallMicMuted(false);
+    setMicSilentWarning(false);
     void invoke('voice_set_tts_muted', { muted: false }).catch(() => undefined);
     void invoke('voice_stop_speaking').catch(() => undefined);
     playSoundCue('listen-start', soundCuesRef.current);
@@ -1826,13 +1847,44 @@ export function FloatingAssistant() {
   };
 
   const handleInterruptVoiceCall = async () => {
-    if (voiceCallPhaseRef.current === 'off') return;
-    if (statusRef.current?.pending_approval || statusRef.current?.user_interrupted) return;
-    if (voiceCallPhaseRef.current !== 'speaking' && voiceCallPhaseRef.current !== 'paused') return;
-    const seq = voiceCallSeqRef.current;
+    const action = voiceOrbAction(
+      voiceCallPhaseRef.current,
+      Boolean(statusRef.current?.pending_approval || statusRef.current?.user_interrupted),
+    );
+    if (action === 'none') return;
+    if (action === 'mute-mic') {
+      if (talkStoppingRef.current) return;
+      voiceCallSeqRef.current += 1;
+      clearVoiceCallTimer();
+      setVoiceCallMicMuted(true);
+      setVoiceCallPhase('paused');
+      setMicSilentWarning(false);
+      playSoundCue('listen-end', soundCuesRef.current);
+      if (talkHeldRef.current && !talkStoppingRef.current) {
+        const gesture = talkGestureRef.current;
+        const token = talkTokenRef.current;
+        if (!token) {
+          talkStopRequestedRef.current = true;
+          talkCancelDiscardRef.current = true;
+        } else {
+          void stopAndDiscard(gesture, token);
+        }
+      }
+      return;
+    }
+    if (action === 'resume-listening') {
+      const seq = ++voiceCallSeqRef.current;
+      clearVoiceCallTimer();
+      playSoundCue('listen-start', soundCuesRef.current);
+      void startVoiceCallTurn(seq);
+      return;
+    }
+    setVoiceCallMicMuted(false);
+    const seq = ++voiceCallSeqRef.current;
     clearVoiceCallTimer();
     await invoke('voice_stop_speaking').catch(() => undefined);
     if (seq !== voiceCallSeqRef.current) return;
+    playSoundCue('listen-start', soundCuesRef.current);
     // Brief acoustic tail wait after killing `/usr/bin/say` so speaker residue isn't recorded.
     voiceCallReArmTimerRef.current = window.setTimeout(() => {
       voiceCallReArmTimerRef.current = null;
@@ -1878,10 +1930,20 @@ export function FloatingAssistant() {
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void listen<{ token?: string; state?: string; reason?: string }>('voice://vad', (ev) => {
-      if (disposed || voiceCallPhaseRef.current === 'off') return;
+      if (disposed) return;
       const { token, state, reason } = ev.payload ?? {};
       if (!token || token !== talkTokenRef.current) return;
+      if (state === 'mic_silent') {
+        setMicSilentWarning(true);
+        return;
+      }
+      if (state === 'mic_active') {
+        setMicSilentWarning(false);
+        return;
+      }
+      if (voiceCallPhaseRef.current === 'off') return;
       if (state === 'speech_start') {
+        setMicSilentWarning(false);
         setVoiceCallPhase('hearing');
       } else if (state === 'speech_end' && !talkStoppingRef.current) {
         if (reason === 'steady_noise') {
@@ -1937,6 +1999,7 @@ export function FloatingAssistant() {
       talkTokenRef.current = null;
       talkStoppingRef.current = false;
       setVoicePartial('');
+      setMicSilentWarning(false);
       setUiVoiceActive(true);
       try {
         const token = await invoke<string>('voice_start_listening');
@@ -1976,6 +2039,7 @@ export function FloatingAssistant() {
         talkStopRequestedRef.current = false;
         talkCancelDiscardRef.current = false;
         talkTokenRef.current = null;
+        setMicSilentWarning(false);
         setUiVoiceActive(false);
         void refreshMicrophone();
         if (discarded) {
@@ -2081,7 +2145,11 @@ export function FloatingAssistant() {
         !e.ctrlKey &&
         !e.altKey &&
         !e.shiftKey &&
-        (voiceCallPhaseRef.current === 'speaking' || voiceCallPhaseRef.current === 'paused')
+        !hasBlockingAlertRef.current &&
+        !talkStoppingRef.current &&
+        (voiceCallPhaseRef.current === 'listening' ||
+          voiceCallPhaseRef.current === 'speaking' ||
+          voiceCallPhaseRef.current === 'paused')
       ) {
         const tag = active?.tagName;
         if (
@@ -2618,6 +2686,7 @@ export function FloatingAssistant() {
       if (voiceCallPhaseRef.current !== 'off') {
         voiceCallSeqRef.current += 1;
         clearVoiceCallTimer();
+        setVoiceCallMicMuted(false);
         setVoiceCallPhase('off');
         voiceCallErrorsRef.current = 0;
         void invoke('voice_set_tts_muted', { muted: false }).catch(() => undefined);
@@ -2640,6 +2709,7 @@ export function FloatingAssistant() {
       if (voiceCallPhaseRef.current !== 'off') {
         voiceCallSeqRef.current += 1;
         clearVoiceCallTimer();
+        setVoiceCallMicMuted(false);
         setVoiceCallPhase('off');
         voiceCallErrorsRef.current = 0;
         void invoke('voice_set_tts_muted', { muted: false }).catch(() => undefined);
@@ -2751,7 +2821,9 @@ export function FloatingAssistant() {
         voicePartial={voicePartial}
         voiceCallPhase={voiceCallPhase}
         voiceCallMuted={voiceCallMuted}
+        voiceCallMicMuted={voiceCallMicMuted}
         voiceCallBlockedByAlert={Boolean(status?.pending_approval || status?.user_interrupted)}
+        micSilentWarning={micSilentWarning}
         uiState={uiState}
         micLevel={micLevel}
         stateLabel={t(`deck.state.${uiState}`)}

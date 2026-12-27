@@ -2351,7 +2351,9 @@ async fn voice_start_listening(
     let app_vad = app.clone();
     let talk_vad = state.talk.clone();
     let on_vad: voice::VadEventCallback = Arc::new(move |ev_state, reason| {
-        if !auto_endpoint || !talk_vad.is_current(token) {
+        if (!auto_endpoint && !matches!(ev_state, "mic_silent" | "mic_active"))
+            || !talk_vad.is_current(token)
+        {
             return;
         }
         let _ = app_vad.emit_to(

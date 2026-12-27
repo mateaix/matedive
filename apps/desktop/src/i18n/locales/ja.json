@@ -434,5 +434,9 @@
   "voiceCall.mute": "音声読み上げをミュート",
   "voiceCall.unmute": "音声読み上げをオン",
   "voiceCall.interrupt": "中断して話す (Space)",
-  "voiceCall.resume": "聞き取りを再開 (Space)"
+  "voiceCall.resume": "聞き取りを再開 (Space)",
+  "voiceCall.muteMic": "マイクをミュート (Space)",
+  "voiceCall.unmuteMic": "ミュート解除して再開 (Space)",
+  "voiceCall.micMuted": "マイクミュート中 · オーブか Space で再開",
+  "voiceCall.micSilent": "マイク音声なし · 入力設定を確認"
 }

@@ -434,5 +434,9 @@
   "voiceCall.mute": "静音语音播报",
   "voiceCall.unmute": "开启语音播报",
   "voiceCall.interrupt": "打断并继续说话 (空格)",
-  "voiceCall.resume": "恢复聆听 (空格)"
+  "voiceCall.resume": "恢复聆听 (空格)",
+  "voiceCall.muteMic": "静音麦克风 (空格)",
+  "voiceCall.unmuteMic": "取消静音并继续 (空格)",
+  "voiceCall.micMuted": "麦克风已静音 · 点按光球或空格继续",
+  "voiceCall.micSilent": "未收到麦克风声音 · 请检查输入设备"
 }

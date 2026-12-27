@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { extractSpokenSummary, shouldAutoResumeVoiceCall } from './voiceSession';
+import {
+  extractSpokenSummary,
+  shouldAutoResumeVoiceCall,
+  voiceOrbAction,
+  type VoiceCallPhase,
+} from './voiceSession';
 
 describe('extractSpokenSummary', () => {
   it('returns null for empty, whitespace, or JSON-only payloads', () => {
@@ -73,5 +78,33 @@ describe('shouldAutoResumeVoiceCall', () => {
   it('resumes hands-free listening on normal completion', () => {
     expect(shouldAutoResumeVoiceCall('Completed', false, false)).toBe('resume');
     expect(shouldAutoResumeVoiceCall('Stopped', false, false)).toBe('resume');
+  });
+});
+
+describe('voiceOrbAction', () => {
+  const allPhases: VoiceCallPhase[] = [
+    'off',
+    'listening',
+    'hearing',
+    'transcribing',
+    'thinking',
+    'speaking',
+    'paused',
+  ];
+
+  it('returns none for every phase while blocked by a safety alert', () => {
+    for (const phase of allPhases) {
+      expect(voiceOrbAction(phase, true)).toBe('none');
+    }
+  });
+
+  it('maps each unblocked phase to its expected orb action', () => {
+    expect(voiceOrbAction('off', false)).toBe('none');
+    expect(voiceOrbAction('listening', false)).toBe('mute-mic');
+    expect(voiceOrbAction('hearing', false)).toBe('mute-mic');
+    expect(voiceOrbAction('transcribing', false)).toBe('none');
+    expect(voiceOrbAction('thinking', false)).toBe('none');
+    expect(voiceOrbAction('speaking', false)).toBe('interrupt-and-listen');
+    expect(voiceOrbAction('paused', false)).toBe('resume-listening');
   });
 });

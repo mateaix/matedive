@@ -98,6 +98,12 @@ pub fn sanitize_partial_transcript(raw: &str) -> String {
 
 const CONVERSATION_HANGOVER_MS: usize = 1150;
 const CONVERSATION_PRE_ROLL_BYTES: usize = (DEFAULT_CAPTURE_RATE as usize * 2) / 2;
+const SILENT_MIC_BYTES: usize = (DEFAULT_CAPTURE_RATE as usize * 2 * 25) / 10;
+
+/// Returns `true` when any PCM16-LE mono sample exceeds the ~1e-4 silence floor.
+fn chunk_has_nonzero_pcm(pcm16_le: &[u8]) -> bool {
+    pcm16_le.as_chunks::<2>().0.iter().any(|&b| i16::from_le_bytes(b).unsigned_abs() > 3)
+}
 
 pub type VadEventCallback = Arc<dyn Fn(&'static str, Option<&'static str>) + Send + Sync>;
 
@@ -687,6 +693,9 @@ impl VoiceController {
                 .then(|| SpeechGateVad::with_hangover_ms(DEFAULT_CAPTURE_RATE, CONVERSATION_HANGOVER_MS));
             let mut speech_started = !auto_endpoint;
             let mut end_emitted = false;
+            let mut saw_nonzero_pcm = false;
+            let mut consecutive_zero_bytes = 0usize;
+            let mut mic_silent_emitted = false;
             while let Some(chunk) = rx.recv().await {
                 if gen_ref.load(Ordering::SeqCst) != my_gen
                     || cap_gen_ref.load(Ordering::SeqCst) != my_cap_gen
@@ -792,6 +801,28 @@ impl VoiceController {
                     && cap_gen_ref.load(Ordering::SeqCst) == my_cap_gen
                 {
                     on_vad_event(state, reason);
+                }
+                if chunk_has_nonzero_pcm(&chunk[..take_len]) {
+                    saw_nonzero_pcm = true;
+                    consecutive_zero_bytes = 0;
+                    if mic_silent_emitted {
+                        mic_silent_emitted = false;
+                        if gen_ref.load(Ordering::SeqCst) == my_gen
+                            && cap_gen_ref.load(Ordering::SeqCst) == my_cap_gen
+                        {
+                            on_vad_event("mic_active", None);
+                        }
+                    }
+                } else if !saw_nonzero_pcm {
+                    consecutive_zero_bytes = consecutive_zero_bytes.saturating_add(take_len);
+                    if !mic_silent_emitted && consecutive_zero_bytes >= SILENT_MIC_BYTES {
+                        mic_silent_emitted = true;
+                        if gen_ref.load(Ordering::SeqCst) == my_gen
+                            && cap_gen_ref.load(Ordering::SeqCst) == my_cap_gen
+                        {
+                            on_vad_event("mic_silent", Some("zero_silence"));
+                        }
+                    }
                 }
                 #[cfg(target_os = "macos")]
                 if flush_preroll
@@ -2194,5 +2225,65 @@ mod tests {
         assert_eq!(got.len(), 2, "expected exactly speech_start + speech_end, got {got:?}");
         assert_eq!(got[1], ("speech_end", Some("hangover")));
         voice.stop_all();
+    }
+
+    #[tokio::test]
+    async fn live_zero_silence_emits_mic_silent_and_recovers_on_audio() {
+        let (session, _gov) = make_session();
+        let voice = VoiceController::new();
+        type VadLog = Arc<Mutex<Vec<(&'static str, Option<&'static str>)>>>;
+
+        let silence_100ms = vec![0u8; DEFAULT_CAPTURE_RATE as usize * 2 / 10];
+        let nonzero_50ms = tone_pcm(0.25, 50);
+
+        for auto_endpoint in [true, false] {
+            let events: VadLog = Arc::new(Mutex::new(Vec::new()));
+            let ev_cb = events.clone();
+            let (tx, rx) = tokio::sync::mpsc::channel(64);
+            voice.start_with_test_rx_options(
+                session.clone(),
+                rx,
+                auto_endpoint,
+                Arc::new(move |state, reason| {
+                    ev_cb.lock().push((state, reason));
+                }),
+            );
+
+            // Feed 2.6s of zero PCM — must emit mic_silent exactly once.
+            let mut sent = 0usize;
+            for _ in 0..26 {
+                sent += silence_100ms.len();
+                tx.send(silence_100ms.clone()).await.unwrap();
+            }
+            voice.wait_for_drained_bytes(sent).await;
+            assert_eq!(
+                events.lock().clone(),
+                vec![("mic_silent", Some("zero_silence"))],
+                "auto_endpoint={auto_endpoint}: expected single mic_silent event"
+            );
+
+            // Feeding non-zero PCM must clear with mic_active.
+            sent += nonzero_50ms.len();
+            tx.send(nonzero_50ms.clone()).await.unwrap();
+            voice.wait_for_drained_bytes(sent).await;
+            assert_eq!(
+                events.lock().clone(),
+                vec![("mic_silent", Some("zero_silence")), ("mic_active", None)],
+                "auto_endpoint={auto_endpoint}: expected mic_active recovery"
+            );
+
+            // Subsequent long silence after real audio must NOT re-emit mic_silent.
+            for _ in 0..26 {
+                sent += silence_100ms.len();
+                tx.send(silence_100ms.clone()).await.unwrap();
+            }
+            voice.wait_for_drained_bytes(sent).await;
+            assert_eq!(
+                events.lock().iter().filter(|(s, _)| *s == "mic_silent").count(),
+                1,
+                "auto_endpoint={auto_endpoint}: mic_silent must not re-fire after real audio"
+            );
+            voice.stop_all();
+        }
     }
 }

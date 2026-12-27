@@ -434,5 +434,9 @@
   "voiceCall.mute": "음성 응답 음소거",
   "voiceCall.unmute": "음성 응답 켜기",
   "voiceCall.interrupt": "중단하고 말하기 (Space)",
-  "voiceCall.resume": "듣기 재개 (Space)"
+  "voiceCall.resume": "듣기 재개 (Space)",
+  "voiceCall.muteMic": "마이크 음소거 (Space)",
+  "voiceCall.unmuteMic": "마이크 음소거 해제 (Space)",
+  "voiceCall.micMuted": "마이크 음소거됨 · 오브를 누르거나 Space로 재개",
+  "voiceCall.micSilent": "마이크 입력 없음 · 사운드 입력 확인"
 }
