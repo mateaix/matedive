@@ -36,6 +36,8 @@ use url::Url;
 const CLI_PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
 const CODEX_LOCKDOWN_TTL: Duration = Duration::from_secs(300);
 const CODEX_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(6);
+const CODEX_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
+const CODEX_REAPER_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_STDERR_BYTES: usize = 4096;
 const MAX_STDOUT_LINE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_MODEL_NAME_LEN: usize = 128;
@@ -1775,6 +1777,15 @@ fn parse_codex_app_server_message(msg: &Value) -> AppServerAction {
     }
 }
 
+fn is_codex_idle_expired(
+    closed: bool,
+    active_threads: usize,
+    elapsed: Duration,
+    ttl: Duration,
+) -> bool {
+    !closed && active_threads == 0 && elapsed >= ttl
+}
+
 struct CodexAppServerClient {
     stdin: Arc<tokio::sync::Mutex<tokio::process::ChildStdin>>,
     child: Arc<tokio::sync::Mutex<Child>>,
@@ -1782,6 +1793,7 @@ struct CodexAppServerClient {
     threads: Arc<parking_lot::Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>>,
     next_id: AtomicU64,
     closed: Arc<AtomicBool>,
+    last_used: parking_lot::Mutex<Instant>,
     sandbox: TempCliSandbox,
     stderr_tail: Arc<parking_lot::Mutex<String>>,
     _reader_task: tokio::task::JoinHandle<()>,
@@ -1789,6 +1801,19 @@ struct CodexAppServerClient {
 }
 
 impl CodexAppServerClient {
+    fn touch_used(&self) {
+        *self.last_used.lock() = Instant::now();
+    }
+
+    fn is_idle_expired(&self, now: Instant, ttl: Duration) -> bool {
+        let elapsed = now.saturating_duration_since(*self.last_used.lock());
+        is_codex_idle_expired(
+            self.closed.load(Ordering::SeqCst),
+            self.threads.lock().len(),
+            elapsed,
+            ttl,
+        )
+    }
     async fn send_json(&self, msg: &Value) -> Result<(), ProviderError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(ProviderError::Transient("Codex app-server is closed".to_string()));
@@ -1874,7 +1899,15 @@ impl CodexAppServerClient {
         let _ = child.wait().await;
     }
 
-    async fn start(bin: &Path, lockdown: &CodexLockdown) -> Result<Arc<Self>, AppServerErr> {
+    async fn start(
+        bin: &Path,
+        lockdown: &CodexLockdown,
+        start_gen: u64,
+        model_override: Option<&str>,
+    ) -> Result<Arc<Self>, AppServerErr> {
+        if CODEX_GENERATION.load(Ordering::SeqCst) != start_gen {
+            return Err(AppServerErr::Unavailable);
+        }
         let sandbox = TempCliSandbox::create().map_err(|_| AppServerErr::Unavailable)?;
         let args = lockdown.app_server_args();
         let mut cmd = Command::new(bin);
@@ -1963,11 +1996,28 @@ impl CodexAppServerClient {
             threads,
             next_id: AtomicU64::new(0),
             closed,
+            last_used: parking_lot::Mutex::new(Instant::now()),
             sandbox,
             stderr_tail,
             _reader_task: reader_task,
             _stderr_task: stderr_task,
         });
+
+        let start_id = CODEX_START_ID.fetch_add(1, Ordering::SeqCst) + 1;
+        codex_starting_clients().lock().insert(start_id, Arc::clone(&client));
+        // Ensure the in-flight client is unregistered on every exit path (including cancellation).
+        struct StartingGuard(u64);
+        impl Drop for StartingGuard {
+            fn drop(&mut self) {
+                codex_starting_clients().lock().remove(&self.0);
+            }
+        }
+        let _starting_guard = StartingGuard(start_id);
+
+        if CODEX_GENERATION.load(Ordering::SeqCst) != start_gen {
+            client.close().await;
+            return Err(AppServerErr::Unavailable);
+        }
 
         if client
             .request(
@@ -1988,6 +2038,10 @@ impl CodexAppServerClient {
             client.close().await;
             return Err(AppServerErr::Unavailable);
         }
+        if CODEX_GENERATION.load(Ordering::SeqCst) != start_gen {
+            client.close().await;
+            return Err(AppServerErr::Unavailable);
+        }
         let _ = client.send_json(&json!({ "method": "initialized" })).await;
 
         let acct = match client.request("account/read", json!({}), Duration::from_secs(20)).await {
@@ -1997,6 +2051,10 @@ impl CodexAppServerClient {
                 return Err(AppServerErr::Fatal(e));
             }
         };
+        if CODEX_GENERATION.load(Ordering::SeqCst) != start_gen {
+            client.close().await;
+            return Err(AppServerErr::Unavailable);
+        }
         if acct.get("account").is_none_or(Value::is_null) {
             client.close().await;
             return Err(AppServerErr::Fatal(ProviderError::Fatal(format!(
@@ -2056,6 +2114,43 @@ impl CodexAppServerClient {
                 "could not verify all Codex MCP server pages (too many pages)".to_string(),
             )));
         }
+
+        // Pre-warm the first ephemeral thread (zero token spend, no turn/start) so Turn 1
+        // skips Codex CLI's lazy model/config init penalty (~1.9s on cold start -> ~15ms warm).
+        if CODEX_GENERATION.load(Ordering::SeqCst) != start_gen {
+            client.close().await;
+            return Err(AppServerErr::Unavailable);
+        }
+        let mut warm_thread_params = json!({
+            "baseInstructions": "Warm-up probe.",
+            "sandbox": "read-only",
+            "approvalPolicy": "never",
+            "ephemeral": true,
+            "cwd": client.sandbox.dir().to_string_lossy(),
+            "config": { "web_search": "disabled" },
+            "serviceName": "matedive",
+        });
+        if let Some(m) = model_override {
+            warm_thread_params["model"] = json!(m);
+        }
+        match client.request("thread/start", warm_thread_params, Duration::from_secs(20)).await {
+            Ok(_)
+                if !client.closed.load(Ordering::SeqCst)
+                    && CODEX_GENERATION.load(Ordering::SeqCst) == start_gen =>
+            {
+                client.touch_used();
+            }
+            Err(e @ ProviderError::Fatal(_))
+                if CODEX_GENERATION.load(Ordering::SeqCst) == start_gen =>
+            {
+                client.close().await;
+                return Err(AppServerErr::Fatal(e));
+            }
+            Ok(_) | Err(_) => {
+                client.close().await;
+                return Err(AppServerErr::Unavailable);
+            }
+        }
         Ok(client)
     }
 
@@ -2066,6 +2161,7 @@ impl CodexAppServerClient {
         tuning: TuningProfile,
         timeout_secs: u64,
     ) -> Result<ProviderStream, ProviderError> {
+        self.touch_used();
         let mut sys_parts = Vec::new();
         let mut convo_parts = Vec::new();
         for m in &req.messages {
@@ -2151,6 +2247,7 @@ impl CodexAppServerClient {
         }
         impl Drop for TurnGuard {
             fn drop(&mut self) {
+                self.client.touch_used();
                 self.client.threads.lock().remove(&self.thread_id);
                 if !self.turn_completed
                     && !self.turn_id.is_empty()
@@ -2211,7 +2308,7 @@ impl CodexAppServerClient {
                             }
                             AppServerAction::Unauthorized(err) => {
                                 guard.terminated = true;
-                                // Leave turn_completed = false so TurnGuard interrupts, and kill client.
+                                // Kill and reap client immediately; close() sets closed = true so TurnGuard skips turn/interrupt.
                                 guard.client.close().await;
                                 return Some((
                                     Err(ProviderError::Fatal(err)),
@@ -2261,30 +2358,132 @@ fn codex_app_servers() -> &'static tokio::sync::Mutex<SharedCodexMap> {
     SERVERS.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
 }
 
-/// Gracefully stops and reaps all cached `codex app-server` subprocesses so their
+static CODEX_GENERATION: AtomicU64 = AtomicU64::new(0);
+static CODEX_START_ID: AtomicU64 = AtomicU64::new(0);
+static CODEX_REAPER_RUNNING: AtomicBool = AtomicBool::new(false);
+
+fn codex_starting_clients() -> &'static parking_lot::Mutex<HashMap<u64, Arc<CodexAppServerClient>>>
+{
+    static STARTING: OnceLock<parking_lot::Mutex<HashMap<u64, Arc<CodexAppServerClient>>>> =
+        OnceLock::new();
+    STARTING.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
+/// Synchronously advances the Codex app-server generation so any in-flight `warm()` or
+/// `start()` refuses to spawn or cache a subprocess after `keep_local` is enabled or exit begins.
+pub fn cancel_codex_app_servers() -> u64 {
+    CODEX_GENERATION.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+fn ensure_codex_idle_reaper() {
+    if CODEX_REAPER_RUNNING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        CODEX_REAPER_RUNNING.store(false, Ordering::SeqCst);
+        return;
+    };
+    handle.spawn(async {
+        loop {
+            tokio::time::sleep(CODEX_REAPER_INTERVAL).await;
+            let (to_close, stopped): (Vec<Arc<CodexAppServerClient>>, bool) = {
+                let mut map = codex_app_servers().lock().await;
+                let now = Instant::now();
+                let mut drained = Vec::new();
+                map.retain(|_, c| {
+                    let drop_it =
+                        c.closed.load(Ordering::SeqCst) || c.is_idle_expired(now, CODEX_IDLE_TTL);
+                    if drop_it {
+                        drained.push(Arc::clone(c));
+                    }
+                    !drop_it
+                });
+                let empty = map.is_empty();
+                if empty {
+                    CODEX_REAPER_RUNNING.store(false, Ordering::SeqCst);
+                }
+                (drained, empty)
+            };
+            for client in to_close {
+                client.close().await;
+            }
+            if stopped {
+                // Re-check under lock so a concurrent insert cannot be left without a reaper.
+                let map = codex_app_servers().lock().await;
+                if !map.is_empty()
+                    && CODEX_REAPER_RUNNING
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    continue;
+                }
+                break;
+            }
+        }
+    });
+}
+
+/// Gracefully stops and reaps all cached AND in-flight `codex app-server` subprocesses so their
 /// `0o700` temp sandboxes and child processes exit cleanly (e.g. on `keep_local` or app exit).
 pub async fn shutdown_codex_app_servers() {
-    let clients: Vec<Arc<CodexAppServerClient>> = {
+    cancel_codex_app_servers();
+    // Kill any in-flight starters immediately without waiting on handshake locks.
+    let mut to_close: Vec<Arc<CodexAppServerClient>> =
+        codex_starting_clients().lock().drain().map(|(_, c)| c).collect();
+    {
         let mut map = codex_app_servers().lock().await;
-        map.drain().map(|(_, c)| c).collect()
-    };
-    for client in clients {
+        to_close.extend(map.drain().map(|(_, c)| c));
+    }
+    for client in to_close {
         client.close().await;
     }
 }
 
 async fn get_or_start_codex_app_server(
     bin: &Path,
+    expected_gen: u64,
+    model_override: Option<&str>,
 ) -> Result<Arc<CodexAppServerClient>, AppServerErr> {
+    if CODEX_GENERATION.load(Ordering::SeqCst) != expected_gen {
+        return Err(AppServerErr::Unavailable);
+    }
     let lockdown = discover_codex_lockdown_strict_mcp(bin).await.map_err(AppServerErr::Fatal)?;
+    if CODEX_GENERATION.load(Ordering::SeqCst) != expected_gen {
+        return Err(AppServerErr::Unavailable);
+    }
     let key = (bin.to_path_buf(), lockdown.app_server_args());
+    {
+        let mut map = codex_app_servers().lock().await;
+        map.retain(|_, c| !c.closed.load(Ordering::SeqCst));
+        if let Some(existing) = map.get(&key) {
+            existing.touch_used();
+            return Ok(Arc::clone(existing));
+        }
+    }
+    // Release map lock during slow start handshake so shutdown/exit never blocks behind it.
+    let client = CodexAppServerClient::start(bin, &lockdown, expected_gen, model_override).await?;
     let mut map = codex_app_servers().lock().await;
     map.retain(|_, c| !c.closed.load(Ordering::SeqCst));
-    if let Some(existing) = map.get(&key) {
-        return Ok(Arc::clone(existing));
+    if CODEX_GENERATION.load(Ordering::SeqCst) != expected_gen
+        || client.closed.load(Ordering::SeqCst)
+    {
+        drop(map);
+        client.close().await;
+        return Err(AppServerErr::Unavailable);
     }
-    let client = CodexAppServerClient::start(bin, &lockdown).await?;
+    if let Some(existing) = map.get(&key) {
+        existing.touch_used();
+        let existing = Arc::clone(existing);
+        drop(map);
+        client.close().await;
+        return Ok(existing);
+    }
     map.insert(key, Arc::clone(&client));
+    drop(map);
+    ensure_codex_idle_reaper();
     Ok(client)
 }
 
@@ -2349,12 +2548,16 @@ impl Provider for CliProvider {
         if self.tool != CliTool::Codex {
             return;
         }
+        let gen_at_entry = CODEX_GENERATION.load(Ordering::SeqCst);
         if let Some(bin) = resolve_cli_binary_async(CliTool::Codex).await {
-            let _ = get_or_start_codex_app_server(&bin).await;
+            let _ =
+                get_or_start_codex_app_server(&bin, gen_at_entry, self.model_override.as_deref())
+                    .await;
         }
     }
 
     async fn stream(&self, req: StreamRequest) -> Result<ProviderStream, ProviderError> {
+        let gen_at_entry = CODEX_GENERATION.load(Ordering::SeqCst);
         let bin = resolve_cli_binary_async(self.tool).await.ok_or_else(|| {
             ProviderError::Fatal(format!(
                 "{} is not installed. {}",
@@ -2365,7 +2568,9 @@ impl Provider for CliProvider {
         let tool = self.tool;
         let mut codex_exec_lockdown: Option<Vec<String>> = None;
         if tool == CliTool::Codex {
-            match get_or_start_codex_app_server(&bin).await {
+            match get_or_start_codex_app_server(&bin, gen_at_entry, self.model_override.as_deref())
+                .await
+            {
                 Ok(client) => {
                     match client
                         .stream_turn(
@@ -3209,5 +3414,15 @@ mod tests {
                 .unwrap(),
             vec![StreamChunk::Done { truncated: false }]
         );
+    }
+
+    #[test]
+    fn codex_idle_expiry_guards_active_and_closed_clients() {
+        let ttl = Duration::from_secs(900);
+        assert!(!is_codex_idle_expired(false, 1, Duration::from_secs(1200), ttl));
+        assert!(!is_codex_idle_expired(false, 0, Duration::from_secs(899), ttl));
+        assert!(is_codex_idle_expired(false, 0, Duration::from_secs(900), ttl));
+        assert!(is_codex_idle_expired(false, 0, Duration::from_secs(1200), ttl));
+        assert!(!is_codex_idle_expired(true, 0, Duration::from_secs(1200), ttl));
     }
 }

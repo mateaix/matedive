@@ -783,8 +783,54 @@ pub(crate) fn maybe_warm_provider(session: &Arc<Session>, provider: Arc<dyn Prov
         {
             return;
         }
+        // Re-check egress after awaiting governance policy to close TOCTOU with set_keep_local(true).
+        if sess
+            .check_egress_with_offline(
+                provider.name(),
+                provider.endpoint_url(),
+                provider.is_offline(),
+            )
+            .is_err()
+        {
+            return;
+        }
         provider.warm().await;
     });
+}
+
+/// Debounced re-warm helper called when the assistant HUD is shown or focused so a
+/// transient boot-time failure (e.g. proxy not ready yet) or 15m idle reap recovers automatically.
+pub(crate) fn maybe_warm_current_provider(app: &AppHandle) {
+    const WARM_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(10);
+    static LAST_WARM_ATTEMPT: std::sync::OnceLock<Mutex<Option<std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let Some(provider) = state.provider.lock().clone() else {
+        return;
+    };
+    // Check egress BEFORE stamping debounce so turning off keep_local recovers immediately.
+    if state
+        .session
+        .check_egress_with_offline(provider.name(), provider.endpoint_url(), provider.is_offline())
+        .is_err()
+    {
+        return;
+    }
+    let should_run = {
+        let mut last = LAST_WARM_ATTEMPT.get_or_init(|| Mutex::new(None)).lock();
+        let now = std::time::Instant::now();
+        if last.is_none_or(|prev| now.saturating_duration_since(prev) >= WARM_DEBOUNCE) {
+            *last = Some(now);
+            true
+        } else {
+            false
+        }
+    };
+    if should_run {
+        maybe_warm_provider(&state.session, provider);
+    }
 }
 
 #[tauri::command]
@@ -796,6 +842,8 @@ fn set_keep_local(
     require_window(&window, "main")?;
     state.session.set_keep_local(enabled);
     if enabled {
+        // Bump generation synchronously so any concurrent warm()/start() cannot spawn or cache.
+        dive_model::cancel_codex_app_servers();
         state.live.stop_if_non_loopback();
         tauri::async_runtime::spawn(async {
             dive_model::shutdown_codex_app_servers().await;
@@ -3704,12 +3752,17 @@ pub fn run() {
         .run(|app, event| match event {
             tauri::RunEvent::Ready => branding::sync(app),
             tauri::RunEvent::Exit => {
-                tauri::async_runtime::block_on(dive_model::shutdown_codex_app_servers());
+                tauri::async_runtime::block_on(async {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        dive_model::shutdown_codex_app_servers(),
+                    )
+                    .await;
+                });
             }
             #[cfg(target_os = "macos")]
-            // The overlay is always visible, so macOS's has_visible_windows flag
-            // cannot represent the assistant. Use the main-window toggle shared
-            // with the tray and shortcut, including minimized-window restoration.
+            // The overlay is hidden when idle and does not represent the assistant.
+            // Use the main-window toggle shared with the tray and shortcut.
             tauri::RunEvent::Reopen { .. } => tray::toggle_assistant(app),
             tauri::RunEvent::WindowEvent { label, event, .. } if label == "main" => match event {
                 tauri::WindowEvent::CloseRequested { api, .. } => {
@@ -3741,6 +3794,7 @@ pub fn run() {
                 tauri::WindowEvent::Focused(true) => {
                     sync_hud_window_state(app);
                     branding::sync(app);
+                    maybe_warm_current_provider(app);
                 }
                 tauri::WindowEvent::Destroyed => {
                     if let Some(state) = app.try_state::<AppState>() {

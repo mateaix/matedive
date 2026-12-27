@@ -131,6 +131,40 @@ pub unsafe fn configure_assistant_nswindow(
     Ok(())
 }
 
+/// Shows or hides the transparent overlay `NSWindow` without activating MateDive or
+/// stealing keyboard focus (`orderFrontRegardless` / `orderOut`).
+///
+/// # Safety
+/// Caller must pass a valid live Objective-C `NSWindow*` pointer (or null, which returns `Err`).
+#[cfg(target_os = "macos")]
+pub unsafe fn set_overlay_nswindow_visible(
+    ns_window_ptr: *mut std::ffi::c_void,
+    visible: bool,
+) -> Result<(), String> {
+    use objc2::{ClassType, MainThreadMarker, runtime::AnyObject};
+    use objc2_app_kit::NSWindow;
+
+    let _mtm =
+        MainThreadMarker::new().ok_or("set_overlay_nswindow_visible must run on main thread")?;
+    if ns_window_ptr.is_null() {
+        return Err("null NSWindow pointer".to_string());
+    }
+    let obj = unsafe { &*(ns_window_ptr as *const AnyObject) };
+    let sel = if visible { objc2::sel!(orderFrontRegardless) } else { objc2::sel!(orderOut:) };
+    if !obj.class().responds_to(sel)
+        || !unsafe { objc2::msg_send![obj, isKindOfClass: NSWindow::class()] }
+    {
+        return Err("pointer is not an NSWindow instance".to_string());
+    }
+    let window = unsafe { &*(ns_window_ptr as *const NSWindow) };
+    if visible {
+        window.orderFrontRegardless();
+    } else {
+        window.orderOut(None);
+    }
+    Ok(())
+}
+
 /// Returns the display whose Quartz point bounds contain `pt`, ignoring non-finite coordinates.
 pub fn display_containing_point(
     displays: &[DisplayGeometry],
@@ -445,6 +479,20 @@ mod dock_icon_tests {
     fn configure_assistant_nswindow_fails_closed_off_main_thread_or_null() {
         let error = std::thread::spawn(|| unsafe {
             super::configure_assistant_nswindow(std::ptr::null_mut())
+        })
+        .join()
+        .expect("worker panicked")
+        .expect_err("background or null call must fail closed");
+        assert!(
+            error.contains("main thread") || error.contains("null"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn set_overlay_nswindow_visible_fails_closed_off_main_thread_or_null() {
+        let error = std::thread::spawn(|| unsafe {
+            super::set_overlay_nswindow_visible(std::ptr::null_mut(), true)
         })
         .join()
         .expect("worker panicked")

@@ -383,18 +383,25 @@ export function OverlayStage() {
       const canvas = canvasRef.current;
       const cur = snapRef.current;
       if (canvas) {
-        const dpr = window.devicePixelRatio || 1;
-        const w = window.innerWidth;
-        const h = window.innerHeight;
-        if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-          canvas.width = Math.round(w * dpr);
-          canvas.height = Math.round(h * dpr);
-        }
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-          ctx.clearRect(0, 0, w, h);
-          if (cur.visible) {
+        const needsCanvas =
+          cur.visible && (cur.annotations.length > 0 || shouldDrawBuddyCursor(cur));
+        if (!needsCanvas) {
+          if (canvas.width !== 0 || canvas.height !== 0) {
+            canvas.width = 0;
+            canvas.height = 0;
+          }
+        } else {
+          const dpr = window.devicePixelRatio || 1;
+          const w = window.innerWidth;
+          const h = window.innerHeight;
+          if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+            canvas.width = Math.round(w * dpr);
+            canvas.height = Math.round(h * dpr);
+          }
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+            ctx.clearRect(0, 0, w, h);
             for (const item of cur.annotations) {
               drawAnnotation(ctx, item, reducedMotion);
             }
@@ -475,6 +482,16 @@ export function OverlayStage() {
       void listen<OverlaySnapshot>('overlay://snapshot', (ev) => {
         if (cancelled) return;
         snapRef.current = ev.payload;
+        const canvas = canvasRef.current;
+        if (canvas) {
+          const needsCanvas =
+            ev.payload.visible &&
+            (ev.payload.annotations.length > 0 || shouldDrawBuddyCursor(ev.payload));
+          if (!needsCanvas && (canvas.width !== 0 || canvas.height !== 0)) {
+            canvas.width = 0;
+            canvas.height = 0;
+          }
+        }
         setSnap(ev.payload);
       }).then((fn) => {
         if (cancelled) {

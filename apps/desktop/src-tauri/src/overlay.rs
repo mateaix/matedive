@@ -29,6 +29,20 @@ pub struct OverlaySnapshot {
     pub subtitle: Option<SubtitleSnapshot>,
 }
 
+impl OverlaySnapshot {
+    /// Returns `true` only when the full-screen overlay window has visible content to display.
+    /// Mirrors `shouldDrawBuddyCursor` on the frontend (`spatial_active` gates buddy visuals)
+    /// so the transparent overlay window hides and releases its Retina canvas whenever idle.
+    pub fn has_visual_content(&self) -> bool {
+        self.visible
+            && (self.spatial_active
+                || !self.annotations.is_empty()
+                || self.confirm.is_some()
+                || self.chord_toast.is_some()
+                || self.subtitle.is_some())
+    }
+}
+
 struct OverlayInner {
     visible: bool,
     spatial_active: bool,
@@ -59,6 +73,7 @@ pub struct OverlayController {
     inner: Mutex<OverlayInner>,
     wake: Notify,
     ignore_cursor: std::sync::atomic::AtomicBool,
+    window_shown: std::sync::atomic::AtomicBool,
 }
 
 impl Default for OverlayController {
@@ -85,6 +100,7 @@ impl OverlayController {
             }),
             wake: Notify::new(),
             ignore_cursor: std::sync::atomic::AtomicBool::new(true),
+            window_shown: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -198,6 +214,15 @@ impl OverlayController {
             && s.confirm.is_none()
         {
             s.spatial_active = false;
+        }
+        if !s.visible
+            || (!s.spatial_active
+                && s.board.items().is_empty()
+                && s.confirm.is_none()
+                && s.chord_toast.snapshot().is_none()
+                && s.subtitle.snapshot().is_none())
+        {
+            s.interactive_rects.clear();
         }
         let buddy_settled = prev_state != buddy.state
             || (prev_has_bubble && buddy.bubble.is_none())
@@ -341,6 +366,14 @@ impl OverlayController {
 
     pub fn set_ignore_cursor_state(&self, ignore: bool) -> bool {
         self.ignore_cursor.swap(ignore, std::sync::atomic::Ordering::SeqCst) != ignore
+    }
+
+    pub fn set_window_shown_state(&self, shown: bool) -> bool {
+        self.window_shown.swap(shown, std::sync::atomic::Ordering::SeqCst) != shown
+    }
+
+    pub fn is_window_shown(&self) -> bool {
+        self.window_shown.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn reset_ignore_cursor_state(&self) {
@@ -715,8 +748,45 @@ pub fn reset_click_through(app: &AppHandle) {
     }
 }
 
+/// Shows or hides the overlay window only on state transitions, reading the latest
+/// atomic state on the main thread so queued dispatches can never invert ordering.
+pub fn sync_overlay_window_visibility(
+    app: &AppHandle,
+    controller: &OverlayController,
+    want_visible: bool,
+) {
+    if !controller.set_window_shown_state(want_visible) {
+        return;
+    }
+    let app_handle = app.clone();
+    let dispatch = app.run_on_main_thread(move || {
+        let Some(win) = app_handle.get_webview_window("overlay") else {
+            return;
+        };
+        let latest = app_handle
+            .try_state::<crate::AppState>()
+            .map(|st| st.overlay.is_window_shown())
+            .unwrap_or(want_visible);
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(ptr) = win.ns_window() {
+                let _ = unsafe { dive_macos::window::set_overlay_nswindow_visible(ptr, latest) };
+                return;
+            }
+        }
+        if latest {
+            let _ = win.show();
+        } else {
+            let _ = win.hide();
+        }
+    });
+    if dispatch.is_err() {
+        controller.window_shown.store(!want_visible, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Configures the transparent overlay window (click-through, all spaces), sizes it to the
-/// primary display, and shows it only after configuration finishes (no startup click flash).
+/// primary display, and keeps it hidden until visual content arrives so idle memory stays low.
 pub fn configure_overlay_window(app: &AppHandle, controller: &OverlayController) {
     let Some(win) = app.get_webview_window("overlay") else {
         return;
@@ -748,7 +818,20 @@ pub fn configure_overlay_window(app: &AppHandle, controller: &OverlayController)
         let _ = win.set_position(LogicalPosition::new(0.0, 0.0));
         let _ = win.set_size(LogicalSize::new(1280.0, 800.0));
     }
-    let _ = win.show();
+    let want_visible = controller.snapshot().has_visual_content();
+    controller.window_shown.store(want_visible, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(ptr) = win.ns_window() {
+            let _ = unsafe { dive_macos::window::set_overlay_nswindow_visible(ptr, want_visible) };
+            return;
+        }
+    }
+    if want_visible {
+        let _ = win.show();
+    } else {
+        let _ = win.hide();
+    }
 }
 
 /// Repositions and resizes the overlay window when the active display changes.
@@ -898,9 +981,15 @@ pub fn spawn_overlay_loop(app: AppHandle, controller: Arc<OverlayController>) {
                 let dt = now.saturating_duration_since(last).as_secs_f64().clamp(0.001, 0.05);
                 last = now;
                 let (snap, keep_ticking, should_emit) = controller.step(dt);
+                let has_content = snap.has_visual_content();
+                if has_content {
+                    sync_overlay_window_visibility(&app, &controller, true);
+                }
+                let mut emitted_this_tick = false;
                 if first_after_wake || should_emit {
                     let _ = app.emit(OVERLAY_EVENT, &snap);
                     first_after_wake = false;
+                    emitted_this_tick = true;
                 }
                 #[cfg(target_os = "macos")]
                 {
@@ -928,6 +1017,16 @@ pub fn spawn_overlay_loop(app: AppHandle, controller: Arc<OverlayController>) {
                         let _ = app.run_on_main_thread(move || {
                             reset_click_through(&app_handle);
                         });
+                    }
+                    if !has_content {
+                        if !emitted_this_tick {
+                            let _ = app.emit(OVERLAY_EVENT, &snap);
+                        }
+                        // Give WKWebView ~2 frames to clear & shrink its Retina canvas before hiding.
+                        tokio::time::sleep(Duration::from_millis(32)).await;
+                        if !controller.snapshot().has_visual_content() {
+                            sync_overlay_window_visibility(&app, &controller, false);
+                        }
                     }
                     break;
                 }
@@ -1177,5 +1276,58 @@ mod tests {
             last = ctrl.step(0.05).0;
         }
         assert!(last.buddy.scroll_cue.is_none());
+    }
+
+    #[test]
+    fn overlay_snapshot_has_visual_content_tracks_all_layers_and_visibility() {
+        let ctrl = OverlayController::new();
+        assert!(!ctrl.snapshot().has_visual_content());
+
+        ctrl.fly_to(Point::new(200.0, 200.0), false);
+        assert!(ctrl.snapshot().has_visual_content());
+        ctrl.set_state(BuddyVisualState::Idle, None);
+        assert!(!ctrl.snapshot().has_visual_content());
+
+        ctrl.set_state(BuddyVisualState::Idle, Some("hello".into()));
+        // Non-spatial Idle + bubble is not drawn by OverlayStage (`shouldDrawBuddyCursor` gates on spatial_active).
+        assert!(!ctrl.snapshot().has_visual_content());
+        ctrl.dismiss_idle_cursor();
+        assert!(!ctrl.snapshot().has_visual_content());
+
+        let cmd = DrawCommand {
+            shape: DrawShape::Box,
+            target_rect: Some(Rect::new(10.0, 10.0, 60.0, 40.0)),
+            from: None,
+            to: None,
+            element: None,
+            step_number: None,
+            text: None,
+            color: None,
+            keep: true,
+        };
+        assert!(ctrl.add_annotation(cmd, &[]).is_ok());
+        assert!(ctrl.snapshot().has_visual_content());
+        assert!(!ctrl.toggle_visible());
+        assert!(!ctrl.snapshot().has_visual_content());
+        assert!(ctrl.toggle_visible());
+        assert!(ctrl.snapshot().has_visual_content());
+        ctrl.clear_annotations();
+        assert!(!ctrl.snapshot().has_visual_content());
+
+        let _ = ctrl.request_confirm("Check".into(), 10).unwrap();
+        assert!(ctrl.snapshot().has_visual_content());
+        ctrl.cancel_confirm("Done");
+        ctrl.dismiss_idle_cursor();
+        assert!(!ctrl.snapshot().has_visual_content());
+
+        ctrl.show_chord_toast("⌘K");
+        assert!(ctrl.snapshot().has_visual_content());
+        ctrl.clear_chord_toast();
+        assert!(!ctrl.snapshot().has_visual_content());
+
+        ctrl.show_subtitle("Working on it", false);
+        assert!(ctrl.snapshot().has_visual_content());
+        ctrl.clear_subtitle();
+        assert!(!ctrl.snapshot().has_visual_content());
     }
 }

@@ -13,6 +13,7 @@ pub fn show_assistant(app: &AppHandle) -> tauri::Result<()> {
         win.set_focus()?;
         crate::sync_hud_window_state(app);
         branding::sync(app);
+        crate::maybe_warm_current_provider(app);
     }
     Ok(())
 }
@@ -146,13 +147,12 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 }
                 "toggle_overlay" => {
                     let visible = state.overlay.toggle_visible();
-                    if let Some(win) = app.get_webview_window("overlay") {
-                        if visible {
-                            let _ = win.show();
-                        } else {
-                            let _ = win.hide();
-                        }
-                    }
+                    let want_window = visible && state.overlay.snapshot().has_visual_content();
+                    crate::overlay::sync_overlay_window_visibility(
+                        app,
+                        &state.overlay,
+                        want_window,
+                    );
                 }
                 "clear_annotations" => {
                     state.overlay.clear_annotations();

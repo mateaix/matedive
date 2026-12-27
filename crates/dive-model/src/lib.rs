@@ -21,7 +21,8 @@ pub use catalog::{
     validate_env_var_name, validate_profile_id,
 };
 pub use cli::{
-    CliProvider, CliTool, CliToolDiscovery, discover_local_clis, shutdown_codex_app_servers,
+    CliProvider, CliTool, CliToolDiscovery, cancel_codex_app_servers, discover_local_clis,
+    shutdown_codex_app_servers,
 };
 pub use config::{
     ProviderConfig, ProviderKind, RedactedSecret, TuningProfile, build_provider, scrub_secret,
