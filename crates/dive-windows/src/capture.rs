@@ -4,11 +4,23 @@ use dive_capture::is_password_manager_window;
 use dive_protocol::Rect;
 use serde::{Deserialize, Serialize};
 
+/// Cross-platform descriptor for an enumerable visible top-level Win32 window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WinTargetWindow {
+    pub window_id: u32,
+    pub pid: u32,
+    pub owner_name: String,
+    pub title: String,
+    pub bounds: Rect,
+    pub layer: i32,
+}
+
 /// Pure metadata for a top-level Win32 window in front-to-back z-order (`EnumWindows`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct WinWindowMeta {
     pub visible: bool,
     pub iconic: bool,
+    pub cloaked: bool,
     pub see_through: bool,
     pub excluded_from_capture: bool,
     pub process_name: String,
@@ -25,7 +37,7 @@ pub struct WinWindowMeta {
 pub fn visible_password_manager_rects_px(front_to_back: &[WinWindowMeta]) -> Vec<Rect> {
     let mut out = Vec::new();
     let mut above = Vec::new();
-    for w in front_to_back.iter().filter(|w| w.visible && !w.iconic) {
+    for w in front_to_back.iter().filter(|w| w.visible && !w.iconic && !w.cloaked) {
         let is_vault = is_password_manager_window(None, Some(&w.process_name), Some(&w.title));
         if is_vault {
             out.extend(dive_capture::visible_parts(w.bounds_px, &above));
@@ -38,6 +50,44 @@ pub fn visible_password_manager_rects_px(front_to_back: &[WinWindowMeta]) -> Vec
         }
     }
     out
+}
+
+/// Maps a validated canonical display name into a real Win32 `ShellExecuteW` launch target.
+/// Callers MUST run `dive_protocol::links::validate_open_target` before calling this helper.
+pub fn resolve_windows_shell_target(validated: &str) -> &str {
+    let lower = validated.trim().to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+    {
+        return validated;
+    }
+    match lower.as_str() {
+        "settings" | "system settings" => "ms-settings:",
+        "file explorer" | "explorer" => "explorer.exe",
+        "calculator" | "calc" => "calc.exe",
+        "notepad" => "notepad.exe",
+        "terminal" | "windows terminal" => "wt.exe",
+        "google chrome" | "chrome" => "chrome.exe",
+        "microsoft edge" | "edge" => "msedge.exe",
+        "firefox" | "mozilla firefox" => "firefox.exe",
+        "brave browser" | "brave" => "brave.exe",
+        "visual studio code" | "vscode" | "vs code" => "code",
+        "microsoft word" => "winword.exe",
+        "microsoft excel" => "excel.exe",
+        "microsoft powerpoint" => "powerpnt.exe",
+        "microsoft outlook" => "outlook.exe",
+        "microsoft teams" => "ms-teams:",
+        "wechat" => "WeChat.exe",
+        "slack" => "slack.exe",
+        "discord" => "discord.exe",
+        "telegram" => "Telegram.exe",
+        "spotify" => "spotify.exe",
+        "zoom" => "Zoom.exe",
+        "notion" => "Notion.exe",
+        "obsidian" => "Obsidian.exe",
+        "figma" => "Figma.exe",
+        "docker" | "docker desktop" => "Docker Desktop.exe",
+        _ => validated,
+    }
 }
 
 /// Minimum deadline reserved for the legacy GDI fallback so modern WGC timeouts never starve it.
@@ -102,11 +152,12 @@ mod tests {
     }
 
     #[test]
-    fn visible_password_manager_rects_respects_layered_and_excluded_covers() {
+    fn visible_password_manager_rects_respects_layered_cloaked_and_excluded_covers() {
         let windows = vec![
             WinWindowMeta {
                 visible: true,
                 iconic: false,
+                cloaked: false,
                 see_through: true,
                 excluded_from_capture: false,
                 process_name: "overlay.exe".into(),
@@ -117,6 +168,7 @@ mod tests {
             WinWindowMeta {
                 visible: true,
                 iconic: false,
+                cloaked: false,
                 see_through: false,
                 excluded_from_capture: true,
                 process_name: "matedive.exe".into(),
@@ -127,6 +179,29 @@ mod tests {
             WinWindowMeta {
                 visible: true,
                 iconic: false,
+                cloaked: true,
+                see_through: false,
+                excluded_from_capture: false,
+                process_name: "hidden-cover.exe".into(),
+                title: "Virtual Desktop Cover".into(),
+                bounds_px: Rect::new(0.0, 0.0, 800.0, 600.0),
+                cover_bounds_px: Some(Rect::new(0.0, 0.0, 800.0, 600.0)),
+            },
+            WinWindowMeta {
+                visible: true,
+                iconic: false,
+                cloaked: true,
+                see_through: false,
+                excluded_from_capture: false,
+                process_name: "1password.exe".into(),
+                title: "1Password".into(),
+                bounds_px: Rect::new(20.0, 20.0, 300.0, 200.0),
+                cover_bounds_px: None,
+            },
+            WinWindowMeta {
+                visible: true,
+                iconic: false,
+                cloaked: false,
                 see_through: false,
                 excluded_from_capture: false,
                 process_name: "explorer.exe".into(),
@@ -139,5 +214,29 @@ mod tests {
             visible_password_manager_rects_px(&windows),
             vec![Rect::new(100.0, 100.0, 400.0, 300.0)]
         );
+    }
+
+    #[test]
+    fn resolves_windows_shell_launch_targets() {
+        assert_eq!(resolve_windows_shell_target("Settings"), "ms-settings:");
+        assert_eq!(resolve_windows_shell_target("System Settings"), "ms-settings:");
+        assert_eq!(resolve_windows_shell_target("File Explorer"), "explorer.exe");
+        assert_eq!(resolve_windows_shell_target("Calculator"), "calc.exe");
+        assert_eq!(resolve_windows_shell_target("Notepad"), "notepad.exe");
+        assert_eq!(resolve_windows_shell_target("terminal"), "wt.exe");
+        assert_eq!(resolve_windows_shell_target("Google Chrome"), "chrome.exe");
+        assert_eq!(resolve_windows_shell_target("Microsoft Edge"), "msedge.exe");
+        assert_eq!(resolve_windows_shell_target("Visual Studio Code"), "code");
+        assert_eq!(resolve_windows_shell_target("Microsoft Teams"), "ms-teams:");
+        assert_eq!(resolve_windows_shell_target("WeChat"), "WeChat.exe");
+        assert_eq!(
+            resolve_windows_shell_target("https://example.com/docs"),
+            "https://example.com/docs"
+        );
+        assert_eq!(
+            resolve_windows_shell_target("mailto:dev@example.com"),
+            "mailto:dev@example.com"
+        );
+        assert_eq!(resolve_windows_shell_target("MyCustomApp"), "MyCustomApp");
     }
 }

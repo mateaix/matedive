@@ -51,6 +51,7 @@
   "command.errDriveConsent": "El modo Control está bloqueado. Activa «Permitir modo Control» en Espacio (o revisa la política) antes de ejecutar acciones reales.",
   "command.errGuideReadOnly": "El modo Guía es de solo lectura. Cambia a Segundo plano o Control para abrir aplicaciones o interactuar.",
   "command.errOpenAppFailed": "No se pudo abrir la aplicación solicitada. Comprueba que esté instalada y que el nombre sea correcto.",
+  "command.errWindowsUipi": "UIPI de Windows bloqueó la entrada a una ventana con privilegios de administrador. Reinicia MateDive como administrador o interactúa con esa ventana manualmente.",
   "command.errProviderUnreachable": "No se pudo conectar con el servicio de modelo (conexión rechazada, tiempo agotado o error de autenticación). Verifica el motor y los ajustes.",
   "command.dryRunSimulated": "Vista previa de simulación (no ejecutado): {summary}. Cambia a modo Control autorizado o vincula una ventana en Segundo plano para ejecutarlo.",
   "command.instantCompleted": "Completado mediante comando local instantáneo: {summary}",

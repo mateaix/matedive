@@ -134,7 +134,9 @@ pub fn has_default_mic() -> bool {
     cpal::default_host().default_input_device().is_some()
 }
 
-/// Linear PCM16 little-endian mono resampler guarding zero rates and odd byte lengths.
+/// PCM16 little-endian mono resampler with triangle-weighted (Bartlett) anti-aliasing
+/// when downsampling (e.g. Windows WASAPI 48 kHz -> 16 kHz) and linear interpolation when
+/// upsampling. Guards zero rates and odd byte lengths.
 pub fn resample_pcm16_mono(pcm: &[u8], src_rate: u32, dst_rate: u32) -> Vec<u8> {
     if src_rate == dst_rate || pcm.len() < 2 || src_rate == 0 || dst_rate == 0 {
         return pcm[..(pcm.len() & !1)].to_vec();
@@ -143,15 +145,38 @@ pub fn resample_pcm16_mono(pcm: &[u8], src_rate: u32, dst_rate: u32) -> Vec<u8> 
         pcm.as_chunks::<2>().0.iter().map(|&c| i16::from_le_bytes(c) as f32).collect();
     let dst_len = ((src_samples.len() as u64 * dst_rate as u64) / src_rate as u64)
         .min(MAX_RESAMPLED_SAMPLES as u64) as usize;
+    let ratio = src_rate as f64 / dst_rate as f64;
     let mut out = Vec::with_capacity(dst_len * 2);
-    for i in 0..dst_len {
-        let pos = (i as f64 * src_rate as f64) / dst_rate as f64;
-        let idx = pos.floor() as usize;
-        let frac = pos - idx as f64;
-        let s0 = src_samples.get(idx).copied().unwrap_or(0.0);
-        let s1 = src_samples.get(idx + 1).copied().unwrap_or(s0);
-        let val = (s0 as f64 + (s1 - s0) as f64 * frac).clamp(-32768.0, 32767.0).round() as i16;
-        out.extend_from_slice(&val.to_le_bytes());
+    if src_rate > dst_rate {
+        let len = src_samples.len();
+        for i in 0..dst_len {
+            let center = i as f64 * ratio;
+            let start = (center - ratio).floor().max(0.0) as usize;
+            let end = ((center + ratio).ceil() as usize).min(len.saturating_sub(1));
+            let mut acc = 0.0f64;
+            let mut w_sum = 0.0f64;
+            for (j, &s) in src_samples.iter().enumerate().take(end + 1).skip(start) {
+                let dist = (j as f64 - center).abs();
+                let w = 1.0 - dist / ratio;
+                if w > 0.0 {
+                    acc += s as f64 * w;
+                    w_sum += w;
+                }
+            }
+            let sample = if w_sum > 0.0 { acc / w_sum } else { 0.0 };
+            let val = sample.clamp(-32768.0, 32767.0).round() as i16;
+            out.extend_from_slice(&val.to_le_bytes());
+        }
+    } else {
+        for i in 0..dst_len {
+            let pos = i as f64 * ratio;
+            let idx = pos.floor() as usize;
+            let frac = pos - idx as f64;
+            let s0 = src_samples.get(idx).copied().unwrap_or(0.0);
+            let s1 = src_samples.get(idx + 1).copied().unwrap_or(s0);
+            let val = (s0 as f64 + (s1 - s0) as f64 * frac).clamp(-32768.0, 32767.0).round() as i16;
+            out.extend_from_slice(&val.to_le_bytes());
+        }
     }
     out
 }
@@ -179,19 +204,29 @@ pub fn encode_wav_pcm16(pcm16_le: &[u8], sample_rate: u32) -> Vec<u8> {
     wav
 }
 
-/// Stateful streaming linear resampler preserving phase and boundary sample across CoreAudio
+/// Stateful streaming resampler preserving phase and boundary samples across CoreAudio/WASAPI
 /// callbacks so chunked capture (e.g. 48 kHz / 44.1 kHz -> 16 kHz) has zero drift or clicks.
+/// Uses triangle-weighted (Bartlett) anti-aliasing when downsampling to match `resample_pcm16_mono`.
 #[derive(Debug, Clone)]
 pub struct StreamingResampler {
     src_rate: u32,
     dst_rate: u32,
     phase: f64,
     prev_sample: Option<f32>,
+    history: Vec<f32>,
+    history_start: f64,
 }
 
 impl StreamingResampler {
     pub fn new(src_rate: u32, dst_rate: u32) -> Self {
-        Self { src_rate, dst_rate, phase: 0.0, prev_sample: None }
+        Self {
+            src_rate,
+            dst_rate,
+            phase: 0.0,
+            prev_sample: None,
+            history: Vec::new(),
+            history_start: 0.0,
+        }
     }
 
     pub fn push_f32(&mut self, samples: &[f32], out: &mut Vec<u8>) {
@@ -212,6 +247,60 @@ impl StreamingResampler {
             return;
         }
         let step = self.src_rate as f64 / self.dst_rate as f64;
+        if self.src_rate > self.dst_rate {
+            self.history.reserve(samples.len());
+            for &raw in samples {
+                let s = if raw.is_finite() { raw.clamp(-1.0, 1.0) } else { 0.0 };
+                self.history.push(s);
+            }
+            let total_end = self.history_start + self.history.len() as f64;
+            let ready_limit = total_end - (step - 1.0);
+            let est = (((samples.len() as f64 / step) + 2.0).max(0.0) as usize)
+                .min(MAX_RESAMPLED_SAMPLES);
+            out.reserve(est * 2);
+            let mut emitted = 0usize;
+            while self.phase < ready_limit && emitted < MAX_RESAMPLED_SAMPLES {
+                let start = (self.phase - step).floor().max(0.0);
+                let end = (self.phase + step).ceil();
+                let mut acc = 0.0f64;
+                let mut w_sum = 0.0f64;
+                let base = self.history_start as usize;
+                let mut idx = start.max(self.history_start) as usize;
+                let end_idx = (end as usize).min(base + self.history.len() - 1);
+                while idx <= end_idx {
+                    let dist = (idx as f64 - self.phase).abs();
+                    let w = 1.0 - dist / step;
+                    if w > 0.0 {
+                        acc += self.history[idx - base] as f64 * w;
+                        w_sum += w;
+                    }
+                    idx += 1;
+                }
+                let sample = if w_sum > 0.0 { acc / w_sum } else { 0.0 };
+                let val = (sample * 32767.0).clamp(-32768.0, 32767.0).round() as i16;
+                out.extend_from_slice(&val.to_le_bytes());
+                self.phase += step;
+                emitted += 1;
+            }
+            if emitted == MAX_RESAMPLED_SAMPLES && self.phase < ready_limit {
+                // Guard against unbounded history retention on single oversized pushes.
+                let keep_from = (total_end - step).floor().max(self.history_start) as usize;
+                let base = self.history_start as usize;
+                let drop_count = keep_from.saturating_sub(base).min(self.history.len());
+                self.history.drain(..drop_count);
+                self.history_start = 0.0;
+                self.phase = self.history.len() as f64;
+            } else {
+                let drop_before = (self.phase - step).floor().max(self.history_start) as usize;
+                let base = self.history_start as usize;
+                let drop_count = drop_before.saturating_sub(base).min(self.history.len());
+                if drop_count > 0 {
+                    self.history.drain(..drop_count);
+                    self.history_start = (base + drop_count) as f64;
+                }
+            }
+            return;
+        }
         let len_f = samples.len() as f64;
         let limit = len_f - 1.0;
         let est = (((len_f / step) + 2.0).max(0.0) as usize).min(MAX_RESAMPLED_SAMPLES);
@@ -647,5 +736,49 @@ mod tests {
         assert_eq!(select_active_channel(2, 1, &[0.8, 0.05]), (1, true));
         // All-zero buffers report inactive without jittering.
         assert_eq!(select_active_channel(4, 2, &[0.0, 0.0, 0.0, 0.0]), (2, false));
+    }
+
+    #[test]
+    fn downsample_attenuates_nyquist_alias_and_preserves_speech_tone() {
+        let make_pcm = |freq_hz: f32, rate: u32, frames: usize| -> Vec<u8> {
+            let mut pcm = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                let s = (2.0 * std::f32::consts::PI * freq_hz * i as f32 / rate as f32).sin();
+                let v = (s * 20_000.0).round() as i16;
+                pcm.extend_from_slice(&v.to_le_bytes());
+            }
+            pcm
+        };
+        let peak_amp = |pcm: &[u8]| -> i32 {
+            // Skip edge frames to measure steady-state amplitude.
+            let samples: Vec<i32> =
+                pcm.as_chunks::<2>().0.iter().map(|&c| i16::from_le_bytes(c) as i32).collect();
+            samples[16..samples.len() - 16].iter().map(|v| v.abs()).max().unwrap_or(0)
+        };
+
+        let speech = make_pcm(1_000.0, 48_000, 4_800);
+        let speech_out = resample_pcm16_mono(&speech, 48_000, 16_000);
+        let speech_peak = peak_amp(&speech_out);
+        assert!(speech_peak > 17_000, "speech tone attenuated too much: {speech_peak}");
+
+        // 16 kHz at 48 kHz input aliases directly to DC under naive 3:1 point sampling.
+        let alias = make_pcm(16_000.0, 48_000, 4_800);
+        let alias_out = resample_pcm16_mono(&alias, 48_000, 16_000);
+        let alias_peak = peak_amp(&alias_out);
+        assert!(alias_peak < 500, "16 kHz alias not attenuated: {alias_peak}");
+
+        // Verify StreamingResampler matches anti-aliased attenuation across chunk boundaries.
+        let mut sr = StreamingResampler::new(48_000, 16_000);
+        let alias_f32: Vec<f32> = alias
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| i16::from_le_bytes(c) as f32 / 32767.0)
+            .collect();
+        let mut sr_out = Vec::new();
+        for ch in alias_f32.chunks(512) {
+            sr.push_f32(ch, &mut sr_out);
+        }
+        assert!(peak_amp(&sr_out) < 500, "StreamingResampler 16 kHz alias not attenuated");
     }
 }

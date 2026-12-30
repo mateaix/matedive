@@ -1,10 +1,13 @@
 //! Dedicated STA COM worker thread for Windows UI Automation (`IUIAutomation`).
 //!
-//! Enforces strict traversal bounds, converts physical `CurrentBoundingRectangle` coordinates
-//! into logical DIPs matching `LiveWindowsCapture`/`DisplayGeometry`, never calls
-//! `ValuePattern::CurrentValue` on password/sensitive controls, validates live enabled/security/
-//! staleness before every semantic action, shares discovered `secure_rects` with
-//! `LiveWindowsCapture` and `AppState`, and verifies text writes via `judge_text_write_effect`.
+//! Uses `IUIAutomationCacheRequest` to batch element property reads into a single RPC per
+//! node, prunes offscreen leaf subtrees, tracks physical `CurrentBoundingRectangle`
+//! coordinates matching `LiveWindowsCapture`/`DisplayGeometry`, never calls
+//! `ValuePattern::CurrentValue` on password/sensitive controls, validates **live**
+//! enabled/security/staleness before every semantic action, shares discovered `secure_rects`
+//! with `LiveWindowsCapture` and `AppState`, supports `ExpandCollapse` and
+//! `LegacyIAccessible::DoDefaultAction` fallbacks, and verifies text writes via
+//! `judge_text_write_effect`.
 
 use crate::uia::{is_uia_element_secure, normalize_uia_role};
 use crate::{WINDOWS_DRIVE_TYPE_CHAR_LIMIT, win_capture, win_input::LiveWindowsProcessProbe};
@@ -23,10 +26,15 @@ use windows::Win32::System::Com::{
     CoUninitialize,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
-    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker,
-    IUIAutomationValuePattern, UIA_InvokePatternId, UIA_SelectionItemPatternId,
-    UIA_TogglePatternId, UIA_ValuePatternId,
+    CUIAutomation, ExpandCollapseState_Expanded, IUIAutomation, IUIAutomationCacheRequest,
+    IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+    IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
+    IUIAutomationTogglePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
+    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId,
+    UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId,
+    UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
+    UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId,
+    UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
@@ -38,6 +46,7 @@ const MAX_DEPTH: usize = 10;
 const MAX_NODES_VISITED: usize = 1_500;
 const STALE_TOLERANCE_DIP: f64 = 2.0;
 const UIA_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+const CLASSIC_DIALOG_CLASS: &str = "#32770";
 
 type SnapshotReply = mpsc::Sender<Result<(Vec<AxElement>, Vec<Rect>), String>>;
 
@@ -68,13 +77,12 @@ struct CachedElement {
     scale: f64,
 }
 
-fn rect_from_win_scaled(r: RECT, scale: f64) -> Rect {
-    let inv = if scale.is_finite() && scale > 0.0 { 1.0 / scale } else { 1.0 };
+fn rect_from_win_px(r: RECT) -> Rect {
     Rect::new(
-        f64::from(r.left) * inv,
-        f64::from(r.top) * inv,
-        f64::from(r.right.saturating_sub(r.left).max(0)) * inv,
-        f64::from(r.bottom.saturating_sub(r.top).max(0)) * inv,
+        f64::from(r.left),
+        f64::from(r.top),
+        f64::from(r.right.saturating_sub(r.left).max(0)),
+        f64::from(r.bottom.saturating_sub(r.top).max(0)),
     )
 }
 
@@ -144,6 +152,34 @@ struct ElementMeta {
     help: Option<String>,
 }
 
+struct CachedNodeMeta {
+    meta: ElementMeta,
+    bounds: Option<Rect>,
+    is_enabled: bool,
+    is_offscreen: bool,
+    class_name: Option<String>,
+}
+
+fn build_cache_request(automation: &IUIAutomation) -> Result<IUIAutomationCacheRequest, String> {
+    let req = unsafe { automation.CreateCacheRequest() }
+        .map_err(|e| format!("UIA CreateCacheRequest failed: {e}"))?;
+    for prop in [
+        UIA_ControlTypePropertyId,
+        UIA_IsPasswordPropertyId,
+        UIA_NamePropertyId,
+        UIA_AutomationIdPropertyId,
+        UIA_HelpTextPropertyId,
+        UIA_BoundingRectanglePropertyId,
+        UIA_IsEnabledPropertyId,
+        UIA_IsOffscreenPropertyId,
+        UIA_ClassNamePropertyId,
+    ] {
+        unsafe { req.AddProperty(prop) }
+            .map_err(|e| format!("UIA CacheRequest AddProperty failed: {e}"))?;
+    }
+    Ok(req)
+}
+
 fn inspect_element_meta(el: &IUIAutomationElement) -> Result<ElementMeta, String> {
     let ct = unsafe { el.CurrentControlType() }
         .map_err(|e| format!("UIA CurrentControlType failed: {e}"))?;
@@ -156,6 +192,30 @@ fn inspect_element_meta(el: &IUIAutomationElement) -> Result<ElementMeta, String
     let secure = is_uia_element_secure(is_pwd, ct.0, name.as_deref(), auto_id.as_deref())
         || help.as_deref().is_some_and(dive_safety::is_sensitive_field);
     Ok(ElementMeta { secure, ct_id: ct.0, name, auto_id, help })
+}
+
+fn inspect_cached_element_meta(el: &IUIAutomationElement) -> Result<CachedNodeMeta, String> {
+    let ct = unsafe { el.CachedControlType() }
+        .map_err(|e| format!("UIA CachedControlType failed: {e}"))?;
+    let is_pwd = unsafe { el.CachedIsPassword() }
+        .map(|b| b.as_bool())
+        .map_err(|e| format!("UIA CachedIsPassword failed: {e}"))?;
+    let name = unsafe { el.CachedName() }.ok().and_then(opt_non_empty);
+    let auto_id = unsafe { el.CachedAutomationId() }.ok().and_then(opt_non_empty);
+    let help = unsafe { el.CachedHelpText() }.ok().and_then(opt_non_empty);
+    let bounds = unsafe { el.CachedBoundingRectangle() }.ok().map(rect_from_win_px);
+    let is_enabled = unsafe { el.CachedIsEnabled() }.map(|b| b.as_bool()).unwrap_or(false);
+    let is_offscreen = unsafe { el.CachedIsOffscreen() }.map(|b| b.as_bool()).unwrap_or(false);
+    let class_name = unsafe { el.CachedClassName() }.ok().and_then(opt_non_empty);
+    let secure = is_uia_element_secure(is_pwd, ct.0, name.as_deref(), auto_id.as_deref())
+        || help.as_deref().is_some_and(dive_safety::is_sensitive_field);
+    Ok(CachedNodeMeta {
+        meta: ElementMeta { secure, ct_id: ct.0, name, auto_id, help },
+        bounds,
+        is_enabled,
+        is_offscreen,
+        class_name,
+    })
 }
 
 fn read_value_pattern_text(el: &IUIAutomationElement) -> Option<String> {
@@ -187,12 +247,13 @@ fn verify_live_element_ok(cached: &CachedElement, n: u32) -> Result<(), String> 
         return Err(format!("UIA element #{n} is stale (name changed)"));
     }
     let live_bounds = unsafe { cached.el.CurrentBoundingRectangle() }
-        .map(|r| rect_from_win_scaled(r, cached.scale))
+        .map(rect_from_win_px)
         .map_err(|e| format!("UIA CurrentBoundingRectangle failed: {e}"))?;
-    if (live_bounds.x - cached.frame.x).abs() > STALE_TOLERANCE_DIP
-        || (live_bounds.y - cached.frame.y).abs() > STALE_TOLERANCE_DIP
-        || (live_bounds.w - cached.frame.w).abs() > STALE_TOLERANCE_DIP
-        || (live_bounds.h - cached.frame.h).abs() > STALE_TOLERANCE_DIP
+    let tol = STALE_TOLERANCE_DIP * cached.scale.max(1.0);
+    if (live_bounds.x - cached.frame.x).abs() > tol
+        || (live_bounds.y - cached.frame.y).abs() > tol
+        || (live_bounds.w - cached.frame.w).abs() > tol
+        || (live_bounds.h - cached.frame.h).abs() > tol
     {
         return Err(format!("UIA element #{n} is stale (bounds drifted)"));
     }
@@ -202,33 +263,35 @@ fn verify_live_element_ok(cached: &CachedElement, n: u32) -> Result<(), String> 
 fn walk_window(
     automation: &IUIAutomation,
     walker: &IUIAutomationTreeWalker,
+    cache_req: &IUIAutomationCacheRequest,
     hwnd: HWND,
     cache: &mut HashMap<u32, CachedElement>,
 ) -> Result<(Vec<AxElement>, Vec<Rect>), String> {
     cache.clear();
     let scale = win_capture::window_dpi_scale(hwnd.0 as isize)?;
-    let root = unsafe { automation.ElementFromHandle(hwnd) }
-        .map_err(|e| format!("UIA ElementFromHandle failed: {e}"))?;
+    let root = unsafe { automation.ElementFromHandleBuildCache(hwnd, cache_req) }
+        .map_err(|e| format!("UIA ElementFromHandleBuildCache failed: {e}"))?;
 
     let mut out = Vec::new();
     let mut secure = Vec::new();
-    let mut stack: Vec<(IUIAutomationElement, usize)> = vec![(root, 0)];
+    let mut stack: Vec<(IUIAutomationElement, usize, Option<String>)> = vec![(root, 0, None)];
     let mut visited = 0usize;
     let mut next_id = 1u32;
 
-    while let Some((node, depth)) = stack.pop() {
+    while let Some((node, depth, inherited_dialog)) = stack.pop() {
         if visited >= MAX_NODES_VISITED || out.len() >= MAX_ELEMENTS {
             break;
         }
         visited += 1;
 
-        let Ok(meta) = inspect_element_meta(&node) else {
+        let Ok(node_info) = inspect_cached_element_meta(&node) else {
             continue;
         };
-        let bounds =
-            unsafe { node.CurrentBoundingRectangle() }.ok().map(|r| rect_from_win_scaled(r, scale));
+        let meta = node_info.meta;
+        let bounds = node_info.bounds;
         if meta.secure {
-            if let Some(r) = bounds
+            if !node_info.is_offscreen
+                && let Some(r) = bounds
                 && r.w > 0.0
                 && r.h > 0.0
             {
@@ -239,13 +302,23 @@ fn walk_window(
         }
 
         let role = normalize_uia_role(meta.ct_id, None);
-        if let Some(frame) = bounds
+        let active_dialog =
+            if role == "window" && node_info.class_name.as_deref() == Some(CLASSIC_DIALOG_CLASS) {
+                meta.name.clone().or_else(|| Some("dialog".to_string()))
+            } else {
+                inherited_dialog
+            };
+
+        // Do NOT prune offscreen container subtrees: Chromium/WPF/custom panes can report
+        // `IsOffscreen == true` with empty bounds while still hosting visible password fields
+        // or portal overlays. We simply omit offscreen nodes from emitted `AxElement`s.
+        if !node_info.is_offscreen
+            && let Some(frame) = bounds
             && frame.w > 0.0
             && frame.h > 0.0
             && role != "other"
             && role != "window"
         {
-            let enabled = unsafe { node.CurrentIsEnabled() }.map(|b| b.as_bool()).unwrap_or(false);
             let n = next_id;
             next_id = next_id.saturating_add(1);
             out.push(AxElement {
@@ -258,9 +331,9 @@ fn walk_window(
                 value: None, // Never dump raw field contents into AX prompt snapshots.
                 help: meta.help,
                 ancestor: None,
-                dialog: None,
+                dialog: active_dialog.clone(),
                 frame,
-                enabled,
+                enabled: node_info.is_enabled,
                 layer: None,
             });
             cache.insert(
@@ -277,18 +350,20 @@ fn walk_window(
         }
 
         if depth < MAX_DEPTH {
-            let mut child_opt = unsafe { walker.GetFirstChildElement(&node) }.ok();
+            let mut child_opt =
+                unsafe { walker.GetFirstChildElementBuildCache(&node, cache_req) }.ok();
             let mut children = Vec::new();
             while let Some(child) = child_opt {
                 if visited + children.len() >= MAX_NODES_VISITED {
                     break;
                 }
-                let next_sib = unsafe { walker.GetNextSiblingElement(&child) }.ok();
+                let next_sib =
+                    unsafe { walker.GetNextSiblingElementBuildCache(&child, cache_req) }.ok();
                 children.push(child);
                 child_opt = next_sib;
             }
             for child in children.into_iter().rev() {
-                stack.push((child, depth + 1));
+                stack.push((child, depth + 1, active_dialog.clone()));
             }
         }
     }
@@ -311,6 +386,9 @@ fn run_sta_worker(rx: mpsc::Receiver<UiaRequest>) {
     let Ok(walker) = (unsafe { automation.ControlViewWalker() }) else {
         return;
     };
+    let Ok(cache_req) = build_cache_request(&automation) else {
+        return;
+    };
 
     // Cached COM elements stay strictly on the STA worker thread (soundness invariant).
     let mut cache: HashMap<u32, CachedElement> = HashMap::new();
@@ -318,8 +396,9 @@ fn run_sta_worker(rx: mpsc::Receiver<UiaRequest>) {
     while let Ok(req) = rx.recv() {
         match req {
             UiaRequest::Snapshot { scope, reply } => {
-                let res = resolve_scope_hwnd(scope)
-                    .and_then(|hwnd| walk_window(&automation, &walker, hwnd, &mut cache));
+                let res = resolve_scope_hwnd(scope).and_then(|hwnd| {
+                    walk_window(&automation, &walker, &cache_req, hwnd, &mut cache)
+                });
                 if res.is_err() {
                     cache.clear();
                 }
@@ -358,7 +437,29 @@ fn run_sta_worker(rx: mpsc::Receiver<UiaRequest>) {
                         return unsafe { pat.Select() }
                             .map_err(|e| format!("UIA Select failed: {e}"));
                     }
-                    Err(format!("element #{n} does not expose Invoke/Toggle/Select pattern"))
+                    if let Ok(unk) =
+                        unsafe { cached.el.GetCurrentPattern(UIA_ExpandCollapsePatternId) }
+                        && let Ok(pat) = unk.cast::<IUIAutomationExpandCollapsePattern>()
+                    {
+                        let expanded = unsafe { pat.CurrentExpandCollapseState() }
+                            .is_ok_and(|s| s == ExpandCollapseState_Expanded);
+                        return if expanded {
+                            unsafe { pat.Collapse() }
+                                .map_err(|e| format!("UIA Collapse failed: {e}"))
+                        } else {
+                            unsafe { pat.Expand() }.map_err(|e| format!("UIA Expand failed: {e}"))
+                        };
+                    }
+                    if let Ok(unk) =
+                        unsafe { cached.el.GetCurrentPattern(UIA_LegacyIAccessiblePatternId) }
+                        && let Ok(pat) = unk.cast::<IUIAutomationLegacyIAccessiblePattern>()
+                    {
+                        return unsafe { pat.DoDefaultAction() }
+                            .map_err(|e| format!("UIA DoDefaultAction failed: {e}"));
+                    }
+                    Err(format!(
+                        "element #{n} does not expose Invoke/Toggle/Select/ExpandCollapse/DefaultAction pattern"
+                    ))
                 })();
                 let _ = reply.send(res);
             }

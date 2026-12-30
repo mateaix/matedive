@@ -8,7 +8,11 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager};
+use tauri::{AppHandle, Emitter, Manager};
+#[cfg(not(target_os = "windows"))]
+use tauri::{LogicalPosition, LogicalSize};
+#[cfg(target_os = "windows")]
+use tauri::{PhysicalPosition, PhysicalSize};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -55,6 +59,17 @@ struct OverlayInner {
     chord_toast: ChordToast,
     subtitle: SubtitlePlatter,
     interactive_rects: Vec<Rect>,
+}
+
+fn overlay_local_size(display: &DisplayGeometry) -> (f64, f64) {
+    #[cfg(target_os = "windows")]
+    {
+        dive_windows::local_css_size(display)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        (display.width_pt, display.height_pt)
+    }
 }
 
 fn default_display() -> DisplayGeometry {
@@ -127,8 +142,8 @@ impl OverlayController {
                 || (s.active_display.width_pt - display.width_pt).abs() > 0.5
                 || (s.active_display.height_pt - display.height_pt).abs() > 0.5;
             if diff {
-                let home =
-                    Point::new(display.width_pt / 2.0, 96.0_f64.min(display.height_pt * 0.5));
+                let (local_w, local_h) = overlay_local_size(&display);
+                let home = Point::new(local_w / 2.0, 96.0_f64.min(local_h * 0.5));
                 s.active_display = display;
                 // Clear annotations on ANY geometry change (id, origin, or size) so stale
                 // coordinates never ghost onto the resized/relocated overlay.
@@ -243,7 +258,8 @@ impl OverlayController {
                 || confirm_active
                 || toast_keep
                 || sub_keep
-                || (cfg!(target_os = "macos") && !s.interactive_rects.is_empty()));
+                || (cfg!(any(target_os = "macos", target_os = "windows"))
+                    && !s.interactive_rects.is_empty()));
         let should_emit = ext_dirty
             || snap.buddy.active_anim
             || buddy_settled
@@ -774,6 +790,13 @@ pub fn sync_overlay_window_visibility(
                 return;
             }
         }
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(hwnd) = win.hwnd() {
+                let _ = dive_windows::set_overlay_hwnd_visible(hwnd.0 as isize, latest);
+                return;
+            }
+        }
         if latest {
             let _ = win.show();
         } else {
@@ -811,7 +834,26 @@ pub fn configure_overlay_window(app: &AppHandle, controller: &OverlayController)
             let _ = win.set_position(LogicalPosition::new(geom.origin.x, geom.origin.y));
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(hwnd) = win.hwnd() {
+            let _ = dive_windows::configure_overlay_hwnd(hwnd.0 as isize);
+        }
+        let geom = dive_windows::enumerate_monitors()
+            .ok()
+            .and_then(|d| d.into_iter().next())
+            .unwrap_or_else(default_display);
+        controller.set_active_display(geom.clone());
+        let _ = win.set_size(PhysicalSize::new(
+            geom.width_pt.round().max(1.0) as u32,
+            geom.height_pt.round().max(1.0) as u32,
+        ));
+        let _ = win.set_position(PhysicalPosition::new(
+            geom.origin.x.round() as i32,
+            geom.origin.y.round() as i32,
+        ));
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let geom = default_display();
         controller.set_active_display(geom);
@@ -824,6 +866,13 @@ pub fn configure_overlay_window(app: &AppHandle, controller: &OverlayController)
     {
         if let Ok(ptr) = win.ns_window() {
             let _ = unsafe { dive_macos::window::set_overlay_nswindow_visible(ptr, want_visible) };
+            return;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(hwnd) = win.hwnd() {
+            let _ = dive_windows::set_overlay_hwnd_visible(hwnd.0 as isize, want_visible);
             return;
         }
     }
@@ -853,9 +902,26 @@ pub fn sync_overlay_display(
         let app_clone = app.clone();
         let _ = app.run_on_main_thread(move || {
             if let Some(win) = app_clone.get_webview_window("overlay") {
-                // Set size BEFORE position on macOS AppKit so growing height never shifts top-left Y negative.
-                let _ = win.set_size(LogicalSize::new(display.width_pt, display.height_pt));
-                let _ = win.set_position(LogicalPosition::new(display.origin.x, display.origin.y));
+                #[cfg(target_os = "windows")]
+                {
+                    // Position BEFORE resize on Windows so crossing onto a monitor with a
+                    // different DPI applies the target scale before sizing the overlay window.
+                    let _ = win.set_position(PhysicalPosition::new(
+                        display.origin.x.round() as i32,
+                        display.origin.y.round() as i32,
+                    ));
+                    let _ = win.set_size(PhysicalSize::new(
+                        display.width_pt.round().max(1.0) as u32,
+                        display.height_pt.round().max(1.0) as u32,
+                    ));
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    // Set size BEFORE position on macOS AppKit so growing height never shifts top-left Y negative.
+                    let _ = win.set_size(LogicalSize::new(display.width_pt, display.height_pt));
+                    let _ =
+                        win.set_position(LogicalPosition::new(display.origin.x, display.origin.y));
+                }
             }
         });
     }
@@ -866,18 +932,26 @@ fn global_to_local_pt(display: &DisplayGeometry, pt: Point) -> Point {
     {
         dive_macos::window::global_to_display_local_point(display, pt)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        dive_windows::physical_to_local_css_pt(display, pt)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         Point::new(pt.x - display.origin.x, pt.y - display.origin.y)
     }
 }
 
-fn global_to_local_rect(display: &DisplayGeometry, rect: Rect) -> Rect {
+pub(crate) fn global_to_local_rect(display: &DisplayGeometry, rect: Rect) -> Rect {
     #[cfg(target_os = "macos")]
     {
         dive_macos::window::global_to_display_local_rect(display, rect)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        dive_windows::physical_to_local_css_rect(display, rect)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         Rect::new(rect.x - display.origin.x, rect.y - display.origin.y, rect.w, rect.h)
     }
@@ -901,7 +975,25 @@ pub fn resolve_host_display(frame_display: &DisplayGeometry) -> Option<DisplayGe
         );
         dive_macos::window::display_for_rect(&all, rect).cloned()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(all) = dive_windows::enumerate_monitors() {
+            if let Some(d) = all.iter().find(|d| d.id == frame_display.id) {
+                return Some(d.clone());
+            }
+            let rect = Rect::new(
+                frame_display.origin.x,
+                frame_display.origin.y,
+                frame_display.width_pt,
+                frame_display.height_pt,
+            );
+            if let Some(d) = dive_windows::display_for_rect(&all, rect) {
+                return Some(d.clone());
+            }
+        }
+        Some(frame_display.clone())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         Some(frame_display.clone())
     }
@@ -995,6 +1087,26 @@ pub fn spawn_overlay_loop(app: AppHandle, controller: Arc<OverlayController>) {
                 {
                     let ignore = if controller.has_interactive_rects() {
                         !dive_macos::current_mouse_location_quartz()
+                            .is_some_and(|pt| controller.interactive_hit_test(pt))
+                    } else {
+                        true
+                    };
+                    if controller.set_ignore_cursor_state(ignore) {
+                        let app_handle = app.clone();
+                        let ctrl = controller.clone();
+                        let _ = app.run_on_main_thread(move || {
+                            if let Some(win) = app_handle.get_webview_window("overlay") {
+                                let latest =
+                                    ctrl.ignore_cursor.load(std::sync::atomic::Ordering::SeqCst);
+                                let _ = win.set_ignore_cursor_events(latest);
+                            }
+                        });
+                    }
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    let ignore = if controller.has_interactive_rects() {
+                        !dive_windows::current_cursor_pos_px()
                             .is_some_and(|pt| controller.interactive_hit_test(pt))
                     } else {
                         true

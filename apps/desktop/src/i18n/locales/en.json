@@ -51,6 +51,7 @@
   "command.errDriveConsent": "Drive mode is locked. Turn on \"Allow Drive mode\" in Workspace (or check governance policy) before running real desktop actions.",
   "command.errGuideReadOnly": "Guide mode is read-only and only highlights instructions. Switch to Background or Drive mode to actually launch apps or interact.",
   "command.errOpenAppFailed": "Failed to launch the requested app. Check that the app is installed on this machine and the name is correct (for example, \"Calculator\").",
+  "command.errWindowsUipi": "Windows UIPI blocked input to an elevated (Administrator) window. Relaunch MateDive as Administrator or interact with that window manually.",
   "command.errProviderUnreachable": "Could not reach the configured model endpoint (connection refused, timed out, or auth error). Verify the engine is running and check your configuration in Settings.",
   "command.dryRunSimulated": "Dry-run preview (not actually executed): {summary}. Switch to Drive mode (with consent) or bind a target app in Background mode to run for real.",
   "command.instantCompleted": "Done via local instant command: {summary}",

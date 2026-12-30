@@ -51,6 +51,7 @@
   "command.errDriveConsent": "「ドライブ」モードが許可されていません。ワークスペースで「ドライブモードを許可」を有効にするか、ガバナンスポリシーを確認してください。",
   "command.errGuideReadOnly": "「ガイド」モードは読み取り専用です。アプリ起動や操作を行うには「バックグラウンド」または「ドライブ」モードに切り替えてください。",
   "command.errOpenAppFailed": "指定したアプリを起動できませんでした。インストール状況やアプリ名を確認してください。",
+  "command.errWindowsUipi": "Windows の UIPI により管理者権限ウィンドウへの入力がブロックされました。MateDive を管理者として再起動するか、そのウィンドウを手動で操作してください。",
   "command.errProviderUnreachable": "モデルサービスに接続できません（接続拒否・タイムアウト・認証エラー）。エンジンが起動しているかと設定を確認してください。",
   "command.dryRunSimulated": "ドライランでシミュレーション完了（未実行）：{summary}。実際に実行するには「ドライブ」モードを許可するか、対象アプリを割り当ててください。",
   "command.instantCompleted": "ローカル即時コマンドで完了しました：{summary}",

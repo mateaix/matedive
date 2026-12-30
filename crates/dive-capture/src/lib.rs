@@ -237,7 +237,7 @@ pub fn encode_rgb_jpeg(rgb: &[u8], width: u16, height: u16, quality: u8) -> Resu
     Ok(Bytes::from(out))
 }
 
-/// Encodes a BGRA buffer into JPEG bytes using pure-Rust `jpeg-encoder`.
+/// Encodes a BGRA buffer directly into JPEG bytes using pure-Rust `jpeg-encoder`.
 pub fn encode_bgra_jpeg(
     bgra: &[u8],
     width: u16,
@@ -251,13 +251,12 @@ pub fn encode_bgra_jpeg(
     if bgra.len() < needed {
         return Err(format!("BGRA buffer too short: {} < {}", bgra.len(), needed));
     }
-    let mut rgb = Vec::with_capacity(px_count * 3);
-    for px in bgra[..needed].as_chunks::<4>().0 {
-        rgb.push(px[2]);
-        rgb.push(px[1]);
-        rgb.push(px[0]);
-    }
-    encode_rgb_jpeg(&rgb, width, height, quality)
+    let mut out = Vec::new();
+    let encoder = jpeg_encoder::Encoder::new(&mut out, quality);
+    encoder
+        .encode(&bgra[..needed], width, height, jpeg_encoder::ColorType::Bgra)
+        .map_err(|e| e.to_string())?;
+    Ok(Bytes::from(out))
 }
 
 /// Result of comparing a confirmation-time baseline frame against a fresh pre-execution frame
@@ -444,5 +443,22 @@ mod tests {
         assert_eq!(recheck_frame_drift(&empty_a, &empty_b), FrameDriftVerdict::Unchanged);
         // Empty vs non-empty fails closed.
         assert!(matches!(recheck_frame_drift(&f_base, &empty_b), FrameDriftVerdict::Drifted(_)));
+    }
+
+    #[test]
+    fn encode_bgra_jpeg_preserves_channel_order() {
+        let mut bgra = Vec::with_capacity(16 * 16 * 4);
+        for _ in 0..(16 * 16) {
+            bgra.extend_from_slice(&[20, 120, 230, 255]); // B=20, G=120, R=230, A=255
+        }
+        let jpg = encode_bgra_jpeg(&bgra, 16, 16, 95).unwrap();
+        let decoded =
+            image::load_from_memory_with_format(&jpg, image::ImageFormat::Jpeg).unwrap().to_rgb8();
+        let px = decoded.get_pixel(8, 8);
+        assert!((px[0] as i32 - 230).abs() <= 6, "R mismatch: {:?}", px);
+        assert!((px[1] as i32 - 120).abs() <= 6, "G mismatch: {:?}", px);
+        assert!((px[2] as i32 - 20).abs() <= 6, "B mismatch: {:?}", px);
+
+        assert!(encode_bgra_jpeg(&bgra[..16], 16, 16, 75).is_err());
     }
 }

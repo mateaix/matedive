@@ -194,8 +194,18 @@ fn post_draw_park_point(
     if !raw.x.is_finite() || !raw.y.is_finite() {
         return None;
     }
-    let max_x = (display.width_pt - 28.0).max(16.0);
-    let max_y = (display.height_pt - 160.0).max(16.0);
+    let (disp_w, disp_h) = {
+        #[cfg(target_os = "windows")]
+        {
+            dive_windows::local_css_size(display)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            (display.width_pt, display.height_pt)
+        }
+    };
+    let max_x = (disp_w - 28.0).max(16.0);
+    let max_y = (disp_h - 160.0).max(16.0);
     Some(dive_protocol::Point::new(raw.x.clamp(16.0, max_x), raw.y.clamp(16.0, max_y)))
 }
 
@@ -403,12 +413,8 @@ pub(crate) fn projected_secure_rects(
     overlay: &OverlayController,
     secure_rects: &Mutex<Vec<Rect>>,
 ) -> Vec<Rect> {
-    let disp_origin = overlay.active_display().origin;
-    secure_rects
-        .lock()
-        .iter()
-        .map(|r| Rect::new(r.x - disp_origin.x, r.y - disp_origin.y, r.w, r.h))
-        .collect()
+    let host_disp = overlay.active_display();
+    secure_rects.lock().iter().map(|r| overlay::global_to_local_rect(&host_disp, *r)).collect()
 }
 
 pub(crate) fn require_window(win: &WebviewWindow, expected: &str) -> Result<(), String> {
@@ -529,7 +535,21 @@ fn list_target_windows(window: WebviewWindow) -> Result<Vec<NativeWindowInfo>, S
             .take(40)
             .collect())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        Ok(dive_windows::list_onscreen_windows()
+            .into_iter()
+            .map(|w| NativeWindowInfo {
+                window_id: w.window_id,
+                pid: w.pid,
+                owner_name: w.owner_name,
+                title: w.title,
+                bounds: w.bounds,
+                layer: w.layer,
+            })
+            .collect())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         Ok(Vec::new())
     }
@@ -1289,7 +1309,7 @@ async fn run_agent_prompt(
             if cmd.shape == DrawShape::Clear {
                 overlay.clear_annotations();
             } else {
-                let Some((mapped_cmd, disp_origin)) =
+                let Some((mapped_cmd, host_disp)) =
                     (if let Some(frame) = obs_session.frames.latest() {
                         overlay::project_shot_draw_for_overlay(
                             &obs_app,
@@ -1299,18 +1319,17 @@ async fn run_agent_prompt(
                             frame.height,
                             cmd,
                         )
-                        .map(|(projected, host_disp)| (projected, host_disp.origin))
                     } else {
-                        Some((cmd, overlay.active_display().origin))
+                        Some((cmd, overlay.active_display()))
                     })
                 else {
                     return;
                 };
-                // Use the exact same display origin snapshot for secure-rect overlap checks.
+                // Use the exact same host display snapshot for secure-rect overlap checks.
                 let sec: Vec<Rect> = obs_secure
                     .lock()
                     .iter()
-                    .map(|r| Rect::new(r.x - disp_origin.x, r.y - disp_origin.y, r.w, r.h))
+                    .map(|r| overlay::global_to_local_rect(&host_disp, *r))
                     .collect();
                 if overlay.add_annotation(mapped_cmd.clone(), &sec).is_ok()
                     && let Some(park) = post_draw_park_point(&mapped_cmd, &overlay.active_display())
@@ -2168,14 +2187,14 @@ fn overlay_set_click_through(
     ignore: bool,
 ) -> Result<(), String> {
     require_window(&window, "overlay")?;
-    // On macOS, `spawn_overlay_loop` is the single writer using native Quartz hit-testing
+    // On macOS and Windows, `spawn_overlay_loop` is the single writer using native hit-testing
     // against `interactive_rects` so delayed WebView enter/leave events cannot trap clicks.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         let _ = (app, state, ignore);
         Ok(())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         if state.overlay.set_ignore_cursor_state(ignore)
             && let Some(win) = app.get_webview_window("overlay")
@@ -2193,9 +2212,17 @@ fn overlay_set_interactive_rects(
     rects: Vec<Rect>,
 ) -> Result<(), String> {
     require_window(&window, "overlay")?;
-    let origin = state.overlay.active_display().origin;
-    let global_rects: Vec<Rect> =
-        rects.iter().map(|r| Rect::new(r.x + origin.x, r.y + origin.y, r.w, r.h)).collect();
+    let active_display = state.overlay.active_display();
+    #[cfg(target_os = "windows")]
+    let global_rects: Vec<Rect> = rects
+        .iter()
+        .map(|r| dive_windows::local_css_to_physical_rect(&active_display, *r))
+        .collect();
+    #[cfg(not(target_os = "windows"))]
+    let global_rects: Vec<Rect> = {
+        let origin = active_display.origin;
+        rects.iter().map(|r| Rect::new(r.x + origin.x, r.y + origin.y, r.w, r.h)).collect()
+    };
     state.input_arbiter.set_approval_ui_rects(global_rects);
     state.overlay.set_interactive_rects(rects);
     Ok(())
@@ -2847,6 +2874,20 @@ fn position_hud_top_center(
             return;
         }
     }
+    #[cfg(target_os = "windows")]
+    if let Some((work_px, scale)) = dive_windows::primary_monitor_work_area_px() {
+        let s = dive_windows::sanitized_scale(scale);
+        let work_x = work_px.x / s;
+        let work_y = work_px.y / s;
+        let work_w = work_px.w / s;
+        if [work_x, work_y, work_w].into_iter().all(f64::is_finite) && work_w > 0.0 {
+            let x = work_x + ((work_w - width) / 2.0).max(0.0);
+            let y = work_y + 8.0;
+            let _ = win.set_position(tauri::LogicalPosition::new(x, y));
+            sync_hud_window_state(app);
+            return;
+        }
+    }
     if let Ok(Some(mon)) = win.primary_monitor() {
         let raw_scale = mon.scale_factor();
         let scale = if raw_scale.is_finite() && raw_scale >= 1.0 { raw_scale } else { 1.0 };
@@ -2938,7 +2979,19 @@ fn recenter_hud(window: WebviewWindow) -> Result<(), String> {
         ms.width,
         ms.height,
     );
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    let top_inset = dive_windows::primary_monitor_work_area_px()
+        .map(|(work_px, s)| {
+            let sc = dive_windows::sanitized_scale(s);
+            let work_top = work_px.y / sc;
+            if (mp.x - 0.0).abs() < 2.0 && (mp.y - 0.0).abs() < 2.0 && work_top >= 0.0 {
+                work_top + 4.0
+            } else {
+                8.0
+            }
+        })
+        .unwrap_or(8.0);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let top_inset = 28.0;
     let (x, y) = hud_recenter_origin(mp.x, mp.y, ms.width, ms.height, win_w, win_h, top_inset)
         .ok_or_else(|| "invalid monitor geometry".to_string())?;
@@ -2999,7 +3052,19 @@ fn set_hud_layout(window: WebviewWindow, mode: String, height: Option<f64>) -> R
                     ms.width,
                     ms.height,
                 );
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(target_os = "windows")]
+                let top_inset = dive_windows::primary_monitor_work_area_px()
+                    .map(|(work_px, s)| {
+                        let sc = dive_windows::sanitized_scale(s);
+                        let work_top = work_px.y / sc;
+                        if (mp.x - 0.0).abs() < 2.0 && (mp.y - 0.0).abs() < 2.0 && work_top >= 0.0 {
+                            work_top + 4.0
+                        } else {
+                            8.0
+                        }
+                    })
+                    .unwrap_or(8.0);
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                 let top_inset = 28.0;
                 let min_y = mp.y + top_inset;
                 let max_y = (mp.y + ms.height - target_h - 8.0).max(min_y);
@@ -3196,6 +3261,10 @@ fn hide_assistant_window(window: WebviewWindow, app: AppHandle) -> Result<(), St
     tauri::async_runtime::spawn_blocking(|| {
         let _ = dive_macos::yield_focus_to_foreign_app(None);
     });
+    #[cfg(target_os = "windows")]
+    tauri::async_runtime::spawn_blocking(|| {
+        let _ = dive_windows::yield_focus_to_foreign_window(std::process::id());
+    });
     Ok(())
 }
 
@@ -3211,10 +3280,12 @@ fn is_pid_alive_os(pid: u32) -> bool {
         }
         std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
     {
-        // Conservatively treat unknown non-Unix PIDs as alive until Windows
-        // `OpenProcess` + `GetExitCodeProcess` is wired alongside `GetProcessTimes`.
+        dive_windows::is_pid_alive(pid)
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
         let _ = pid;
         true
     }
@@ -3265,7 +3336,15 @@ pub fn run() {
     #[cfg(target_os = "windows")]
     let win_hook_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
     #[cfg(target_os = "windows")]
-    let (backends, secure_rects) = dive_windows::windows_backends_shared(win_hook_active.clone());
+    let (backends, secure_rects) = {
+        let abort_session = pointer_session_slot.clone();
+        let abort_fn: dive_windows::AbortCheck = Arc::new(move || {
+            abort_session
+                .get()
+                .is_some_and(|sess| sess.kill_switch.is_killed() || sess.is_interrupted())
+        });
+        dive_windows::windows_backends_with_abort(win_hook_active.clone(), Some(abort_fn))
+    };
     #[cfg(target_os = "linux")]
     let linux_hook_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
     #[cfg(target_os = "linux")]

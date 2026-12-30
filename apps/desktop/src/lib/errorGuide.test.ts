@@ -89,6 +89,22 @@ describe('errorGuide', () => {
     expect(classifyErrorGuide('open exited with status exit status: 1', 'macos', t).text).toBe(
       'command.errOpenAppFailed',
     );
+    expect(classifyErrorGuide('ShellExecuteW failed (code=2)', 'windows', t)).toEqual({
+      tone: 'error',
+      text: 'command.errOpenAppFailed',
+      action: null,
+    });
+    expect(
+      classifyErrorGuide(
+        'UIPI blocks input across integrity boundary (caller=0x2000, target=0x3000)',
+        'windows',
+        t,
+      ),
+    ).toEqual({
+      tone: 'error',
+      text: 'command.errWindowsUipi',
+      action: null,
+    });
     expect(classifyErrorGuide('connection refused', 'macos', t)).toEqual({
       tone: 'error',
       text: 'command.errProviderUnreachable',

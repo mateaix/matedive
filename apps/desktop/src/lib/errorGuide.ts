@@ -123,7 +123,13 @@ export function matchKnownErrorGuide(
   if (lower.includes('mutating commands are disabled in guide mode')) {
     return { tone: 'error', text: t('command.errGuideReadOnly'), action: null };
   }
-  if (lower.includes('open exited with status')) {
+  if (
+    lower.includes('integrity boundary') ||
+    (lower.includes('uipi') && (lower.includes('elevated') || lower.includes('protected')))
+  ) {
+    return { tone: 'error', text: t('command.errWindowsUipi'), action: null };
+  }
+  if (lower.includes('open exited with status') || lower.includes('shellexecutew failed')) {
     return { tone: 'error', text: t('command.errOpenAppFailed'), action: null };
   }
   if (

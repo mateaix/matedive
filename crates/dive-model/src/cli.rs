@@ -364,8 +364,17 @@ fn has_non_empty_env(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| !v.trim().is_empty())
 }
 
+#[cfg(target_os = "windows")]
+fn configure_no_window(cmd: &mut Command) {
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+}
+
+#[cfg(not(target_os = "windows"))]
+fn configure_no_window(_cmd: &mut Command) {}
+
 async fn probe_version(bin: &Path) -> Option<String> {
     let mut cmd = Command::new(bin);
+    configure_no_window(&mut cmd);
     cmd.arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -399,6 +408,7 @@ async fn probe_auth(tool: CliTool, bin: Option<&Path>) -> (bool, Option<String>)
         CliTool::Claude => {
             if let Some(b) = bin {
                 let mut cmd = Command::new(b);
+                configure_no_window(&mut cmd);
                 cmd.args(["auth", "status", "--json"])
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
@@ -1621,6 +1631,7 @@ fn build_codex_mcp_overrides(json_stdout: &str) -> Result<(Vec<String>, HashSet<
 
 async fn run_codex_query(bin: &Path, args: &[String]) -> Option<std::process::Output> {
     let mut cmd = Command::new(bin);
+    configure_no_window(&mut cmd);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1911,6 +1922,7 @@ impl CodexAppServerClient {
         let sandbox = TempCliSandbox::create().map_err(|_| AppServerErr::Unavailable)?;
         let args = lockdown.app_server_args();
         let mut cmd = Command::new(bin);
+        configure_no_window(&mut cmd);
         cmd.args(&args)
             .current_dir(sandbox.dir())
             .stdin(Stdio::piped())
@@ -2655,6 +2667,7 @@ impl Provider for CliProvider {
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(self.timeout_secs);
         let mut cmd = Command::new(bin);
+        configure_no_window(&mut cmd);
         cmd.args(&args)
             .current_dir(sandbox.dir())
             .stdin(if stdin_payload.is_some() { Stdio::piped() } else { Stdio::null() })

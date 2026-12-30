@@ -1,8 +1,9 @@
-//! Live Win32 input injection (`SendInput`), UIPI integrity gate, clipboard readback
-//! (password-manager & concealed format guarded), `ShellExecuteW` app/URL opener, and
-//! `GetProcessTimes` process probe for crash-safe `HeldJournal` recovery.
+//! Live Win32 input injection (`SendInput`), cached UIPI integrity gate, hardware scan
+//! codes, surrogate-pair-atomic abortable typing, clipboard readback (password-manager &
+//! concealed format guarded), `ShellExecuteW` app/URL opener with Win32 launch mapping,
+//! and `GetProcessTimes` process probe for crash-safe `HeldJournal` recovery.
 
-use crate::{WINDOWS_DRIVE_TYPE_CHAR_LIMIT, elevation, keys};
+use crate::{WINDOWS_DRIVE_TYPE_CHAR_LIMIT, capture, elevation, keys};
 use dive_action::{
     AccessibilityBackend, HeldState, InputBackend, PlannedEvent, PlatformCapabilities, ProcessProbe,
 };
@@ -11,11 +12,13 @@ use std::ffi::OsStr;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use unicode_normalization::UnicodeNormalization;
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, POINT, WAIT_TIMEOUT};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, FILETIME, GetLastError, HANDLE, HWND, POINT, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
     TOKEN_QUERY, TokenIntegrityLevel,
@@ -31,16 +34,16 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
     MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, MapVirtualKeyW, SendInput,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNORMAL,
-    WindowFromPoint,
+    GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow, GetSystemMetrics,
+    GetWindowThreadProcessId, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SW_SHOWNORMAL, WindowFromPoint,
 };
 
 /// Synthetic event marker stamped into `MOUSEINPUT.dwExtraInfo` and `KEYBDINPUT.dwExtraInfo`
@@ -49,8 +52,12 @@ pub const WINDOWS_EVENT_TAG: usize = 0x4D44_5645; // "MDVE"
 
 const CF_UNICODETEXT: u32 = 13;
 const WHEEL_DELTA: i32 = 120;
-// Empirically required so Win11 Notepad does not drop/repeat characters on VK_UNICODE bursts.
-const UNICODE_CHAR_PACING: Duration = Duration::from_millis(15);
+// Win11 Notepad drops/repeats characters on fast VK_UNICODE bursts; other apps handle 2ms cleanly.
+const UNICODE_CHAR_PACING_NOTEPAD: Duration = Duration::from_millis(15);
+const UNICODE_CHAR_PACING_DEFAULT: Duration = Duration::from_millis(2);
+
+/// Callback consulted between typed characters so kill-switch / takeover stops typing immediately.
+pub type AbortCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
 struct OwnedHandle(HANDLE);
 
@@ -68,10 +75,20 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
-fn read_token_integrity_rid(process: HANDLE) -> Option<u32> {
+enum TargetIntegrity {
+    Known(u32),
+    AccessDenied,
+    Unreadable,
+}
+
+fn read_token_integrity_rid(process: HANDLE) -> TargetIntegrity {
     let mut token: HANDLE = null_mut();
     if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 || token.is_null() {
-        return None;
+        return if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+            TargetIntegrity::AccessDenied
+        } else {
+            TargetIntegrity::Unreadable
+        };
     }
     let _tok_guard = OwnedHandle(token);
 
@@ -79,7 +96,7 @@ fn read_token_integrity_rid(process: HANDLE) -> Option<u32> {
     let _ = unsafe { GetTokenInformation(token, TokenIntegrityLevel, null_mut(), 0, &mut needed) };
     let needed_usize = needed as usize;
     if needed_usize < size_of::<TOKEN_MANDATORY_LABEL>() || needed_usize > 4096 {
-        return None;
+        return TargetIntegrity::Unreadable;
     }
     // Use `Vec<u64>` so buffer is guaranteed >= 8-byte aligned for `TOKEN_MANDATORY_LABEL`.
     let mut aligned_buf = vec![0u64; needed_usize.div_ceil(size_of::<u64>())];
@@ -93,72 +110,102 @@ fn read_token_integrity_rid(process: HANDLE) -> Option<u32> {
         )
     } == 0
     {
-        return None;
+        return TargetIntegrity::Unreadable;
     }
     if (needed as usize) < size_of::<TOKEN_MANDATORY_LABEL>() {
-        return None;
+        return TargetIntegrity::Unreadable;
     }
     let tml = unsafe { &*(aligned_buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()) };
     if tml.Label.Sid.is_null() {
-        return None;
+        return TargetIntegrity::Unreadable;
     }
     let count_ptr = unsafe { GetSidSubAuthorityCount(tml.Label.Sid) };
     if count_ptr.is_null() {
-        return None;
+        return TargetIntegrity::Unreadable;
     }
     let count = unsafe { *count_ptr };
     if count == 0 {
-        return None;
+        return TargetIntegrity::Unreadable;
     }
     let rid_ptr = unsafe { GetSidSubAuthority(tml.Label.Sid, u32::from(count - 1)) };
     if rid_ptr.is_null() {
-        return None;
+        return TargetIntegrity::Unreadable;
     }
-    Some(unsafe { *rid_ptr })
+    TargetIntegrity::Known(unsafe { *rid_ptr })
 }
 
+/// Returns the current process's mandatory integrity RID (cached once per process lifetime).
 pub fn current_process_integrity_rid() -> Option<u32> {
-    let proc = unsafe { GetCurrentProcess() };
-    read_token_integrity_rid(proc)
+    static CALLER_RID: OnceLock<Option<u32>> = OnceLock::new();
+    *CALLER_RID.get_or_init(|| {
+        let proc = unsafe { GetCurrentProcess() };
+        match read_token_integrity_rid(proc) {
+            TargetIntegrity::Known(rid) => Some(rid),
+            TargetIntegrity::AccessDenied | TargetIntegrity::Unreadable => None,
+        }
+    })
 }
 
-pub(crate) fn target_hwnd_integrity_rid(hwnd: HWND) -> Option<u32> {
+fn target_hwnd_integrity(hwnd: HWND) -> TargetIntegrity {
     if hwnd.is_null() {
-        return None;
+        return TargetIntegrity::Unreadable;
     }
     let mut pid = 0u32;
     let _tid = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
     if pid == 0 {
-        return None;
+        return TargetIntegrity::Unreadable;
     }
     let proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if proc.is_null() {
-        return None;
+        return if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+            TargetIntegrity::AccessDenied
+        } else {
+            TargetIntegrity::Unreadable
+        };
     }
     let _proc_guard = OwnedHandle(proc);
     read_token_integrity_rid(proc)
 }
 
-fn check_hwnd_uipi_gate(hwnd: HWND) -> Result<(), String> {
+fn check_hwnd_uipi_gate(hwnd: HWND, last_ok_hwnd: &mut Option<HWND>) -> Result<(), String> {
     if hwnd.is_null() {
+        *last_ok_hwnd = None;
         return Err("UIPI check failed closed: no target window (secure desktop or locked)".into());
     }
+    if *last_ok_hwnd == Some(hwnd) {
+        return Ok(());
+    }
     let caller = current_process_integrity_rid();
-    let target = target_hwnd_integrity_rid(hwnd);
+    let target = match target_hwnd_integrity(hwnd) {
+        TargetIntegrity::Known(rid) => Some(rid),
+        TargetIntegrity::AccessDenied => {
+            *last_ok_hwnd = None;
+            return Err(
+                "UIPI blocks input across integrity boundary (target window is elevated or protected)"
+                    .to_string(),
+            );
+        }
+        TargetIntegrity::Unreadable => None,
+    };
     match elevation::evaluate_integrity_gate(caller, target)? {
-        elevation::IntegrityDecision::Permitted => Ok(()),
+        elevation::IntegrityDecision::Permitted => {
+            *last_ok_hwnd = Some(hwnd);
+            Ok(())
+        }
         elevation::IntegrityDecision::UnknownBestEffort => {
+            *last_ok_hwnd = None;
             Err("UIPI check failed closed: target or caller integrity level unreadable".to_string())
         }
     }
 }
 
-fn check_foreground_uipi_gate() -> Result<(), String> {
+fn check_foreground_uipi_gate(last_ok_hwnd: &mut Option<HWND>) -> Result<HWND, String> {
     let hwnd = unsafe { GetForegroundWindow() };
-    check_hwnd_uipi_gate(hwnd)
+    check_hwnd_uipi_gate(hwnd, last_ok_hwnd)?;
+    Ok(hwnd)
 }
 
-fn check_point_uipi_gate(x: f64, y: f64) -> Result<(), String> {
+fn check_point_uipi_gate(x: f64, y: f64, last_ok_hwnd: &mut Option<HWND>) -> Result<(), String> {
     if !x.is_finite() || !y.is_finite() {
         return Err("pointer coordinates must be finite".to_string());
     }
@@ -166,12 +213,24 @@ fn check_point_uipi_gate(x: f64, y: f64) -> Result<(), String> {
     let hwnd = unsafe { WindowFromPoint(pt) };
     let root = if hwnd.is_null() { null_mut() } else { unsafe { GetAncestor(hwnd, GA_ROOT) } };
     let target = if root.is_null() { hwnd } else { root };
-    check_hwnd_uipi_gate(target)
+    check_hwnd_uipi_gate(target, last_ok_hwnd)
 }
 
 fn is_extended_vk(vk: u16) -> bool {
     // Arrows, Home/End, PageUp/PageDown, Insert, Delete, R-Ctrl, R-Alt, L/R-Win
     matches!(vk, 0x21..=0x28 | 0x2D | 0x2E | 0x5B | 0x5C | 0xA3 | 0xA5)
+}
+
+fn is_notepad_hwnd(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    let mut cls = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32) };
+    if len <= 0 {
+        return false;
+    }
+    String::from_utf16_lossy(&cls[..len as usize]).eq_ignore_ascii_case("Notepad")
 }
 
 fn normalize_virtual_desktop(x: f64, y: f64) -> Result<(i32, i32), String> {
@@ -246,17 +305,47 @@ fn button_flags(btn: MouseButton, down: bool) -> u32 {
     }
 }
 
-fn post_unicode_text(text: &str) -> Result<(), String> {
+fn post_unicode_text(
+    text: &str,
+    initial_fg: HWND,
+    should_abort: Option<&AbortCheck>,
+) -> Result<(), String> {
     if text.chars().count() > WINDOWS_DRIVE_TYPE_CHAR_LIMIT {
         return Err(format!("text exceeds Windows typing limit ({WINDOWS_DRIVE_TYPE_CHAR_LIMIT})"));
     }
-    for unit in text.encode_utf16() {
-        let pair = [
-            key_input(0, unit, KEYEVENTF_UNICODE),
-            key_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
-        ];
-        send_inputs(&pair)?;
-        std::thread::sleep(UNICODE_CHAR_PACING);
+    let pacing = if is_notepad_hwnd(initial_fg) {
+        UNICODE_CHAR_PACING_NOTEPAD
+    } else {
+        UNICODE_CHAR_PACING_DEFAULT
+    };
+    let mut utf16_buf = [0u16; 2];
+    for ch in text.chars() {
+        if let Some(abort) = should_abort
+            && abort()
+        {
+            return Err("typing aborted (kill-switch or user takeover)".to_string());
+        }
+        if unsafe { GetForegroundWindow() } != initial_fg {
+            return Err("typing aborted: foreground window changed mid-input".to_string());
+        }
+        let units = ch.encode_utf16(&mut utf16_buf);
+        if units.len() == 1 {
+            let pair = [
+                key_input(0, units[0], KEYEVENTF_UNICODE),
+                key_input(0, units[0], KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
+            ];
+            send_inputs(&pair)?;
+        } else {
+            // Send surrogate pairs (e.g. emoji) atomically in a single SendInput batch.
+            let batch = [
+                key_input(0, units[0], KEYEVENTF_UNICODE),
+                key_input(0, units[1], KEYEVENTF_UNICODE),
+                key_input(0, units[0], KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
+                key_input(0, units[1], KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
+            ];
+            send_inputs(&batch)?;
+        }
+        std::thread::sleep(pacing);
     }
     Ok(())
 }
@@ -264,6 +353,7 @@ fn post_unicode_text(text: &str) -> Result<(), String> {
 fn post_key_edge(canonical: &str, down: bool) -> Result<(), String> {
     let vk = keys::virtual_key(canonical)
         .ok_or_else(|| format!("unmapped Windows virtual key: {canonical}"))?;
+    let scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) } as u16;
     let mut flags = 0u32;
     if is_extended_vk(vk) {
         flags |= KEYEVENTF_EXTENDEDKEY;
@@ -271,14 +361,15 @@ fn post_key_edge(canonical: &str, down: bool) -> Result<(), String> {
     if !down {
         flags |= KEYEVENTF_KEYUP;
     }
-    send_inputs(&[key_input(vk, 0, flags)])
+    send_inputs(&[key_input(vk, scan, flags)])
 }
 
 fn open_target_shell_execute(raw: &str) -> Result<(), String> {
     let folded: String = raw.trim().nfkc().collect();
     validate_open_target(&folded).map_err(|e| format!("open target denied: {e}"))?;
+    let launch = capture::resolve_windows_shell_target(&folded);
     let op = to_wide_null("open");
-    let target = to_wide_null(&folded);
+    let target = to_wide_null(launch);
     let rc = unsafe {
         ShellExecuteW(null_mut(), op.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL)
     };
@@ -336,11 +427,12 @@ pub fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
     text[..end].to_string()
 }
 
-/// Live Windows `InputBackend` backed by `SendInput`, UIPI checks, `ShellExecuteW`,
+/// Live Windows `InputBackend` backed by `SendInput`, cached UIPI checks, `ShellExecuteW`,
 /// and privacy-gated `CF_UNICODETEXT` clipboard readback.
 pub struct LiveWindowsInput {
     hook_active: Arc<AtomicBool>,
     ax: Option<Arc<dyn AccessibilityBackend>>,
+    should_abort: Option<AbortCheck>,
 }
 
 impl Default for LiveWindowsInput {
@@ -351,7 +443,15 @@ impl Default for LiveWindowsInput {
 
 impl LiveWindowsInput {
     pub fn new(hook_active: Arc<AtomicBool>, ax: Option<Arc<dyn AccessibilityBackend>>) -> Self {
-        Self { hook_active, ax }
+        Self::with_abort(hook_active, ax, None)
+    }
+
+    pub fn with_abort(
+        hook_active: Arc<AtomicBool>,
+        ax: Option<Arc<dyn AccessibilityBackend>>,
+        should_abort: Option<AbortCheck>,
+    ) -> Self {
+        Self { hook_active, ax, should_abort }
     }
 }
 
@@ -401,10 +501,11 @@ impl InputBackend for LiveWindowsInput {
                 Ok(ObservedVia::AxPress)
             }
             Mode::Drive => {
+                let mut last_ok_hwnd: Option<HWND> = None;
                 for ev in events {
                     match ev {
                         PlannedEvent::Move { x, y } => {
-                            check_point_uipi_gate(*x, *y)?;
+                            check_point_uipi_gate(*x, *y, &mut last_ok_hwnd)?;
                             let (nx, ny) = normalize_virtual_desktop(*x, *y)?;
                             send_inputs(&[mouse_input(
                                 nx,
@@ -414,7 +515,7 @@ impl InputBackend for LiveWindowsInput {
                             )])?;
                         }
                         PlannedEvent::MouseDown { x, y, button } => {
-                            check_point_uipi_gate(*x, *y)?;
+                            check_point_uipi_gate(*x, *y, &mut last_ok_hwnd)?;
                             let (nx, ny) = normalize_virtual_desktop(*x, *y)?;
                             let move_ev = mouse_input(
                                 nx,
@@ -426,7 +527,7 @@ impl InputBackend for LiveWindowsInput {
                             send_inputs(&[move_ev, down_ev])?;
                         }
                         PlannedEvent::MouseDrag { x, y, button: _ } => {
-                            check_point_uipi_gate(*x, *y)?;
+                            check_point_uipi_gate(*x, *y, &mut last_ok_hwnd)?;
                             let (nx, ny) = normalize_virtual_desktop(*x, *y)?;
                             send_inputs(&[mouse_input(
                                 nx,
@@ -447,7 +548,7 @@ impl InputBackend for LiveWindowsInput {
                             send_inputs(&[move_ev, up_ev])?;
                         }
                         PlannedEvent::Scroll { x, y, dx_lines, dy_lines } => {
-                            check_point_uipi_gate(*x, *y)?;
+                            check_point_uipi_gate(*x, *y, &mut last_ok_hwnd)?;
                             let (nx, ny) = normalize_virtual_desktop(*x, *y)?;
                             let mut batch = vec![mouse_input(
                                 nx,
@@ -466,11 +567,11 @@ impl InputBackend for LiveWindowsInput {
                             send_inputs(&batch)?;
                         }
                         PlannedEvent::TypeChunk { text, .. } => {
-                            check_foreground_uipi_gate()?;
-                            post_unicode_text(text.as_str())?;
+                            let fg = check_foreground_uipi_gate(&mut last_ok_hwnd)?;
+                            post_unicode_text(text.as_str(), fg, self.should_abort.as_ref())?;
                         }
                         PlannedEvent::KeyPress { combo } => {
-                            check_foreground_uipi_gate()?;
+                            let _fg = check_foreground_uipi_gate(&mut last_ok_hwnd)?;
                             let mut pressed_mods: Vec<&str> =
                                 Vec::with_capacity(combo.modifiers.len());
                             let res = (|| -> Result<(), String> {
@@ -488,7 +589,7 @@ impl InputBackend for LiveWindowsInput {
                             res?;
                         }
                         PlannedEvent::KeyDown { key } => {
-                            check_foreground_uipi_gate()?;
+                            let _fg = check_foreground_uipi_gate(&mut last_ok_hwnd)?;
                             post_key_edge(key, true)?;
                         }
                         PlannedEvent::KeyUp { key } => {
@@ -593,6 +694,20 @@ impl InputBackend for LiveWindowsInput {
         let decoded = String::from_utf16_lossy(units);
         Ok(Some(truncate_utf8_bytes(&decoded, max_bytes)))
     }
+}
+
+/// Checks whether `pid` is alive on Windows, treating `ERROR_ACCESS_DENIED` as alive
+/// (matching Unix `EPERM` semantics) so crash-recovery never assumes an elevated/protected PID died.
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+    }
+    let _guard = OwnedHandle(handle);
+    unsafe { WaitForSingleObject(handle, 0) == WAIT_TIMEOUT }
 }
 
 /// Live Windows `ProcessProbe` reading process creation time in microseconds via `GetProcessTimes`.

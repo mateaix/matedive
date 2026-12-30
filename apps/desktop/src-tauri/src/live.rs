@@ -1258,14 +1258,7 @@ async fn dispatch_live_tool(
                         let sec: Vec<Rect> = secure_rects
                             .lock()
                             .iter()
-                            .map(|r| {
-                                Rect::new(
-                                    r.x - host_disp.origin.x,
-                                    r.y - host_disp.origin.y,
-                                    r.w,
-                                    r.h,
-                                )
-                            })
+                            .map(|r| crate::overlay::global_to_local_rect(&host_disp, *r))
                             .collect();
                         match overlay.add_annotation(mapped_cmd, &sec) {
                             Ok(_) => drawn += 1,

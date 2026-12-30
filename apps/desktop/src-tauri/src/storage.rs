@@ -116,7 +116,22 @@ pub fn get_secret(slot: SecretSlot) -> Option<String> {
         let s = String::from_utf8(bytes).ok()?;
         if s.trim().is_empty() { None } else { Some(s) }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let account = slot.account_name();
+        if let Some(val) = dive_windows::cred_get(account) {
+            return Some(val);
+        }
+        // Seamless one-time migration from legacy plaintext `credentials.json`.
+        let path = credentials_path()?;
+        let store = PrivateCredentialFile::new(path);
+        let legacy = store.get(account)?;
+        if dive_windows::cred_set(account, &legacy).is_ok() {
+            let _ = store.delete(account);
+        }
+        Some(legacy)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         credentials_path().and_then(|p| PrivateCredentialFile::new(p).get(slot.account_name()))
     }
@@ -136,7 +151,16 @@ pub fn set_secret(slot: SecretSlot, value: &str) -> Result<(), String> {
         )
         .map_err(|e| format!("keychain write failed: {e}"))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let account = slot.account_name();
+        dive_windows::cred_set(account, trimmed)?;
+        if let Some(p) = credentials_path() {
+            let _ = PrivateCredentialFile::new(p).delete(account);
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let path =
             credentials_path().ok_or_else(|| "unable to resolve data directory".to_string())?;
@@ -152,7 +176,15 @@ pub fn delete_secret(slot: SecretSlot) {
             slot.account_name(),
         );
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let account = slot.account_name();
+        dive_windows::cred_delete(account);
+        if let Some(p) = credentials_path() {
+            let _ = PrivateCredentialFile::new(p).delete(account);
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         if let Some(p) = credentials_path() {
             let _ = PrivateCredentialFile::new(p).delete(slot.account_name());
@@ -182,7 +214,21 @@ pub fn get_named_secret(name: &str) -> Option<String> {
         let s = String::from_utf8(bytes).ok()?;
         if s.trim().is_empty() { None } else { Some(s) }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let key = format!("cred:{name}");
+        if let Some(val) = dive_windows::cred_get(&key) {
+            return Some(val);
+        }
+        let path = credentials_path()?;
+        let store = PrivateCredentialFile::new(path);
+        let legacy = store.get(&key)?;
+        if dive_windows::cred_set(&key, &legacy).is_ok() {
+            let _ = store.delete(&key);
+        }
+        Some(legacy)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let key = format!("cred:{name}");
         credentials_path().and_then(|p| PrivateCredentialFile::new(p).get(&key))
@@ -208,7 +254,16 @@ pub fn set_named_secret(name: &str, value: &str) -> Result<(), String> {
         )
         .map_err(|e| format!("keychain write failed: {e}"))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let key = format!("cred:{name}");
+        dive_windows::cred_set(&key, trimmed)?;
+        if let Some(p) = credentials_path() {
+            let _ = PrivateCredentialFile::new(p).delete(&key);
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let key = format!("cred:{name}");
         let path =
@@ -230,7 +285,15 @@ pub fn delete_named_secret(name: &str) {
         let account = format!("cred:{name}");
         let _ = security_framework::passwords::delete_generic_password(KEYCHAIN_SERVICE, &account);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let key = format!("cred:{name}");
+        dive_windows::cred_delete(&key);
+        if let Some(p) = credentials_path() {
+            let _ = PrivateCredentialFile::new(p).delete(&key);
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let key = format!("cred:{name}");
         if let Some(p) = credentials_path() {
@@ -258,7 +321,7 @@ pub fn resolve_profile_secret(profile: &ProviderProfile) -> (Option<String>, Sec
     if let Some(cred) = profile.credential_name.as_deref()
         && let Some(val) = get_named_secret(cred)
     {
-        let src = if cfg!(target_os = "macos") {
+        let src = if cfg!(any(target_os = "macos", target_os = "windows")) {
             SecretSource::Keychain
         } else {
             SecretSource::PrivateFile
