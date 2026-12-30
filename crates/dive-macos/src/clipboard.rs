@@ -57,28 +57,17 @@ pub fn read_pasteboard_text_macos(max_bytes: usize) -> Result<Option<String>, St
     #[cfg(target_os = "macos")]
     {
         use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+        use objc2_foundation::NSString;
 
-        let limit = max_bytes.min(MAX_CLIPBOARD_BYTES);
-        let pb = NSPasteboard::generalPasteboard();
-        let c0 = pb.changeCount();
+        objc2::rc::autoreleasepool(|_| {
+            let limit = max_bytes.min(MAX_CLIPBOARD_BYTES);
+            let pb = NSPasteboard::generalPasteboard();
+            let c0 = pb.changeCount();
 
-        if let Some(types) = pb.types() {
-            let count = types.count();
-            for i in 0..count {
-                let uti = types.objectAtIndex(i).to_string();
-                if is_concealed_pasteboard_type(&uti) {
-                    return Err("clipboard contains concealed or password-manager data".to_string());
-                }
-            }
-        }
-        if let Some(items) = pb.pasteboardItems() {
-            let icount = items.count();
-            for i in 0..icount {
-                let item = items.objectAtIndex(i);
-                let itypes = item.types();
-                let tcount = itypes.count();
-                for j in 0..tcount {
-                    let uti = itypes.objectAtIndex(j).to_string();
+            if let Some(types) = pb.types() {
+                let count = types.count();
+                for i in 0..count {
+                    let uti = types.objectAtIndex(i).to_string();
                     if is_concealed_pasteboard_type(&uti) {
                         return Err(
                             "clipboard contains concealed or password-manager data".to_string()
@@ -86,34 +75,58 @@ pub fn read_pasteboard_text_macos(max_bytes: usize) -> Result<Option<String>, St
                     }
                 }
             }
-        }
-
-        // SAFETY: `NSPasteboardTypeString` is a valid immutable AppKit global constant.
-        let string_type = unsafe { NSPasteboardTypeString };
-        let text = pb.stringForType(string_type);
-
-        if pb.changeCount() != c0 {
-            return Err("clipboard changed during readback".to_string());
-        }
-
-        Ok(text.map(|ns| {
-            // Slice bounded UTF-16 prefix before calling `to_string()` to prevent OOM on huge blobs.
-            let max_units = limit.saturating_mul(2).max(64);
-            let len = ns.length();
-            let s = if len > max_units {
-                let mut cut = max_units;
-                // Avoid splitting a UTF-16 surrogate pair at the boundary.
-                let last = ns.characterAtIndex(cut - 1);
-                if (0xD800..=0xDBFF).contains(&last) {
-                    cut -= 1;
+            if let Some(items) = pb.pasteboardItems() {
+                let icount = items.count();
+                for i in 0..icount {
+                    let item = items.objectAtIndex(i);
+                    let itypes = item.types();
+                    let tcount = itypes.count();
+                    for j in 0..tcount {
+                        let uti = itypes.objectAtIndex(j).to_string();
+                        if is_concealed_pasteboard_type(&uti) {
+                            return Err(
+                                "clipboard contains concealed or password-manager data".to_string()
+                            );
+                        }
+                    }
                 }
-                ns.substringToIndex(cut).to_string()
-            } else {
-                ns.to_string()
-            };
-            let (slice, _) = truncate_utf8_bytes(&s, limit);
-            slice.to_string()
-        }))
+            }
+
+            let source_type = NSString::from_str("org.nspasteboard.source");
+            if let Some(src_ns) = pb.stringForType(&source_type) {
+                let src = src_ns.to_string();
+                if dive_capture::is_password_manager_window(Some(&src), None, None) {
+                    return Err("clipboard originated from a password manager".to_string());
+                }
+            }
+
+            // SAFETY: `NSPasteboardTypeString` is a valid immutable AppKit global constant.
+            let string_type = unsafe { NSPasteboardTypeString };
+            let text = pb.stringForType(string_type);
+
+            if pb.changeCount() != c0 {
+                return Err("clipboard changed during readback".to_string());
+            }
+
+            Ok(text.map(|ns| {
+                // Slice bounded UTF-16 prefix before calling `to_string()` to prevent OOM on huge blobs.
+                let max_units = limit.saturating_mul(2).max(64);
+                let len = ns.length();
+                let s = if len > max_units {
+                    let mut cut = max_units;
+                    // Avoid splitting a UTF-16 surrogate pair at the boundary.
+                    let last = ns.characterAtIndex(cut - 1);
+                    if (0xD800..=0xDBFF).contains(&last) {
+                        cut -= 1;
+                    }
+                    ns.substringToIndex(cut).to_string()
+                } else {
+                    ns.to_string()
+                };
+                let (slice, _) = truncate_utf8_bytes(&s, limit);
+                slice.to_string()
+            }))
+        })
     }
     #[cfg(not(target_os = "macos"))]
     {

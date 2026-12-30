@@ -27,6 +27,82 @@ pub enum PointerObservation {
 /// Returning `false` aborts any remaining `Move` glide steps immediately (e.g. kill-switch or takeover).
 pub type PointerObserver = Arc<dyn Fn(Point, PointerObservation) -> bool + Send + Sync>;
 
+/// Optional abort predicate polled during typing, dragging, and `WaitMs` delays
+/// so kill-switch or user takeover aborts long-running input batches promptly.
+pub type AbortCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Segment produced when splitting macOS typed text so `\n`/`\r`/`\t` are posted
+/// as real virtual key events instead of ignored Unicode control characters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeSegment<'a> {
+    Text(&'a str),
+    Return,
+    Tab,
+}
+
+/// Splits `run` into UTF-8 slices whose UTF-16 encoded length never exceeds `limit` units,
+/// preserving surrogate pairs (e.g. emoji) intact.
+fn chunk_utf16_safe(run: &str, limit: usize) -> Vec<&str> {
+    let cap = limit.max(2);
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut units = 0usize;
+    for (idx, ch) in run.char_indices() {
+        let len = ch.len_utf16();
+        if units > 0 && units + len > cap {
+            out.push(&run[start..idx]);
+            start = idx;
+            units = 0;
+        }
+        units += len;
+    }
+    if start < run.len() {
+        out.push(&run[start..]);
+    }
+    out
+}
+
+/// Splits `text` into text runs, `Return` (`\n`, `\r`, or `\r\n`), and `Tab` (`\t`).
+pub fn split_macos_type_segments(text: &str) -> Vec<TypeSegment<'_>> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                if i > start {
+                    out.push(TypeSegment::Text(&text[start..i]));
+                }
+                out.push(TypeSegment::Return);
+                i += if i + 1 < bytes.len() && bytes[i + 1] == b'\n' { 2 } else { 1 };
+                start = i;
+            }
+            b'\n' => {
+                if i > start {
+                    out.push(TypeSegment::Text(&text[start..i]));
+                }
+                out.push(TypeSegment::Return);
+                i += 1;
+                start = i;
+            }
+            b'\t' => {
+                if i > start {
+                    out.push(TypeSegment::Text(&text[start..i]));
+                }
+                out.push(TypeSegment::Tab);
+                i += 1;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if start < text.len() {
+        out.push(TypeSegment::Text(&text[start..]));
+    }
+    out
+}
+
 /// Native macOS input executor supporting:
 /// - `DryRun` (no OS calls)
 /// - `Guide` (no OS input calls)
@@ -37,6 +113,7 @@ pub struct MacInput {
     target: Mutex<CaptureScope>,
     last_mouse_down_mode: Mutex<Option<(Mode, Option<TargetBinding>)>>,
     pointer_observer: Option<PointerObserver>,
+    should_abort: Option<AbortCheck>,
 }
 
 impl MacInput {
@@ -46,11 +123,17 @@ impl MacInput {
             target: Mutex::new(CaptureScope::FullScreen),
             last_mouse_down_mode: Mutex::new(None),
             pointer_observer: None,
+            should_abort: None,
         }
     }
 
     pub fn with_pointer_observer(mut self, observer: PointerObserver) -> Self {
         self.pointer_observer = Some(observer);
+        self
+    }
+
+    pub fn with_abort(mut self, abort: AbortCheck) -> Self {
+        self.should_abort = Some(abort);
         self
     }
 }
@@ -83,6 +166,10 @@ impl InputBackend for MacInput {
         }
         let scope = *self.target.lock();
 
+        if crate::window::is_screen_locked() {
+            return Err("screen is locked; refusing input".to_string());
+        }
+
         if let CaptureScope::Private(binding) = scope {
             let live = MacProcessProbe.start_time_us(binding.pid);
             if live != Some(binding.start_time_us) {
@@ -102,15 +189,27 @@ impl InputBackend for MacInput {
 
         #[cfg(target_os = "macos")]
         {
+            use objc2_core_graphics::{CGEventFlags, CGEventSource, CGEventSourceStateID};
+            let shared_src = CGEventSource::new(CGEventSourceStateID::Private)
+                .ok_or("failed to create private CGEventSource")?;
+            CGEventSource::set_user_data(Some(&shared_src), EVENT_TAG);
+            CGEventSource::set_local_events_suppression_interval(Some(&shared_src), 0.0);
+            let mut held_flags = CGEventFlags::empty();
+
             match mode {
                 Mode::Background => {
                     let CaptureScope::Private(binding) = scope else {
                         return Err("no_target_app".to_string());
                     };
-                    let wins = list_onscreen_windows();
+                    let mut wins = list_onscreen_windows();
                     let click_states = compute_click_states(events);
                     let mut used_ax = false;
                     for (idx, ev) in events.iter().enumerate() {
+                        if let Some(abort) = &self.should_abort
+                            && abort()
+                        {
+                            return Err("input aborted (kill-switch or user takeover)".to_string());
+                        }
                         let next_is_mouse_down =
                             matches!(events.get(idx + 1), Some(PlannedEvent::MouseDown { .. }));
                         match ev {
@@ -128,6 +227,8 @@ impl InputBackend for MacInput {
                             }
                             other => {
                                 post_cg_event(
+                                    &shared_src,
+                                    &mut held_flags,
                                     other,
                                     Some((binding.pid, &wins)),
                                     click_states[idx],
@@ -136,7 +237,15 @@ impl InputBackend for MacInput {
                                     false,
                                     false,
                                     None,
+                                    self.should_abort.as_ref(),
+                                    None,
                                 )?;
+                                if matches!(
+                                    other,
+                                    PlannedEvent::OpenTarget { .. } | PlannedEvent::WaitMs { .. }
+                                ) {
+                                    wins = list_onscreen_windows();
+                                }
                                 match other {
                                     PlannedEvent::MouseDown { .. } => {
                                         *self.last_mouse_down_mode.lock() =
@@ -153,10 +262,21 @@ impl InputBackend for MacInput {
                     Ok(if used_ax { ObservedVia::AxPress } else { ObservedVia::PidEvents })
                 }
                 Mode::Drive => {
-                    let wins = list_onscreen_windows();
+                    let mut wins = list_onscreen_windows();
                     let own_pid = std::process::id();
                     let click_states = compute_click_states(events);
+                    let typing_guard = match scope {
+                        CaptureScope::Private(binding) => {
+                            Some((Some(binding.pid), self.ax.as_ref()))
+                        }
+                        CaptureScope::FullScreen => Some((None, self.ax.as_ref())),
+                    };
                     for (idx, ev) in events.iter().enumerate() {
+                        if let Some(abort) = &self.should_abort
+                            && abort()
+                        {
+                            return Err("input aborted (kill-switch or user takeover)".to_string());
+                        }
                         let next_is_mouse_down =
                             matches!(events.get(idx + 1), Some(PlannedEvent::MouseDown { .. }));
                         if let CaptureScope::Private(binding) = scope {
@@ -190,6 +310,8 @@ impl InputBackend for MacInput {
                             }
                             other => {
                                 post_cg_event(
+                                    &shared_src,
+                                    &mut held_flags,
                                     other,
                                     None,
                                     click_states[idx],
@@ -198,7 +320,15 @@ impl InputBackend for MacInput {
                                     false,
                                     matches!(scope, CaptureScope::FullScreen),
                                     self.pointer_observer.as_ref(),
+                                    self.should_abort.as_ref(),
+                                    typing_guard,
                                 )?;
+                                if matches!(
+                                    other,
+                                    PlannedEvent::OpenTarget { .. } | PlannedEvent::WaitMs { .. }
+                                ) {
+                                    wins = list_onscreen_windows();
+                                }
                                 match other {
                                     PlannedEvent::MouseDown { .. } => {
                                         *self.last_mouse_down_mode.lock() =
@@ -263,17 +393,27 @@ impl InputBackend for MacInput {
             } else {
                 Vec::new()
             };
-            for (ev, pid_opt) in &plan {
-                let _ = post_cg_event(
-                    ev,
-                    pid_opt.map(|p| (p, wins.as_slice())),
-                    0,
-                    false,
-                    false,
-                    true,
-                    false,
-                    None,
-                );
+            use objc2_core_graphics::{CGEventFlags, CGEventSource, CGEventSourceStateID};
+            if let Some(src) = CGEventSource::new(CGEventSourceStateID::Private) {
+                CGEventSource::set_user_data(Some(&src), EVENT_TAG);
+                CGEventSource::set_local_events_suppression_interval(Some(&src), 0.0);
+                let mut held_flags = CGEventFlags::empty();
+                for (ev, pid_opt) in &plan {
+                    let _ = post_cg_event(
+                        &src,
+                        &mut held_flags,
+                        ev,
+                        pid_opt.map(|p| (p, wins.as_slice())),
+                        0,
+                        false,
+                        false,
+                        true,
+                        false,
+                        None,
+                        None,
+                        None,
+                    );
+                }
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -457,6 +597,8 @@ pub(crate) fn compute_click_states(events: &[PlannedEvent]) -> Vec<i64> {
 #[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
 fn post_cg_event(
+    src: &objc2_core_graphics::CGEventSource,
+    held_flags: &mut objc2_core_graphics::CGEventFlags,
     ev: &PlannedEvent,
     pid_target: Option<(u32, &[crate::windows::WindowInfo])>,
     click_state: i64,
@@ -465,10 +607,22 @@ fn post_cg_event(
     is_cleanup: bool,
     allow_glide: bool,
     pointer_observer: Option<&PointerObserver>,
+    should_abort: Option<&AbortCheck>,
+    typing_guard: Option<(Option<u32>, &MacAccessibility)>,
 ) -> Result<(), String> {
     match ev {
         PlannedEvent::WaitMs { ms } => {
-            std::thread::sleep(std::time::Duration::from_millis((*ms).min(30_000)));
+            let mut rem = (*ms).min(30_000);
+            while rem > 0 {
+                if let Some(abort) = should_abort
+                    && abort()
+                {
+                    return Err("wait aborted (kill-switch or user takeover)".to_string());
+                }
+                let chunk = rem.min(50);
+                std::thread::sleep(std::time::Duration::from_millis(chunk));
+                rem -= chunk;
+            }
             return Ok(());
         }
         PlannedEvent::OpenTarget { target } => {
@@ -500,14 +654,19 @@ fn post_cg_event(
     };
     use objc2_core_foundation::CGPoint;
     use objc2_core_graphics::{
-        CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID,
-        CGEventTapLocation, CGEventType, CGMouseButton, CGScrollEventUnit,
+        CGEvent, CGEventField, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton,
+        CGScrollEventUnit,
     };
 
-    let src = CGEventSource::new(CGEventSourceStateID::Private)
-        .ok_or("failed to create private CGEventSource")?;
-    CGEventSource::set_user_data(Some(&src), EVENT_TAG);
-    CGEventSource::set_local_events_suppression_interval(Some(&src), 0.0);
+    let modifier_flag = |key: &str| -> Option<CGEventFlags> {
+        Some(match key {
+            "command" => CGEventFlags::MaskCommand,
+            "shift" => CGEventFlags::MaskShift,
+            "option" => CGEventFlags::MaskAlternate,
+            "control" => CGEventFlags::MaskControl,
+            _ => return None,
+        })
+    };
 
     let send = |cg_ev: &CGEvent, pt: Option<Point>| -> Result<(), String> {
         CGEvent::set_integer_value_field(Some(cg_ev), CGEventField::EventSourceUserData, EVENT_TAG);
@@ -590,11 +749,12 @@ fn post_cg_event(
                             return Err("interrupted during pointer glide".to_string());
                         }
                         if let Some(e) = CGEvent::new_mouse_event(
-                            Some(&src),
+                            Some(src),
                             CGEventType::MouseMoved,
                             CGPoint::new(px, py),
                             CGMouseButton::Left,
                         ) {
+                            CGEvent::set_flags(Some(&e), *held_flags);
                             send(&e, Some(pt))?;
                         }
                         if i < steps {
@@ -608,12 +768,13 @@ fn post_cg_event(
             }
             if !glided
                 && let Some(e) = CGEvent::new_mouse_event(
-                    Some(&src),
+                    Some(src),
                     CGEventType::MouseMoved,
                     CGPoint::new(*x, *y),
                     CGMouseButton::Left,
                 )
             {
+                CGEvent::set_flags(Some(&e), *held_flags);
                 send(&e, Some(Point::new(*x, *y)))?;
                 if let Some(obs) = sync_obs {
                     let _ = obs(Point::new(*x, *y), PointerObservation::Move);
@@ -625,7 +786,8 @@ fn post_cg_event(
         }
         PlannedEvent::MouseDown { x, y, button } => {
             let (mb, down, _, _) = map_btn(*button);
-            if let Some(e) = CGEvent::new_mouse_event(Some(&src), down, CGPoint::new(*x, *y), mb) {
+            if let Some(e) = CGEvent::new_mouse_event(Some(src), down, CGPoint::new(*x, *y), mb) {
+                CGEvent::set_flags(Some(&e), *held_flags);
                 if click_state >= 1 {
                     CGEvent::set_integer_value_field(
                         Some(&e),
@@ -641,8 +803,14 @@ fn post_cg_event(
             }
         }
         PlannedEvent::MouseDrag { x, y, button } => {
+            if let Some(abort) = should_abort
+                && abort()
+            {
+                return Err("drag aborted (kill-switch or user takeover)".to_string());
+            }
             let (mb, _, drag, _) = map_btn(*button);
-            if let Some(e) = CGEvent::new_mouse_event(Some(&src), drag, CGPoint::new(*x, *y), mb) {
+            if let Some(e) = CGEvent::new_mouse_event(Some(src), drag, CGPoint::new(*x, *y), mb) {
+                CGEvent::set_flags(Some(&e), *held_flags);
                 send(&e, Some(Point::new(*x, *y)))?;
                 if let Some(obs) = sync_obs {
                     let _ = obs(Point::new(*x, *y), PointerObservation::Move);
@@ -659,7 +827,8 @@ fn post_cg_event(
             } else {
                 CGPoint::new(*x, *y)
             };
-            if let Some(e) = CGEvent::new_mouse_event(Some(&src), up, target_pt, mb) {
+            if let Some(e) = CGEvent::new_mouse_event(Some(src), up, target_pt, mb) {
+                CGEvent::set_flags(Some(&e), *held_flags);
                 if click_state >= 1 {
                     CGEvent::set_integer_value_field(
                         Some(&e),
@@ -679,13 +848,14 @@ fn post_cg_event(
         PlannedEvent::Scroll { x, y, dx_lines, dy_lines } => {
             let (wheel1, wheel2) = macos_scroll_wheel_deltas(*dx_lines, *dy_lines);
             if let Some(e) = CGEvent::new_scroll_wheel_event2(
-                Some(&src),
+                Some(src),
                 CGScrollEventUnit::Line,
                 2,
                 wheel1,
                 wheel2,
                 0,
             ) {
+                CGEvent::set_flags(Some(&e), *held_flags);
                 CGEvent::set_location(Some(&e), CGPoint::new(*x, *y));
                 send(&e, Some(Point::new(*x, *y)))?;
                 if let Some(obs) = sync_obs {
@@ -697,38 +867,96 @@ fn post_cg_event(
             }
         }
         PlannedEvent::TypeChunk { text, .. } => {
-            let utf16: Vec<u16> = text.as_str().encode_utf16().collect();
-            for chunk in utf16.chunks(dive_action::UTF16_CHUNK_LIMIT) {
-                for down in [true, false] {
-                    if let Some(e) = CGEvent::new_keyboard_event(Some(&src), 0, down) {
-                        unsafe {
-                            CGEvent::keyboard_set_unicode_string(
-                                Some(&e),
-                                chunk.len() as u64,
-                                chunk.as_ptr(),
+            let check_guards = |idx: usize| -> Result<(), String> {
+                if let Some(abort) = should_abort
+                    && abort()
+                {
+                    return Err("typing aborted (kill-switch or user takeover)".to_string());
+                }
+                if idx > 0
+                    && let Some((target_pid_opt, ax)) = typing_guard
+                {
+                    if let Some(target_pid) = target_pid_opt
+                        && crate::process::frontmost_app().map(|a| a.pid) != Some(target_pid)
+                    {
+                        return Err("typing aborted: target app lost focus mid-input".to_string());
+                    }
+                    match ax.is_focused_secure() {
+                        Ok(false) => {}
+                        Ok(true) => {
+                            return Err(
+                                "typing aborted: focus moved to secure field mid-input".to_string()
                             );
                         }
-                        send(&e, None)?;
+                        Err(err) => {
+                            return Err(format!(
+                                "typing aborted: cannot verify non-secure focus mid-input ({err})"
+                            ));
+                        }
                     }
                 }
-                std::thread::sleep(std::time::Duration::from_millis(8));
+                Ok(())
+            };
+            let mut seg_idx = 0usize;
+            for seg in split_macos_type_segments(text.as_str()) {
+                match seg {
+                    TypeSegment::Return => {
+                        check_guards(seg_idx)?;
+                        seg_idx += 1;
+                        for down in [true, false] {
+                            if let Some(e) = CGEvent::new_keyboard_event(Some(src), 36, down) {
+                                CGEvent::set_flags(Some(&e), *held_flags);
+                                send(&e, None)?;
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(8));
+                    }
+                    TypeSegment::Tab => {
+                        check_guards(seg_idx)?;
+                        seg_idx += 1;
+                        for down in [true, false] {
+                            if let Some(e) = CGEvent::new_keyboard_event(Some(src), 48, down) {
+                                CGEvent::set_flags(Some(&e), *held_flags);
+                                send(&e, None)?;
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(8));
+                    }
+                    TypeSegment::Text(run) => {
+                        for chunk_str in chunk_utf16_safe(run, dive_action::UTF16_CHUNK_LIMIT) {
+                            check_guards(seg_idx)?;
+                            seg_idx += 1;
+                            let utf16: Vec<u16> = chunk_str.encode_utf16().collect();
+                            for down in [true, false] {
+                                if let Some(e) = CGEvent::new_keyboard_event(Some(src), 0, down) {
+                                    CGEvent::set_flags(Some(&e), *held_flags);
+                                    unsafe {
+                                        CGEvent::keyboard_set_unicode_string(
+                                            Some(&e),
+                                            utf16.len() as u64,
+                                            utf16.as_ptr(),
+                                        );
+                                    }
+                                    send(&e, None)?;
+                                }
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(8));
+                        }
+                    }
+                }
             }
         }
         PlannedEvent::KeyPress { combo } => {
             let kc = virtual_keycode(&combo.key)
                 .ok_or_else(|| format!("unknown macOS keycode for `{}`", combo.key))?;
-            let mut flags = CGEventFlags::empty();
+            let mut flags = *held_flags;
             for m in &combo.modifiers {
-                match m.as_str() {
-                    "command" => flags |= CGEventFlags::MaskCommand,
-                    "shift" => flags |= CGEventFlags::MaskShift,
-                    "option" => flags |= CGEventFlags::MaskAlternate,
-                    "control" => flags |= CGEventFlags::MaskControl,
-                    _ => {}
+                if let Some(f) = modifier_flag(m.as_str()) {
+                    flags |= f;
                 }
             }
             for down in [true, false] {
-                if let Some(e) = CGEvent::new_keyboard_event(Some(&src), kc, down) {
+                if let Some(e) = CGEvent::new_keyboard_event(Some(src), kc, down) {
                     CGEvent::set_flags(Some(&e), flags);
                     send(&e, None)?;
                     std::thread::sleep(std::time::Duration::from_millis(if down {
@@ -740,16 +968,24 @@ fn post_cg_event(
             }
         }
         PlannedEvent::KeyDown { key } => {
+            if let Some(f) = modifier_flag(key.as_str()) {
+                *held_flags |= f;
+            }
             if let Some(kc) = virtual_keycode(key)
-                && let Some(e) = CGEvent::new_keyboard_event(Some(&src), kc, true)
+                && let Some(e) = CGEvent::new_keyboard_event(Some(src), kc, true)
             {
+                CGEvent::set_flags(Some(&e), *held_flags);
                 send(&e, None)?;
             }
         }
         PlannedEvent::KeyUp { key } => {
+            if let Some(f) = modifier_flag(key.as_str()) {
+                held_flags.remove(f);
+            }
             if let Some(kc) = virtual_keycode(key)
-                && let Some(e) = CGEvent::new_keyboard_event(Some(&src), kc, false)
+                && let Some(e) = CGEvent::new_keyboard_event(Some(src), kc, false)
             {
+                CGEvent::set_flags(Some(&e), *held_flags);
                 send(&e, None)?;
             }
         }
@@ -961,5 +1197,30 @@ mod tests {
             MouseDownOrigin::BackgroundDead,
         );
         assert!(switched_full_dead.is_empty());
+    }
+
+    #[test]
+    fn split_macos_type_segments_preserves_returns_and_tabs() {
+        use super::{TypeSegment, split_macos_type_segments};
+        assert_eq!(
+            split_macos_type_segments("ab\r\ncd\tef\ngh\r"),
+            vec![
+                TypeSegment::Text("ab"),
+                TypeSegment::Return,
+                TypeSegment::Text("cd"),
+                TypeSegment::Tab,
+                TypeSegment::Text("ef"),
+                TypeSegment::Return,
+                TypeSegment::Text("gh"),
+                TypeSegment::Return,
+            ]
+        );
+        assert!(split_macos_type_segments("").is_empty());
+        // Surrogate-pair emoji (2 UTF-16 units) must never split across the 20-unit boundary.
+        let s = format!("{}🚀z", "a".repeat(19));
+        let chunks = super::chunk_utf16_safe(&s, 20);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].len(), 19);
+        assert_eq!(chunks[1], "🚀z");
     }
 }

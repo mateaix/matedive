@@ -3,7 +3,7 @@ use crate::process::MacProcessProbe;
 use dive_action::ProcessProbe;
 use dive_capture::{CaptureBackend, CaptureScope, ChangeGate, Frame};
 #[cfg(target_os = "macos")]
-use dive_capture::{encode_rgb_jpeg, mask_rects_bgra};
+use dive_capture::{encode_bgra_jpeg, mask_rects_bgra};
 use dive_protocol::{DisplayGeometry, Point, Rect};
 #[cfg(target_os = "macos")]
 use parking_lot::Condvar;
@@ -209,10 +209,23 @@ pub fn compute_target_crop_region(
     })
 }
 
+/// Computes GPU capture target dimensions scaled proportionally so `max(w, h) <= max_edge`
+/// without upscaling past logical point size.
+pub fn scaled_capture_dims(width_pt: f64, height_pt: f64, max_edge: u32) -> (usize, usize) {
+    if !width_pt.is_finite() || !height_pt.is_finite() || width_pt <= 0.0 || height_pt <= 0.0 {
+        return (1, 1);
+    }
+    let long = width_pt.max(height_pt);
+    let max_f = f64::from(max_edge.max(1));
+    let scale = if long > max_f { max_f / long } else { 1.0 };
+    let w = (width_pt * scale).round().clamp(1.0, max_f) as usize;
+    let h = (height_pt * scale).round().clamp(1.0, max_f) as usize;
+    (w, h)
+}
+
 #[cfg(target_os = "macos")]
-fn all_layer0_window_bounds(pid: u32) -> Vec<Rect> {
-    crate::windows::list_onscreen_windows()
-        .into_iter()
+fn all_layer0_window_bounds_from(wins: &[crate::windows::WindowInfo], pid: u32) -> Vec<Rect> {
+    wins.iter()
         .filter(|w| {
             w.layer == 0
                 && w.pid == pid
@@ -228,9 +241,8 @@ fn all_layer0_window_bounds(pid: u32) -> Vec<Rect> {
 }
 
 #[cfg(target_os = "macos")]
-fn best_layer0_window_bounds(pid: u32) -> Option<Rect> {
-    crate::windows::list_onscreen_windows()
-        .into_iter()
+fn best_layer0_window_bounds_from(wins: &[crate::windows::WindowInfo], pid: u32) -> Option<Rect> {
+    wins.iter()
         .filter(|w| {
             w.layer == 0
                 && w.pid == pid
@@ -323,9 +335,20 @@ pub fn bgra_to_rgb(bgra: &[u8]) -> Vec<u8> {
     rgb
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+struct CachedMacJpeg {
+    width: u32,
+    height: u32,
+    display_key: Option<(u32, u64, u64, u64, u64, u64)>,
+    masks: Vec<Rect>,
+    bgra: Vec<u8>,
+    jpeg: bytes::Bytes,
+}
+
 /// Native macOS ScreenCaptureKit capture backend with persistent `SCStream`, quiet-stream
-/// `SCScreenshotManager` watchdog, Retina mapping, change gate, PID-reuse binding check,
-/// explicit 32-bit BGRA config, and in-place password masking.
+/// `SCScreenshotManager` watchdog, GPU downscaling, Retina mapping, change gate, static-frame
+/// JPEG reuse, PID-reuse binding check, explicit 32-bit BGRA config, and in-place password masking.
 pub struct MacCapture {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     seq: Mutex<u64>,
@@ -349,6 +372,8 @@ pub struct MacCapture {
     last_consumed_stream_id: AtomicU64,
     #[cfg(target_os = "macos")]
     last_vault_window_ids: Mutex<Vec<u32>>,
+    #[cfg(target_os = "macos")]
+    last_jpeg: Mutex<Option<CachedMacJpeg>>,
 }
 
 impl MacCapture {
@@ -372,6 +397,8 @@ impl MacCapture {
             last_consumed_stream_id: AtomicU64::new(0),
             #[cfg(target_os = "macos")]
             last_vault_window_ids: Mutex::new(Vec::new()),
+            #[cfg(target_os = "macos")]
+            last_jpeg: Mutex::new(None),
         }
     }
 
@@ -387,6 +414,7 @@ impl MacCapture {
             drop(old);
             *self.stream_retry_after.lock() = None;
             self.last_consumed_stream_id.store(0, Ordering::SeqCst);
+            *self.last_jpeg.lock() = None;
         }
     }
 
@@ -412,6 +440,7 @@ impl MacCapture {
     fn grab_via_stream_or_watchdog(
         &self,
         scope: CaptureScope,
+        wins_before: &[crate::windows::WindowInfo],
         vault_ids_before: &[u32],
         grab_started: Instant,
     ) -> Result<(Vec<u8>, u32, u32, Option<DisplayGeometry>), String> {
@@ -419,18 +448,23 @@ impl MacCapture {
         let exclude_own = self.exclude_own_windows.load(Ordering::SeqCst);
         let desired_display = match scope {
             CaptureScope::FullScreen => displays.first().cloned(),
-            CaptureScope::Private(binding) => best_layer0_window_bounds(binding.pid)
-                .and_then(|bounds| select_display_for_bounds(&displays, bounds))
-                .or_else(|| displays.first().cloned()),
+            CaptureScope::Private(binding) => {
+                best_layer0_window_bounds_from(wins_before, binding.pid)
+                    .and_then(|bounds| select_display_for_bounds(&displays, bounds))
+                    .or_else(|| displays.first().cloned())
+            }
         };
         let desired_area = match (scope, desired_display.as_ref()) {
-            (CaptureScope::Private(binding), Some(disp)) => {
-                compute_target_crop_region(&all_layer0_window_bounds(binding.pid), disp, 8.0)
-                    .or_else(|| Some(disp.clone()))
-            }
+            (CaptureScope::Private(binding), Some(disp)) => compute_target_crop_region(
+                &all_layer0_window_bounds_from(wins_before, binding.pid),
+                disp,
+                8.0,
+            )
+            .or_else(|| Some(disp.clone())),
             (_, d) => d.cloned(),
         };
-        let area_tol = if matches!(scope, CaptureScope::Private(_)) { 8.0 } else { 0.5 };
+        // Keep Private crop tolerance strictly below FrameGuard's 6px padding.
+        let area_tol = if matches!(scope, CaptureScope::Private(_)) { 4.0 } else { 0.5 };
 
         let vault_changed = {
             let mut prev = self.last_vault_window_ids.lock();
@@ -499,6 +533,8 @@ impl MacCapture {
                     match stream::start_stream(
                         scope,
                         desired_display.as_ref().map(|d| d.id),
+                        wins_before,
+                        self.max_edge,
                         exclude_own,
                         vault_ids_before.to_vec(),
                     ) {
@@ -573,7 +609,13 @@ impl MacCapture {
                     return Err("target process exited or PID was reused".to_string());
                 }
                 self.last_consumed_stream_id.store(frame.frame_id, Ordering::SeqCst);
-                return Ok((frame.bgra, frame.width, frame.height, Some(frame.display)));
+                let disp = frame.display.clone();
+                let (fw, fh) = (frame.width, frame.height);
+                let bgra = match Arc::try_unwrap(frame) {
+                    Ok(owned) => owned.bgra,
+                    Err(shared_arc) => shared_arc.bgra.clone(),
+                };
+                return Ok((bgra, fw, fh, Some(disp)));
             }
             if errored {
                 let old = self.active_stream.lock().take();
@@ -584,7 +626,7 @@ impl MacCapture {
         // Quiet stream, unchanged/stale pre-action frame, startup timeout, or stream error:
         // fall back to a fresh SCScreenshotManager snapshot (never reuse stale pixels).
         self.watchdog_hits.fetch_add(1, Ordering::Relaxed);
-        capture_sck_bgra(scope, exclude_own)
+        capture_sck_bgra(scope, wins_before, self.max_edge, exclude_own)
     }
 }
 
@@ -657,9 +699,15 @@ impl CaptureBackend for MacCapture {
     }
 
     fn grab(&self, scope: CaptureScope) -> Result<Frame, String> {
+        if crate::window::is_screen_locked() {
+            return Err("screen is locked; refusing capture".to_string());
+        }
         if !check_permissions().screen_recording {
             return Err("screen recording permission required".to_string());
         }
+        #[cfg(target_os = "macos")]
+        let (wins_before, vault_ids_before, vault_before) =
+            crate::windows::capture_window_snapshot(std::process::id());
         if let CaptureScope::Private(binding) = scope {
             let live = MacProcessProbe.start_time_us(binding.pid);
             if live != Some(binding.start_time_us) {
@@ -667,8 +715,13 @@ impl CaptureBackend for MacCapture {
                 return Err("target process exited or PID was reused".to_string());
             }
             let bundle_id = crate::process::bundle_id_for_pid(binding.pid);
-            let wins = crate::windows::list_onscreen_windows();
-            if is_private_target_password_manager(bundle_id.as_deref(), binding.pid, &wins) {
+            #[cfg(target_os = "macos")]
+            let wins_ref = &wins_before;
+            #[cfg(not(target_os = "macos"))]
+            let wins_owned = crate::windows::list_onscreen_windows();
+            #[cfg(not(target_os = "macos"))]
+            let wins_ref = &wins_owned;
+            if is_private_target_password_manager(bundle_id.as_deref(), binding.pid, wins_ref) {
                 self.stop_stream();
                 return Err("refusing to capture password manager window in Private scope".into());
             }
@@ -678,12 +731,21 @@ impl CaptureBackend for MacCapture {
         {
             let own_pid = std::process::id();
             let grab_started = Instant::now();
-            let (vault_ids_before, vault_before) =
-                crate::windows::list_password_manager_snapshot(own_pid);
-            let (raw_bgra, raw_w, raw_h, display) =
-                self.grab_via_stream_or_watchdog(scope, &vault_ids_before, grab_started)?;
-            let vault_after = crate::windows::list_password_manager_mask_rects(own_pid);
-            let (mut bgra, w, h) = downscale_bgra(&raw_bgra, raw_w, raw_h, self.max_edge);
+            let (raw_bgra, raw_w, raw_h, display) = self.grab_via_stream_or_watchdog(
+                scope,
+                &wins_before,
+                &vault_ids_before,
+                grab_started,
+            )?;
+            let (wins_after, _, vault_after) = crate::windows::capture_window_snapshot(own_pid);
+            let exact_needed =
+                (raw_w as usize).checked_mul(raw_h as usize).and_then(|n| n.checked_mul(4));
+            let (mut bgra, w, h) =
+                if raw_w.max(raw_h) <= self.max_edge && exact_needed == Some(raw_bgra.len()) {
+                    (raw_bgra, raw_w, raw_h)
+                } else {
+                    downscale_bgra(&raw_bgra, raw_w, raw_h, self.max_edge)
+                };
             if w == 0 || h == 0 || w > u16::MAX as u32 || h > u16::MAX as u32 {
                 return Err("captured frame dimensions invalid".to_string());
             }
@@ -691,7 +753,7 @@ impl CaptureBackend for MacCapture {
             let mut all_masks = self.secure_rects.lock().clone();
             all_masks.extend(vault_before);
             all_masks.extend(vault_after);
-            if !all_masks.is_empty() {
+            let shot_masks = if !all_masks.is_empty() {
                 let Some(disp) = &display else {
                     return Err(
                         "cannot mask sensitive regions without display geometry".to_string()
@@ -703,17 +765,17 @@ impl CaptureBackend for MacCapture {
                 let shot_rects: Vec<Rect> =
                     all_masks.into_iter().map(|r| mapping.rect_to_shot(r)).collect();
                 mask_rects_bgra(&mut bgra, w, h, &shot_rects);
-            }
-
-            let rgb = bgra_to_rgb(&bgra);
+                shot_rects
+            } else {
+                Vec::new()
+            };
 
             // Fail-closed privacy guard in Private scope: validate each individual layer-0
             // window rect (NOT a union box!) before updating ChangeGate or encoding JPEG.
             if let CaptureScope::Private(binding) = scope {
-                let wins = crate::windows::list_onscreen_windows();
                 let allowed_shot: Vec<Rect> = match display.as_ref() {
                     Some(disp) => match dive_protocol::Mapping::new(disp.clone(), w, h) {
-                        Some(m) => wins
+                        Some(m) => wins_after
                             .iter()
                             .filter(|win| win.layer == 0 && win.pid == binding.pid)
                             .filter(|win| {
@@ -732,12 +794,47 @@ impl CaptureBackend for MacCapture {
                 };
                 self.frame_guard
                     .lock()
-                    .check_rgb(&rgb, w, h, &allowed_shot)
+                    .check_bgra(&bgra, w, h, &allowed_shot)
                     .map_err(|r| format!("private capture FrameGuard tripped: {r}"))?;
             }
 
             let changed_rect = self.gate.lock().check_bgra(&bgra, w, h);
-            let jpeg = encode_rgb_jpeg(&rgb, w as u16, h as u16, self.quality)?;
+            let display_key = display.as_ref().map(|d| {
+                (
+                    d.id,
+                    d.origin.x.to_bits(),
+                    d.origin.y.to_bits(),
+                    d.width_pt.to_bits(),
+                    d.height_pt.to_bits(),
+                    d.scale.to_bits(),
+                )
+            });
+            let jpeg = {
+                let mut cache = self.last_jpeg.lock();
+                // Require an EXACT byte-for-byte BGRA match (not just lossy 256×160 luma ChangeGate)
+                // so `recheck_frame_drift` can never miss a subtle or isoluminant UI mutation.
+                if changed_rect.is_none()
+                    && let Some(prev) = cache.as_ref()
+                    && prev.width == w
+                    && prev.height == h
+                    && prev.display_key == display_key
+                    && prev.masks == shot_masks
+                    && prev.bgra == bgra
+                {
+                    prev.jpeg.clone()
+                } else {
+                    let encoded = encode_bgra_jpeg(&bgra, w as u16, h as u16, self.quality)?;
+                    *cache = Some(CachedMacJpeg {
+                        width: w,
+                        height: h,
+                        display_key,
+                        masks: shot_masks,
+                        bgra,
+                        jpeg: encoded.clone(),
+                    });
+                    encoded
+                }
+            };
 
             let mut seq = self.seq.lock();
             *seq += 1;
@@ -838,7 +935,7 @@ mod stream {
     }
 
     pub(super) struct StreamShared {
-        pub latest: Mutex<Option<RawStreamFrame>>,
+        pub latest: Mutex<Option<Arc<RawStreamFrame>>>,
         pub last_callback: Mutex<Option<Instant>>,
         pub stopped: AtomicBool,
         pub last_error: Mutex<Option<String>>,
@@ -923,11 +1020,10 @@ mod stream {
                     return;
                 };
                 let slice = unsafe { std::slice::from_raw_parts(base, src_len) };
-                let mut bgra = vec![0u8; total_bytes];
+                let mut bgra = Vec::with_capacity(total_bytes);
                 for y in 0..h_usize {
                     let s0 = y * bpr;
-                    let d0 = y * row_bytes;
-                    bgra[d0..d0 + row_bytes].copy_from_slice(&slice[s0..s0 + row_bytes]);
+                    bgra.extend_from_slice(&slice[s0..s0 + row_bytes]);
                 }
                 drop(_lock);
 
@@ -936,14 +1032,14 @@ mod stream {
                     geom.scale = w as f64 / geom.width_pt;
                 }
                 let frame_id = shared.next_frame_id.fetch_add(1, Ordering::SeqCst) + 1;
-                *shared.latest.lock() = Some(RawStreamFrame {
+                *shared.latest.lock() = Some(Arc::new(RawStreamFrame {
                     frame_id,
                     bgra,
                     width: w,
                     height: h,
                     display: geom,
                     received_at: now,
-                });
+                }));
                 shared.cond.notify_all();
             }
 
@@ -998,6 +1094,8 @@ mod stream {
     pub(super) fn start_stream(
         scope: CaptureScope,
         preferred_display_id: Option<u32>,
+        wins_before: &[crate::windows::WindowInfo],
+        max_edge: u32,
         exclude_own: bool,
         vault_window_ids: Vec<u32>,
     ) -> Result<ActiveStream, String> {
@@ -1113,7 +1211,7 @@ mod stream {
                 }
                 let target_app = target_app.ok_or("target app not found in shareable content")?;
                 if let Some(area) = compute_target_crop_region(
-                    &all_layer0_window_bounds(binding.pid),
+                    &all_layer0_window_bounds_from(wins_before, binding.pid),
                     &disp_geom,
                     8.0,
                 ) && !same_geom(&area, &disp_geom)
@@ -1142,9 +1240,11 @@ mod stream {
 
         let cfg = unsafe { SCStreamConfiguration::new() };
         let interval = CmTime { value: 1, timescale: 4, flags: 1, epoch: 0 };
+        let (cap_w, cap_h) =
+            scaled_capture_dims(output_geom.width_pt, output_geom.height_pt, max_edge);
         unsafe {
-            cfg.setWidth((output_geom.width_pt as usize).max(1));
-            cfg.setHeight((output_geom.height_pt as usize).max(1));
+            cfg.setWidth(cap_w);
+            cfg.setHeight(cap_h);
             if let Some(sr) = source_rect_rel {
                 cfg.setSourceRect(sr);
             }
@@ -1231,6 +1331,8 @@ mod stream {
 #[cfg(target_os = "macos")]
 fn capture_sck_bgra(
     scope: CaptureScope,
+    wins_before: &[crate::windows::WindowInfo],
+    max_edge: u32,
     exclude_own: bool,
 ) -> Result<(Vec<u8>, u32, u32, Option<DisplayGeometry>), String> {
     use block2::RcBlock;
@@ -1267,22 +1369,23 @@ fn capture_sck_bgra(
     let selected_display = match scope {
         CaptureScope::FullScreen => displays.firstObject(),
         CaptureScope::Private(binding) => {
-            let preferred_id = best_layer0_window_bounds(binding.pid).and_then(|bounds| {
-                let mut geoms = Vec::with_capacity(displays.count());
-                for i in 0..displays.count() {
-                    let cand = displays.objectAtIndex(i);
-                    let id = unsafe { cand.displayID() };
-                    let df = CGDisplayBounds(id);
-                    geoms.push(DisplayGeometry {
-                        id,
-                        width_pt: df.size.width,
-                        height_pt: df.size.height,
-                        scale: 1.0,
-                        origin: Point::new(df.origin.x, df.origin.y),
-                    });
-                }
-                select_display_for_bounds(&geoms, bounds).map(|g| g.id)
-            });
+            let preferred_id =
+                best_layer0_window_bounds_from(wins_before, binding.pid).and_then(|bounds| {
+                    let mut geoms = Vec::with_capacity(displays.count());
+                    for i in 0..displays.count() {
+                        let cand = displays.objectAtIndex(i);
+                        let id = unsafe { cand.displayID() };
+                        let df = CGDisplayBounds(id);
+                        geoms.push(DisplayGeometry {
+                            id,
+                            width_pt: df.size.width,
+                            height_pt: df.size.height,
+                            scale: 1.0,
+                            origin: Point::new(df.origin.x, df.origin.y),
+                        });
+                    }
+                    select_display_for_bounds(&geoms, bounds).map(|g| g.id)
+                });
             let mut matched = None;
             if let Some(pid_id) = preferred_id {
                 for i in 0..displays.count() {
@@ -1372,9 +1475,11 @@ fn capture_sck_bgra(
                 }
             }
             let target_app = target_app.ok_or("target app not found in shareable content")?;
-            if let Some(area) =
-                compute_target_crop_region(&all_layer0_window_bounds(binding.pid), &disp_geom, 8.0)
-                && !same_geom(&area, &disp_geom)
+            if let Some(area) = compute_target_crop_region(
+                &all_layer0_window_bounds_from(wins_before, binding.pid),
+                &disp_geom,
+                8.0,
+            ) && !same_geom(&area, &disp_geom)
             {
                 source_rect_rel = Some(objc2_core_foundation::CGRect::new(
                     objc2_core_foundation::CGPoint::new(
@@ -1399,9 +1504,10 @@ fn capture_sck_bgra(
     };
 
     let cfg = unsafe { SCStreamConfiguration::new() };
+    let (cap_w, cap_h) = scaled_capture_dims(output_geom.width_pt, output_geom.height_pt, max_edge);
     unsafe {
-        cfg.setWidth((output_geom.width_pt as usize).max(1));
-        cfg.setHeight((output_geom.height_pt as usize).max(1));
+        cfg.setWidth(cap_w);
+        cfg.setHeight(cap_h);
         if let Some(sr) = source_rect_rel {
             cfg.setSourceRect(sr);
         }
@@ -1456,15 +1562,14 @@ fn capture_sck_bgra(
     let ptr = data.byte_ptr();
     let len = data.length().max(0) as usize;
     let slice = if ptr.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(ptr, len) } };
-    let mut bgra = vec![0u8; total_bytes];
+    let mut bgra = Vec::with_capacity(total_bytes);
     for y in 0..h_usize {
         let src_start = y.checked_mul(bpr).ok_or("stride overflow")?;
         let src_end = src_start.checked_add(row_bytes).ok_or("row end overflow")?;
         if src_end > slice.len() {
             return Err("CGImage backing buffer shorter than expected".to_string());
         }
-        let dst_start = y * row_bytes;
-        bgra[dst_start..dst_start + row_bytes].copy_from_slice(&slice[src_start..src_end]);
+        bgra.extend_from_slice(&slice[src_start..src_end]);
     }
     if let CaptureScope::Private(binding) = scope
         && MacProcessProbe.start_time_us(binding.pid) != Some(binding.start_time_us)
@@ -1731,5 +1836,13 @@ mod tests {
         // Tiny window falls back to None.
         let tiny = [Rect::new(-1000.0, 100.0, 30.0, 30.0)];
         assert!(compute_target_crop_region(&tiny, &disp, 8.0).is_none());
+    }
+
+    #[test]
+    fn scaled_capture_dims_respects_max_edge_without_upscaling() {
+        assert_eq!(scaled_capture_dims(2560.0, 1440.0, 1280), (1280, 720));
+        assert_eq!(scaled_capture_dims(1440.0, 2560.0, 1280), (720, 1280));
+        assert_eq!(scaled_capture_dims(800.0, 600.0, 1280), (800, 600));
+        assert_eq!(scaled_capture_dims(f64::NAN, 600.0, 1280), (1, 1));
     }
 }

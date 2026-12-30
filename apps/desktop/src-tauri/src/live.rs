@@ -516,7 +516,11 @@ impl LiveController {
                 prev.kind != input.kind || prev_url != effective_url
             });
             if let Some(k) = cfg.api_key.as_ref().filter(|k| !k.is_empty()) {
-                let _ = crate::storage::set_secret(crate::storage::SecretSlot::Live, k.expose());
+                if let Err(err) =
+                    crate::storage::set_secret(crate::storage::SecretSlot::Live, k.expose())
+                {
+                    eprintln!("MateDive keychain save warning (live): {err}");
+                }
             } else if host_changed {
                 crate::storage::delete_secret(crate::storage::SecretSlot::Live);
             }

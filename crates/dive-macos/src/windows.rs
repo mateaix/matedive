@@ -162,12 +162,12 @@ pub fn topmost_foreign_app_pid(
         .map(|w| w.pid)
 }
 
-/// Finds the topmost layer-0 window belonging to `pid` that contains `pt`
-/// (required for `CGEventPostToPid` private fields 91 & 92).
+/// Finds the topmost non-negative-layer window belonging to `pid` that contains `pt`
+/// (supports sheets/popovers/dialogs for `CGEventPostToPid` private fields 91 & 92).
 pub fn window_id_at_point(windows: &[WindowInfo], pid: u32, pt: Point) -> Option<u32> {
     windows
         .iter()
-        .find(|w| w.layer == 0 && w.pid == pid && w.bounds.contains(pt))
+        .find(|w| w.layer >= 0 && w.pid == pid && w.bounds.contains(pt))
         .map(|w| w.window_id)
 }
 
@@ -224,8 +224,192 @@ pub fn target_app_bounds(windows: &[WindowInfo], pid: u32) -> Option<Rect> {
     Some(Rect::new(min_x - 8.0, min_y - 8.0, (max_x - min_x) + 16.0, (max_y - min_y) + 16.0))
 }
 
+/// Captures on-screen windows AND password-manager vault masks in a SINGLE
+/// `CGWindowListCopyWindowInfo` pass with pre-allocated `CFString` keys and cached bundle IDs.
+/// Invisible (`alpha <= 0.0`) windows are omitted from `WindowInfo` so transparent helper windows
+/// never falsely trigger `occluding_owner_at_point`.
+#[cfg(target_os = "macos")]
+pub fn capture_window_snapshot(own_pid: u32) -> (Vec<WindowInfo>, Vec<u32>, Vec<Rect>) {
+    use objc2_core_foundation::{CFDictionary, CFNumber, CFString};
+    use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFGetTypeID(cf: *const c_void) -> usize;
+        fn CFBooleanGetTypeID() -> usize;
+        fn CFBooleanGetValue(b: *const c_void) -> bool;
+        fn CFDictionaryGetTypeID() -> usize;
+        fn CFNumberGetTypeID() -> usize;
+        fn CFStringGetTypeID() -> usize;
+    }
+
+    unsafe fn dict_get_raw_cf(dict: &CFDictionary, cf_key: &CFString) -> Option<*const c_void> {
+        let key_ptr: *const c_void = (cf_key as *const CFString).cast();
+        let ptr = unsafe { dict.value(key_ptr) };
+        if ptr.is_null() { None } else { Some(ptr) }
+    }
+
+    let k_is_onscreen = CFString::from_str("kCGWindowIsOnscreen");
+    let k_owner_pid = CFString::from_str("kCGWindowOwnerPID");
+    let k_bounds = CFString::from_str("kCGWindowBounds");
+    let k_layer = CFString::from_str("kCGWindowLayer");
+    let k_number = CFString::from_str("kCGWindowNumber");
+    let k_alpha = CFString::from_str("kCGWindowAlpha");
+    let k_sharing = CFString::from_str("kCGWindowSharingState");
+    let k_owner_name = CFString::from_str("kCGWindowOwnerName");
+    let k_name = CFString::from_str("kCGWindowName");
+    let k_x = CFString::from_str("X");
+    let k_y = CFString::from_str("Y");
+    let k_w = CFString::from_str("Width");
+    let k_h = CFString::from_str("Height");
+
+    let opts = CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+    let Some(arr) = CGWindowListCopyWindowInfo(opts, 0) else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    let count = arr.count().max(0);
+    let dict_tid = unsafe { CFDictionaryGetTypeID() };
+    let num_tid = unsafe { CFNumberGetTypeID() };
+    let str_tid = unsafe { CFStringGetTypeID() };
+    let bool_tid = unsafe { CFBooleanGetTypeID() };
+
+    let get_i64 = |dict: &CFDictionary, k: &CFString| -> Option<i64> {
+        let raw = unsafe { dict_get_raw_cf(dict, k)? };
+        if unsafe { CFGetTypeID(raw) != num_tid } {
+            return None;
+        }
+        unsafe { &*(raw as *const CFNumber) }.as_i64()
+    };
+    let get_f64 = |dict: &CFDictionary, k: &CFString| -> Option<f64> {
+        let raw = unsafe { dict_get_raw_cf(dict, k)? };
+        if unsafe { CFGetTypeID(raw) != num_tid } {
+            return None;
+        }
+        unsafe { &*(raw as *const CFNumber) }.as_f64()
+    };
+    let get_bool = |dict: &CFDictionary, k: &CFString| -> Option<bool> {
+        let raw = unsafe { dict_get_raw_cf(dict, k)? };
+        if unsafe { CFGetTypeID(raw) != bool_tid } {
+            return None;
+        }
+        Some(unsafe { CFBooleanGetValue(raw) })
+    };
+    let get_str = |dict: &CFDictionary, k: &CFString| -> Option<String> {
+        let raw = unsafe { dict_get_raw_cf(dict, k)? };
+        if unsafe { CFGetTypeID(raw) != str_tid } {
+            return None;
+        }
+        Some(unsafe { &*(raw as *const CFString) }.to_string())
+    };
+
+    let mut bundle_cache: HashMap<u32, Option<String>> = HashMap::new();
+    let mut windows = Vec::with_capacity(count as usize);
+    let mut metas = Vec::with_capacity(count as usize);
+    let mut vault_window_ids = Vec::new();
+
+    for i in 0..count {
+        let raw = unsafe { arr.value_at_index(i) };
+        if raw.is_null() || unsafe { CFGetTypeID(raw) } != dict_tid {
+            continue;
+        }
+        let dict = unsafe { &*(raw as *const CFDictionary) };
+        if get_bool(dict, &k_is_onscreen) == Some(false) {
+            continue;
+        }
+        let Some(pid_i64) = get_i64(dict, &k_owner_pid) else {
+            continue;
+        };
+        let Ok(pid) = u32::try_from(pid_i64) else {
+            continue;
+        };
+        if pid == 0 {
+            continue;
+        }
+        let Some(bounds_raw) = (unsafe { dict_get_raw_cf(dict, &k_bounds) }) else {
+            continue;
+        };
+        if unsafe { CFGetTypeID(bounds_raw) } != dict_tid {
+            continue;
+        }
+        let bd = unsafe { &*(bounds_raw as *const CFDictionary) };
+        let bounds = Rect::new(
+            get_f64(bd, &k_x).unwrap_or(0.0),
+            get_f64(bd, &k_y).unwrap_or(0.0),
+            get_f64(bd, &k_w).unwrap_or(0.0),
+            get_f64(bd, &k_h).unwrap_or(0.0),
+        );
+        if !bounds.x.is_finite()
+            || !bounds.y.is_finite()
+            || !bounds.w.is_finite()
+            || !bounds.h.is_finite()
+            || bounds.w <= 0.0
+            || bounds.h <= 0.0
+        {
+            continue;
+        }
+        // Default missing kCGWindowLayer to 0 (fail-closed: never silently drop an unknown window).
+        let layer = match get_i64(dict, &k_layer) {
+            Some(v) => v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            None => 0,
+        };
+        if layer < 0 {
+            continue;
+        }
+        let wid = get_i64(dict, &k_number).and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
+        let alpha_opt = get_f64(dict, &k_alpha);
+        let alpha = alpha_opt.unwrap_or(0.0);
+        let sharing_state = get_i64(dict, &k_sharing).unwrap_or(0) as i32;
+        let owner_name = get_str(dict, &k_owner_name).unwrap_or_default();
+        let title = get_str(dict, &k_name).unwrap_or_default();
+
+        // Fail closed for occlusion/password checks: only omit when alpha is explicitly <= 0.0.
+        if wid != 0 && bounds.w >= 1.0 && bounds.h >= 1.0 && alpha_opt.is_none_or(|a| a > 0.0) {
+            windows.push(WindowInfo {
+                window_id: wid,
+                pid,
+                owner_name: owner_name.clone(),
+                title: title.clone(),
+                bounds,
+                layer,
+            });
+        }
+
+        let bundle_id = bundle_cache
+            .entry(pid)
+            .or_insert_with(|| crate::process::bundle_id_for_pid(pid))
+            .clone();
+        if dive_capture::is_password_manager_window(
+            bundle_id.as_deref(),
+            Some(&owner_name),
+            Some(&title),
+        ) {
+            vault_window_ids.push(wid);
+        }
+        metas.push(CaptureWindowMeta {
+            pid,
+            owner_name,
+            bundle_id,
+            title,
+            bounds,
+            layer,
+            alpha,
+            sharing_state,
+        });
+    }
+    vault_window_ids.sort_unstable();
+    (windows, vault_window_ids, password_manager_mask_rects_from_meta(&metas, own_pid))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn capture_window_snapshot(_own_pid: u32) -> (Vec<WindowInfo>, Vec<u32>, Vec<Rect>) {
+    (Vec::new(), Vec::new(), Vec::new())
+}
+
 /// Lists on-screen macOS windows in front-to-back stacking order via `CGWindowListCopyWindowInfo`
 /// with strict `CFGetTypeID` checks before every CoreFoundation cast (prevents type confusion UB).
+/// Reuses `CFString` keys and filters out fully transparent (`alpha <= 0.0`) helper windows.
 #[cfg(target_os = "macos")]
 pub fn list_onscreen_windows() -> Vec<WindowInfo> {
     use objc2_core_foundation::{CFDictionary, CFNumber, CFString};
@@ -240,36 +424,17 @@ pub fn list_onscreen_windows() -> Vec<WindowInfo> {
         fn CFStringGetTypeID() -> usize;
     }
 
-    unsafe fn dict_get_raw(dict: &CFDictionary, key: &str) -> Option<*const c_void> {
-        let cf_key = CFString::from_str(key);
-        let key_ptr: *const c_void = cf_key.as_ref() as *const CFString as *const c_void;
-        let ptr = unsafe { dict.value(key_ptr) };
-        if ptr.is_null() { None } else { Some(ptr) }
-    }
-
-    unsafe fn dict_get_i64(dict: &CFDictionary, key: &str) -> Option<i64> {
-        let raw = unsafe { dict_get_raw(dict, key)? };
-        if unsafe { CFGetTypeID(raw) != CFNumberGetTypeID() } {
-            return None;
-        }
-        unsafe { &*(raw as *const CFNumber) }.as_i64()
-    }
-
-    unsafe fn dict_get_f64(dict: &CFDictionary, key: &str) -> Option<f64> {
-        let raw = unsafe { dict_get_raw(dict, key)? };
-        if unsafe { CFGetTypeID(raw) != CFNumberGetTypeID() } {
-            return None;
-        }
-        unsafe { &*(raw as *const CFNumber) }.as_f64()
-    }
-
-    unsafe fn dict_get_string(dict: &CFDictionary, key: &str) -> Option<String> {
-        let raw = unsafe { dict_get_raw(dict, key)? };
-        if unsafe { CFGetTypeID(raw) != CFStringGetTypeID() } {
-            return None;
-        }
-        Some(unsafe { &*(raw as *const CFString) }.to_string())
-    }
+    let k_owner_pid = CFString::from_str("kCGWindowOwnerPID");
+    let k_bounds = CFString::from_str("kCGWindowBounds");
+    let k_layer = CFString::from_str("kCGWindowLayer");
+    let k_number = CFString::from_str("kCGWindowNumber");
+    let k_alpha = CFString::from_str("kCGWindowAlpha");
+    let k_owner_name = CFString::from_str("kCGWindowOwnerName");
+    let k_name = CFString::from_str("kCGWindowName");
+    let k_x = CFString::from_str("X");
+    let k_y = CFString::from_str("Y");
+    let k_w = CFString::from_str("Width");
+    let k_h = CFString::from_str("Height");
 
     let opts = CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
     let Some(arr) = CGWindowListCopyWindowInfo(opts, 0) else {
@@ -278,6 +443,34 @@ pub fn list_onscreen_windows() -> Vec<WindowInfo> {
     let count = arr.count().max(0);
     let mut out = Vec::with_capacity(count as usize);
     let dict_tid = unsafe { CFDictionaryGetTypeID() };
+    let num_tid = unsafe { CFNumberGetTypeID() };
+    let str_tid = unsafe { CFStringGetTypeID() };
+
+    let get_raw = |dict: &CFDictionary, k: &CFString| -> Option<*const c_void> {
+        let ptr = unsafe { dict.value((k as *const CFString).cast()) };
+        if ptr.is_null() { None } else { Some(ptr) }
+    };
+    let get_i64 = |dict: &CFDictionary, k: &CFString| -> Option<i64> {
+        let raw = get_raw(dict, k)?;
+        if unsafe { CFGetTypeID(raw) != num_tid } {
+            return None;
+        }
+        unsafe { &*(raw as *const CFNumber) }.as_i64()
+    };
+    let get_f64 = |dict: &CFDictionary, k: &CFString| -> Option<f64> {
+        let raw = get_raw(dict, k)?;
+        if unsafe { CFGetTypeID(raw) != num_tid } {
+            return None;
+        }
+        unsafe { &*(raw as *const CFNumber) }.as_f64()
+    };
+    let get_str = |dict: &CFDictionary, k: &CFString| -> Option<String> {
+        let raw = get_raw(dict, k)?;
+        if unsafe { CFGetTypeID(raw) != str_tid } {
+            return None;
+        }
+        Some(unsafe { &*(raw as *const CFString) }.to_string())
+    };
 
     for i in 0..count {
         let raw = unsafe { arr.value_at_index(i) };
@@ -285,14 +478,21 @@ pub fn list_onscreen_windows() -> Vec<WindowInfo> {
             continue;
         }
         let dict = unsafe { &*(raw as *const CFDictionary) };
-        let layer = unsafe { dict_get_i64(dict, "kCGWindowLayer") }.unwrap_or(0) as i32;
+        let layer = get_i64(dict, &k_layer)
+            .unwrap_or(0)
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         if layer < 0 {
             continue;
         }
-        let Some(pid_i64) = (unsafe { dict_get_i64(dict, "kCGWindowOwnerPID") }) else {
+        if let Some(alpha) = get_f64(dict, &k_alpha)
+            && alpha <= 0.0
+        {
+            continue;
+        }
+        let Some(pid_i64) = get_i64(dict, &k_owner_pid) else {
             continue;
         };
-        let Some(wid_i64) = (unsafe { dict_get_i64(dict, "kCGWindowNumber") }) else {
+        let Some(wid_i64) = get_i64(dict, &k_number) else {
             continue;
         };
         let (Ok(pid), Ok(window_id)) = (u32::try_from(pid_i64), u32::try_from(wid_i64)) else {
@@ -301,9 +501,9 @@ pub fn list_onscreen_windows() -> Vec<WindowInfo> {
         if pid == 0 || window_id == 0 {
             continue;
         }
-        let owner_name = unsafe { dict_get_string(dict, "kCGWindowOwnerName") }.unwrap_or_default();
-        let title = unsafe { dict_get_string(dict, "kCGWindowName") }.unwrap_or_default();
-        let Some(bounds_raw) = (unsafe { dict_get_raw(dict, "kCGWindowBounds") }) else {
+        let owner_name = get_str(dict, &k_owner_name).unwrap_or_default();
+        let title = get_str(dict, &k_name).unwrap_or_default();
+        let Some(bounds_raw) = get_raw(dict, &k_bounds) else {
             continue;
         };
         if unsafe { CFGetTypeID(bounds_raw) } != dict_tid {
@@ -311,10 +511,10 @@ pub fn list_onscreen_windows() -> Vec<WindowInfo> {
         }
         let bd = unsafe { &*(bounds_raw as *const CFDictionary) };
         let bounds = Rect::new(
-            unsafe { dict_get_f64(bd, "X") }.unwrap_or(0.0),
-            unsafe { dict_get_f64(bd, "Y") }.unwrap_or(0.0),
-            unsafe { dict_get_f64(bd, "Width") }.unwrap_or(0.0),
-            unsafe { dict_get_f64(bd, "Height") }.unwrap_or(0.0),
+            get_f64(bd, &k_x).unwrap_or(0.0),
+            get_f64(bd, &k_y).unwrap_or(0.0),
+            get_f64(bd, &k_w).unwrap_or(0.0),
+            get_f64(bd, &k_h).unwrap_or(0.0),
         );
         if !bounds.x.is_finite()
             || !bounds.y.is_finite()
@@ -339,151 +539,8 @@ pub fn list_onscreen_windows() -> Vec<WindowInfo> {
 /// credential windows in Quartz top-left global points (front-to-back occlusion applied).
 #[cfg(target_os = "macos")]
 pub fn list_password_manager_snapshot(own_pid: u32) -> (Vec<u32>, Vec<Rect>) {
-    use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFString};
-    use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
-    use std::collections::HashMap;
-    use std::ffi::c_void;
-
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        fn CFGetTypeID(cf: *const c_void) -> usize;
-        fn CFBooleanGetTypeID() -> usize;
-        fn CFBooleanGetValue(b: *const c_void) -> bool;
-        fn CFDictionaryGetTypeID() -> usize;
-        fn CFNumberGetTypeID() -> usize;
-        fn CFStringGetTypeID() -> usize;
-    }
-
-    unsafe fn dict_get_raw(dict: &CFDictionary, key: &str) -> Option<*const c_void> {
-        let cf_key = CFString::from_str(key);
-        let key_ptr: *const c_void = cf_key.as_ref() as *const CFString as *const c_void;
-        let ptr = unsafe { dict.value(key_ptr) };
-        if ptr.is_null() { None } else { Some(ptr) }
-    }
-
-    unsafe fn dict_get_i64(dict: &CFDictionary, key: &str) -> Option<i64> {
-        let raw = unsafe { dict_get_raw(dict, key)? };
-        if unsafe { CFGetTypeID(raw) != CFNumberGetTypeID() } {
-            return None;
-        }
-        unsafe { &*(raw as *const CFNumber) }.as_i64()
-    }
-
-    unsafe fn dict_get_f64(dict: &CFDictionary, key: &str) -> Option<f64> {
-        let raw = unsafe { dict_get_raw(dict, key)? };
-        if unsafe { CFGetTypeID(raw) != CFNumberGetTypeID() } {
-            return None;
-        }
-        unsafe { &*(raw as *const CFNumber) }.as_f64()
-    }
-
-    unsafe fn dict_get_bool(dict: &CFDictionary, key: &str) -> Option<bool> {
-        let raw = unsafe { dict_get_raw(dict, key)? };
-        if unsafe { CFGetTypeID(raw) != CFBooleanGetTypeID() } {
-            return None;
-        }
-        let _ = std::mem::size_of::<CFBoolean>();
-        Some(unsafe { CFBooleanGetValue(raw) })
-    }
-
-    unsafe fn dict_get_string(dict: &CFDictionary, key: &str) -> Option<String> {
-        let raw = unsafe { dict_get_raw(dict, key)? };
-        if unsafe { CFGetTypeID(raw) != CFStringGetTypeID() } {
-            return None;
-        }
-        Some(unsafe { &*(raw as *const CFString) }.to_string())
-    }
-
-    let opts = CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
-    let Some(arr) = CGWindowListCopyWindowInfo(opts, 0) else {
-        return (Vec::new(), Vec::new());
-    };
-    let count = arr.count().max(0);
-    let dict_tid = unsafe { CFDictionaryGetTypeID() };
-    let mut bundle_cache: HashMap<u32, Option<String>> = HashMap::new();
-    let mut metas = Vec::with_capacity(count as usize);
-    let mut vault_window_ids = Vec::new();
-
-    for i in 0..count {
-        let raw = unsafe { arr.value_at_index(i) };
-        if raw.is_null() || unsafe { CFGetTypeID(raw) } != dict_tid {
-            continue;
-        }
-        let dict = unsafe { &*(raw as *const CFDictionary) };
-        if unsafe { dict_get_bool(dict, "kCGWindowIsOnscreen") } == Some(false) {
-            continue;
-        }
-        let Some(pid_i64) = (unsafe { dict_get_i64(dict, "kCGWindowOwnerPID") }) else {
-            continue;
-        };
-        let Ok(pid) = u32::try_from(pid_i64) else {
-            continue;
-        };
-        if pid == 0 {
-            continue;
-        }
-        let Some(bounds_raw) = (unsafe { dict_get_raw(dict, "kCGWindowBounds") }) else {
-            continue;
-        };
-        if unsafe { CFGetTypeID(bounds_raw) } != dict_tid {
-            continue;
-        }
-        let bd = unsafe { &*(bounds_raw as *const CFDictionary) };
-        let bounds = Rect::new(
-            unsafe { dict_get_f64(bd, "X") }.unwrap_or(0.0),
-            unsafe { dict_get_f64(bd, "Y") }.unwrap_or(0.0),
-            unsafe { dict_get_f64(bd, "Width") }.unwrap_or(0.0),
-            unsafe { dict_get_f64(bd, "Height") }.unwrap_or(0.0),
-        );
-        if !bounds.x.is_finite()
-            || !bounds.y.is_finite()
-            || !bounds.w.is_finite()
-            || !bounds.h.is_finite()
-            || bounds.w <= 0.0
-            || bounds.h <= 0.0
-        {
-            continue;
-        }
-        // Default missing kCGWindowLayer to 0 (fail-closed: never silently drop an unknown window).
-        let layer = match unsafe { dict_get_i64(dict, "kCGWindowLayer") } {
-            Some(v) => v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
-            None => 0,
-        };
-        if layer < 0 {
-            continue;
-        }
-        let wid = unsafe { dict_get_i64(dict, "kCGWindowNumber") }
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(0);
-        let alpha = unsafe { dict_get_f64(dict, "kCGWindowAlpha") }.unwrap_or(0.0);
-        let sharing_state =
-            unsafe { dict_get_i64(dict, "kCGWindowSharingState") }.unwrap_or(0) as i32;
-        let owner_name = unsafe { dict_get_string(dict, "kCGWindowOwnerName") }.unwrap_or_default();
-        let title = unsafe { dict_get_string(dict, "kCGWindowName") }.unwrap_or_default();
-        let bundle_id = bundle_cache
-            .entry(pid)
-            .or_insert_with(|| crate::process::bundle_id_for_pid(pid))
-            .clone();
-        if dive_capture::is_password_manager_window(
-            bundle_id.as_deref(),
-            Some(&owner_name),
-            Some(&title),
-        ) {
-            vault_window_ids.push(wid);
-        }
-        metas.push(CaptureWindowMeta {
-            pid,
-            owner_name,
-            bundle_id,
-            title,
-            bounds,
-            layer,
-            alpha,
-            sharing_state,
-        });
-    }
-    vault_window_ids.sort_unstable();
-    (vault_window_ids, password_manager_mask_rects_from_meta(&metas, own_pid))
+    let (_, ids, rects) = capture_window_snapshot(own_pid);
+    (ids, rects)
 }
 
 #[cfg(target_os = "macos")]

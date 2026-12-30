@@ -742,6 +742,7 @@ pub fn emergency_stop(app: &AppHandle, reason: &str) {
     state.overlay.clear_interactive_rects();
     state.overlay.clear_chord_toast();
     state.overlay.clear_subtitle();
+    state.input_arbiter.set_approval_ui_rects(Vec::new());
     state.overlay.set_state(BuddyVisualState::Error, Some("Emergency stop".into()));
     let _ = app.emit_to("main", "voice://ui-cancelled", through_epoch.to_string());
     let _ = app.emit_to(
@@ -1067,7 +1068,9 @@ fn set_provider_config(
         prev.kind != cfg.kind || prev.effective_base_url() != new_effective_base
     });
     if let Some(k) = cfg.api_key.as_ref().filter(|k| !k.is_empty()) {
-        let _ = storage::set_secret(SecretSlot::Provider, k.expose());
+        if let Err(err) = storage::set_secret(SecretSlot::Provider, k.expose()) {
+            eprintln!("MateDive keychain save warning (provider): {err}");
+        }
     } else if host_changed {
         storage::delete_secret(SecretSlot::Provider);
     }
@@ -3435,7 +3438,17 @@ pub fn run() {
             }
             true
         });
-        dive_macos::mac_backends_with_pointer_observer(Some(obs))
+        dive_macos::mac_backends_with_hooks(
+            Some(obs),
+            Some({
+                let abort_session = pointer_session_slot.clone();
+                Arc::new(move || {
+                    abort_session
+                        .get()
+                        .is_some_and(|sess| sess.kill_switch.is_killed() || sess.is_interrupted())
+                })
+            }),
+        )
     };
     #[cfg(target_os = "windows")]
     let win_hook_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3659,21 +3672,27 @@ pub fn run() {
                 let h2 = handle.clone();
                 let talk_tap = talk.clone();
                 let voice_tap = voice.clone();
+                let live_tap = live.clone();
                 let cb: dive_macos::TapCallback = Arc::new(move |action| match action {
                     dive_safety::InterruptAction::KillAll => {
-                        // Trip kill switch, cancel talk epoch, and release inputs/mic IMMEDIATELY
-                        // on the tap thread so a hung main thread can never delay emergency stop.
+                        // Actions arrive on `matedive-event-tap-dispatch` (never the HID tap
+                        // callback thread). Trip kill switch, cancel talk epoch, and stop
+                        // live/voice/inputs IMMEDIATELY so a hung main thread cannot delay stop.
                         sess.emergency_stop_sync("Esc pressed twice");
                         sess.governance.clear_queued_tasks();
                         let through_epoch = talk_tap.force_clear();
+                        live_tap.stop_sync();
                         voice_tap.stop_all();
                         let h3 = h2.clone();
                         let sess2 = sess.clone();
                         let _ = h2.run_on_main_thread(move || {
                             let st = h3.state::<AppState>();
-                            st.live.stop_sync();
                             st.overlay.cancel_confirm("Emergency stop (Esc ×2)");
                             st.overlay.clear_annotations();
+                            st.overlay.clear_interactive_rects();
+                            st.overlay.clear_chord_toast();
+                            st.overlay.clear_subtitle();
+                            st.input_arbiter.set_approval_ui_rects(Vec::new());
                             st.overlay.set_state(
                                 BuddyVisualState::Error,
                                 Some("Emergency stop (Esc ×2)".into()),
@@ -3688,6 +3707,7 @@ pub fn run() {
                                 "voice://partial",
                                 serde_json::json!({ "source": "clear", "token": "", "text": "" }),
                             );
+                            emit_session_progress(&h3, 0, "", "done", &[]);
                             reset_click_through(&h3);
                             tauri::async_runtime::spawn(async move {
                                 sess2.record_emergency_stop_audit("Esc pressed twice").await;
@@ -3981,9 +4001,12 @@ pub fn run() {
                 });
             }
             #[cfg(target_os = "macos")]
-            // The overlay is hidden when idle and does not represent the assistant.
-            // Use the main-window toggle shared with the tray and shortcut.
-            tauri::RunEvent::Reopen { .. } => tray::toggle_assistant(app),
+            // macOS HIG: clicking the Dock icon shows & focuses the assistant instead of hiding it.
+            tauri::RunEvent::Reopen { .. } => {
+                if let Err(err) = tray::show_assistant(app) {
+                    eprintln!("MateDive reopen warning: {err}");
+                }
+            }
             tauri::RunEvent::WindowEvent { label, event, .. } if label == "main" => match event {
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();

@@ -333,7 +333,11 @@ impl VoiceController {
                 .as_ref()
                 .is_some_and(|prev| prev.cfg.effective_base_url() != new_effective_base);
             if let Some(k) = cfg.api_key.as_ref().filter(|k| !k.is_empty()) {
-                let _ = crate::storage::set_secret(crate::storage::SecretSlot::Stt, k.expose());
+                if let Err(err) =
+                    crate::storage::set_secret(crate::storage::SecretSlot::Stt, k.expose())
+                {
+                    eprintln!("MateDive keychain save warning (stt): {err}");
+                }
             } else if host_changed {
                 crate::storage::delete_secret(crate::storage::SecretSlot::Stt);
             }

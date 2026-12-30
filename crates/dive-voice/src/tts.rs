@@ -435,6 +435,13 @@ pub struct NativeTts {
 
 impl NativeTts {
     pub fn new() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            // Warm the macOS voice list asynchronously so first speech never blocks the UI thread.
+            let _ = std::thread::Builder::new().name("matedive-tts-warm".to_string()).spawn(|| {
+                let _ = cached_macos_voice_list();
+            });
+        }
         Self::default()
     }
 
@@ -469,7 +476,11 @@ impl NativeTts {
         let mut slot = self.child.lock();
         if let Some(mut prev) = slot.take() {
             let _ = prev.kill();
-            let _ = prev.wait();
+            let _ = std::thread::Builder::new().name("matedive-tts-reap".to_string()).spawn(
+                move || {
+                    let _ = prev.wait();
+                },
+            );
         }
         if text.is_empty() {
             return Ok(());
@@ -501,7 +512,11 @@ impl NativeTts {
     pub fn stop(&self) {
         if let Some(mut child) = self.child.lock().take() {
             let _ = child.kill();
-            let _ = child.wait();
+            let _ = std::thread::Builder::new().name("matedive-tts-reap".to_string()).spawn(
+                move || {
+                    let _ = child.wait();
+                },
+            );
         }
     }
 }

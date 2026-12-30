@@ -31,6 +31,9 @@ const PASSWORD_MANAGER_BUNDLE_IDS: &[&str] = &[
     "com.apple.keychainaccess",
     "com.apple.passwords",
     "com.apple.securityagent",
+    "com.apple.localauthentication.uiagent",
+    "com.apple.localauthentication.remoteui",
+    "com.apple.coreauthui",
 ];
 
 const PASSWORD_MANAGER_NAME_PREFIXES: &[&str] = &[
@@ -275,6 +278,12 @@ mod tests {
         assert!(is_password_manager_window(None, Some("NordPass.exe"), None));
         assert!(is_password_manager_window(None, Some("pinentry-mac"), None));
         assert!(is_password_manager_window(None, Some("密码"), None));
+        assert!(is_password_manager_window(
+            Some("com.apple.localauthentication.uiagent"),
+            None,
+            None
+        ));
+        assert!(is_password_manager_window(Some("com.apple.coreauthui"), None, None));
 
         // Non-password-manager apps stay unmasked
         assert!(!is_password_manager_window(

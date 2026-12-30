@@ -55,6 +55,7 @@ struct OverlayInner {
     buddy: BuddyAnimator,
     board: DrawBoard,
     confirm: Option<ConfirmGuard>,
+    last_confirm_secs: Option<u64>,
     confirm_result: Option<(String, bool)>,
     chord_toast: ChordToast,
     subtitle: SubtitlePlatter,
@@ -125,6 +126,7 @@ impl OverlayController {
                 buddy: BuddyAnimator::new(Point::new(640.0, 96.0)),
                 board: DrawBoard::new(),
                 confirm: None,
+                last_confirm_secs: None,
                 confirm_result: None,
                 chord_toast: ChordToast::default(),
                 subtitle: SubtitlePlatter::default(),
@@ -260,6 +262,9 @@ impl OverlayController {
             || (prev_has_bubble && buddy.bubble.is_none())
             || prev_spatial != s.spatial_active;
         let confirm = s.confirm.as_ref().map(|c| c.snapshot(now));
+        let confirm_secs = confirm.as_ref().map(|c| c.remaining_s.max(0.0).ceil() as u64);
+        let confirm_tick_dirty = confirm_secs != s.last_confirm_secs;
+        s.last_confirm_secs = confirm_secs;
         let snap = OverlaySnapshot {
             visible: s.visible,
             spatial_active: s.spatial_active,
@@ -283,7 +288,7 @@ impl OverlayController {
             || board_dirty
             || toast_dirty
             || sub_dirty
-            || confirm_active
+            || confirm_tick_dirty
             || confirm_expired;
         (snap, keep_ticking, should_emit)
     }
@@ -727,10 +732,13 @@ impl OverlayController {
     }
 
     pub fn set_confirm_hovered(&self, hovered: bool) {
-        if let Some(c) = &mut self.inner.lock().confirm {
+        let mut s = self.inner.lock();
+        if let Some(c) = &mut s.confirm {
             c.set_hovered(hovered, Instant::now());
+            s.state_dirty = true;
+            drop(s);
+            self.wake_loop();
         }
-        self.wake_loop();
     }
 
     /// Replies to the active confirmation pill. Enforces 500ms settle guard on approvals.

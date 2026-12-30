@@ -66,10 +66,15 @@ pub struct ModifierFlags {
     pub command: bool,
     pub control: bool,
     pub shift: bool,
+    pub fn_key: bool,
+    pub capslock: bool,
 }
 
 impl ModifierFlags {
     fn is_only(self, trigger: BareModifierTrigger) -> bool {
+        if self.fn_key || self.capslock {
+            return false;
+        }
         match trigger {
             BareModifierTrigger::Off => false,
             BareModifierTrigger::DoubleOption => {
@@ -85,7 +90,12 @@ impl ModifierFlags {
     }
 
     fn none(self) -> bool {
-        !self.option && !self.command && !self.control && !self.shift
+        !self.option
+            && !self.command
+            && !self.control
+            && !self.shift
+            && !self.fn_key
+            && !self.capslock
     }
 }
 
@@ -224,15 +234,23 @@ unsafe impl Send for RetainedRunLoop {}
 #[cfg(target_os = "macos")]
 unsafe impl Sync for RetainedRunLoop {}
 
+#[cfg(target_os = "macos")]
+enum TapDispatchEvent {
+    Action(InterruptAction),
+    Summon,
+}
+
 /// Listen-only macOS `CGEventTap` feeding untagged human input into `dive_safety::InputArbiter`
 /// for real system-wide double-Esc kill switch and human-interrupt detection.
-/// Uses retained `CFRunLoop` + timed `run_in_mode` + `extern "C"` `catch_unwind` +
-/// explicit tap disable/invalidate before freeing callback context.
+/// Uses retained `CFRunLoop` + timed `run_in_mode` + off-thread callback dispatch +
+/// `extern "C-unwind"` `catch_unwind` + explicit tap disable/invalidate before freeing context.
 pub struct MacInputTap {
     running: Arc<AtomicBool>,
     #[cfg(target_os = "macos")]
     run_loop: Arc<parking_lot::Mutex<Option<RetainedRunLoop>>>,
     thread: Option<JoinHandle<()>>,
+    #[cfg(target_os = "macos")]
+    dispatch_thread: Option<JoinHandle<()>>,
 }
 
 impl MacInputTap {
@@ -263,22 +281,37 @@ impl MacInputTap {
             let run_loop = Arc::new(parking_lot::Mutex::new(None));
             let rl_slot = run_loop.clone();
             let flag = running.clone();
+            let (dispatch_tx, dispatch_rx) = std::sync::mpsc::channel::<TapDispatchEvent>();
+            let dispatch_handle = std::thread::Builder::new()
+                .name("matedive-event-tap-dispatch".to_string())
+                .spawn(move || {
+                    while let Ok(ev) = dispatch_rx.recv() {
+                        let _ =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match ev {
+                                TapDispatchEvent::Action(action) => on_action(action),
+                                TapDispatchEvent::Summon => on_summon(),
+                            }));
+                    }
+                })
+                .map_err(|e| format!("failed to spawn event tap dispatch thread: {e}"))?;
 
-            let handle = std::thread::Builder::new()
+            let handle = match std::thread::Builder::new()
                 .name("matedive-event-tap".to_string())
                 .spawn(move || {
-                    tap_thread(
-                        arbiter,
-                        agent_busy,
-                        on_action,
-                        summon_trigger,
-                        on_summon,
-                        flag,
-                        rl_slot,
-                    );
-                })
-                .map_err(|e| format!("failed to spawn event tap thread: {e}"))?;
-            Ok(Self { running, run_loop, thread: Some(handle) })
+                    tap_thread(arbiter, agent_busy, dispatch_tx, summon_trigger, flag, rl_slot);
+                }) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = dispatch_handle.join();
+                    return Err(format!("failed to spawn event tap thread: {e}"));
+                }
+            };
+            Ok(Self {
+                running,
+                run_loop,
+                thread: Some(handle),
+                dispatch_thread: Some(dispatch_handle),
+            })
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -298,6 +331,10 @@ impl MacInputTap {
         if let Some(h) = self.thread.take() {
             let _ = h.join();
         }
+        #[cfg(target_os = "macos")]
+        if let Some(dh) = self.dispatch_thread.take() {
+            let _ = dh.join();
+        }
     }
 }
 
@@ -312,9 +349,8 @@ struct TapCtx {
     arbiter: Arc<InputArbiter>,
     agent_busy: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
-    on_action: TapCallback,
+    dispatch_tx: std::sync::mpsc::Sender<TapDispatchEvent>,
     summon_trigger: Arc<AtomicU8>,
-    on_summon: SummonCallback,
     detector: parking_lot::Mutex<DoubleModifierDetector>,
     tap_ptr: usize,
 }
@@ -323,9 +359,8 @@ struct TapCtx {
 fn tap_thread(
     arbiter: Arc<InputArbiter>,
     agent_busy: Arc<AtomicBool>,
-    on_action: TapCallback,
+    dispatch_tx: std::sync::mpsc::Sender<TapDispatchEvent>,
     summon_trigger: Arc<AtomicU8>,
-    on_summon: SummonCallback,
     running: Arc<AtomicBool>,
     rl_slot: Arc<parking_lot::Mutex<Option<RetainedRunLoop>>>,
 ) {
@@ -359,6 +394,12 @@ fn tap_thread(
                 return;
             }
             if ev_type == CGEventType::TapDisabledByUserInput {
+                // Fail safe: if macOS permanently disables the tap while an agent run is active,
+                // stop the run so the user is never left without the double-Esc kill switch.
+                if ctx.running.load(Ordering::Acquire) && ctx.agent_busy.load(Ordering::Acquire) {
+                    let _ =
+                        ctx.dispatch_tx.send(TapDispatchEvent::Action(InterruptAction::KillAll));
+                }
                 return;
             }
 
@@ -372,12 +413,14 @@ fn tap_thread(
                     command: raw_flags.contains(CGEventFlags::MaskCommand),
                     control: raw_flags.contains(CGEventFlags::MaskControl),
                     shift: raw_flags.contains(CGEventFlags::MaskShift),
+                    fn_key: raw_flags.contains(CGEventFlags::MaskSecondaryFn),
+                    capslock: raw_flags.contains(CGEventFlags::MaskAlphaShift),
                 };
                 let trigger =
                     BareModifierTrigger::from_u8(ctx.summon_trigger.load(Ordering::Relaxed));
                 let fired = ctx.detector.lock().on_flags_changed(trigger, flags, tag, at);
                 if fired {
-                    (ctx.on_summon)();
+                    let _ = ctx.dispatch_tx.send(TapDispatchEvent::Summon);
                 }
                 return;
             }
@@ -393,8 +436,15 @@ fn tap_thread(
                 | CGEventType::RightMouseDown
                 | CGEventType::OtherMouseDown => Some(UserInputEvent::MouseDown { tag, at }),
                 CGEventType::ScrollWheel => Some(UserInputEvent::Scroll { tag, at }),
-                CGEventType::MouseMoved => {
-                    let busy = ctx.agent_busy.load(Ordering::Relaxed);
+                CGEventType::MouseMoved
+                | CGEventType::LeftMouseDragged
+                | CGEventType::RightMouseDragged
+                | CGEventType::OtherMouseDragged => {
+                    let is_drag = ev_type != CGEventType::MouseMoved;
+                    if is_drag && tag != EVENT_TAG {
+                        ctx.detector.lock().cancel_pending();
+                    }
+                    let busy = ctx.agent_busy.load(Ordering::Acquire);
                     if busy {
                         let pt = CGEvent::location(Some(ev));
                         Some(UserInputEvent::MouseMove { x: pt.x, y: pt.y, tag, at })
@@ -410,10 +460,10 @@ fn tap_thread(
                 if tag != EVENT_TAG && DoubleModifierDetector::should_cancel_for_event(&input_ev) {
                     ctx.detector.lock().cancel_pending();
                 }
-                let busy = ctx.agent_busy.load(Ordering::Relaxed);
+                let busy = ctx.agent_busy.load(Ordering::Acquire);
                 let pt = if busy
                     && tag != EVENT_TAG
-                    && ctx.arbiter.type_while_working()
+                    && (ctx.arbiter.type_while_working() || ctx.arbiter.is_awaiting_approval())
                     && matches!(
                         input_ev,
                         UserInputEvent::MouseDown { .. } | UserInputEvent::Scroll { .. }
@@ -425,7 +475,7 @@ fn tap_thread(
                 };
                 let action = ctx.arbiter.handle_at(input_ev, busy, pt);
                 if action != InterruptAction::Ignore {
-                    (ctx.on_action)(action);
+                    let _ = ctx.dispatch_tx.send(TapDispatchEvent::Action(action));
                 }
             }
         }));
@@ -438,6 +488,9 @@ fn tap_thread(
         | (1u64 << CGEventType::LeftMouseDown.0)
         | (1u64 << CGEventType::RightMouseDown.0)
         | (1u64 << CGEventType::OtherMouseDown.0)
+        | (1u64 << CGEventType::LeftMouseDragged.0)
+        | (1u64 << CGEventType::RightMouseDragged.0)
+        | (1u64 << CGEventType::OtherMouseDragged.0)
         | (1u64 << CGEventType::MouseMoved.0)
         | (1u64 << CGEventType::ScrollWheel.0);
 
@@ -445,9 +498,8 @@ fn tap_thread(
         arbiter,
         agent_busy,
         running: running.clone(),
-        on_action,
+        dispatch_tx,
         summon_trigger,
-        on_summon,
         detector: parking_lot::Mutex::new(DoubleModifierDetector::new()),
         tap_ptr: 0,
     });
@@ -605,6 +657,15 @@ mod tests {
         assert!(!det.on_flags_changed(trig, none(), 0, t6 + Duration::from_millis(60)));
         assert!(!det.on_flags_changed(trig, opt(), 0, t6 + Duration::from_millis(140)));
         assert!(det.on_flags_changed(trig, none(), 0, t6 + Duration::from_millis(190)));
+
+        // Chording Fn or CapsLock with Option must NOT trigger double-tap.
+        let t7 = t6 + Duration::from_secs(2);
+        let opt_fn = ModifierFlags { option: true, fn_key: true, ..ModifierFlags::default() };
+        let opt_caps = ModifierFlags { option: true, capslock: true, ..ModifierFlags::default() };
+        assert!(!det.on_flags_changed(trig, opt_fn, 0, t7));
+        assert!(!det.on_flags_changed(trig, none(), 0, t7 + Duration::from_millis(40)));
+        assert!(!det.on_flags_changed(trig, opt_caps, 0, t7 + Duration::from_millis(100)));
+        assert!(!det.on_flags_changed(trig, none(), 0, t7 + Duration::from_millis(140)));
     }
 
     #[test]

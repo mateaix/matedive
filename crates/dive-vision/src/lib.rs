@@ -79,6 +79,57 @@ impl FrameGuard {
         }
         Ok(ratio)
     }
+
+    pub fn check_bgra(
+        &mut self,
+        bgra: &[u8],
+        width: u32,
+        height: u32,
+        allowed_rects: &[Rect],
+    ) -> Result<f64, String> {
+        if self.tripped {
+            return Err(self.trip_reason.clone().unwrap_or_else(|| "frame guard tripped".into()));
+        }
+        let needed = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4));
+        if width == 0 || height == 0 || needed.is_none_or(|n| bgra.len() < n) {
+            self.tripped = true;
+            self.trip_reason = Some("invalid frame dimensions".to_string());
+            return Err(self.trip_reason.clone().unwrap());
+        }
+        let padded: Vec<Rect> = allowed_rects
+            .iter()
+            .map(|r| Rect::new(r.x - 6.0, r.y - 6.0, r.w + 12.0, r.h + 12.0))
+            .collect();
+
+        let total = width as usize * height as usize;
+        let mut lit_outside = 0usize;
+        for y in 0..height {
+            for x in 0..width {
+                let p = dive_protocol::Point::new(x as f64, y as f64);
+                if padded.iter().any(|r| r.contains(p)) {
+                    continue;
+                }
+                let idx = (y as usize * width as usize + x as usize) * 4;
+                let luma = (bgra[idx + 2] as u32 * 77
+                    + bgra[idx + 1] as u32 * 150
+                    + bgra[idx] as u32 * 29)
+                    >> 8;
+                if luma > 24 {
+                    lit_outside += 1;
+                }
+            }
+        }
+        let ratio = lit_outside as f64 / total as f64;
+        if ratio > self.limit {
+            self.tripped = true;
+            self.trip_reason = Some(format!(
+                "outside-window illumination {ratio:.4} exceeded limit {:.4}",
+                self.limit
+            ));
+            return Err(self.trip_reason.clone().unwrap());
+        }
+        Ok(ratio)
+    }
 }
 
 /// Computes a padded bounding box clipped to frame dimensions (for delta crops).
@@ -521,5 +572,38 @@ mod tests {
         // Invalid bounds / empty input fail closed.
         assert!(downscale_jpeg_max_edge(&[], 1280).is_err());
         assert!(downscale_jpeg_max_edge(&small_jpeg, 100).is_err());
+    }
+
+    #[test]
+    fn frame_guard_check_bgra_matches_check_rgb() {
+        let allowed = [Rect::new(0.0, 0.0, 10.0, 10.0)];
+        let (w, h) = (40u32, 40u32);
+        let mut rgb = vec![0u8; (w * h * 3) as usize];
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        // Dark pass.
+        let mut g_rgb = FrameGuard::default();
+        let mut g_bgra = FrameGuard::default();
+        assert_eq!(g_rgb.check_rgb(&rgb, w, h, &allowed), g_bgra.check_bgra(&bgra, w, h, &allowed));
+        // Bright pixel outside allowed area trips both identically.
+        for y in 20..30 {
+            for x in 20..30 {
+                let ri = ((y * w + x) * 3) as usize;
+                rgb[ri] = 220;
+                rgb[ri + 1] = 100;
+                rgb[ri + 2] = 40;
+                let bi = ((y * w + x) * 4) as usize;
+                bgra[bi] = 40;
+                bgra[bi + 1] = 100;
+                bgra[bi + 2] = 220;
+                bgra[bi + 3] = 255;
+            }
+        }
+        let r_err = g_rgb.check_rgb(&rgb, w, h, &allowed).unwrap_err();
+        let b_err = g_bgra.check_bgra(&bgra, w, h, &allowed).unwrap_err();
+        assert_eq!(r_err, b_err);
+        assert!(g_bgra.is_tripped());
     }
 }

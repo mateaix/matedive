@@ -25,7 +25,7 @@ pub use clipboard::{
     MAX_CLIPBOARD_BYTES, is_concealed_pasteboard_type, read_pasteboard_text_macos,
     truncate_utf8_bytes,
 };
-pub use input::{MacInput, PointerObservation, PointerObserver};
+pub use input::{AbortCheck, MacInput, PointerObservation, PointerObserver};
 pub use permissions::{
     MacPermissions, MicAuthStatus, app_bundle_from_exe, begin_app_bundle_drag, check_permissions,
     current_app_bundle_path, microphone_auth_status, privacy_pane_url, request_permission_for_pane,
@@ -75,12 +75,24 @@ pub fn mac_backends() -> (Backends, Arc<Mutex<Vec<Rect>>>) {
 pub fn mac_backends_with_pointer_observer(
     pointer_observer: Option<PointerObserver>,
 ) -> (Backends, Arc<Mutex<Vec<Rect>>>) {
+    mac_backends_with_hooks(pointer_observer, None)
+}
+
+/// Constructs macOS native `Backends` with optional live HID `PointerObserver` and
+/// abort predicate polled during typing, dragging, and `WaitMs` delays.
+pub fn mac_backends_with_hooks(
+    pointer_observer: Option<PointerObserver>,
+    should_abort: Option<AbortCheck>,
+) -> (Backends, Arc<Mutex<Vec<Rect>>>) {
     let secure_rects = Arc::new(Mutex::new(Vec::new()));
     let capture = MacCapture::new(secure_rects.clone());
     let ax = Arc::new(MacAccessibility::new(secure_rects.clone()));
     let mut input = MacInput::new(ax.clone());
     if let Some(obs) = pointer_observer {
         input = input.with_pointer_observer(obs);
+    }
+    if let Some(abort) = should_abort {
+        input = input.with_abort(abort);
     }
 
     struct SharedAx(Arc<MacAccessibility>);
@@ -183,6 +195,27 @@ pub fn virtual_keycode(canonical: &str) -> Option<u16> {
         "right" => 124,
         "down" => 125,
         "up" => 126,
+        "help" => 114,
+        "f1" => 122,
+        "f2" => 120,
+        "f3" => 99,
+        "f4" => 118,
+        "f5" => 96,
+        "f6" => 97,
+        "f7" => 98,
+        "f8" => 100,
+        "f9" => 101,
+        "f10" => 109,
+        "f11" => 103,
+        "f12" => 111,
+        "f13" => 105,
+        "f14" => 107,
+        "f15" => 113,
+        "f16" => 106,
+        "f17" => 64,
+        "f18" => 79,
+        "f19" => 80,
+        "f20" => 90,
         _ => return None,
     })
 }
@@ -201,5 +234,10 @@ mod tests {
         assert_eq!(virtual_keycode("escape"), Some(53));
         assert_eq!(virtual_keycode("return"), Some(36));
         assert_eq!(virtual_keycode("space"), Some(49));
+        assert_eq!(virtual_keycode("f1"), Some(122));
+        assert_eq!(virtual_keycode("f5"), Some(96));
+        assert_eq!(virtual_keycode("f12"), Some(111));
+        assert_eq!(virtual_keycode("f20"), Some(90));
+        assert_eq!(virtual_keycode("help"), Some(114));
     }
 }

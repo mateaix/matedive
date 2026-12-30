@@ -92,15 +92,17 @@ impl ProcessProbe for MacProcessProbe {
 pub fn frontmost_app() -> Option<FrontmostApp> {
     use objc2_app_kit::NSWorkspace;
 
-    let ws = NSWorkspace::sharedWorkspace();
-    let app = ws.frontmostApplication()?;
-    let pid: libc::pid_t = unsafe { objc2::msg_send![&app, processIdentifier] };
-    if pid <= 0 {
-        return None;
-    }
-    let name = app.localizedName().map(|s| s.to_string()).unwrap_or_default();
-    let bundle_id = app.bundleIdentifier().map(|s| s.to_string());
-    Some(FrontmostApp { pid: pid as u32, name, bundle_id })
+    objc2::rc::autoreleasepool(|_| {
+        let ws = NSWorkspace::sharedWorkspace();
+        let app = ws.frontmostApplication()?;
+        let pid: libc::pid_t = unsafe { objc2::msg_send![&app, processIdentifier] };
+        if pid <= 0 {
+            return None;
+        }
+        let name = app.localizedName().map(|s| s.to_string()).unwrap_or_default();
+        let bundle_id = app.bundleIdentifier().map(|s| s.to_string());
+        Some(FrontmostApp { pid: pid as u32, name, bundle_id })
+    })
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -108,13 +110,45 @@ pub fn frontmost_app() -> Option<FrontmostApp> {
     None
 }
 
-/// Queries the bundle identifier for a running macOS process by PID.
+/// Queries the bundle identifier for a running macOS process by PID, cached per
+/// `(pid, start_time_us)` (bounded at 256 entries) so PID reuse never yields a stale ID.
 /// Returns `None` on non-macOS platforms, invalid PIDs, or processes without a bundle ID.
 pub fn bundle_id_for_pid(pid: u32) -> Option<String> {
     #[cfg(target_os = "macos")]
     {
+        use dive_action::ProcessProbe;
+        use parking_lot::Mutex;
+        use std::collections::HashMap;
+        use std::sync::OnceLock;
+
         if pid == 0 || pid > i32::MAX as u32 {
             return None;
+        }
+        let start_us = MacProcessProbe.start_time_us(pid);
+        if let Some(su) = start_us {
+            type BundleIdCache = HashMap<(u32, i64), String>;
+            static CACHE: OnceLock<Mutex<BundleIdCache>> = OnceLock::new();
+            let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+            if let Some(hit) = cache.lock().get(&(pid, su)) {
+                return Some(hit.clone());
+            }
+            use objc2_app_kit::NSRunningApplication;
+            let val = objc2::rc::autoreleasepool(|_| {
+                let app = NSRunningApplication::runningApplicationWithProcessIdentifier(
+                    pid as libc::pid_t,
+                )?;
+                app.bundleIdentifier().map(|s| s.to_string())
+            });
+            // Never permanently cache `None`: LaunchServices may publish the bundle ID shortly
+            // after process start (e.g. credential prompts / password managers).
+            if let Some(ref bid) = val {
+                let mut guard = cache.lock();
+                if guard.len() >= 256 {
+                    guard.clear();
+                }
+                guard.insert((pid, su), bid.clone());
+            }
+            return val;
         }
         use objc2_app_kit::NSRunningApplication;
         objc2::rc::autoreleasepool(|_| {
