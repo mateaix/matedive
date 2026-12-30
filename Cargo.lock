@@ -1260,6 +1260,7 @@ dependencies = [
 name = "dive-linux"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "dive-action",
  "dive-capture",
  "dive-protocol",

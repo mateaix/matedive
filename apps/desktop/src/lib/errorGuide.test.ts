@@ -105,6 +105,55 @@ describe('errorGuide', () => {
       text: 'command.errWindowsUipi',
       action: null,
     });
+    expect(
+      classifyErrorGuide('wayland RemoteDesktop/EIS input is not enabled yet; failing closed', 'linux', t),
+    ).toEqual({
+      tone: 'error',
+      text: 'command.errWaylandInput',
+      action: null,
+    });
+    expect(classifyErrorGuide('grim failed (exit=1): compositor doesn\'t support wlr-screencopy', 'linux', t)).toEqual({
+      tone: 'error',
+      text: 'command.errWaylandCapture',
+      action: null,
+    });
+    expect(
+      classifyErrorGuide(
+        'Wayland capture helper (grim) failed to spawn: No such file or directory',
+        'linux',
+        t,
+      ),
+    ).toEqual({
+      tone: 'error',
+      text: 'command.errWaylandCapture',
+      action: null,
+    });
+    expect(classifyErrorGuide('grim failed to decode PNG output: corrupt', 'linux', t)).toEqual({
+      tone: 'error',
+      text: 'command.errWaylandCapture',
+      action: null,
+    });
+    expect(
+      classifyErrorGuide(
+        'linux app launcher: gnome-calculator exited with status exit status: 1',
+        'linux',
+        t,
+      ),
+    ).toEqual({
+      tone: 'error',
+      text: 'command.errOpenAppFailed',
+      action: null,
+    });
+    expect(classifyErrorGuide('linux app launcher could not find or start `MyApp`', 'linux', t)).toEqual({
+      tone: 'error',
+      text: 'command.errOpenAppFailed',
+      action: null,
+    });
+    expect(classifyErrorGuide('xdg-open exited with status exit status: 3', 'linux', t)).toEqual({
+      tone: 'error',
+      text: 'command.errOpenAppFailed',
+      action: null,
+    });
     expect(classifyErrorGuide('connection refused', 'macos', t)).toEqual({
       tone: 'error',
       text: 'command.errProviderUnreachable',

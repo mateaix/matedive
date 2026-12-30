@@ -199,7 +199,11 @@ fn post_draw_park_point(
         {
             dive_windows::local_css_size(display)
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        {
+            dive_linux::local_css_size(display)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
             (display.width_pt, display.height_pt)
         }
@@ -549,7 +553,27 @@ fn list_target_windows(window: WebviewWindow) -> Result<Vec<NativeWindowInfo>, S
             })
             .collect())
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        if dive_linux::LinuxSessionEnv::from_env().display_server()
+            == dive_linux::DisplayServer::X11
+        {
+            Ok(dive_linux::list_x11_onscreen_windows()
+                .into_iter()
+                .map(|w| NativeWindowInfo {
+                    window_id: w.window_id,
+                    pid: w.pid,
+                    owner_name: w.owner_name,
+                    title: w.title,
+                    bounds: w.bounds,
+                    layer: w.layer,
+                })
+                .collect())
+        } else {
+            Ok(Vec::new())
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         Ok(Vec::new())
     }
@@ -2187,14 +2211,30 @@ fn overlay_set_click_through(
     ignore: bool,
 ) -> Result<(), String> {
     require_window(&window, "overlay")?;
-    // On macOS and Windows, `spawn_overlay_loop` is the single writer using native hit-testing
-    // against `interactive_rects` so delayed WebView enter/leave events cannot trap clicks.
+    // On macOS, Windows, and Linux X11, `spawn_overlay_loop` is the single writer using
+    // native hit-testing against `interactive_rects` so delayed WebView events cannot trap clicks.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         let _ = (app, state, ignore);
         Ok(())
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        if dive_linux::LinuxSessionEnv::from_env().display_server()
+            == dive_linux::DisplayServer::X11
+        {
+            let _ = (app, state, ignore);
+            Ok(())
+        } else {
+            if state.overlay.set_ignore_cursor_state(ignore)
+                && let Some(win) = app.get_webview_window("overlay")
+            {
+                let _ = win.set_ignore_cursor_events(ignore);
+            }
+            Ok(())
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         if state.overlay.set_ignore_cursor_state(ignore)
             && let Some(win) = app.get_webview_window("overlay")
@@ -2218,7 +2258,10 @@ fn overlay_set_interactive_rects(
         .iter()
         .map(|r| dive_windows::local_css_to_physical_rect(&active_display, *r))
         .collect();
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    let global_rects: Vec<Rect> =
+        rects.iter().map(|r| dive_linux::local_css_to_physical_rect(&active_display, *r)).collect();
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     let global_rects: Vec<Rect> = {
         let origin = active_display.origin;
         rects.iter().map(|r| Rect::new(r.x + origin.x, r.y + origin.y, r.w, r.h)).collect()
@@ -2888,6 +2931,22 @@ fn position_hud_top_center(
             return;
         }
     }
+    #[cfg(target_os = "linux")]
+    if dive_linux::LinuxSessionEnv::from_env().display_server() == dive_linux::DisplayServer::X11
+        && let Some((work_px, scale)) = dive_linux::primary_x11_work_area_px()
+    {
+        let s = dive_linux::sanitized_scale(scale);
+        let work_x = work_px.x / s;
+        let work_y = work_px.y / s;
+        let work_w = work_px.w / s;
+        if [work_x, work_y, work_w].into_iter().all(f64::is_finite) && work_w > 0.0 {
+            let x = work_x + ((work_w - width) / 2.0).max(0.0);
+            let y = work_y + 8.0;
+            let _ = win.set_position(tauri::LogicalPosition::new(x, y));
+            sync_hud_window_state(app);
+            return;
+        }
+    }
     if let Ok(Some(mon)) = win.primary_monitor() {
         let raw_scale = mon.scale_factor();
         let scale = if raw_scale.is_finite() && raw_scale >= 1.0 { raw_scale } else { 1.0 };
@@ -2991,7 +3050,25 @@ fn recenter_hud(window: WebviewWindow) -> Result<(), String> {
             }
         })
         .unwrap_or(8.0);
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    let top_inset = if dive_linux::LinuxSessionEnv::from_env().display_server()
+        == dive_linux::DisplayServer::X11
+    {
+        dive_linux::primary_x11_work_area_px()
+            .map(|(work_px, s)| {
+                let sc = dive_linux::sanitized_scale(s);
+                let work_top = work_px.y / sc;
+                if (mp.x - 0.0).abs() < 2.0 && (mp.y - 0.0).abs() < 2.0 && work_top >= 0.0 {
+                    work_top + 4.0
+                } else {
+                    8.0
+                }
+            })
+            .unwrap_or(28.0)
+    } else {
+        28.0
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     let top_inset = 28.0;
     let (x, y) = hud_recenter_origin(mp.x, mp.y, ms.width, ms.height, win_w, win_h, top_inset)
         .ok_or_else(|| "invalid monitor geometry".to_string())?;
@@ -3064,7 +3141,28 @@ fn set_hud_layout(window: WebviewWindow, mode: String, height: Option<f64>) -> R
                         }
                     })
                     .unwrap_or(8.0);
-                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                #[cfg(target_os = "linux")]
+                let top_inset = if dive_linux::LinuxSessionEnv::from_env().display_server()
+                    == dive_linux::DisplayServer::X11
+                {
+                    dive_linux::primary_x11_work_area_px()
+                        .map(|(work_px, s)| {
+                            let sc = dive_linux::sanitized_scale(s);
+                            let work_top = work_px.y / sc;
+                            if (mp.x - 0.0).abs() < 2.0
+                                && (mp.y - 0.0).abs() < 2.0
+                                && work_top >= 0.0
+                            {
+                                work_top + 4.0
+                            } else {
+                                8.0
+                            }
+                        })
+                        .unwrap_or(28.0)
+                } else {
+                    28.0
+                };
+                #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
                 let top_inset = 28.0;
                 let min_y = mp.y + top_inset;
                 let max_y = (mp.y + ms.height - target_h - 8.0).max(min_y);
@@ -3265,6 +3363,12 @@ fn hide_assistant_window(window: WebviewWindow, app: AppHandle) -> Result<(), St
     tauri::async_runtime::spawn_blocking(|| {
         let _ = dive_windows::yield_focus_to_foreign_window(std::process::id());
     });
+    #[cfg(target_os = "linux")]
+    if dive_linux::LinuxSessionEnv::from_env().display_server() == dive_linux::DisplayServer::X11 {
+        tauri::async_runtime::spawn_blocking(|| {
+            let _ = dive_linux::yield_focus_to_foreign_x11_window(std::process::id());
+        });
+    }
     Ok(())
 }
 
@@ -3348,7 +3452,15 @@ pub fn run() {
     #[cfg(target_os = "linux")]
     let linux_hook_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
     #[cfg(target_os = "linux")]
-    let (backends, secure_rects) = dive_linux::linux_backends_shared(linux_hook_active.clone());
+    let (backends, secure_rects) = {
+        let abort_session = pointer_session_slot.clone();
+        let abort_fn: dive_linux::AbortCheck = Arc::new(move || {
+            abort_session
+                .get()
+                .is_some_and(|sess| sess.kill_switch.is_killed() || sess.is_interrupted())
+        });
+        dive_linux::linux_backends_with_abort(linux_hook_active.clone(), Some(abort_fn))
+    };
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     let (backends, secure_rects) = (dive_action::fake_backends(), Arc::new(Mutex::new(Vec::new())));
 

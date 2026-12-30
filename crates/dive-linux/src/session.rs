@@ -1,9 +1,23 @@
-//! Linux display-server detection, session capability policy, and X11 compositor grab guards.
+//! Linux display-server detection, session capability policy, X11 compositor grab guards,
+//! DPI/coordinate conversion helpers, Linux app launcher planner, and binary PPM P6 decoder.
 
 use dive_action::PlatformCapabilities;
 use dive_capture::{WindowLayer, is_password_manager_window, visible_vault_rects};
-use dive_protocol::{Platform, Rect};
+use dive_protocol::{DisplayGeometry, Platform, Point, Rect};
 use serde::{Deserialize, Serialize};
+
+const MAX_PPM_BGRA_BYTES: usize = 256 * 1024 * 1024;
+
+/// Cross-platform descriptor for an enumerable visible top-level X11 window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinuxTargetWindow {
+    pub window_id: u32,
+    pub pid: u32,
+    pub owner_name: String,
+    pub title: String,
+    pub bounds: Rect,
+    pub layer: i32,
+}
 
 /// Pure metadata for a mapped X11 window (stacking order: bottom-to-top).
 #[derive(Debug, Clone, PartialEq)]
@@ -14,6 +28,248 @@ pub struct X11WindowMeta {
     pub names: Vec<String>,
     pub title: String,
     pub bounds_px: Rect,
+}
+
+/// Returns a validated positive finite scale factor, defaulting to `1.0`.
+pub fn sanitized_scale(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+}
+
+/// Parses `Xft.dpi` from the X11 `RESOURCE_MANAGER` property string.
+pub fn parse_xft_dpi(resource_manager: &str) -> Option<f64> {
+    for line in resource_manager.lines() {
+        let trimmed = line.trim();
+        if let Some((key, val)) = trimmed.split_once(':')
+            && key.trim().eq_ignore_ascii_case("xft.dpi")
+            && let Ok(dpi) = val.trim().parse::<f64>()
+            && dpi.is_finite()
+            && (48.0..=960.0).contains(&dpi)
+        {
+            return Some(dpi);
+        }
+    }
+    None
+}
+
+/// Derives effective GTK3/WebKitGTK integer UI scale factor from `GDK_SCALE` or exact
+/// integer multiples of `Xft.dpi`. Ignores `QT_SCALE_FACTOR` and fractional `Xft.dpi` because
+/// GTK3/GDK3 only applies integer window scale factors to WebKitGTK CSS viewports.
+pub fn detect_env_scale(
+    gdk_scale: Option<&str>,
+    _qt_scale: Option<&str>,
+    xft_dpi: Option<f64>,
+) -> f64 {
+    if let Some(s) = gdk_scale
+        && let Ok(v) = s.trim().parse::<u32>()
+        && (1..=4).contains(&v)
+    {
+        return f64::from(v);
+    }
+    if let Some(dpi) = xft_dpi
+        && dpi.is_finite()
+        && dpi > 0.0
+    {
+        let ratio = dpi / 96.0;
+        let rounded = ratio.round();
+        if (ratio - rounded).abs() <= 0.02 && (1.0..=4.0).contains(&rounded) {
+            return rounded;
+        }
+    }
+    1.0
+}
+
+/// Converts a Linux physical-pixel `DisplayGeometry` into local WebView CSS logical size.
+pub fn local_css_size(display: &DisplayGeometry) -> (f64, f64) {
+    let s = sanitized_scale(display.scale);
+    (display.width_pt / s, display.height_pt / s)
+}
+
+/// Maps a global X11 physical-pixel point into display-local WebView CSS coordinates.
+pub fn physical_to_local_css_pt(display: &DisplayGeometry, global_px: Point) -> Point {
+    let s = sanitized_scale(display.scale);
+    Point::new((global_px.x - display.origin.x) / s, (global_px.y - display.origin.y) / s)
+}
+
+/// Maps a global X11 physical-pixel rectangle into display-local WebView CSS coordinates.
+pub fn physical_to_local_css_rect(display: &DisplayGeometry, global_px: Rect) -> Rect {
+    let s = sanitized_scale(display.scale);
+    Rect::new(
+        (global_px.x - display.origin.x) / s,
+        (global_px.y - display.origin.y) / s,
+        global_px.w / s,
+        global_px.h / s,
+    )
+}
+
+/// Maps a display-local WebView CSS rectangle into global X11 physical-pixel coordinates.
+pub fn local_css_to_physical_rect(display: &DisplayGeometry, local_css: Rect) -> Rect {
+    let s = sanitized_scale(display.scale);
+    Rect::new(
+        display.origin.x + local_css.x * s,
+        display.origin.y + local_css.y * s,
+        local_css.w * s,
+        local_css.h * s,
+    )
+}
+
+/// Selects the display with the largest positive intersection area with `rect`,
+/// falling back to the display containing its center if non-empty.
+pub fn display_for_rect(displays: &[DisplayGeometry], rect: Rect) -> Option<&DisplayGeometry> {
+    if ![rect.x, rect.y, rect.w, rect.h].into_iter().all(f64::is_finite)
+        || rect.w <= 0.0
+        || rect.h <= 0.0
+    {
+        return None;
+    }
+    let rx1 = rect.x + rect.w;
+    let ry1 = rect.y + rect.h;
+    let mut best: Option<(&DisplayGeometry, f64)> = None;
+    for d in displays {
+        if ![d.origin.x, d.origin.y, d.width_pt, d.height_pt].into_iter().all(f64::is_finite)
+            || d.width_pt <= 0.0
+            || d.height_pt <= 0.0
+        {
+            continue;
+        }
+        let ix0 = rect.x.max(d.origin.x);
+        let iy0 = rect.y.max(d.origin.y);
+        let ix1 = rx1.min(d.origin.x + d.width_pt);
+        let iy1 = ry1.min(d.origin.y + d.height_pt);
+        let area = (ix1 - ix0).max(0.0) * (iy1 - iy0).max(0.0);
+        if area > 0.0 && best.is_none_or(|(_, b_area)| area > b_area) {
+            best = Some((d, area));
+        }
+    }
+    if let Some((d, _)) = best {
+        return Some(d);
+    }
+    let cx = rect.x + rect.w / 2.0;
+    let cy = rect.y + rect.h / 2.0;
+    displays.iter().find(|d| {
+        cx >= d.origin.x
+            && cx < d.origin.x + d.width_pt
+            && cy >= d.origin.y
+            && cy < d.origin.y + d.height_pt
+    })
+}
+
+/// Launch strategy for a validated Linux `open` command target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxOpenPlan<'a> {
+    XdgUrl(&'a str),
+    DesktopOrBin(&'static [&'static str]),
+    RawApp(&'a str),
+}
+
+/// Plans how to launch a validated Linux target (URL vs canonical display name vs raw app).
+/// Callers MUST invoke `dive_protocol::links::validate_open_target` before calling this helper.
+pub fn plan_linux_open_target(validated: &str) -> LinuxOpenPlan<'_> {
+    let lower = validated.trim().to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+    {
+        return LinuxOpenPlan::XdgUrl(validated);
+    }
+    let bins: &'static [&'static str] = match lower.as_str() {
+        "google chrome" | "chrome" => {
+            &["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]
+        }
+        "firefox" | "mozilla firefox" => &["firefox"],
+        "brave browser" | "brave" => &["brave-browser", "brave"],
+        "microsoft edge" | "edge" => &["microsoft-edge", "microsoft-edge-stable"],
+        "visual studio code" | "vscode" | "vs code" => &["code"],
+        "files" | "file manager" => &["nautilus", "dolphin", "thunar", "nemo", "pcmanfm"],
+        "terminal" => &[
+            "gnome-terminal",
+            "konsole",
+            "xfce4-terminal",
+            "alacritty",
+            "kitty",
+            "wezterm",
+            "x-terminal-emulator",
+        ],
+        "calculator" | "calc" => &["gnome-calculator", "kcalc", "galculator"],
+        "settings" | "system settings" => {
+            &["gnome-control-center", "systemsettings", "xfce4-settings-manager"]
+        }
+        "slack" => &["slack"],
+        "discord" => &["discord"],
+        "telegram" => &["telegram-desktop", "Telegram"],
+        "spotify" => &["spotify"],
+        "zoom" => &["zoom"],
+        "notion" => &["notion-app", "notion"],
+        "obsidian" => &["obsidian"],
+        "figma" => &["figma-linux"],
+        "wechat" => &["wechat"],
+        _ => return LinuxOpenPlan::RawApp(validated),
+    };
+    LinuxOpenPlan::DesktopOrBin(bins)
+}
+
+/// Parses a binary PPM (`P6`, maxval `255`) image directly into a tightly packed BGRA buffer.
+pub fn parse_ppm_p6_to_bgra(ppm: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if !ppm.starts_with(b"P6") || !ppm.get(2).is_some_and(|b| b.is_ascii_whitespace() || *b == b'#')
+    {
+        return Err("PPM header must start with P6".to_string());
+    }
+    let mut pos = 2usize;
+    let next_token = |buf: &[u8], i: &mut usize| -> Result<u32, String> {
+        loop {
+            while *i < buf.len() && buf[*i].is_ascii_whitespace() {
+                *i += 1;
+            }
+            if *i < buf.len() && buf[*i] == b'#' {
+                while *i < buf.len() && buf[*i] != b'\n' {
+                    *i += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        let start = *i;
+        while *i < buf.len() && buf[*i].is_ascii_digit() {
+            *i += 1;
+        }
+        if *i == start {
+            return Err("missing numeric token in PPM header".to_string());
+        }
+        let s = std::str::from_utf8(&buf[start..*i]).map_err(|_| "invalid PPM header encoding")?;
+        s.parse::<u32>().map_err(|_| "PPM header integer overflow".to_string())
+    };
+
+    let width = next_token(ppm, &mut pos)?;
+    let height = next_token(ppm, &mut pos)?;
+    let maxval = next_token(ppm, &mut pos)?;
+    if width == 0 || height == 0 {
+        return Err("PPM dimensions must be non-zero".to_string());
+    }
+    if maxval != 255 {
+        return Err(format!("unsupported PPM maxval {maxval} (expected 255)"));
+    }
+    if pos >= ppm.len() || !ppm[pos].is_ascii_whitespace() {
+        return Err("missing whitespace separator after PPM maxval".to_string());
+    }
+    pos += 1;
+
+    let px_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "PPM pixel count overflow".to_string())?;
+    let rgb_len = px_count.checked_mul(3).ok_or("PPM RGB byte length overflow")?;
+    let bgra_len = px_count.checked_mul(4).ok_or("PPM BGRA byte length overflow")?;
+    if bgra_len > MAX_PPM_BGRA_BYTES {
+        return Err("PPM frame exceeds maximum allowed size".to_string());
+    }
+    let pixels = ppm.get(pos..).ok_or_else(|| "PPM pixel data missing".to_string())?;
+    if pixels.len() != rgb_len {
+        return Err(format!("PPM pixel data length mismatch: {} != {rgb_len}", pixels.len()));
+    }
+    let mut bgra = Vec::with_capacity(bgra_len);
+    for rgb in pixels[..rgb_len].as_chunks::<3>().0 {
+        bgra.push(rgb[2]);
+        bgra.push(rgb[1]);
+        bgra.push(rgb[0]);
+        bgra.push(255);
+    }
+    Ok((width, height, bgra))
 }
 
 /// Computes visible root-pixel rectangles of password-manager windows from a
@@ -279,5 +535,69 @@ mod tests {
             visible_x11_password_manager_rects_px(&bottom_to_top),
             vec![Rect::new(300.0, 100.0, 300.0, 400.0)]
         );
+    }
+
+    #[test]
+    fn dpi_helpers_linux_open_plan_and_ppm_parser_work() {
+        assert_eq!(parse_xft_dpi("Xft.antialias: 1\nXft.dpi:\t192\n"), Some(192.0));
+        assert_eq!(parse_xft_dpi("Xft.dpi: 12\n"), None);
+        assert_eq!(detect_env_scale(Some("2"), Some("1.5"), Some(144.0)), 2.0);
+        assert_eq!(detect_env_scale(None, Some("1.5"), Some(144.0)), 1.0);
+        assert_eq!(detect_env_scale(None, None, Some(192.0)), 2.0);
+        assert_eq!(detect_env_scale(None, None, None), 1.0);
+
+        let d1 = DisplayGeometry {
+            id: 1,
+            width_pt: 3840.0,
+            height_pt: 2160.0,
+            scale: 2.0,
+            origin: Point::new(0.0, 0.0),
+        };
+        let d2 = DisplayGeometry {
+            id: 2,
+            width_pt: 1920.0,
+            height_pt: 1080.0,
+            scale: 1.0,
+            origin: Point::new(3840.0, 0.0),
+        };
+        assert_eq!(local_css_size(&d1), (1920.0, 1080.0));
+        assert_eq!(
+            physical_to_local_css_pt(&d1, Point::new(400.0, 200.0)),
+            Point::new(200.0, 100.0)
+        );
+        let phys = local_css_to_physical_rect(&d1, Rect::new(10.0, 20.0, 100.0, 50.0));
+        assert_eq!(phys, Rect::new(20.0, 40.0, 200.0, 100.0));
+        assert_eq!(physical_to_local_css_rect(&d1, phys), Rect::new(10.0, 20.0, 100.0, 50.0));
+        assert_eq!(
+            display_for_rect(&[d1, d2], Rect::new(4000.0, 100.0, 200.0, 200.0)).map(|d| d.id),
+            Some(2)
+        );
+
+        assert_eq!(
+            plan_linux_open_target("https://example.com"),
+            LinuxOpenPlan::XdgUrl("https://example.com")
+        );
+        assert!(matches!(
+            plan_linux_open_target("Google Chrome"),
+            LinuxOpenPlan::DesktopOrBin(c) if c.contains(&"google-chrome")
+        ));
+        assert!(matches!(
+            plan_linux_open_target("Calculator"),
+            LinuxOpenPlan::DesktopOrBin(c) if c.contains(&"gnome-calculator")
+        ));
+        assert_eq!(plan_linux_open_target("MyTool"), LinuxOpenPlan::RawApp("MyTool"));
+
+        // Valid 2x1 PPM P6 with comment line.
+        let mut ppm = b"P6\n# grim test\n2 1\n255\n".to_vec();
+        ppm.extend_from_slice(&[230, 120, 20, 10, 200, 240]);
+        let (w, h, bgra) = parse_ppm_p6_to_bgra(&ppm).unwrap();
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(bgra, vec![20, 120, 230, 255, 240, 200, 10, 255]);
+        assert!(parse_ppm_p6_to_bgra(b"P3\n1 1\n255\n0 0 0").is_err());
+        assert!(parse_ppm_p6_to_bgra(b"P62 1\n255\n012345").is_err());
+        assert!(parse_ppm_p6_to_bgra(b"P6\n2 1\n255\n123").is_err());
+        assert!(parse_ppm_p6_to_bgra(b"P6\n1 1\n255\n1234").is_err());
+        assert!(parse_ppm_p6_to_bgra(b"P6\n1 1\n65535\n123456").is_err());
+        assert!(parse_ppm_p6_to_bgra(b"P6\n0 1\n255\n").is_err());
     }
 }

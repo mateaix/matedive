@@ -1,5 +1,5 @@
-//! Pure AT-SPI2 multi-toolkit safety & write verification helpers plus truthful
-//! fail-closed `LinuxBackends` adapter stubs.
+//! Pure AT-SPI2 multi-toolkit safety, action selection & write verification helpers plus
+//! truthful fail-closed `LinuxBackends` adapter stubs.
 
 use dive_action::{
     AccessibilityBackend, Backends, DeliveryOutcome, DeliveryPhase, HeldState, InputBackend,
@@ -18,6 +18,30 @@ pub const ATSPI_ROLE_PASSWORD_TEXT: u32 = 40;
 pub const ATSPI_ROLE_TEXT: u32 = 61;
 /// Raw AT-SPI2 role constant for `ENTRY` (role 79).
 pub const ATSPI_ROLE_ENTRY: u32 = 79;
+
+/// Picks the best AT-SPI2 action index for a press/activate command, preferring
+/// canonical primary actions and skipping menu actions when a non-menu action exists.
+pub fn pick_atspi_press_action_index(action_names: &[&str]) -> Option<i32> {
+    if action_names.is_empty() {
+        return None;
+    }
+    for (idx, raw) in action_names.iter().enumerate() {
+        let lower = raw.trim().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "click" | "press" | "activate" | "toggle" | "jump" | "select" | "open"
+        ) {
+            return i32::try_from(idx).ok();
+        }
+    }
+    for (idx, raw) in action_names.iter().enumerate() {
+        let lower = raw.trim().to_ascii_lowercase();
+        if !lower.is_empty() && !lower.contains("menu") && !lower.contains("popup") {
+            return i32::try_from(idx).ok();
+        }
+    }
+    Some(0)
+}
 
 /// Returns `true` if an AT-SPI2 element must be treated as secure/password across GTK3, GTK4,
 /// Qt, Gecko, and Chromium. Checks raw role 40, password/protected state flags, and
@@ -169,6 +193,15 @@ pub fn linux_backends() -> Backends {
 pub fn linux_backends_shared(
     hook_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> (Backends, std::sync::Arc<parking_lot::Mutex<Vec<dive_protocol::Rect>>>) {
+    linux_backends_with_abort(hook_active, None)
+}
+
+/// Same as [`linux_backends_shared`], additionally wiring an abort predicate polled
+/// between typed characters so kill-switch / takeover stops typing mid-line.
+pub fn linux_backends_with_abort(
+    hook_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    should_abort: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+) -> (Backends, std::sync::Arc<parking_lot::Mutex<Vec<dive_protocol::Rect>>>) {
     let secure_rects = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
     #[cfg(target_os = "linux")]
     {
@@ -178,54 +211,39 @@ pub fn linux_backends_shared(
                 let atspi = std::sync::Arc::new(crate::linux_atspi::LiveLinuxAccessibility::new(
                     secure_rects.clone(),
                 ));
-                crate::x11_backend::x11_backends_shared(
+                crate::x11_backend::x11_backends_with_abort(
                     hook_active,
+                    secure_rects.clone(),
+                    Some(atspi),
+                    should_abort,
+                )
+            }
+            crate::session::DisplayServer::Wayland => {
+                let _ = should_abort;
+                let atspi = std::sync::Arc::new(crate::linux_atspi::LiveLinuxAccessibility::new(
+                    secure_rects.clone(),
+                ));
+                crate::wayland_capture::wayland_backends_shared(
+                    env,
                     secure_rects.clone(),
                     Some(atspi),
                 )
             }
-            crate::session::DisplayServer::Wayland => {
-                let atspi = std::sync::Arc::new(crate::linux_atspi::LiveLinuxAccessibility::new(
-                    secure_rects.clone(),
-                ));
-                let mut b =
-                    crate::wayland_capture::wayland_backends_shared(env, secure_rects.clone());
-                struct SharedAx(std::sync::Arc<crate::linux_atspi::LiveLinuxAccessibility>);
-                impl AccessibilityBackend for SharedAx {
-                    fn elements(&self, scope: CaptureScope) -> Vec<AxElement> {
-                        self.0.elements(scope)
-                    }
-                    fn secure_rects(&self, scope: CaptureScope) -> Vec<dive_protocol::Rect> {
-                        self.0.secure_rects(scope)
-                    }
-                    fn is_focused_secure(&self) -> Result<bool, String> {
-                        self.0.is_focused_secure()
-                    }
-                    fn perform_press(&self, n: u32) -> Result<(), String> {
-                        self.0.perform_press(n)
-                    }
-                    fn perform_focus(&self, n: u32) -> Result<(), String> {
-                        self.0.perform_focus(n)
-                    }
-                    fn perform_type(&self, n: u32, text: &str) -> Result<(), String> {
-                        self.0.perform_type(n, text)
-                    }
+            crate::session::DisplayServer::Unknown => {
+                let _ = should_abort;
+                Backends {
+                    capture: Box::new(LinuxCapture),
+                    ax: Box::new(LinuxAccessibility),
+                    input: Box::new(LinuxInput::with_env(env)),
+                    probe: Box::new(crate::x11_backend::LiveLinuxProcessProbe),
                 }
-                b.ax = Box::new(SharedAx(atspi));
-                b
             }
-            crate::session::DisplayServer::Unknown => Backends {
-                capture: Box::new(LinuxCapture),
-                ax: Box::new(LinuxAccessibility),
-                input: Box::new(LinuxInput::with_env(env)),
-                probe: Box::new(crate::x11_backend::LiveLinuxProcessProbe),
-            },
         };
         (backends, secure_rects)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = hook_active;
+        let _ = (hook_active, should_abort);
         (
             Backends {
                 capture: Box::new(LinuxCapture),
@@ -245,6 +263,12 @@ mod tests {
 
     #[test]
     fn atspi_security_writability_outcome_and_linux_backends_fail_closed() {
+        assert_eq!(pick_atspi_press_action_index(&[]), None);
+        assert_eq!(pick_atspi_press_action_index(&["show-menu", "click"]), Some(1));
+        assert_eq!(pick_atspi_press_action_index(&["context-menu", "Expand"]), Some(1));
+        assert_eq!(pick_atspi_press_action_index(&["", "Expand"]), Some(1));
+        assert_eq!(pick_atspi_press_action_index(&["show-menu"]), Some(0));
+
         assert!(is_atspi_secure(ATSPI_ROLE_PASSWORD_TEXT, false, Some("text box"), None));
         assert!(is_atspi_secure(ATSPI_ROLE_TEXT, true, None, None));
         assert!(is_atspi_secure(ATSPI_ROLE_ENTRY, false, Some("API Key"), None));

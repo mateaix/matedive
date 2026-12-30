@@ -52,6 +52,8 @@
   "command.errGuideReadOnly": "「ガイド」モードは読み取り専用です。アプリ起動や操作を行うには「バックグラウンド」または「ドライブ」モードに切り替えてください。",
   "command.errOpenAppFailed": "指定したアプリを起動できませんでした。インストール状況やアプリ名を確認してください。",
   "command.errWindowsUipi": "Windows の UIPI により管理者権限ウィンドウへの入力がブロックされました。MateDive を管理者として再起動するか、そのウィンドウを手動で操作してください。",
+  "command.errWaylandInput": "この Wayland セッションでは RemoteDesktop/EIS 入力を利用できません。バックグラウンドモード（AT-SPI2）を使用するか、X11 セッションへ切り替えてください。",
+  "command.errWaylandCapture": "grim による Wayland 画面キャプチャに失敗しました（GNOME/KDE は xdg-desktop-portal ScreenCast が必要です）。X11 セッションに切り替えるか、wlroots 環境で grim をインストールしてください。",
   "command.errProviderUnreachable": "モデルサービスに接続できません（接続拒否・タイムアウト・認証エラー）。エンジンが起動しているかと設定を確認してください。",
   "command.dryRunSimulated": "ドライランでシミュレーション完了（未実行）：{summary}。実際に実行するには「ドライブ」モードを許可するか、対象アプリを割り当ててください。",
   "command.instantCompleted": "ローカル即時コマンドで完了しました：{summary}",

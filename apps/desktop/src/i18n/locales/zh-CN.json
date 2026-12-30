@@ -52,6 +52,8 @@
   "command.errGuideReadOnly": "当前为「引导」只读模式，不会真正打开应用或点击。请切换到「后台」或「接管」模式后再执行。",
   "command.errOpenAppFailed": "系统未能打开该应用，请确认本机已安装对应应用或检查名称是否正确（如「Calculator」/「计算器」）。",
   "command.errWindowsUipi": "Windows UIPI 阻止了对管理员权限窗口的输入。请以管理员身份重启 MateDive，或手动操作该窗口。",
+  "command.errWaylandInput": "当前 Wayland 会话尚未启用 RemoteDesktop/EIS 输入控制。请使用「后台模式」（AT-SPI2）或切换到 X11 会话以启用真实鼠标/键盘控制。",
+  "command.errWaylandCapture": "通过 grim 进行 Wayland 截屏失败（GNOME/KDE 需要 xdg-desktop-portal ScreenCast）。请切换到 X11 会话，或在 wlroots 合成器上安装 grim。",
   "command.errProviderUnreachable": "无法连接当前模型服务（连接被拒绝、超时或鉴权失败）。请确认本地引擎已启动，或前往「设置」检查地址与密钥。",
   "command.dryRunSimulated": "演练模式已模拟（未真实执行）：{summary}。如需真实打开/操作，请切换到「接管」模式并勾选授权，或在「后台」模式绑定目标窗口。",
   "command.instantCompleted": "已通过本地即时通道完成：{summary}",

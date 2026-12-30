@@ -220,6 +220,10 @@ impl InputArbiter {
         moves.clear();
     }
 
+    pub fn is_awaiting_approval(&self) -> bool {
+        self.awaiting_approval.load(Ordering::Acquire)
+    }
+
     pub fn set_approval_ui_rects(&self, rects: Vec<Rect>) {
         let clean: Vec<Rect> = rects
             .into_iter()

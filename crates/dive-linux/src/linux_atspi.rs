@@ -1,15 +1,16 @@
 //! Live pure-Rust Linux AT-SPI2 accessibility backend via `zbus` on a dedicated Tokio worker.
 //!
-//! Connects to `org.a11y.Bus` (`/org/a11y/bus`, `GetAddress`) -> private a11y bus, enforces
-//! strict traversal bounds (`MAX_ELEMENTS = 150`, `MAX_DEPTH = 10`, `MAX_NODES = 1_500`),
-//! applies `atspi.rs` multi-toolkit role 40/61/79 privacy rules (never reading text values from
-//! password/sensitive controls), verifies live state before `DoAction(0)` / `GrabFocus()` /
-//! `SetTextContents()`, classifies `NoReply` errors as `DeliveryPhase::InFlight`
-//! (`DeliveredUnverified`), and shares `secure_rects` with capture backends & `AppState`.
+//! Enables `org.a11y.Status.IsEnabled = true`, configures a bounded per-RPC `method_timeout`
+//! so a single hung app cannot stall the entire snapshot, fetches per-node properties
+//! concurrently with `tokio::join!`, prioritizes active/dialog windows while skipping hidden
+//! windows, guards `secure_rects` with `ATSPI_STATE_SHOWING`, tracks dialog context, performs
+//! live staleness/security checks before every semantic action, selects primary actions by name
+//! instead of hardcoded `DoAction(0)`, and classifies `NoReply` errors as `InFlight`.
 
 use crate::atspi::{
     ATSPI_ROLE_ENTRY, ATSPI_ROLE_PASSWORD_TEXT, ATSPI_ROLE_TEXT, classify_atspi_write_outcome,
-    is_atspi_secure, is_atspi_writable, suppress_atspi_readback_echo,
+    is_atspi_secure, is_atspi_writable, pick_atspi_press_action_index,
+    suppress_atspi_readback_echo,
 };
 use dive_action::{AccessibilityBackend, DeliveryOutcome, DeliveryPhase};
 use dive_capture::CaptureScope;
@@ -28,6 +29,12 @@ const MAX_ELEMENTS: usize = 150;
 const MAX_DEPTH: usize = 10;
 const MAX_NODES_VISITED: usize = 1_500;
 const ATSPI_TIMEOUT: Duration = Duration::from_secs(3);
+const ATSPI_RPC_TIMEOUT: Duration = Duration::from_millis(800);
+const STALE_TOLERANCE_PX: f64 = 4.0;
+const MAX_ACTIONS_INSPECTED: i32 = 4;
+const MAX_PRE_SCAN_APPS: usize = 48;
+const PRE_SCAN_TIMEOUT: Duration = Duration::from_millis(900);
+const ACTION_NAME_TIMEOUT: Duration = Duration::from_millis(250);
 
 // Standard AT-SPI2 `AtspiStateType` bit indices (word 0 / word 1 in `GetState() -> Vec<u32>`).
 const ATSPI_STATE_ACTIVE: u32 = 1 << 1;
@@ -39,6 +46,9 @@ const ATSPI_STATE_SHOWING: u32 = 1 << 25;
 // Word 1 bits (AT-SPI2 >= 2.16; `READ_ONLY` is state index 43 -> word1 bit 11).
 const ATSPI_STATE_W1_READ_ONLY: u32 = 1 << (43 - 32);
 
+const ATSPI_ROLE_ALERT: u32 = 2;
+const ATSPI_ROLE_DIALOG: u32 = 16;
+
 const DESKTOP_COORDS: u32 = 0;
 const LINUX_TYPE_CHAR_LIMIT: usize = 1_000;
 const FOCUSED_NOT_FOUND_ERR: &str = "focused AT-SPI2 element not found; failing closed";
@@ -47,6 +57,8 @@ struct CachedNode {
     dest: String,
     path: String,
     role_id: u32,
+    name: Option<String>,
+    frame: Rect,
     is_secure: bool,
     read_only: bool,
 }
@@ -72,7 +84,7 @@ fn atspi_role_name(role_id: u32) -> &'static str {
         8 | 34 | 45 => "menuitem", // CHECK_MENU_ITEM / MENU_ITEM / RADIO_MENU_ITEM
         44 => "radiobutton", // ATSPI_ROLE_RADIO_BUTTON
         36 => "tab",         // ATSPI_ROLE_PAGE_TAB
-        16 => "dialog",      // ATSPI_ROLE_DIALOG
+        ATSPI_ROLE_DIALOG | ATSPI_ROLE_ALERT => "dialog",
         _ => "other",
     }
 }
@@ -115,8 +127,19 @@ async fn uncached_proxy<'a>(
 }
 
 async fn connect_a11y_bus() -> Result<Connection, String> {
-    let session =
-        Connection::session().await.map_err(|e| format!("D-Bus session connect failed: {e}"))?;
+    let session = ConnBuilder::session()
+        .method_timeout(ATSPI_RPC_TIMEOUT)
+        .build()
+        .await
+        .map_err(|e| format!("D-Bus session connect failed: {e}"))?;
+
+    // Best-effort: announce assistive technology active so GTK4/Qt/Chromium expose trees.
+    if let Ok(status_proxy) =
+        uncached_proxy(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Status").await
+    {
+        let _ = status_proxy.set_property("IsEnabled", true).await;
+    }
+
     let bus_proxy = uncached_proxy(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus")
         .await
         .map_err(|e| format!("org.a11y.Bus proxy failed: {e}"))?;
@@ -126,7 +149,11 @@ async fn connect_a11y_bus() -> Result<Connection, String> {
         .map_err(|e| format!("org.a11y.Bus.GetAddress failed: {e}"))?;
     let addr: Address =
         addr_str.parse().map_err(|e| format!("invalid AT-SPI2 bus address: {e}"))?;
-    ConnBuilder::address(addr).build().await.map_err(|e| format!("AT-SPI2 bus connect failed: {e}"))
+    ConnBuilder::address(addr)
+        .method_timeout(ATSPI_RPC_TIMEOUT)
+        .build()
+        .await
+        .map_err(|e| format!("AT-SPI2 bus connect failed: {e}"))
 }
 
 async fn get_proxy_state(proxy: &Proxy<'_>) -> Result<(u32, u32), String> {
@@ -192,18 +219,6 @@ async fn get_node_children(conn: &Connection, dest: &str, path: &str) -> Vec<(St
     get_proxy_children(&proxy).await
 }
 
-async fn get_sender_pid(conn: &Connection, dest: &str) -> Option<u32> {
-    let proxy = uncached_proxy(
-        conn,
-        "org.freedesktop.DBus",
-        "/org/freedesktop/DBus",
-        "org.freedesktop.DBus",
-    )
-    .await
-    .ok()?;
-    proxy.call::<_, _, u32>("GetConnectionUnixProcessID", &(dest,)).await.ok()
-}
-
 struct LiveNodeState {
     role_id: u32,
     w0: u32,
@@ -216,12 +231,42 @@ struct LiveNodeState {
 async fn inspect_live_node(conn: &Connection, node: &CachedNode) -> Result<LiveNodeState, String> {
     let ax_proxy =
         uncached_proxy(conn, &node.dest, &node.path, "org.a11y.atspi.Accessible").await?;
-    let role_id = get_proxy_role(&ax_proxy).await?;
-    let (w0, w1) = get_proxy_state(&ax_proxy).await?;
-    let is_pwd_attr = get_proxy_is_password_attr(&ax_proxy).await?;
-    let name = get_proxy_prop_str(&ax_proxy, "Name").await;
-    let desc = get_proxy_prop_str(&ax_proxy, "Description").await;
+    let (role_res, state_res, pwd_res, name, desc) = tokio::join!(
+        get_proxy_role(&ax_proxy),
+        get_proxy_state(&ax_proxy),
+        get_proxy_is_password_attr(&ax_proxy),
+        get_proxy_prop_str(&ax_proxy, "Name"),
+        get_proxy_prop_str(&ax_proxy, "Description"),
+    );
+    let role_id = role_res?;
+    let (w0, w1) = state_res?;
+    let is_pwd_attr = pwd_res?;
     Ok(LiveNodeState { role_id, w0, w1, is_pwd_attr, name, desc })
+}
+
+async fn verify_live_node_fresh(
+    conn: &Connection,
+    node: &CachedNode,
+    live: &LiveNodeState,
+    n: u32,
+) -> Result<(), String> {
+    if live.role_id != node.role_id {
+        return Err(format!("AT-SPI2 element #{n} is stale (role changed)"));
+    }
+    if live.name != node.name {
+        return Err(format!("AT-SPI2 element #{n} is stale (name changed)"));
+    }
+    let Some(live_frame) = get_node_extents(conn, &node.dest, &node.path).await else {
+        return Err(format!("AT-SPI2 element #{n} is stale (bounds unavailable)"));
+    };
+    if (live_frame.x - node.frame.x).abs() > STALE_TOLERANCE_PX
+        || (live_frame.y - node.frame.y).abs() > STALE_TOLERANCE_PX
+        || (live_frame.w - node.frame.w).abs() > STALE_TOLERANCE_PX
+        || (live_frame.h - node.frame.h).abs() > STALE_TOLERANCE_PX
+    {
+        return Err(format!("AT-SPI2 element #{n} is stale (bounds drifted)"));
+    }
+    Ok(())
 }
 
 async fn get_node_text_safe(conn: &Connection, dest: &str, path: &str) -> Option<String> {
@@ -230,48 +275,149 @@ async fn get_node_text_safe(conn: &Connection, dest: &str, path: &str) -> Option
     Some(text)
 }
 
+async fn pick_action_index_live(proxy: &Proxy<'_>) -> Result<i32, String> {
+    let n_actions = proxy
+        .call::<_, _, i32>("GetNActions", &())
+        .await
+        .map_err(|e| format!("AT-SPI2 GetNActions failed: {e}"))?;
+    if n_actions <= 0 {
+        return Err("AT-SPI2 element exposes no actions".to_string());
+    }
+    let count = n_actions.min(MAX_ACTIONS_INSPECTED);
+    let mut names = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let name =
+            tokio::time::timeout(ACTION_NAME_TIMEOUT, proxy.call::<_, _, String>("GetName", &(i,)))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+        names.push(name);
+    }
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    pick_atspi_press_action_index(&refs)
+        .ok_or_else(|| "AT-SPI2 element exposes no selectable actions".to_string())
+}
+
+async fn get_sender_pid_uncached(conn: &Connection, dest: &str) -> Option<u32> {
+    let proxy = uncached_proxy(
+        conn,
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+    )
+    .await
+    .ok()?;
+    proxy.call::<_, _, u32>("GetConnectionUnixProcessID", &(dest,)).await.ok()
+}
+
 async fn snapshot_atspi(
     conn: &Connection,
     scope: CaptureScope,
     cache: &mut HashMap<u32, CachedNode>,
 ) -> Result<(Vec<AxElement>, Vec<Rect>), String> {
     cache.clear();
-    if let CaptureScope::Private(binding) = scope {
-        use dive_action::ProcessProbe;
-        let live_start = crate::x11_backend::LiveLinuxProcessProbe.start_time_us(binding.pid);
-        if live_start != Some(binding.start_time_us) {
-            return Err(format!(
-                "target pid {} is dead or identity changed (PID reused)",
-                binding.pid
-            ));
+    let private_pid = match scope {
+        CaptureScope::Private(binding) => {
+            use dive_action::ProcessProbe;
+            let live_start = crate::x11_backend::LiveLinuxProcessProbe.start_time_us(binding.pid);
+            if live_start != Some(binding.start_time_us) {
+                return Err(format!(
+                    "target pid {} is dead or identity changed (PID reused)",
+                    binding.pid
+                ));
+            }
+            Some(binding.pid)
         }
-    }
+        CaptureScope::FullScreen => None,
+    };
     let apps =
         get_node_children(conn, "org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root").await;
     let own_pid = std::process::id();
 
-    let mut roots: Vec<(String, String)> = Vec::new();
-    for (dest, path) in apps {
-        let app_pid = get_sender_pid(conn, dest.as_str()).await;
-        if app_pid == Some(own_pid) {
-            continue;
-        }
-        if let CaptureScope::Private(binding) = scope
-            && app_pid != Some(binding.pid)
-        {
-            continue;
-        }
-        roots.push((dest, path));
+    // Pre-scan apps concurrently under a single bounded timeout so a few hung apps cannot
+    // exhaust the entire snapshot budget. Bucket top-level windows into 3 priority tiers
+    // without dropping windows whose top-level `GetState` failed or lacks `SHOWING`.
+    let mut join_set = tokio::task::JoinSet::new();
+    for (dest, path) in apps.into_iter().take(MAX_PRE_SCAN_APPS) {
+        let conn = conn.clone();
+        join_set.spawn(async move {
+            let app_pid = get_sender_pid_uncached(&conn, dest.as_str()).await;
+            if app_pid == Some(own_pid) {
+                return Vec::new();
+            }
+            if let Some(target_pid) = private_pid
+                && app_pid != Some(target_pid)
+            {
+                return Vec::new();
+            }
+            let top_wins = get_node_children(&conn, &dest, &path).await;
+            let mut out = Vec::with_capacity(top_wins.len());
+            for (wd, wp) in top_wins {
+                let Ok(wp_proxy) =
+                    uncached_proxy(&conn, &wd, &wp, "org.a11y.atspi.Accessible").await
+                else {
+                    out.push((wd, wp, 0u8));
+                    continue;
+                };
+                let (role_res, state_res) =
+                    tokio::join!(get_proxy_role(&wp_proxy), get_proxy_state(&wp_proxy));
+                let priority = match state_res {
+                    Ok((w0, _)) => {
+                        let role_id = role_res.unwrap_or(0);
+                        let is_active_or_dialog = (w0 & ATSPI_STATE_ACTIVE) != 0
+                            || role_id == ATSPI_ROLE_DIALOG
+                            || role_id == ATSPI_ROLE_ALERT;
+                        if is_active_or_dialog {
+                            2u8
+                        } else if (w0 & ATSPI_STATE_SHOWING) != 0 {
+                            1u8
+                        } else {
+                            0u8
+                        }
+                    }
+                    Err(_) => 0u8,
+                };
+                out.push((wd, wp, priority));
+            }
+            out
+        });
     }
+
+    let mut active_windows: Vec<(String, String, usize, Option<String>, bool)> = Vec::new();
+    let mut showing_windows: Vec<(String, String, usize, Option<String>, bool)> = Vec::new();
+    let mut other_windows: Vec<(String, String, usize, Option<String>, bool)> = Vec::new();
+    let deadline = tokio::time::Instant::now() + PRE_SCAN_TIMEOUT;
+    loop {
+        match tokio::time::timeout_at(deadline, join_set.join_next()).await {
+            Ok(Some(Ok(wins))) => {
+                for (wd, wp, prio) in wins {
+                    match prio {
+                        2 => active_windows.push((wd, wp, 1, None, true)),
+                        1 => showing_windows.push((wd, wp, 1, None, false)),
+                        _ => other_windows.push((wd, wp, 1, None, false)),
+                    }
+                }
+            }
+            Ok(Some(Err(_))) => continue,
+            Ok(None) => break,
+            Err(_) => {
+                join_set.abort_all();
+                break;
+            }
+        }
+    }
+
+    let mut stack = other_windows;
+    stack.extend(showing_windows);
+    stack.extend(active_windows);
 
     let mut elements = Vec::new();
     let mut secure_rects = Vec::new();
-    let mut stack: Vec<(String, String, usize)> =
-        roots.into_iter().map(|(d, p)| (d, p, 0)).collect();
     let mut visited = 0usize;
     let mut next_id = 1u32;
 
-    while let Some((dest, path, depth)) = stack.pop() {
+    while let Some((dest, path, depth, inherited_dialog, in_active_window)) = stack.pop() {
         if visited >= MAX_NODES_VISITED || elements.len() >= MAX_ELEMENTS {
             break;
         }
@@ -280,33 +426,55 @@ async fn snapshot_atspi(
         else {
             continue;
         };
-        let Ok(role_id) = get_proxy_role(&ax_proxy).await else {
+        let (role_res, state_res, bounds, pwd_res, name, desc) = tokio::join!(
+            get_proxy_role(&ax_proxy),
+            get_proxy_state(&ax_proxy),
+            get_node_extents(conn, &dest, &path),
+            get_proxy_is_password_attr(&ax_proxy),
+            get_proxy_prop_str(&ax_proxy, "Name"),
+            get_proxy_prop_str(&ax_proxy, "Description"),
+        );
+        let Ok(role_id) = role_res else {
             continue;
         };
-        let Ok((w0, w1)) = get_proxy_state(&ax_proxy).await else {
+        let Ok((w0, w1)) = state_res else {
+            // Fail closed: if state lookup failed on a secure role, still mask its bounds.
+            if is_atspi_secure(role_id, false, name.as_deref(), desc.as_deref())
+                && let Some(r) = bounds
+            {
+                secure_rects.push(r);
+            }
             continue;
         };
-        let bounds = get_node_extents(conn, &dest, &path).await;
-        let Ok(is_pwd_attr) = get_proxy_is_password_attr(&ax_proxy).await else {
-            // Fail closed: mask and refuse to descend when password attributes cannot be checked.
+        let showing = (w0 & ATSPI_STATE_SHOWING) != 0;
+        let focused = (w0 & ATSPI_STATE_FOCUSED) != 0;
+        let Ok(is_pwd_attr) = pwd_res else {
+            // Fail closed: unconditionally mask bounds and refuse to descend if attributes fail.
             if let Some(r) = bounds {
                 secure_rects.push(r);
             }
             continue;
         };
-        let name = get_proxy_prop_str(&ax_proxy, "Name").await;
-        let desc = get_proxy_prop_str(&ax_proxy, "Description").await;
         let secure = is_atspi_secure(role_id, is_pwd_attr, name.as_deref(), desc.as_deref());
 
         if secure {
-            if let Some(r) = bounds {
+            // Always mask secure inputs that are showing, focused, or inside an active/dialog
+            // window (covers toolkits that omit `SHOWING`), while skipping hidden background apps.
+            if (showing || focused || in_active_window)
+                && let Some(r) = bounds
+            {
                 secure_rects.push(r);
             }
             // Privacy invariant: NEVER descend into or read values from secure AT-SPI2 nodes.
             continue;
         }
 
-        let showing = (w0 & ATSPI_STATE_SHOWING) != 0;
+        let active_dialog = if role_id == ATSPI_ROLE_DIALOG || role_id == ATSPI_ROLE_ALERT {
+            name.clone().or_else(|| Some("dialog".to_string()))
+        } else {
+            inherited_dialog
+        };
+
         let role_label = atspi_role_name(role_id);
         if showing
             && let Some(frame) = bounds
@@ -321,13 +489,13 @@ async fn snapshot_atspi(
                 n,
                 role: role_label.to_string(),
                 title: name.clone(),
-                label: name,
+                label: name.clone(),
                 placeholder: None,
                 id: None,
                 value: None, // Never dump field text into AX snapshots.
                 help: desc,
                 ancestor: None,
-                dialog: None,
+                dialog: active_dialog.clone(),
                 frame,
                 enabled,
                 layer: None,
@@ -338,6 +506,8 @@ async fn snapshot_atspi(
                     dest: dest.clone(),
                     path: path.clone(),
                     role_id,
+                    name,
+                    frame,
                     is_secure: false,
                     read_only,
                 },
@@ -347,7 +517,7 @@ async fn snapshot_atspi(
         if depth < MAX_DEPTH {
             let children = get_proxy_children(&ax_proxy).await;
             for (cd, cp) in children.into_iter().rev() {
-                stack.push((cd, cp, depth + 1));
+                stack.push((cd, cp, depth + 1, active_dialog.clone(), in_active_window));
             }
         }
     }
@@ -378,10 +548,14 @@ async fn check_focused_secure(conn: &Connection) -> Result<bool, String> {
             continue;
         };
         if (w0 & ATSPI_STATE_FOCUSED) != 0 {
-            let role_id = get_proxy_role(&ax_proxy).await?;
-            let is_pwd_attr = get_proxy_is_password_attr(&ax_proxy).await?;
-            let name = get_proxy_prop_str(&ax_proxy, "Name").await;
-            let desc = get_proxy_prop_str(&ax_proxy, "Description").await;
+            let (role_res, pwd_res, name, desc) = tokio::join!(
+                get_proxy_role(&ax_proxy),
+                get_proxy_is_password_attr(&ax_proxy),
+                get_proxy_prop_str(&ax_proxy, "Name"),
+                get_proxy_prop_str(&ax_proxy, "Description"),
+            );
+            let role_id = role_res?;
+            let is_pwd_attr = pwd_res?;
             let secure = is_atspi_secure(role_id, is_pwd_attr, name.as_deref(), desc.as_deref());
             if secure {
                 return Ok(true);
@@ -492,6 +666,7 @@ fn run_worker(rx: mpsc::Receiver<AtspiRequest>) {
                         {
                             return Err(format!("AT-SPI2 element #{n} is disabled or secure"));
                         }
+                        verify_live_node_fresh(conn, node, &live, n).await?;
                         let proxy = uncached_proxy(
                             conn,
                             node.dest.as_str(),
@@ -499,8 +674,9 @@ fn run_worker(rx: mpsc::Receiver<AtspiRequest>) {
                             "org.a11y.atspi.Action",
                         )
                         .await?;
+                        let action_idx = pick_action_index_live(&proxy).await?;
                         let ok: bool = proxy
-                            .call("DoAction", &(0i32,))
+                            .call("DoAction", &(action_idx,))
                             .await
                             .map_err(|e| format!("AT-SPI2 DoAction failed: {e}"))?;
                         if ok { Ok(()) } else { Err("AT-SPI2 DoAction returned false".to_string()) }
@@ -533,6 +709,7 @@ fn run_worker(rx: mpsc::Receiver<AtspiRequest>) {
                         ) {
                             return Err("refusing to focus secure AT-SPI2 node".to_string());
                         }
+                        verify_live_node_fresh(conn, node, &live, n).await?;
                         let proxy = uncached_proxy(
                             conn,
                             node.dest.as_str(),
@@ -583,6 +760,7 @@ fn run_worker(rx: mpsc::Receiver<AtspiRequest>) {
                         ) {
                             return Err("refusing to type into secure AT-SPI2 node".to_string());
                         }
+                        verify_live_node_fresh(conn, node, &live, n).await?;
                         if !is_atspi_writable(
                             (live.w0 & ATSPI_STATE_EDITABLE) != 0,
                             node.read_only || (live.w1 & ATSPI_STATE_W1_READ_ONLY) != 0,

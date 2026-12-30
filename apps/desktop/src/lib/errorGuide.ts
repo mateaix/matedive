@@ -129,7 +129,28 @@ export function matchKnownErrorGuide(
   ) {
     return { tone: 'error', text: t('command.errWindowsUipi'), action: null };
   }
-  if (lower.includes('open exited with status') || lower.includes('shellexecutew failed')) {
+  if (
+    lower.includes('wayland') &&
+    (lower.includes('remotedesktop') || lower.includes('eis'))
+  ) {
+    return { tone: 'error', text: t('command.errWaylandInput'), action: null };
+  }
+  if (
+    lower.includes('grim') &&
+    (lower.includes('failed') ||
+      lower.includes('timed out') ||
+      lower.includes('spawn') ||
+      lower.includes('decode') ||
+      lower.includes('capture helper'))
+  ) {
+    return { tone: 'error', text: t('command.errWaylandCapture'), action: null };
+  }
+  if (
+    lower.includes('open exited with status') ||
+    lower.includes('shellexecutew failed') ||
+    lower.includes('xdg-open') ||
+    lower.includes('linux app launcher')
+  ) {
     return { tone: 'error', text: t('command.errOpenAppFailed'), action: null };
   }
   if (

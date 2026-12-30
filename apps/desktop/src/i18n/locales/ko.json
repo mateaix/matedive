@@ -52,6 +52,8 @@
   "command.errGuideReadOnly": "가이드 모드는 읽기 전용입니다. 실제로 앱을 열거나 조작하려면 백그라운드 또는 드라이브 모드로 전환해 주세요.",
   "command.errOpenAppFailed": "요청한 앱을 실행하지 못했습니다. 앱이 설치되어 있는지와 이름이 정확한지 확인해 주세요.",
   "command.errWindowsUipi": "Windows UIPI가 관리자 권한 창에 대한 입력을 차단했습니다. MateDive를 관리자 권한으로 다시 실행하거나 해당 창을 직접 조작해 주세요.",
+  "command.errWaylandInput": "이 Wayland 세션에서는 RemoteDesktop/EIS 입력을 사용할 수 없습니다. 백그라운드 모드(AT-SPI2)를 사용하거나 X11 세션으로 전환해 주세요.",
+  "command.errWaylandCapture": "grim을 통한 Wayland 화면 캡처에 실패했습니다(GNOME/KDE는 xdg-desktop-portal ScreenCast가 필요합니다). X11 세션으로 전환하거나 wlroots 환경에서 grim을 설치해 주세요.",
   "command.errProviderUnreachable": "모델 서비스에 연결할 수 없습니다(연결 거부, 시간 초과 또는 인증 오류). 로컬 엔진 실행 여부와 설정을 확인해 주세요.",
   "command.dryRunSimulated": "드라이런 미리보기(실제 실행되지 않음): {summary}. 실제로 실행하려면 드라이브 모드를 허용하거나 백그라운드 모드에 대상 창을 연결해 주세요.",
   "command.instantCompleted": "로컬 즉시 명령으로 완료했습니다: {summary}",
