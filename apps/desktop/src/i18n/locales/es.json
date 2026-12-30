@@ -441,5 +441,15 @@
   "voiceCall.muteMic": "Silenciar micrófono (Espacio)",
   "voiceCall.unmuteMic": "Activar micrófono (Espacio)",
   "voiceCall.micMuted": "Micrófono silenciado · clic o Espacio",
-  "voiceCall.micSilent": "Sin audio del mic · revisa la entrada"
+  "voiceCall.micSilent": "Sin audio del mic · revisa la entrada",
+  "progress.clicking": "Haciendo clic…",
+  "progress.typing": "Escribiendo…",
+  "progress.pressingKey": "Pulsando atajo…",
+  "progress.scrolling": "Desplazando…",
+  "progress.dragging": "Arrastrando…",
+  "progress.opening": "Abriendo…",
+  "progress.waiting": "Esperando…",
+  "progress.inspecting": "Inspeccionando…",
+  "confirm.shortcutHint": "⌘/Ctrl+Enter aprobar · Esc cancelar",
+  "perms.searchWindow": "Filtrar ventanas…"
 }

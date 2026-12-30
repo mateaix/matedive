@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { formatLiveProgress, hudPillAction, type InteractionState } from '../lib/interactionState';
+import { formatProgressAction } from '../lib/progressLabel';
 import { isTauriHost } from '../lib/overlayMath';
 import { formatElapsedSeconds } from '../lib/talkGesture';
 import { voiceOrbAction, type VoiceCallPhase } from '../lib/voiceSession';
@@ -75,7 +76,8 @@ export function HudPill({
 }: HudPillProps) {
   const composing = useRef(false);
   const isWorking = Boolean(working || agentBusy);
-  const progressText = isWorking ? formatLiveProgress(liveProgress, t) : null;
+  const rawProgressText = isWorking ? formatLiveProgress(liveProgress, t) : null;
+  const progressText = rawProgressText ? formatProgressAction(rawProgressText, t) : null;
   const inVoiceCall = voiceCallPhase !== 'off';
   const effectiveListeningMode: VoiceListeningMode =
     listeningMode ?? (listening ? 'record' : 'none');
@@ -86,6 +88,20 @@ export function HudPill({
     (!inVoiceCall && (isRecordingMode || effectiveListeningMode === 'hotkey')) ||
     voiceCallPhase === 'hearing';
   const [elapsedMs, setElapsedMs] = useState(0);
+  const [workElapsedMs, setWorkElapsedMs] = useState(0);
+
+  useEffect(() => {
+    if (!isWorking) {
+      setWorkElapsedMs(0);
+      return;
+    }
+    const startedAt = Date.now();
+    setWorkElapsedMs(0);
+    const id = window.setInterval(() => {
+      setWorkElapsedMs(Date.now() - startedAt);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [isWorking]);
 
   useEffect(() => {
     if (!showTimer) {
@@ -381,7 +397,7 @@ export function HudPill({
             </button>
           ) : isWorking ? (
             <span
-              className={progressText ? 'intent-working intent-working--labeled' : 'intent-working'}
+              className="intent-working intent-working--labeled"
               title={progressText ? `${t('command.running')} · ${progressText}` : t('command.running')}
             >
               <Loader2 aria-hidden="true" size={14} className="shrink-0 motion-safe:animate-spin" />
@@ -390,6 +406,9 @@ export function HudPill({
                   {progressText}
                 </span>
               )}
+              <span className="intent-working-timer" aria-hidden="true">
+                {formatElapsedSeconds(workElapsedMs)}
+              </span>
               {!expanded && (
                 <span className="sr-only" role="status">
                   {t('command.running')}

@@ -19,6 +19,7 @@ pub mod win_input;
 #[cfg(target_os = "windows")]
 pub mod win_uia;
 
+pub use dive_action::{PointerObservation, PointerObserver};
 use dive_protocol::Platform;
 
 #[cfg(target_os = "windows")]
@@ -62,7 +63,7 @@ pub use keys::{is_modifier_vk, virtual_key};
 pub use uia::{
     WindowsAccessibility, WindowsCapture, WindowsInput, WindowsProcessProbe, is_uia_element_secure,
     normalize_uia_role, windows_backends, windows_backends_shared, windows_backends_with_abort,
-    windows_backends_with_hook,
+    windows_backends_with_hook, windows_backends_with_hooks,
 };
 
 pub const WINDOWS_DRIVE_TYPE_CHAR_LIMIT: usize = 1000;

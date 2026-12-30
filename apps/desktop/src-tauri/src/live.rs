@@ -608,8 +608,14 @@ impl LiveController {
             return Err("live backend did not provide event stream".to_string());
         };
 
-        let player = if speak_audio { AudioPlayer::start().ok().map(Arc::new) } else { None };
-        let mic_pair = MicCapture::start(backend.audio_rate()).ok();
+        let audio_rate = backend.audio_rate();
+        let (player, mic_pair) = tokio::task::spawn_blocking(move || {
+            let p = if speak_audio { AudioPlayer::start().ok().map(Arc::new) } else { None };
+            let m = MicCapture::start(audio_rate).ok();
+            (p, m)
+        })
+        .await
+        .map_err(|e| format!("audio init task failed: {e}"))?;
         let (mic, mic_rx) = match mic_pair {
             Some((m, rx)) => (Some(m), Some(rx)),
             None => (None, None),
@@ -841,7 +847,11 @@ impl LiveController {
                             if let Some(p) = &p_ref
                                 && !s.kill_switch.is_killed()
                             {
-                                p.push_pcm16(&pcm_24k, 24_000);
+                                let p_clone = Arc::clone(p);
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    p_clone.push_pcm16(&pcm_24k, 24_000);
+                                })
+                                .await;
                             }
                         }
                         LiveEvent::Interrupted | LiveEvent::Activity { active: true } => {

@@ -14,18 +14,7 @@ use dive_safety::EVENT_TAG;
 use parking_lot::Mutex;
 use std::sync::Arc;
 
-/// Live HID pointer observation kind forwarded from `MacInput` to the overlay AI cursor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PointerObservation {
-    Move,
-    ClickDown,
-    Scroll { dx_lines: i32, dy_lines: i32 },
-}
-
-/// Optional callback invoked with global Quartz logical coordinates and observation kind
-/// during live `Mode::Drive` HID pointer events so the AI cursor tracks OS motion in lockstep.
-/// Returning `false` aborts any remaining `Move` glide steps immediately (e.g. kill-switch or takeover).
-pub type PointerObserver = Arc<dyn Fn(Point, PointerObservation) -> bool + Send + Sync>;
+pub use dive_action::{PointerObservation, PointerObserver};
 
 /// Optional abort predicate polled during typing, dragging, and `WaitMs` delays
 /// so kill-switch or user takeover aborts long-running input batches promptly.

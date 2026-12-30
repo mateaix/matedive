@@ -242,7 +242,7 @@ pub struct DispatchRecord {
 /// governance policy tightening/audit/rate-limiting, capture ring, and input backends.
 pub struct Session {
     pub platform: Platform,
-    pub backends: Backends,
+    pub backends: Arc<Backends>,
     pub frames: FrameRing,
     pub elements: ElementTableStore,
     pub gate: SafetyGate,
@@ -267,6 +267,7 @@ pub struct Session {
     locale: Mutex<Locale>,
     drive_consent: Mutex<bool>,
     held: Mutex<HeldState>,
+    release_mu: Mutex<()>,
     held_journal: Mutex<Option<crate::journal::HeldJournal>>,
     pointer: Mutex<Point>,
     scope: Mutex<CaptureScope>,
@@ -278,7 +279,7 @@ impl Session {
     pub fn new(backends: Backends, governance: Arc<LocalGovernance>) -> Self {
         Self {
             platform: Platform::current(),
-            backends,
+            backends: Arc::new(backends),
             frames: FrameRing::new(8),
             elements: ElementTableStore::new(),
             gate: SafetyGate::new(),
@@ -303,6 +304,7 @@ impl Session {
             locale: Mutex::new(Locale::En),
             drive_consent: Mutex::new(false),
             held: Mutex::new(HeldState::default()),
+            release_mu: Mutex::new(()),
             held_journal: Mutex::new(None),
             pointer: Mutex::new(Point::new(640.0, 400.0)),
             scope: Mutex::new(CaptureScope::FullScreen),
@@ -504,7 +506,11 @@ impl Session {
         {
             return Err("invalid copy region".to_string());
         }
-        let sec_rects = self.backends.ax.secure_rects(scope);
+        let backends_for_sec = Arc::clone(&self.backends);
+        let sec_rects =
+            tokio::task::spawn_blocking(move || backends_for_sec.ax.secure_rects(scope))
+                .await
+                .map_err(|e| format!("secure_rects task failed: {e}"))?;
         let latest_tbl = self.elements.latest();
         let has_els = latest_tbl.as_ref().is_some_and(|t| !t.elements.is_empty());
         let mapping =
@@ -563,10 +569,25 @@ impl Session {
     }
 
     pub fn release_all_inputs(&self) {
+        let _release_guard = self.release_mu.lock();
+        let (mut local_held, snap_keys, snap_mouse) = {
+            let held = self.held.lock();
+            let mouse = held.mouse_pressed_at.map(|p| (p.x.to_bits(), p.y.to_bits()));
+            let keys = held.held_keys.clone();
+            (
+                HeldState { mouse_pressed_at: held.mouse_pressed_at, held_keys: keys.clone() },
+                keys,
+                mouse,
+            )
+        };
+        self.backends.input.release_all(&mut local_held);
         let mut held = self.held.lock();
-        self.backends.input.release_all(&mut held);
-        if let Some(journal) = self.held_journal.lock().clone() {
-            journal.clear();
+        let cur_mouse = held.mouse_pressed_at.map(|p| (p.x.to_bits(), p.y.to_bits()));
+        if held.held_keys == snap_keys && cur_mouse == snap_mouse {
+            *held = HeldState::default();
+            if let Some(journal) = self.held_journal.lock().clone() {
+                journal.clear();
+            }
         }
     }
 
@@ -577,13 +598,28 @@ impl Session {
 
     /// Releases any currently held keys or mouse buttons (no-op when nothing is held).
     pub fn release_all_inputs_if_held(&self) {
+        let _release_guard = self.release_mu.lock();
+        let (mut local_held, snap_keys, snap_mouse) = {
+            let held = self.held.lock();
+            if held.held_keys.is_empty() && held.mouse_pressed_at.is_none() {
+                return;
+            }
+            let mouse = held.mouse_pressed_at.map(|p| (p.x.to_bits(), p.y.to_bits()));
+            let keys = held.held_keys.clone();
+            (
+                HeldState { mouse_pressed_at: held.mouse_pressed_at, held_keys: keys.clone() },
+                keys,
+                mouse,
+            )
+        };
+        self.backends.input.release_all(&mut local_held);
         let mut held = self.held.lock();
-        if held.held_keys.is_empty() && held.mouse_pressed_at.is_none() {
-            return;
-        }
-        self.backends.input.release_all(&mut held);
-        if let Some(journal) = self.held_journal.lock().clone() {
-            journal.clear();
+        let cur_mouse = held.mouse_pressed_at.map(|p| (p.x.to_bits(), p.y.to_bits()));
+        if held.held_keys == snap_keys && cur_mouse == snap_mouse {
+            *held = HeldState::default();
+            if let Some(journal) = self.held_journal.lock().clone() {
+                journal.clear();
+            }
         }
     }
 
@@ -968,7 +1004,7 @@ impl Session {
         }
 
         if let Some(reason) = self.pointer_refusal_for_command(&pending.command, current_mode) {
-            self.release_keys_only_if_release_all(&pending.command, current_mode);
+            self.release_keys_only_if_release_all_async(&pending.command, current_mode).await;
             let err_verdict = Verdict::Deny { reason };
             self.record_typed_audit(
                 "command.approval_denied",
@@ -1048,16 +1084,20 @@ impl Session {
             && !baseline.jpeg.is_empty()
         {
             let scope = self.scope();
-            let this = Arc::clone(self);
-            let fresh_res =
-                tokio::task::spawn_blocking(move || this.backends.capture.grab(scope)).await;
-            let drift_reason = match fresh_res {
-                Ok(Ok(fresh)) => match dive_capture::recheck_frame_drift(baseline, &fresh) {
-                    dive_capture::FrameDriftVerdict::Unchanged
-                    | dive_capture::FrameDriftVerdict::CaretBlinkOnly => None,
-                    dive_capture::FrameDriftVerdict::Drifted(r) => Some(r),
-                },
-                Ok(Err(e)) => Some(format!("fresh capture failed during confirmation: {e}")),
+            let backends = Arc::clone(&self.backends);
+            let baseline_clone = baseline.clone();
+            let drift_res =
+                tokio::task::spawn_blocking(move || match backends.capture.grab(scope) {
+                    Ok(fresh) => match dive_capture::recheck_frame_drift(&baseline_clone, &fresh) {
+                        dive_capture::FrameDriftVerdict::Unchanged
+                        | dive_capture::FrameDriftVerdict::CaretBlinkOnly => None,
+                        dive_capture::FrameDriftVerdict::Drifted(r) => Some(r),
+                    },
+                    Err(e) => Some(format!("fresh capture failed during confirmation: {e}")),
+                })
+                .await;
+            let drift_reason = match drift_res {
+                Ok(opt) => opt,
                 Err(e) => Some(format!("confirmation capture task failed: {e}")),
             };
             if let Some(reason) = drift_reason {
@@ -1210,7 +1250,13 @@ impl Session {
                 });
             }
         };
-        let via = match self.backends.input.execute(current_mode, &events) {
+        let backends_exec = Arc::clone(&self.backends);
+        let exec_res =
+            tokio::task::spawn_blocking(move || backends_exec.input.execute(current_mode, &events))
+                .await
+                .map_err(|e| format!("input execution task failed: {e}"))
+                .and_then(|r| r);
+        let via = match exec_res {
             Ok(v) => Some(v),
             Err(err) => {
                 self.restore_held_after_backend_err(prev_keys, prev_mouse);
@@ -1297,8 +1343,8 @@ impl Session {
     }
 
     /// When `Release { All }` cannot emit pointer events due to `physical_pointer_refusal()`,
-    /// still release any held keyboard keys so modifiers are never stranded.
-    fn release_keys_only_if_release_all(&self, cmd: &Command, mode: Mode) {
+    /// still release any held keyboard keys off the Tokio worker pool so modifiers never strand.
+    async fn release_keys_only_if_release_all_async(&self, cmd: &Command, mode: Mode) {
         if !matches!(cmd, Command::Release { target: dive_protocol::command::ReleaseTarget::All }) {
             return;
         }
@@ -1313,7 +1359,9 @@ impl Session {
             }
         }
         if !key_ups.is_empty() {
-            let _ = self.backends.input.execute(mode, &key_ups);
+            let backends = Arc::clone(&self.backends);
+            let _ =
+                tokio::task::spawn_blocking(move || backends.input.execute(mode, &key_ups)).await;
         }
     }
 
@@ -1549,7 +1597,7 @@ impl Session {
         let verdict = if matches!(verdict, Verdict::Allow)
             && let Some(reason) = self.pointer_refusal_for_command(&cmd, mode)
         {
-            self.release_keys_only_if_release_all(&cmd, mode);
+            self.release_keys_only_if_release_all_async(&cmd, mode).await;
             Verdict::Deny { reason }
         } else {
             verdict
@@ -1614,7 +1662,13 @@ impl Session {
                 };
             }
         };
-        let via = match self.backends.input.execute(mode, &events) {
+        let backends_exec = Arc::clone(&self.backends);
+        let exec_res =
+            tokio::task::spawn_blocking(move || backends_exec.input.execute(mode, &events))
+                .await
+                .map_err(|e| format!("input execution task failed: {e}"))
+                .and_then(|r| r);
+        let via = match exec_res {
             Ok(v) => Some(v),
             Err(err) => {
                 self.restore_held_after_backend_err(prev_keys, prev_mouse);

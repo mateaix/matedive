@@ -12,13 +12,14 @@ pub mod wayland_capture;
 #[cfg(target_os = "linux")]
 pub mod x11_backend;
 
+pub use dive_action::{PointerObservation, PointerObserver};
 use dive_protocol::Platform;
 
 pub use atspi::{
     ATSPI_ROLE_ENTRY, ATSPI_ROLE_PASSWORD_TEXT, ATSPI_ROLE_TEXT, LinuxAccessibility, LinuxCapture,
     LinuxInput, LinuxProcessProbe, classify_atspi_write_outcome, is_atspi_secure,
     is_atspi_writable, linux_backends, linux_backends_shared, linux_backends_with_abort,
-    pick_atspi_press_action_index, suppress_atspi_readback_echo,
+    linux_backends_with_hooks, pick_atspi_press_action_index, suppress_atspi_readback_echo,
 };
 pub use keys::{evdev_keycode, keysym};
 #[cfg(target_os = "linux")]

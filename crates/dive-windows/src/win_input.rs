@@ -5,9 +5,10 @@
 
 use crate::{WINDOWS_DRIVE_TYPE_CHAR_LIMIT, capture, elevation, keys};
 use dive_action::{
-    AccessibilityBackend, HeldState, InputBackend, PlannedEvent, PlatformCapabilities, ProcessProbe,
+    AccessibilityBackend, HeldState, InputBackend, PlannedEvent, PlatformCapabilities,
+    PointerObservation, PointerObserver, ProcessProbe,
 };
-use dive_protocol::{Mode, MouseButton, ObservedVia, Platform, links::validate_open_target};
+use dive_protocol::{Mode, MouseButton, ObservedVia, Platform, Point, links::validate_open_target};
 use std::ffi::OsStr;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
@@ -433,6 +434,7 @@ pub struct LiveWindowsInput {
     hook_active: Arc<AtomicBool>,
     ax: Option<Arc<dyn AccessibilityBackend>>,
     should_abort: Option<AbortCheck>,
+    pointer_observer: Option<PointerObserver>,
 }
 
 impl Default for LiveWindowsInput {
@@ -443,7 +445,7 @@ impl Default for LiveWindowsInput {
 
 impl LiveWindowsInput {
     pub fn new(hook_active: Arc<AtomicBool>, ax: Option<Arc<dyn AccessibilityBackend>>) -> Self {
-        Self::with_abort(hook_active, ax, None)
+        Self::with_hooks(hook_active, ax, None, None)
     }
 
     pub fn with_abort(
@@ -451,7 +453,16 @@ impl LiveWindowsInput {
         ax: Option<Arc<dyn AccessibilityBackend>>,
         should_abort: Option<AbortCheck>,
     ) -> Self {
-        Self { hook_active, ax, should_abort }
+        Self::with_hooks(hook_active, ax, should_abort, None)
+    }
+
+    pub fn with_hooks(
+        hook_active: Arc<AtomicBool>,
+        ax: Option<Arc<dyn AccessibilityBackend>>,
+        should_abort: Option<AbortCheck>,
+        pointer_observer: Option<PointerObserver>,
+    ) -> Self {
+        Self { hook_active, ax, should_abort, pointer_observer }
     }
 }
 
@@ -502,6 +513,7 @@ impl InputBackend for LiveWindowsInput {
             }
             Mode::Drive => {
                 let mut last_ok_hwnd: Option<HWND> = None;
+                let mut pressed_btn: Option<(f64, f64, MouseButton)> = None;
                 for ev in events {
                     match ev {
                         PlannedEvent::Move { x, y } => {
@@ -513,8 +525,20 @@ impl InputBackend for LiveWindowsInput {
                                 0,
                                 MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                             )])?;
+                            if let Some(obs) = &self.pointer_observer
+                                && !obs(Point::new(*x, *y), PointerObservation::Move)
+                            {
+                                return Err(
+                                    "input aborted (kill-switch or user takeover)".to_string()
+                                );
+                            }
                         }
                         PlannedEvent::MouseDown { x, y, button } => {
+                            if self.should_abort.as_ref().is_some_and(|f| f()) {
+                                return Err(
+                                    "input aborted (kill-switch or user takeover)".to_string()
+                                );
+                            }
                             check_point_uipi_gate(*x, *y, &mut last_ok_hwnd)?;
                             let (nx, ny) = normalize_virtual_desktop(*x, *y)?;
                             let move_ev = mouse_input(
@@ -525,8 +549,35 @@ impl InputBackend for LiveWindowsInput {
                             );
                             let down_ev = mouse_input(0, 0, 0, button_flags(*button, true));
                             send_inputs(&[move_ev, down_ev])?;
+                            pressed_btn = Some((*x, *y, *button));
+                            if let Some(obs) = &self.pointer_observer {
+                                let _ = obs(Point::new(*x, *y), PointerObservation::ClickDown);
+                            }
                         }
                         PlannedEvent::MouseDrag { x, y, button: _ } => {
+                            if self.should_abort.as_ref().is_some_and(|f| f()) {
+                                if let Some((ox, oy, btn)) = pressed_btn.take()
+                                    && let Ok((onx, ony)) = normalize_virtual_desktop(ox, oy)
+                                {
+                                    let _ = send_inputs(&[
+                                        mouse_input(
+                                            onx,
+                                            ony,
+                                            0,
+                                            MOUSEEVENTF_MOVE
+                                                | MOUSEEVENTF_ABSOLUTE
+                                                | MOUSEEVENTF_VIRTUALDESK,
+                                        ),
+                                        mouse_input(0, 0, 0, button_flags(btn, false)),
+                                    ]);
+                                    if let Some(obs) = &self.pointer_observer {
+                                        let _ = obs(Point::new(ox, oy), PointerObservation::Move);
+                                    }
+                                }
+                                return Err(
+                                    "input aborted (kill-switch or user takeover)".to_string()
+                                );
+                            }
                             check_point_uipi_gate(*x, *y, &mut last_ok_hwnd)?;
                             let (nx, ny) = normalize_virtual_desktop(*x, *y)?;
                             send_inputs(&[mouse_input(
@@ -535,6 +586,9 @@ impl InputBackend for LiveWindowsInput {
                                 0,
                                 MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                             )])?;
+                            if let Some(obs) = &self.pointer_observer {
+                                let _ = obs(Point::new(*x, *y), PointerObservation::Move);
+                            }
                         }
                         PlannedEvent::MouseUp { x, y, button } => {
                             let (nx, ny) = normalize_virtual_desktop(*x, *y)?;
@@ -546,8 +600,17 @@ impl InputBackend for LiveWindowsInput {
                             );
                             let up_ev = mouse_input(0, 0, 0, button_flags(*button, false));
                             send_inputs(&[move_ev, up_ev])?;
+                            pressed_btn = None;
+                            if let Some(obs) = &self.pointer_observer {
+                                let _ = obs(Point::new(*x, *y), PointerObservation::Move);
+                            }
                         }
                         PlannedEvent::Scroll { x, y, dx_lines, dy_lines } => {
+                            if self.should_abort.as_ref().is_some_and(|f| f()) {
+                                return Err(
+                                    "input aborted (kill-switch or user takeover)".to_string()
+                                );
+                            }
                             check_point_uipi_gate(*x, *y, &mut last_ok_hwnd)?;
                             let (nx, ny) = normalize_virtual_desktop(*x, *y)?;
                             let mut batch = vec![mouse_input(
@@ -565,6 +628,15 @@ impl InputBackend for LiveWindowsInput {
                                 batch.push(mouse_input(0, 0, delta, MOUSEEVENTF_HWHEEL));
                             }
                             send_inputs(&batch)?;
+                            if let Some(obs) = &self.pointer_observer {
+                                let _ = obs(
+                                    Point::new(*x, *y),
+                                    PointerObservation::Scroll {
+                                        dx_lines: *dx_lines,
+                                        dy_lines: *dy_lines,
+                                    },
+                                );
+                            }
                         }
                         PlannedEvent::TypeChunk { text, .. } => {
                             let fg = check_foreground_uipi_gate(&mut last_ok_hwnd)?;

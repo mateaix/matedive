@@ -11,7 +11,21 @@ use dive_protocol::{
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::sync::Arc;
 use std::time::Instant;
+
+/// Live pointer observation kind forwarded from platform input backends to the overlay AI cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerObservation {
+    Move,
+    ClickDown,
+    Scroll { dx_lines: i32, dy_lines: i32 },
+}
+
+/// Optional callback invoked with global screen coordinates and observation kind during live
+/// `Mode::Drive` pointer events so the AI cursor tracks OS motion in lockstep across all OSes.
+/// Returning `false` aborts remaining pointer steps immediately (e.g. kill-switch or takeover).
+pub type PointerObserver = Arc<dyn Fn(Point, PointerObservation) -> bool + Send + Sync>;
 
 /// Truthful static OS-session capability descriptor reported by the active platform input backend.
 /// Describes platform/session support rather than live runtime permission grants (e.g. macOS TCC).

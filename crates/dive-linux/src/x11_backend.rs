@@ -13,7 +13,7 @@ use crate::session::{
 use bytes::Bytes;
 use dive_action::{
     AccessibilityBackend, Backends, HeldState, InputBackend, PlannedEvent, PlatformCapabilities,
-    ProcessProbe,
+    PointerObservation, PointerObserver, ProcessProbe,
 };
 use dive_capture::{
     CaptureBackend, CaptureScope, ChangeGate, Frame, encode_bgra_jpeg, mask_rects_bgra,
@@ -827,12 +827,25 @@ pub fn enumerate_x11_displays_live() -> Result<Vec<DisplayGeometry>, String> {
         .ok_or_else(|| "X11 display enumeration unavailable".to_string())
 }
 
-/// Returns the live X11 root-pixel pointer position.
+/// Returns the live X11 root-pixel pointer position using its own dedicated socket so
+/// overlay hit-testing never contends on the `HELPER` mutex used by window enumeration.
 pub fn current_x11_cursor_pos_px() -> Option<Point> {
-    with_helper_conn(|h| {
-        let reply = h.conn.query_pointer(h.root).map_err(|_| ())?.reply().map_err(|_| ())?;
-        Ok(Some(Point::new(f64::from(reply.root_x), f64::from(reply.root_y))))
-    })
+    static CURSOR_CONN: OnceLock<Mutex<Option<(RustConnection, Window)>>> = OnceLock::new();
+    let slot = CURSOR_CONN.get_or_init(|| Mutex::new(None));
+    let mut guard = slot.lock();
+    if guard.is_none() {
+        let (conn, screen_num) = connect_x11().ok()?;
+        let root = root_screen(&conn, screen_num).ok()?.root;
+        *guard = Some((conn, root));
+    }
+    let (conn, root) = guard.as_ref().expect("initialized");
+    let res = conn.query_pointer(*root).ok().and_then(|c| c.reply().ok());
+    if let Some(reply) = res {
+        Some(Point::new(f64::from(reply.root_x), f64::from(reply.root_y)))
+    } else {
+        *guard = None;
+        None
+    }
 }
 
 /// Returns the X11 `_NET_WORKAREA` rectangle in physical pixels together with effective scale.
@@ -1187,11 +1200,12 @@ pub struct LiveX11Input {
     hook_active: Arc<AtomicBool>,
     ax: Option<Arc<dyn AccessibilityBackend>>,
     should_abort: Option<AbortCheck>,
+    pointer_observer: Option<PointerObserver>,
 }
 
 impl LiveX11Input {
     pub fn new(hook_active: Arc<AtomicBool>, ax: Option<Arc<dyn AccessibilityBackend>>) -> Self {
-        Self::with_abort(hook_active, ax, None)
+        Self::with_hooks(hook_active, ax, None, None)
     }
 
     pub fn with_abort(
@@ -1199,7 +1213,16 @@ impl LiveX11Input {
         ax: Option<Arc<dyn AccessibilityBackend>>,
         should_abort: Option<AbortCheck>,
     ) -> Self {
-        Self { conn: Mutex::new(None), hook_active, ax, should_abort }
+        Self::with_hooks(hook_active, ax, should_abort, None)
+    }
+
+    pub fn with_hooks(
+        hook_active: Arc<AtomicBool>,
+        ax: Option<Arc<dyn AccessibilityBackend>>,
+        should_abort: Option<AbortCheck>,
+        pointer_observer: Option<PointerObserver>,
+    ) -> Self {
+        Self { conn: Mutex::new(None), hook_active, ax, should_abort, pointer_observer }
     }
 
     fn with_conn<T>(
@@ -1333,21 +1356,65 @@ impl InputBackend for LiveX11Input {
             }
             Mode::Drive => self.with_conn(|conn, root| {
                 let mut keymap: Option<KeymapCache> = None;
+                let mut pressed_btn: Option<(f64, f64, MouseButton)> = None;
                 for ev in events {
                     match ev {
-                        PlannedEvent::Move { x, y } => self.send_fake_motion(conn, root, *x, *y)?,
+                        PlannedEvent::Move { x, y } => {
+                            self.send_fake_motion(conn, root, *x, *y)?;
+                            if let Some(obs) = &self.pointer_observer
+                                && !obs(Point::new(*x, *y), PointerObservation::Move)
+                            {
+                                return Err(
+                                    "input aborted (kill-switch or user takeover)".to_string(),
+                                );
+                            }
+                        }
                         PlannedEvent::MouseDown { x, y, button } => {
+                            if self.should_abort.as_ref().is_some_and(|f| f()) {
+                                return Err(
+                                    "input aborted (kill-switch or user takeover)".to_string(),
+                                );
+                            }
                             self.send_fake_motion(conn, root, *x, *y)?;
                             self.send_fake_button(conn, root, x11_button(*button), true)?;
+                            pressed_btn = Some((*x, *y, *button));
+                            if let Some(obs) = &self.pointer_observer {
+                                let _ = obs(Point::new(*x, *y), PointerObservation::ClickDown);
+                            }
                         }
                         PlannedEvent::MouseDrag { x, y, button: _ } => {
+                            if self.should_abort.as_ref().is_some_and(|f| f()) {
+                                if let Some((ox, oy, btn)) = pressed_btn.take() {
+                                    let _ = self.send_fake_motion(conn, root, ox, oy);
+                                    let _ =
+                                        self.send_fake_button(conn, root, x11_button(btn), false);
+                                    if let Some(obs) = &self.pointer_observer {
+                                        let _ = obs(Point::new(ox, oy), PointerObservation::Move);
+                                    }
+                                }
+                                return Err(
+                                    "input aborted (kill-switch or user takeover)".to_string(),
+                                );
+                            }
                             self.send_fake_motion(conn, root, *x, *y)?;
+                            if let Some(obs) = &self.pointer_observer {
+                                let _ = obs(Point::new(*x, *y), PointerObservation::Move);
+                            }
                         }
                         PlannedEvent::MouseUp { x, y, button } => {
                             self.send_fake_motion(conn, root, *x, *y)?;
                             self.send_fake_button(conn, root, x11_button(*button), false)?;
+                            pressed_btn = None;
+                            if let Some(obs) = &self.pointer_observer {
+                                let _ = obs(Point::new(*x, *y), PointerObservation::Move);
+                            }
                         }
                         PlannedEvent::Scroll { x, y, dx_lines, dy_lines } => {
+                            if self.should_abort.as_ref().is_some_and(|f| f()) {
+                                return Err(
+                                    "input aborted (kill-switch or user takeover)".to_string(),
+                                );
+                            }
                             self.send_fake_motion(conn, root, *x, *y)?;
                             let v_btn = if *dy_lines >= 0 { 5u8 } else { 4u8 };
                             for _ in 0..dy_lines.unsigned_abs().min(20) {
@@ -1358,6 +1425,15 @@ impl InputBackend for LiveX11Input {
                             for _ in 0..dx_lines.unsigned_abs().min(20) {
                                 self.send_fake_button(conn, root, h_btn, true)?;
                                 self.send_fake_button(conn, root, h_btn, false)?;
+                            }
+                            if let Some(obs) = &self.pointer_observer {
+                                let _ = obs(
+                                    Point::new(*x, *y),
+                                    PointerObservation::Scroll {
+                                        dx_lines: *dx_lines,
+                                        dy_lines: *dy_lines,
+                                    },
+                                );
                             }
                         }
                         PlannedEvent::TypeChunk { text, .. } => {
@@ -1923,6 +1999,17 @@ pub fn x11_backends_with_abort(
     ax_opt: Option<Arc<dyn AccessibilityBackend>>,
     should_abort: Option<AbortCheck>,
 ) -> Backends {
+    x11_backends_with_hooks(hook_active, secure_rects, ax_opt, should_abort, None)
+}
+
+/// Builds X11 `Backends` with optional abort predicate and live `PointerObserver`.
+pub fn x11_backends_with_hooks(
+    hook_active: Arc<AtomicBool>,
+    secure_rects: Arc<Mutex<Vec<Rect>>>,
+    ax_opt: Option<Arc<dyn AccessibilityBackend>>,
+    should_abort: Option<AbortCheck>,
+    pointer_observer: Option<PointerObserver>,
+) -> Backends {
     struct SharedAx(Arc<dyn AccessibilityBackend>);
     impl AccessibilityBackend for SharedAx {
         fn elements(&self, scope: CaptureScope) -> Vec<dive_protocol::AxElement> {
@@ -1951,7 +2038,12 @@ pub fn x11_backends_with_abort(
     Backends {
         capture: Box::new(LiveX11Capture::new(secure_rects)),
         ax: ax_box,
-        input: Box::new(LiveX11Input::with_abort(hook_active, ax_opt, should_abort)),
+        input: Box::new(LiveX11Input::with_hooks(
+            hook_active,
+            ax_opt,
+            should_abort,
+            pointer_observer,
+        )),
         probe: Box::new(LiveLinuxProcessProbe),
     }
 }

@@ -177,6 +177,16 @@ pub fn windows_backends_with_abort(
     hook_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     should_abort: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
 ) -> (Backends, std::sync::Arc<parking_lot::Mutex<Vec<dive_protocol::Rect>>>) {
+    windows_backends_with_hooks(hook_active, should_abort, None)
+}
+
+/// Same as [`windows_backends_with_abort`], additionally wiring a live `PointerObserver`
+/// so the overlay AI cursor stays lockstep-aligned with physical pointer events during Drive.
+pub fn windows_backends_with_hooks(
+    hook_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    should_abort: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    pointer_observer: Option<dive_action::PointerObserver>,
+) -> (Backends, std::sync::Arc<parking_lot::Mutex<Vec<dive_protocol::Rect>>>) {
     let secure_rects = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
     #[cfg(target_os = "windows")]
     {
@@ -205,17 +215,18 @@ pub fn windows_backends_with_abort(
             secure_rects.clone(),
         ));
         let capture = Box::new(crate::win_capture::LiveWindowsCapture::new(secure_rects.clone()));
-        let input = Box::new(crate::win_input::LiveWindowsInput::with_abort(
+        let input = Box::new(crate::win_input::LiveWindowsInput::with_hooks(
             hook_active,
             Some(uia.clone()),
             should_abort,
+            pointer_observer,
         ));
         let probe = Box::new(crate::win_input::LiveWindowsProcessProbe);
         (Backends { capture, ax: Box::new(SharedAx(uia)), input, probe }, secure_rects)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (hook_active, should_abort);
+        let _ = (hook_active, should_abort, pointer_observer);
         (
             Backends {
                 capture: Box::new(WindowsCapture),

@@ -441,5 +441,15 @@
   "voiceCall.muteMic": "마이크 음소거 (Space)",
   "voiceCall.unmuteMic": "마이크 음소거 해제 (Space)",
   "voiceCall.micMuted": "마이크 음소거됨 · 오브를 누르거나 Space로 재개",
-  "voiceCall.micSilent": "마이크 입력 없음 · 사운드 입력 확인"
+  "voiceCall.micSilent": "마이크 입력 없음 · 사운드 입력 확인",
+  "progress.clicking": "클릭 중…",
+  "progress.typing": "입력 중…",
+  "progress.pressingKey": "단축키 입력 중…",
+  "progress.scrolling": "스크롤 중…",
+  "progress.dragging": "드래그 중…",
+  "progress.opening": "여는 중…",
+  "progress.waiting": "대기 중…",
+  "progress.inspecting": "확인 중…",
+  "confirm.shortcutHint": "⌘/Ctrl+Enter 승인 · Esc 취소",
+  "perms.searchWindow": "창 필터…"
 }

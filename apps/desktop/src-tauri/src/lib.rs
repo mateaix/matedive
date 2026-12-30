@@ -396,6 +396,8 @@ pub struct AppState {
     pub live: Arc<LiveController>,
     pub servers: Arc<ControlPlaneManager>,
     pub settings: Mutex<PersistedSettings>,
+    pub settings_write_mu: Arc<tokio::sync::Mutex<()>>,
+    pub target_write_mu: Arc<tokio::sync::Mutex<()>>,
     pub discovery_cache: Mutex<Option<model_hub::DiscoveryReport>>,
     pub talk: Arc<TalkGuard>,
     pub input_arbiter: Arc<dive_safety::InputArbiter>,
@@ -473,11 +475,13 @@ fn get_platform_capabilities(
 }
 
 #[tauri::command]
-fn get_macos_permissions(window: WebviewWindow) -> Result<NativePermissions, String> {
+async fn get_macos_permissions(window: WebviewWindow) -> Result<NativePermissions, String> {
     require_window(&window, "main")?;
     #[cfg(target_os = "macos")]
     {
-        Ok(dive_macos::check_permissions())
+        tauri::async_runtime::spawn_blocking(dive_macos::check_permissions)
+            .await
+            .map_err(|e| format!("permissions check task failed: {e}"))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -528,37 +532,21 @@ fn relaunch_app(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn list_target_windows(window: WebviewWindow) -> Result<Vec<NativeWindowInfo>, String> {
+async fn list_target_windows(window: WebviewWindow) -> Result<Vec<NativeWindowInfo>, String> {
     require_window(&window, "main")?;
-    #[cfg(target_os = "macos")]
-    {
-        let own_pid = std::process::id();
-        Ok(dive_macos::list_onscreen_windows()
-            .into_iter()
-            .filter(|w| w.pid != own_pid)
-            .take(40)
-            .collect())
-    }
-    #[cfg(target_os = "windows")]
-    {
-        Ok(dive_windows::list_onscreen_windows()
-            .into_iter()
-            .map(|w| NativeWindowInfo {
-                window_id: w.window_id,
-                pid: w.pid,
-                owner_name: w.owner_name,
-                title: w.title,
-                bounds: w.bounds,
-                layer: w.layer,
-            })
-            .collect())
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if dive_linux::LinuxSessionEnv::from_env().display_server()
-            == dive_linux::DisplayServer::X11
+    tauri::async_runtime::spawn_blocking(|| {
+        #[cfg(target_os = "macos")]
         {
-            Ok(dive_linux::list_x11_onscreen_windows()
+            let own_pid = std::process::id();
+            dive_macos::list_onscreen_windows()
+                .into_iter()
+                .filter(|w| w.pid != own_pid)
+                .take(40)
+                .collect()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            dive_windows::list_onscreen_windows()
                 .into_iter()
                 .map(|w| NativeWindowInfo {
                     window_id: w.window_id,
@@ -568,24 +556,45 @@ fn list_target_windows(window: WebviewWindow) -> Result<Vec<NativeWindowInfo>, S
                     bounds: w.bounds,
                     layer: w.layer,
                 })
-                .collect())
-        } else {
-            Ok(Vec::new())
+                .collect()
         }
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-    {
-        Ok(Vec::new())
-    }
+        #[cfg(target_os = "linux")]
+        {
+            if dive_linux::LinuxSessionEnv::from_env().display_server()
+                == dive_linux::DisplayServer::X11
+            {
+                dive_linux::list_x11_onscreen_windows()
+                    .into_iter()
+                    .map(|w| NativeWindowInfo {
+                        window_id: w.window_id,
+                        pid: w.pid,
+                        owner_name: w.owner_name,
+                        title: w.title,
+                        bounds: w.bounds,
+                        layer: w.layer,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            Vec::new()
+        }
+    })
+    .await
+    .map_err(|e| format!("list_target_windows task failed: {e}"))
 }
 
 #[tauri::command]
-fn set_target_window(
+async fn set_target_window(
     window: WebviewWindow,
     state: State<'_, AppState>,
     pid: Option<u32>,
 ) -> Result<(), String> {
     require_window(&window, "main")?;
+    let _target_guard = state.target_write_mu.lock().await;
     if state.session.agent_busy.load(std::sync::atomic::Ordering::SeqCst) {
         return Err("cannot switch target window while agent is busy".to_string());
     }
@@ -595,12 +604,12 @@ fn set_target_window(
             if p == std::process::id() {
                 return Err("cannot target MateDive own process".to_string());
             }
-            let start_time_us = state
-                .session
-                .backends
-                .probe
-                .start_time_us(p)
-                .ok_or_else(|| format!("process {p} is not accessible"))?;
+            let backends = Arc::clone(&state.session.backends);
+            let start_time_us =
+                tauri::async_runtime::spawn_blocking(move || backends.probe.start_time_us(p))
+                    .await
+                    .map_err(|e| format!("process probe task failed: {e}"))?
+                    .ok_or_else(|| format!("process {p} is not accessible"))?;
             CaptureScope::Private(TargetBinding { pid: p, start_time_us })
         }
     };
@@ -610,29 +619,81 @@ fn set_target_window(
     state.overlay.cancel_confirm("Target window changed");
     *state.target_scope.lock() = scope;
     state.session.set_scope(scope);
-    #[cfg(target_os = "macos")]
     if let CaptureScope::Private(binding) = scope {
-        let displays = dive_macos::window::all_screen_frames();
-        let best_bounds = dive_macos::windows::list_onscreen_windows()
-            .into_iter()
-            .filter(|w| {
-                w.layer == 0
-                    && w.pid == binding.pid
-                    && w.bounds.x.is_finite()
-                    && w.bounds.y.is_finite()
-                    && w.bounds.w.is_finite()
-                    && w.bounds.h.is_finite()
-                    && w.bounds.w > 0.0
-                    && w.bounds.h > 0.0
-            })
-            .max_by(|a, b| {
-                a.bounds.area().partial_cmp(&b.bounds.area()).unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .map(|w| w.bounds);
-        if let Some(bounds) = best_bounds
-            && let Some(disp) = dive_macos::window::display_for_rect(&displays, bounds)
-        {
-            overlay::sync_overlay_display(window.app_handle(), &state.overlay, disp.clone());
+        let target_pid = binding.pid;
+        let disp_opt = tauri::async_runtime::spawn_blocking(move || {
+            #[cfg(target_os = "macos")]
+            {
+                let displays = dive_macos::window::all_screen_frames();
+                let best_bounds = dive_macos::windows::list_onscreen_windows()
+                    .into_iter()
+                    .filter(|w| {
+                        w.layer == 0
+                            && w.pid == target_pid
+                            && w.bounds.x.is_finite()
+                            && w.bounds.y.is_finite()
+                            && w.bounds.w.is_finite()
+                            && w.bounds.h.is_finite()
+                            && w.bounds.w > 0.0
+                            && w.bounds.h > 0.0
+                    })
+                    .max_by(|a, b| {
+                        a.bounds
+                            .area()
+                            .partial_cmp(&b.bounds.area())
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .map(|w| w.bounds);
+                best_bounds
+                    .and_then(|b| dive_macos::window::display_for_rect(&displays, b).cloned())
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let displays = dive_windows::enumerate_monitors();
+                let best_bounds = dive_windows::list_onscreen_windows()
+                    .into_iter()
+                    .filter(|w| w.pid == target_pid && w.bounds.w > 0.0 && w.bounds.h > 0.0)
+                    .max_by(|a, b| {
+                        a.bounds
+                            .area()
+                            .partial_cmp(&b.bounds.area())
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .map(|w| w.bounds);
+                best_bounds.and_then(|b| dive_windows::display_for_rect(&displays, b).cloned())
+            }
+            #[cfg(target_os = "linux")]
+            {
+                if dive_linux::LinuxSessionEnv::from_env().display_server()
+                    == dive_linux::DisplayServer::X11
+                {
+                    let displays = dive_linux::enumerate_x11_displays_live().unwrap_or_default();
+                    let best_bounds = dive_linux::list_x11_onscreen_windows()
+                        .into_iter()
+                        .filter(|w| w.pid == target_pid && w.bounds.w > 0.0 && w.bounds.h > 0.0)
+                        .max_by(|a, b| {
+                            a.bounds
+                                .area()
+                                .partial_cmp(&b.bounds.area())
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                        .map(|w| w.bounds);
+                    best_bounds.and_then(|b| dive_linux::display_for_rect(&displays, b).cloned())
+                } else {
+                    None
+                }
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+            {
+                let _ = target_pid;
+                Option::<dive_protocol::DisplayGeometry>::None
+            }
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(disp) = disp_opt {
+            overlay::sync_overlay_display(window.app_handle(), &state.overlay, disp);
         }
     }
     Ok(())
@@ -675,20 +736,26 @@ async fn probe_observe_once(
 }
 
 #[tauri::command]
-fn set_locale(
+async fn set_locale(
     window: WebviewWindow,
     state: State<'_, AppState>,
     locale: String,
 ) -> Result<Locale, String> {
     require_window(&window, "main")?;
+    let _settings_guard = state.settings_write_mu.lock().await;
     let parsed =
         Locale::normalize(&locale).ok_or_else(|| format!("unsupported locale: {locale}"))?;
+    let snap = {
+        let mut next = state.settings.lock().clone();
+        next.locale = Some(parsed);
+        next
+    };
+    let snap_to_save = snap.clone();
+    tauri::async_runtime::spawn_blocking(move || storage::save_settings(&snap_to_save))
+        .await
+        .map_err(|e| format!("save_settings task failed: {e}"))??;
+    *state.settings.lock() = snap;
     state.session.set_locale(parsed);
-    {
-        let mut s = state.settings.lock();
-        s.locale = Some(parsed);
-        let _ = storage::save_settings(&s);
-    }
     Ok(parsed)
 }
 
@@ -879,12 +946,23 @@ pub(crate) fn maybe_warm_current_provider(app: &AppHandle) {
 }
 
 #[tauri::command]
-fn set_keep_local(
+async fn set_keep_local(
     window: WebviewWindow,
     state: State<'_, AppState>,
     enabled: bool,
 ) -> Result<bool, String> {
     require_window(&window, "main")?;
+    let _settings_guard = state.settings_write_mu.lock().await;
+    let snap = {
+        let mut next = state.settings.lock().clone();
+        next.keep_local = enabled;
+        next
+    };
+    let snap_to_save = snap.clone();
+    tauri::async_runtime::spawn_blocking(move || storage::save_settings(&snap_to_save))
+        .await
+        .map_err(|e| format!("save_settings task failed: {e}"))??;
+    *state.settings.lock() = snap;
     state.session.set_keep_local(enabled);
     if enabled {
         // Bump generation synchronously so any concurrent warm()/start() cannot spawn or cache.
@@ -893,11 +971,6 @@ fn set_keep_local(
         tauri::async_runtime::spawn(async {
             dive_model::shutdown_codex_app_servers().await;
         });
-    }
-    {
-        let mut s = state.settings.lock();
-        s.keep_local = enabled;
-        let _ = storage::save_settings(&s);
     }
     Ok(state.session.keep_local())
 }
@@ -934,7 +1007,31 @@ async fn refocus_before_approved_command(preferred_pid: Option<u32>) {
             tokio::time::sleep(std::time::Duration::from_millis(90)).await;
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let _ = preferred_pid;
+        if let Ok(true) = tauri::async_runtime::spawn_blocking(|| {
+            dive_windows::yield_focus_to_foreign_window(std::process::id())
+        })
+        .await
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = preferred_pid;
+        if dive_linux::LinuxSessionEnv::from_env().display_server()
+            == dive_linux::DisplayServer::X11
+            && let Ok(true) = tauri::async_runtime::spawn_blocking(|| {
+                dive_linux::yield_focus_to_foreign_x11_window(std::process::id())
+            })
+            .await
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = preferred_pid;
     }
@@ -1019,12 +1116,13 @@ fn get_provider_config(
 }
 
 #[tauri::command]
-fn set_provider_config(
+async fn set_provider_config(
     window: WebviewWindow,
     state: State<'_, AppState>,
     input: ProviderConfigInput,
 ) -> Result<ProviderStatus, String> {
     require_window(&window, "main")?;
+    let _settings_guard = state.settings_write_mu.lock().await;
     if !state.settings.lock().providers.is_empty() {
         return Err("Model Hub profiles are active; edit providers in Model Hub".to_string());
     }
@@ -1041,13 +1139,20 @@ fn set_provider_config(
         .to_string();
     // Preserve an existing API key ONLY when both provider kind AND effective base URL match,
     // preventing accidental cross-host credential reuse.
-    let existing_key = state.provider_cfg.lock().as_ref().and_then(|prev| {
-        if prev.kind == input.kind && prev.effective_base_url() == new_effective_base.as_str() {
-            prev.api_key.clone()
-        } else {
-            None
-        }
-    });
+    let (existing_key, host_changed) = {
+        let prev = state.provider_cfg.lock();
+        let key = prev.as_ref().and_then(|p| {
+            if p.kind == input.kind && p.effective_base_url() == new_effective_base.as_str() {
+                p.api_key.clone()
+            } else {
+                None
+            }
+        });
+        let changed = prev
+            .as_ref()
+            .is_some_and(|p| p.kind != input.kind || p.effective_base_url() != new_effective_base);
+        (key, changed)
+    };
     let api_key = match input.api_key {
         Some(k) if !k.trim().is_empty() => Some(RedactedSecret::new(k.trim().to_string())),
         _ => existing_key,
@@ -1064,16 +1169,35 @@ fn set_provider_config(
         prompt_caching: true,
     };
     let provider = build_provider(cfg.clone()).map_err(|e| e.to_string())?;
-    let host_changed = state.provider_cfg.lock().as_ref().is_some_and(|prev| {
-        prev.kind != cfg.kind || prev.effective_base_url() != new_effective_base
-    });
-    if let Some(k) = cfg.api_key.as_ref().filter(|k| !k.is_empty()) {
-        if let Err(err) = storage::set_secret(SecretSlot::Provider, k.expose()) {
-            eprintln!("MateDive keychain save warning (provider): {err}");
+    let secret_to_save = cfg.api_key.as_ref().filter(|k| !k.is_empty()).cloned();
+    let persisted_provider = PersistedProvider {
+        kind: cfg.kind,
+        model: cfg.model.clone(),
+        base_url: cfg.base_url.clone(),
+    };
+    let snap = {
+        let s = state.settings.lock();
+        if !s.providers.is_empty() {
+            return Err("Model Hub profiles are active; edit providers in Model Hub".to_string());
         }
-    } else if host_changed {
-        storage::delete_secret(SecretSlot::Provider);
-    }
+        let mut next = s.clone();
+        next.provider = Some(persisted_provider);
+        next
+    };
+    let snap_to_save = snap.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        if let Some(k) = secret_to_save {
+            if let Err(err) = storage::set_secret(SecretSlot::Provider, k.expose()) {
+                eprintln!("MateDive keychain save warning (provider): {err}");
+            }
+        } else if host_changed {
+            storage::delete_secret(SecretSlot::Provider);
+        }
+        storage::save_settings(&snap_to_save)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    *state.settings.lock() = snap;
     let status = ProviderStatus {
         kind: cfg.kind,
         model: cfg.model.clone(),
@@ -1081,15 +1205,6 @@ fn set_provider_config(
         has_api_key: cfg.api_key.as_ref().is_some_and(|k| !k.is_empty()),
         coordinate_space: cfg.effective_coordinate_space(),
     };
-    {
-        let mut s = state.settings.lock();
-        s.provider = Some(PersistedProvider {
-            kind: cfg.kind,
-            model: cfg.model.clone(),
-            base_url: cfg.base_url.clone(),
-        });
-        let _ = storage::save_settings(&s);
-    }
     *state.provider_cfg.lock() = Some(cfg);
     let warm_prov = provider.clone();
     *state.provider.lock() = Some(provider);
@@ -1152,7 +1267,7 @@ async fn run_agent_prompt(
         let summary = safe_command_summary(&cmd);
         let target = cmd.target_point();
         let hist_mode = state.session.mode();
-        let skip_fly = cfg!(target_os = "macos")
+        let skip_fly = cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux"))
             && hist_mode == Mode::Drive
             && is_physical_pointer_summary(&summary);
         if skip_fly
@@ -1260,7 +1375,7 @@ async fn run_agent_prompt(
         }
         HarnessEvent::CommandEvaluated { summary, verdict, executed, target } => {
             let skip_fly = summary.starts_with("draw(")
-                || (cfg!(target_os = "macos")
+                || (cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux"))
                     && executed
                     && matches!(verdict, dive_safety::Verdict::Allow)
                     && obs_session.mode() == Mode::Drive
@@ -1441,7 +1556,7 @@ async fn run_agent_prompt(
         state.session.clear_interrupt();
     }
     state.session.set_paused_prompt(Some(trimmed.to_string()));
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     if state.session.mode() == Mode::Drive {
         let (cx, cy, _) = instant_center_and_frame(&state.session);
         let is_instant_open = matches!(
@@ -1453,13 +1568,7 @@ async fn run_agent_prompt(
                 CaptureScope::Private(b) => Some(b.pid),
                 CaptureScope::FullScreen => None,
             };
-            if let Ok(Some(_)) = tauri::async_runtime::spawn_blocking(move || {
-                dive_macos::yield_focus_to_foreign_app(preferred_pid)
-            })
-            .await
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            }
+            refocus_before_approved_command(preferred_pid).await;
         }
     }
     let settle_delay = state.settings.lock().cursor_speed.settle_delay();
@@ -1696,15 +1805,31 @@ fn steer_agent_task(
         && state.session.agent_busy.load(std::sync::atomic::Ordering::SeqCst)
         && state.session.mode() == Mode::Drive;
     if should_yield {
+        let preferred_pid = match *state.target_scope.lock() {
+            CaptureScope::Private(binding) => Some(binding.pid),
+            CaptureScope::FullScreen => None,
+        };
         #[cfg(target_os = "macos")]
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = dive_macos::yield_focus_to_foreign_app(preferred_pid);
+        });
+        #[cfg(target_os = "windows")]
         {
-            let preferred_pid = match *state.target_scope.lock() {
-                CaptureScope::Private(binding) => Some(binding.pid),
-                CaptureScope::FullScreen => None,
-            };
-            tauri::async_runtime::spawn_blocking(move || {
-                let _ = dive_macos::yield_focus_to_foreign_app(preferred_pid);
+            let _ = preferred_pid;
+            tauri::async_runtime::spawn_blocking(|| {
+                let _ = dive_windows::yield_focus_to_foreign_window(std::process::id());
             });
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = preferred_pid;
+            if dive_linux::LinuxSessionEnv::from_env().display_server()
+                == dive_linux::DisplayServer::X11
+            {
+                tauri::async_runtime::spawn_blocking(|| {
+                    let _ = dive_linux::yield_focus_to_foreign_x11_window(std::process::id());
+                });
+            }
         }
     }
     Ok(depth)
@@ -2027,7 +2152,7 @@ async fn run_instant_command(
     })?;
     let summary = safe_command_summary(&cmd);
     let mode_now = state.session.mode();
-    let skip_fly = cfg!(target_os = "macos")
+    let skip_fly = cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux"))
         && mode_now == Mode::Drive
         && is_physical_pointer_summary(&summary);
     if skip_fly
@@ -2313,12 +2438,23 @@ async fn overlay_reply_confirm(
     let was_awaiting_inline = state.session.is_awaiting_approval();
     let res = state.overlay.reply_confirm(&confirm_id, approved, false)?;
     reset_click_through(&app);
-    if res && state.session.approvals.has_matching(&confirm_id) {
-        let preferred_pid = state.session.approvals.peek_target_pid(&confirm_id);
-        refocus_before_approved_command(preferred_pid).await;
-    }
+    // Take the approval out of Session BEFORE refocus sleep so concurrent status refreshes
+    // never read a stale `pending_approval` and flicker the confirmation card.
+    let had_matching = res && state.session.approvals.has_matching(&confirm_id);
+    let resolve_res = if had_matching {
+        match state.session.take_approval_for_resolution(&confirm_id).await {
+            Ok(taken) => {
+                let preferred_pid = taken.0.target_pid;
+                refocus_before_approved_command(preferred_pid).await;
+                state.session.finish_approval_resolution(&confirm_id, taken, res).await
+            }
+            Err(e) => Err(e),
+        }
+    } else {
+        state.session.resolve_approval(&confirm_id, res).await
+    };
     // Execute/deny pending command if one is queued under this confirm_id (ignore sample previews).
-    match state.session.resolve_approval(&confirm_id, res).await {
+    match resolve_res {
         Ok(rec) => {
             let summary = safe_command_summary(&rec.command);
             let visual = if rec.executed {
@@ -2338,7 +2474,7 @@ async fn overlay_reply_confirm(
             state.overlay.set_state(visual, Some(summary));
             Ok(ConfirmReplyOutcome { approved: res, executed: rec.executed, preview: false })
         }
-        Err(err) if err == "no pending approval" => {
+        Err(err) if err == "no pending approval" && !had_matching => {
             state.overlay.set_state(
                 if res { BuddyVisualState::Done } else { BuddyVisualState::Idle },
                 Some(if res { "Preview approved".into() } else { "Cancelled".into() }),
@@ -2362,12 +2498,13 @@ fn get_voice_status(
 }
 
 #[tauri::command]
-fn set_stt_config(
+async fn set_stt_config(
     window: WebviewWindow,
     state: State<'_, AppState>,
     input: SttConfigInput,
 ) -> Result<VoiceStatus, String> {
     require_window(&window, "main")?;
+    let _settings_guard = state.settings_write_mu.lock().await;
     if !state.settings.lock().providers.is_empty() {
         return Err("Model Hub profiles are active; edit STT route in Model Hub".to_string());
     }
@@ -2375,12 +2512,24 @@ fn set_stt_config(
         model: input.model.trim().to_string(),
         base_url: input.base_url.clone().filter(|s| !s.trim().is_empty()),
     };
-    let status = state.voice.set_stt_config(input)?;
-    {
-        let mut s = state.settings.lock();
-        s.stt = Some(persisted);
-        let _ = storage::save_settings(&s);
-    }
+    let voice = state.voice.clone();
+    let status = tokio::task::spawn_blocking(move || voice.set_stt_config(input))
+        .await
+        .map_err(|e| e.to_string())??;
+    let snap = {
+        let s = state.settings.lock();
+        if !s.providers.is_empty() {
+            return Err("Model Hub profiles are active; edit STT route in Model Hub".to_string());
+        }
+        let mut next = s.clone();
+        next.stt = Some(persisted);
+        next
+    };
+    let snap_to_save = snap.clone();
+    tokio::task::spawn_blocking(move || storage::save_settings(&snap_to_save))
+        .await
+        .map_err(|e| format!("save_settings task failed: {e}"))??;
+    *state.settings.lock() = snap;
     Ok(status)
 }
 
@@ -2581,7 +2730,7 @@ fn cancel_active_task(
 }
 
 #[tauri::command]
-fn voice_speak(
+async fn voice_speak(
     window: WebviewWindow,
     state: State<'_, AppState>,
     text: String,
@@ -2591,7 +2740,13 @@ fn voice_speak(
         return Err("kill switch active".to_string());
     }
     let my_tts_epoch = state.voice.tts_epoch();
-    state.voice.speak_with_locale_if_current(&text, Some(state.session.locale()), my_tts_epoch)?;
+    let locale = state.session.locale();
+    let voice = state.voice.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        voice.speak_with_locale_if_current(&text, Some(locale), my_tts_epoch)
+    })
+    .await
+    .map_err(|e| format!("voice_speak task failed: {e}"))??;
     Ok(())
 }
 
@@ -2623,12 +2778,13 @@ fn get_live_status(
 }
 
 #[tauri::command]
-fn set_live_config(
+async fn set_live_config(
     window: WebviewWindow,
     state: State<'_, AppState>,
     input: LiveConfigInput,
 ) -> Result<LiveUiStatus, String> {
     require_window(&window, "main")?;
+    let _settings_guard = state.settings_write_mu.lock().await;
     if !state.settings.lock().providers.is_empty() {
         return Err("Model Hub profiles are active; edit Live route in Model Hub".to_string());
     }
@@ -2638,12 +2794,24 @@ fn set_live_config(
         url: input.url.clone().filter(|s| !s.trim().is_empty()),
         voice: input.voice.clone().filter(|s| !s.trim().is_empty()),
     };
-    let status = state.live.set_config(input)?;
-    {
-        let mut s = state.settings.lock();
-        s.live = Some(persisted);
-        let _ = storage::save_settings(&s);
-    }
+    let live = state.live.clone();
+    let status = tokio::task::spawn_blocking(move || live.set_config(input))
+        .await
+        .map_err(|e| e.to_string())??;
+    let snap = {
+        let s = state.settings.lock();
+        if !s.providers.is_empty() {
+            return Err("Model Hub profiles are active; edit Live route in Model Hub".to_string());
+        }
+        let mut next = s.clone();
+        next.live = Some(persisted);
+        next
+    };
+    let snap_to_save = snap.clone();
+    tokio::task::spawn_blocking(move || storage::save_settings(&snap_to_save))
+        .await
+        .map_err(|e| format!("save_settings task failed: {e}"))??;
+    *state.settings.lock() = snap;
     Ok(status)
 }
 
@@ -3294,13 +3462,17 @@ fn get_assistant_preferences(
 }
 
 #[tauri::command]
-fn set_assistant_preferences(
+async fn set_assistant_preferences(
     window: WebviewWindow,
     state: State<'_, AppState>,
     prefs: AssistantPreferences,
 ) -> Result<AssistantPreferences, String> {
     require_window(&window, "main")?;
-    let normalized_trigger = normalize_bare_modifier_tag(&prefs.bare_modifier_summon)?;
+    let _settings_guard = state.settings_write_mu.lock().await;
+    let requested_trigger = normalize_bare_modifier_tag(&prefs.bare_modifier_summon)?;
+    // Non-macOS hooks do not implement bare-modifier double-tap summon; keep state truthful.
+    let normalized_trigger =
+        if cfg!(target_os = "macos") { requested_trigger } else { "off".to_string() };
     let clean_instructions =
         dive_runtime::session::sanitize_custom_instructions(&prefs.custom_instructions)?;
     let (prev_model_speed, next) = {
@@ -3321,7 +3493,10 @@ fn set_assistant_preferences(
         None
     };
     // Persist BEFORE mutating in-memory/live state so disk errors never split-brain runtime state.
-    storage::save_settings(&next)?;
+    let next_to_save = next.clone();
+    tauri::async_runtime::spawn_blocking(move || storage::save_settings(&next_to_save))
+        .await
+        .map_err(|e| format!("save_settings task failed: {e}"))??;
     *state.settings.lock() = next;
     let _ = state.session.set_custom_instructions(&clean_instructions);
     state.overlay.set_cursor_speed(prefs.cursor_speed.multiplier());
@@ -3411,12 +3586,12 @@ pub fn run() {
     let pointer_sync_enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let pointer_session_slot: Arc<std::sync::OnceLock<Arc<Session>>> =
         Arc::new(std::sync::OnceLock::new());
-    #[cfg(target_os = "macos")]
-    let (backends, secure_rects) = {
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    let shared_pointer_observer: dive_action::PointerObserver = {
         let obs_overlay = overlay.clone();
         let obs_enabled = pointer_sync_enabled.clone();
         let obs_session = pointer_session_slot.clone();
-        let obs: dive_macos::PointerObserver = Arc::new(move |pt, kind| {
+        Arc::new(move |pt, kind| {
             if !obs_enabled.load(std::sync::atomic::Ordering::Acquire) {
                 return true;
             }
@@ -3426,54 +3601,47 @@ pub fn run() {
                 return false;
             }
             match kind {
-                dive_macos::PointerObservation::Move => {
+                dive_action::PointerObservation::Move => {
                     obs_overlay.sync_pointer_global(pt, false);
                 }
-                dive_macos::PointerObservation::ClickDown => {
+                dive_action::PointerObservation::ClickDown => {
                     obs_overlay.sync_pointer_global(pt, true);
                 }
-                dive_macos::PointerObservation::Scroll { dx_lines, dy_lines } => {
+                dive_action::PointerObservation::Scroll { dx_lines, dy_lines } => {
                     obs_overlay.trigger_scroll_global(pt, f64::from(dx_lines), f64::from(dy_lines));
                 }
             }
             true
-        });
-        dive_macos::mac_backends_with_hooks(
-            Some(obs),
-            Some({
-                let abort_session = pointer_session_slot.clone();
-                Arc::new(move || {
-                    abort_session
-                        .get()
-                        .is_some_and(|sess| sess.kill_switch.is_killed() || sess.is_interrupted())
-                })
-            }),
-        )
+        })
     };
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    let shared_abort_fn: Arc<dyn Fn() -> bool + Send + Sync> = {
+        let abort_session = pointer_session_slot.clone();
+        Arc::new(move || {
+            abort_session
+                .get()
+                .is_some_and(|sess| sess.kill_switch.is_killed() || sess.is_interrupted())
+        })
+    };
+    #[cfg(target_os = "macos")]
+    let (backends, secure_rects) =
+        dive_macos::mac_backends_with_hooks(Some(shared_pointer_observer), Some(shared_abort_fn));
     #[cfg(target_os = "windows")]
     let win_hook_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
     #[cfg(target_os = "windows")]
-    let (backends, secure_rects) = {
-        let abort_session = pointer_session_slot.clone();
-        let abort_fn: dive_windows::AbortCheck = Arc::new(move || {
-            abort_session
-                .get()
-                .is_some_and(|sess| sess.kill_switch.is_killed() || sess.is_interrupted())
-        });
-        dive_windows::windows_backends_with_abort(win_hook_active.clone(), Some(abort_fn))
-    };
+    let (backends, secure_rects) = dive_windows::windows_backends_with_hooks(
+        win_hook_active.clone(),
+        Some(shared_abort_fn),
+        Some(shared_pointer_observer),
+    );
     #[cfg(target_os = "linux")]
     let linux_hook_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
     #[cfg(target_os = "linux")]
-    let (backends, secure_rects) = {
-        let abort_session = pointer_session_slot.clone();
-        let abort_fn: dive_linux::AbortCheck = Arc::new(move || {
-            abort_session
-                .get()
-                .is_some_and(|sess| sess.kill_switch.is_killed() || sess.is_interrupted())
-        });
-        dive_linux::linux_backends_with_abort(linux_hook_active.clone(), Some(abort_fn))
-    };
+    let (backends, secure_rects) = dive_linux::linux_backends_with_hooks(
+        linux_hook_active.clone(),
+        Some(shared_abort_fn),
+        Some(shared_pointer_observer),
+    );
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     let (backends, secure_rects) = (dive_action::fake_backends(), Arc::new(Mutex::new(Vec::new())));
 
@@ -3615,6 +3783,8 @@ pub fn run() {
             live: live.clone(),
             servers,
             settings: Mutex::new(persisted),
+            settings_write_mu: Arc::new(tokio::sync::Mutex::new(())),
+            target_write_mu: Arc::new(tokio::sync::Mutex::new(())),
             discovery_cache: Mutex::new(storage::load_discovery_cache()),
             talk: talk.clone(),
             input_arbiter,
@@ -3661,75 +3831,82 @@ pub fn run() {
             *app.state::<AppState>().active_hotkeys.lock() = effective_hk;
             *app.state::<AppState>().hotkeys.lock() = hk;
 
+            // Unified platform-agnostic interrupt callback used by macOS CGEventTap,
+            // Windows LL hooks, and Linux XInput2 takeover monitors.
+            let build_interrupt_callback =
+                || -> Arc<dyn Fn(dive_safety::InterruptAction) + Send + Sync> {
+                    let sess = session.clone();
+                    let ov = overlay.clone();
+                    let h2 = handle.clone();
+                    let talk_tap = talk.clone();
+                    let voice_tap = voice.clone();
+                    let live_tap = live.clone();
+                    let arbiter_tap = app.state::<AppState>().input_arbiter.clone();
+                    Arc::new(move |action| match action {
+                        dive_safety::InterruptAction::KillAll => {
+                            // Trip kill switch, cancel talk epoch, and stop live/voice/inputs
+                            // IMMEDIATELY off the hook-dispatch thread so a hung main thread
+                            // cannot delay emergency stop, arbiter clearing, or audit logging.
+                            sess.emergency_stop_sync("Esc pressed twice");
+                            sess.governance.clear_queued_tasks();
+                            let through_epoch = talk_tap.force_clear();
+                            live_tap.stop_sync();
+                            voice_tap.stop_all();
+                            ov.cancel_confirm("Emergency stop (Esc ×2)");
+                            ov.clear_annotations();
+                            ov.clear_interactive_rects();
+                            ov.clear_chord_toast();
+                            ov.clear_subtitle();
+                            arbiter_tap.set_approval_ui_rects(Vec::new());
+                            ov.set_state(
+                                BuddyVisualState::Error,
+                                Some("Emergency stop (Esc ×2)".into()),
+                            );
+                            let sess_audit = sess.clone();
+                            tauri::async_runtime::spawn(async move {
+                                sess_audit.record_emergency_stop_audit("Esc pressed twice").await;
+                            });
+                            let h3 = h2.clone();
+                            let _ = h2.run_on_main_thread(move || {
+                                let _ = h3.emit_to(
+                                    "main",
+                                    "voice://ui-cancelled",
+                                    through_epoch.to_string(),
+                                );
+                                let _ = h3.emit_to(
+                                    "main",
+                                    "voice://partial",
+                                    serde_json::json!({ "source": "clear", "token": "", "text": "" }),
+                                );
+                                emit_session_progress(&h3, 0, "", "done", &[]);
+                                reset_click_through(&h3);
+                            });
+                        }
+                        dive_safety::InterruptAction::Interrupt => {
+                            sess.trigger_user_takeover();
+                            let ov2 = ov.clone();
+                            let h3 = h2.clone();
+                            let _ = h2.run_on_main_thread(move || {
+                                ov2.cancel_confirm("User took over");
+                                ov2.set_state(
+                                    BuddyVisualState::WaitingForUser,
+                                    Some("Paused — user took over".into()),
+                                );
+                                reset_click_through(&h3);
+                                let _ = tauri::Emitter::emit(&h3, "session://takeover", true);
+                            });
+                        }
+                        dive_safety::InterruptAction::Ignore => {}
+                    })
+                };
+
             // Start system-wide listen-only CGEventTap if Input Monitoring is granted.
             // Dispatch actions asynchronously to avoid deadlocking the CGEventTap thread.
             #[cfg(target_os = "macos")]
             {
                 let arbiter = app.state::<AppState>().input_arbiter.clone();
                 let agent_busy = session.agent_busy.clone();
-                let sess = session.clone();
-                let ov = overlay.clone();
-                let h2 = handle.clone();
-                let talk_tap = talk.clone();
-                let voice_tap = voice.clone();
-                let live_tap = live.clone();
-                let cb: dive_macos::TapCallback = Arc::new(move |action| match action {
-                    dive_safety::InterruptAction::KillAll => {
-                        // Actions arrive on `matedive-event-tap-dispatch` (never the HID tap
-                        // callback thread). Trip kill switch, cancel talk epoch, and stop
-                        // live/voice/inputs IMMEDIATELY so a hung main thread cannot delay stop.
-                        sess.emergency_stop_sync("Esc pressed twice");
-                        sess.governance.clear_queued_tasks();
-                        let through_epoch = talk_tap.force_clear();
-                        live_tap.stop_sync();
-                        voice_tap.stop_all();
-                        let h3 = h2.clone();
-                        let sess2 = sess.clone();
-                        let _ = h2.run_on_main_thread(move || {
-                            let st = h3.state::<AppState>();
-                            st.overlay.cancel_confirm("Emergency stop (Esc ×2)");
-                            st.overlay.clear_annotations();
-                            st.overlay.clear_interactive_rects();
-                            st.overlay.clear_chord_toast();
-                            st.overlay.clear_subtitle();
-                            st.input_arbiter.set_approval_ui_rects(Vec::new());
-                            st.overlay.set_state(
-                                BuddyVisualState::Error,
-                                Some("Emergency stop (Esc ×2)".into()),
-                            );
-                            let _ = h3.emit_to(
-                                "main",
-                                "voice://ui-cancelled",
-                                through_epoch.to_string(),
-                            );
-                            let _ = h3.emit_to(
-                                "main",
-                                "voice://partial",
-                                serde_json::json!({ "source": "clear", "token": "", "text": "" }),
-                            );
-                            emit_session_progress(&h3, 0, "", "done", &[]);
-                            reset_click_through(&h3);
-                            tauri::async_runtime::spawn(async move {
-                                sess2.record_emergency_stop_audit("Esc pressed twice").await;
-                            });
-                        });
-                    }
-                    dive_safety::InterruptAction::Interrupt => {
-                        sess.trigger_user_takeover();
-                        let ov2 = ov.clone();
-                        let h3 = h2.clone();
-                        let _ = h2.run_on_main_thread(move || {
-                            ov2.cancel_confirm("User took over");
-                            ov2.set_state(
-                                BuddyVisualState::WaitingForUser,
-                                Some("Paused — user took over".into()),
-                            );
-                            reset_click_through(&h3);
-                            let _ = tauri::Emitter::emit(&h3, "session://takeover", true);
-                        });
-                    }
-                    dive_safety::InterruptAction::Ignore => {}
-                });
+                let cb: dive_macos::TapCallback = build_interrupt_callback();
                 let summon_app = handle.clone();
                 let on_summon: dive_macos::SummonCallback = Arc::new(move || {
                     let h = summon_app.clone();
@@ -3759,60 +3936,7 @@ pub fn run() {
                     }
                 }
                 let agent_busy = session.agent_busy.clone();
-                let sess = session.clone();
-                let ov = overlay.clone();
-                let h2 = handle.clone();
-                let talk_tap = talk.clone();
-                let voice_tap = voice.clone();
-                let cb: dive_windows::WindowsHookCallback = Arc::new(move |action| match action {
-                    dive_safety::InterruptAction::KillAll => {
-                        sess.emergency_stop_sync("Esc pressed twice");
-                        sess.governance.clear_queued_tasks();
-                        let through_epoch = talk_tap.force_clear();
-                        voice_tap.stop_all();
-                        let h3 = h2.clone();
-                        let sess2 = sess.clone();
-                        let _ = h2.run_on_main_thread(move || {
-                            let st = h3.state::<AppState>();
-                            st.live.stop_sync();
-                            st.overlay.cancel_confirm("Emergency stop (Esc ×2)");
-                            st.overlay.clear_annotations();
-                            st.overlay.set_state(
-                                BuddyVisualState::Error,
-                                Some("Emergency stop (Esc ×2)".into()),
-                            );
-                            let _ = h3.emit_to(
-                                "main",
-                                "voice://ui-cancelled",
-                                through_epoch.to_string(),
-                            );
-                            let _ = h3.emit_to(
-                                "main",
-                                "voice://partial",
-                                serde_json::json!({ "source": "clear", "token": "", "text": "" }),
-                            );
-                            reset_click_through(&h3);
-                            tauri::async_runtime::spawn(async move {
-                                sess2.record_emergency_stop_audit("Esc pressed twice").await;
-                            });
-                        });
-                    }
-                    dive_safety::InterruptAction::Interrupt => {
-                        sess.trigger_user_takeover();
-                        let ov2 = ov.clone();
-                        let h3 = h2.clone();
-                        let _ = h2.run_on_main_thread(move || {
-                            ov2.cancel_confirm("User took over");
-                            ov2.set_state(
-                                BuddyVisualState::WaitingForUser,
-                                Some("Paused — user took over".into()),
-                            );
-                            reset_click_through(&h3);
-                            let _ = tauri::Emitter::emit(&h3, "session://takeover", true);
-                        });
-                    }
-                    dive_safety::InterruptAction::Ignore => {}
-                });
+                let cb: dive_windows::WindowsHookCallback = build_interrupt_callback();
                 let arbiter = app.state::<AppState>().input_arbiter.clone();
                 let flag = app.state::<AppState>().win_hook_active.clone();
                 match dive_windows::WindowsInputHookHandle::start(arbiter, agent_busy, flag, cb) {
@@ -3826,67 +3950,7 @@ pub fn run() {
                     == dive_linux::DisplayServer::X11
                 {
                     let agent_busy = session.agent_busy.clone();
-                    let sess = session.clone();
-                    let ov = overlay.clone();
-                    let h2 = handle.clone();
-                    let talk_tap = talk.clone();
-                    let voice_tap = voice.clone();
-                    let cb: dive_linux::LinuxTakeoverCallback =
-                        Arc::new(move |action| match action {
-                            dive_safety::InterruptAction::KillAll => {
-                                sess.emergency_stop_sync("Esc pressed twice");
-                                sess.governance.clear_queued_tasks();
-                                let through_epoch = talk_tap.force_clear();
-                                voice_tap.stop_all();
-                                let h3 = h2.clone();
-                                let sess2 = sess.clone();
-                                let _ = h2.run_on_main_thread(move || {
-                                    let st = h3.state::<AppState>();
-                                    st.live.stop_sync();
-                                    st.overlay.cancel_confirm("Emergency stop (Esc ×2)");
-                                    st.overlay.clear_annotations();
-                                    st.overlay.set_state(
-                                        BuddyVisualState::Error,
-                                        Some("Emergency stop (Esc ×2)".into()),
-                                    );
-                                    let _ = h3.emit_to(
-                                        "main",
-                                        "voice://ui-cancelled",
-                                        through_epoch.to_string(),
-                                    );
-                                    let _ = h3.emit_to(
-                                        "main",
-                                        "voice://partial",
-                                        serde_json::json!({
-                                            "source": "clear",
-                                            "token": "",
-                                            "text": ""
-                                        }),
-                                    );
-                                    reset_click_through(&h3);
-                                    tauri::async_runtime::spawn(async move {
-                                        sess2
-                                            .record_emergency_stop_audit("Esc pressed twice")
-                                            .await;
-                                    });
-                                });
-                            }
-                            dive_safety::InterruptAction::Interrupt => {
-                                sess.trigger_user_takeover();
-                                let ov2 = ov.clone();
-                                let h3 = h2.clone();
-                                let _ = h2.run_on_main_thread(move || {
-                                    ov2.cancel_confirm("User took over");
-                                    ov2.set_state(
-                                        BuddyVisualState::WaitingForUser,
-                                        Some("Paused — user took over".into()),
-                                    );
-                                    reset_click_through(&h3);
-                                    let _ = tauri::Emitter::emit(&h3, "session://takeover", true);
-                                });
-                            }
-                            dive_safety::InterruptAction::Ignore => {}
-                        });
+                    let cb: dive_linux::LinuxTakeoverCallback = build_interrupt_callback();
                     let arbiter = app.state::<AppState>().input_arbiter.clone();
                     let flag = app.state::<AppState>().linux_hook_active.clone();
                     match dive_linux::XInput2TakeoverMonitor::start(arbiter, agent_busy, flag, cb) {

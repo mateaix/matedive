@@ -80,6 +80,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let mode_dry = MenuItem::with_id(app, "mode_dry", "Mode: Dry-run", true, None::<&str>)?;
     let mode_guide = MenuItem::with_id(app, "mode_guide", "Mode: Guide", true, None::<&str>)?;
     let mode_bg = MenuItem::with_id(app, "mode_bg", "Mode: Background", true, None::<&str>)?;
+    let mode_drive = MenuItem::with_id(app, "mode_drive", "Mode: Drive", true, None::<&str>)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
     let toggle_overlay =
         MenuItem::with_id(app, "toggle_overlay", "Toggle AI Cursor Overlay", true, None::<&str>)?;
@@ -100,6 +101,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             &mode_dry,
             &mode_guide,
             &mode_bg,
+            &mode_drive,
             &sep2,
             &toggle_overlay,
             &clear_ann,
@@ -131,17 +133,20 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             let state = app.state::<AppState>();
             match event.id.as_ref() {
                 "toggle_assistant" => toggle_assistant(app),
-                "mode_dry" | "mode_guide" | "mode_bg" => {
+                "mode_dry" | "mode_guide" | "mode_bg" | "mode_drive" => {
                     let target = match event.id.as_ref() {
                         "mode_dry" => Mode::DryRun,
                         "mode_guide" => Mode::Guide,
-                        _ => Mode::Background,
+                        "mode_bg" => Mode::Background,
+                        _ => Mode::Drive,
                     };
                     let session = state.session.clone();
                     let overlay = state.overlay.clone();
+                    let app_clone = app.clone();
                     tauri::async_runtime::spawn(async move {
                         if session.set_mode(target).await.is_ok() {
                             overlay.set_state(BuddyVisualState::Idle, None);
+                            let _ = app_clone.emit_to("main", "session://mode-changed", true);
                         }
                     });
                 }

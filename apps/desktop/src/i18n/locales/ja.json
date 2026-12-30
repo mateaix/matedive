@@ -441,5 +441,15 @@
   "voiceCall.muteMic": "マイクをミュート (Space)",
   "voiceCall.unmuteMic": "ミュート解除して再開 (Space)",
   "voiceCall.micMuted": "マイクミュート中 · オーブか Space で再開",
-  "voiceCall.micSilent": "マイク音声なし · 入力設定を確認"
+  "voiceCall.micSilent": "マイク音声なし · 入力設定を確認",
+  "progress.clicking": "クリック中…",
+  "progress.typing": "入力中…",
+  "progress.pressingKey": "ショートカット送信中…",
+  "progress.scrolling": "スクロール中…",
+  "progress.dragging": "ドラッグ中…",
+  "progress.opening": "開いています…",
+  "progress.waiting": "待機中…",
+  "progress.inspecting": "確認中…",
+  "confirm.shortcutHint": "⌘/Ctrl+Enter 承認 · Esc キャンセル",
+  "perms.searchWindow": "ウィンドウを絞り込む…"
 }

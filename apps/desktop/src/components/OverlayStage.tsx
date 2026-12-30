@@ -25,6 +25,8 @@ import {
   type ScreenMetrics,
 } from '../lib/overlayMath';
 
+const DIVE_MARK_PATH_2D = typeof Path2D !== 'undefined' ? new Path2D(DIVE_MARK_PATH) : null;
+
 const INITIAL_SNAPSHOT: OverlaySnapshot = {
   visible: true,
   spatial_active: false,
@@ -241,7 +243,7 @@ function drawDiveCursor(
   ctx.strokeStyle = '#071726';
   ctx.lineWidth = 3.5;
   ctx.lineJoin = 'round';
-  const mark = new Path2D(DIVE_MARK_PATH);
+  const mark = DIVE_MARK_PATH_2D ?? new Path2D(DIVE_MARK_PATH);
   ctx.stroke(mark);
   ctx.fill(mark);
   ctx.restore();
@@ -526,10 +528,19 @@ export function OverlayStage() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && snapRef.current.confirm && isTauriHost()) {
+      if (e.isComposing || e.keyCode === 229 || e.repeat) return;
+      const confirm = snapRef.current.confirm;
+      if (!confirm || !isTauriHost()) return;
+      if (e.key === 'Escape') {
         void invoke('overlay_reply_confirm', {
-          confirmId: snapRef.current.confirm.confirm_id,
+          confirmId: confirm.confirm_id,
           approved: false,
+        }).catch(() => undefined);
+      } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && confirm.settled) {
+        e.preventDefault();
+        void invoke('overlay_reply_confirm', {
+          confirmId: confirm.confirm_id,
+          approved: true,
         }).catch(() => undefined);
       }
     };
@@ -545,7 +556,7 @@ export function OverlayStage() {
     (snap.buddy.state === 'working' || snap.buddy.state === 'thinking') &&
     !confirm;
   const confirmKey = confirm
-    ? `${confirm.confirm_id}@${Math.round(snap.buddy.pos.x)},${Math.round(snap.buddy.pos.y)}`
+    ? `${confirm.confirm_id}@${Math.round(snap.buddy.pos.x / 4) * 4},${Math.round(snap.buddy.pos.y / 4) * 4}`
     : '';
   const interactiveKey = `${snap.visible ? 1 : 0}|${showStopPill ? 1 : 0}|${confirmKey}|${snap.annotations.map((a) => `${a.id}:${a.shape}:${Math.round(a.rect?.x ?? 0)},${Math.round(a.rect?.y ?? 0)}:${a.text ? 1 : 0}:${a.shape === 'step' ? (stepPopTransform(a.progress, reducedMotion).opacity > 0.05 ? 1 : 0) : 1}:${a.progress >= 1 ? 1 : 0}`).join(';')}`;
 

@@ -17,7 +17,16 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 pub const OVERLAY_EVENT: &str = "overlay://snapshot";
+pub const OVERLAY_HUD_STATE_EVENT: &str = "overlay://hud-state";
 const MAX_INTERACTIVE_RECTS: usize = 64;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OverlayHudState {
+    pub state: BuddyVisualState,
+    pub has_confirm: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mic_level: Option<f64>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OverlaySnapshot {
@@ -1156,6 +1165,33 @@ pub fn project_shot_draw_for_overlay(
 /// so Stop/Confirm/Dismiss pills remain clickable despite full-screen click-through.
 pub fn spawn_overlay_loop(app: AppHandle, controller: Arc<OverlayController>) {
     tauri::async_runtime::spawn(async move {
+        let mut last_hud_state: Option<(BuddyVisualState, bool)> = None;
+        let mut last_hud_mic_at = Instant::now() - Duration::from_secs(1);
+        let emit_hud = |snap: &OverlaySnapshot,
+                        last_state: &mut Option<(BuddyVisualState, bool)>,
+                        last_mic: &mut Instant| {
+            let key = (snap.buddy.state, snap.confirm.is_some());
+            let state_changed = *last_state != Some(key);
+            let now = Instant::now();
+            let mic_tick = snap.buddy.state == BuddyVisualState::Listening
+                && now.saturating_duration_since(*last_mic) >= Duration::from_millis(80);
+            if state_changed || mic_tick {
+                *last_state = Some(key);
+                if mic_tick || state_changed {
+                    *last_mic = now;
+                }
+                let payload = OverlayHudState {
+                    state: snap.buddy.state,
+                    has_confirm: snap.confirm.is_some(),
+                    mic_level: if snap.buddy.state == BuddyVisualState::Listening {
+                        Some(snap.buddy.mic_level)
+                    } else {
+                        None
+                    },
+                };
+                let _ = app.emit_to("main", OVERLAY_HUD_STATE_EVENT, &payload);
+            }
+        };
         loop {
             controller.wait_for_wake().await;
             let mut last = Instant::now();
@@ -1171,7 +1207,8 @@ pub fn spawn_overlay_loop(app: AppHandle, controller: Arc<OverlayController>) {
                 }
                 let mut emitted_this_tick = false;
                 if first_after_wake || should_emit {
-                    let _ = app.emit(OVERLAY_EVENT, &snap);
+                    let _ = app.emit_to("overlay", OVERLAY_EVENT, &snap);
+                    emit_hud(&snap, &mut last_hud_state, &mut last_hud_mic_at);
                     first_after_wake = false;
                     emitted_this_tick = true;
                 }
@@ -1219,8 +1256,13 @@ pub fn spawn_overlay_loop(app: AppHandle, controller: Arc<OverlayController>) {
                 {
                     if is_linux_x11() {
                         let ignore = if controller.has_interactive_rects() {
-                            !dive_linux::current_x11_cursor_pos_px()
-                                .is_some_and(|pt| controller.interactive_hit_test(pt))
+                            let pt = tauri::async_runtime::spawn_blocking(
+                                dive_linux::current_x11_cursor_pos_px,
+                            )
+                            .await
+                            .ok()
+                            .flatten();
+                            !pt.is_some_and(|p| controller.interactive_hit_test(p))
                         } else {
                             true
                         };
@@ -1247,7 +1289,8 @@ pub fn spawn_overlay_loop(app: AppHandle, controller: Arc<OverlayController>) {
                     }
                     if !has_content {
                         if !emitted_this_tick {
-                            let _ = app.emit(OVERLAY_EVENT, &snap);
+                            let _ = app.emit_to("overlay", OVERLAY_EVENT, &snap);
+                            emit_hud(&snap, &mut last_hud_state, &mut last_hud_mic_at);
                         }
                         // Give WKWebView ~2 frames to clear & shrink its Retina canvas before hiding.
                         tokio::time::sleep(Duration::from_millis(32)).await;

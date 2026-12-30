@@ -1,3 +1,4 @@
+import { useMemo, useState } from 'react';
 import { Eye } from 'lucide-react';
 import type { MacPermissions, ObserveSummary, TranslateFn, WindowInfo } from '../../lib/types';
 
@@ -24,6 +25,22 @@ export function PermissionsAndTargetPanel({
   onObserve,
   t,
 }: PermissionsAndTargetPanelProps) {
+  const [filter, setFilter] = useState('');
+  const showFilter = windows.length > 5;
+  const effectiveFilter = showFilter ? filter : '';
+  const filteredWindows = useMemo(() => {
+    const q = effectiveFilter.trim().toLowerCase();
+    if (!q) return windows;
+    return windows.filter(
+      (w) =>
+        `${w.pid}:${w.window_id}` === targetPid ||
+        w.owner_name.toLowerCase().includes(q) ||
+        (w.title?.toLowerCase().includes(q) ?? false),
+    );
+  }, [windows, effectiveFilter, targetPid]);
+  const targetMissing =
+    Boolean(targetPid) && !windows.some((w) => `${w.pid}:${w.window_id}` === targetPid);
+
   return (
     <section className="rounded-xl border border-slate-800/80 bg-slate-900/70 p-3 text-[11px]">
       <div className="mb-2 flex items-center justify-between">
@@ -58,6 +75,16 @@ export function PermissionsAndTargetPanel({
           </button>
         ))}
       </div>
+      {windows.length > 5 && (
+        <input
+          type="search"
+          value={filter}
+          onChange={(e) => setFilter(e.target.value)}
+          placeholder={t('perms.searchWindow')}
+          aria-label={t('perms.searchWindow')}
+          className="mt-2 w-full rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-[10px] text-slate-200 placeholder:text-slate-500"
+        />
+      )}
       <div className="mt-2 flex gap-1.5">
         <select
           value={targetPid}
@@ -66,12 +93,18 @@ export function PermissionsAndTargetPanel({
           className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-[10px] text-slate-200"
         >
           <option value="">{t('perms.fullScreen')}</option>
-          {windows.map((w) => (
-            <option key={w.window_id} value={String(w.pid)}>
-              {w.owner_name}
-              {w.title ? ` — ${w.title}` : ''}
-            </option>
-          ))}
+          {targetMissing && (
+            <option value={targetPid}>PID {targetPid.split(':')[0]}</option>
+          )}
+          {filteredWindows.map((w) => {
+            const optionVal = `${w.pid}:${w.window_id}`;
+            return (
+              <option key={optionVal} value={optionVal}>
+                {w.owner_name}
+                {w.title ? ` — ${w.title}` : ''}
+              </option>
+            );
+          })}
         </select>
         <button
           type="button"

@@ -1293,7 +1293,7 @@ impl Brain {
             && !self.session.kill_switch.is_killed()
             && !self.session.is_interrupted()
             && !self.session.steering.has_pending()
-            && self.session.observe_once(state.scope).is_ok()
+            && self.session.observe_once_async(state.scope).await.is_ok()
             && !self.session.kill_switch.is_killed()
             && !self.session.is_interrupted()
             && !self.session.steering.has_pending()
@@ -1353,7 +1353,7 @@ impl Brain {
             && !self.session.kill_switch.is_killed()
             && !self.session.is_interrupted()
             && !self.session.steering.has_pending()
-            && self.session.observe_once(state.scope).is_ok()
+            && self.session.observe_once_async(state.scope).await.is_ok()
             && self.session.mode() == Mode::Drive
             && !self.session.kill_switch.is_killed()
             && !self.session.is_interrupted()

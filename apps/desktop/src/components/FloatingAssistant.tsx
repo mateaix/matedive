@@ -554,6 +554,29 @@ export function FloatingAssistant() {
     }
   }, []);
 
+  const refreshCore = useCallback(async () => {
+    if (!isTauriHost()) return;
+    try {
+      const statusSeq = ++statusSeqRef.current;
+      const [s, vs, lv, tk] = await Promise.all([
+        invoke<RuntimeStatus>('get_runtime_status'),
+        invoke<VoiceStatus>('get_voice_status'),
+        invoke<LiveUiStatus>('get_live_status'),
+        invoke<TaskSummary[]>('get_session_tasks'),
+      ]);
+      if (statusSeq === statusSeqRef.current) {
+        statusRef.current = s;
+        setStatus(s);
+      }
+      setVoiceStatus(vs);
+      setLiveStatus(lv);
+      setTasks(tk.slice().reverse());
+      setAttached(true);
+    } catch {
+      setAttached(false);
+    }
+  }, []);
+
   const refreshMicrophone = useCallback(async () => {
     if (!isTauriHost()) return;
     try {
@@ -840,23 +863,24 @@ export function FloatingAssistant() {
     if (!isTauriHost()) return;
     let cancelled = false;
     let unlisten: (() => void) | undefined;
+    let unlistenMode: (() => void) | undefined;
     let unlistenTakeover: (() => void) | undefined;
     let unlistenProgress: (() => void) | undefined;
     let unlistenBlur: (() => void) | undefined;
     let prevHasConfirm = false;
-    void listen<{ buddy: { state: BuddyVisualState; mic_level?: number }; confirm: unknown }>(
-      'overlay://snapshot',
+    void listen<{ state: BuddyVisualState; has_confirm: boolean; mic_level?: number }>(
+      'overlay://hud-state',
       (ev) => {
         if (cancelled) return;
-        const next = ev.payload.buddy.state;
-        const nextLvl = ev.payload.buddy.mic_level;
+        const next = ev.payload.state;
+        const nextLvl = ev.payload.mic_level;
         if (next === 'listening' && typeof nextLvl === 'number' && Number.isFinite(nextLvl)) {
           setMicLevel(nextLvl);
         } else if (next !== 'listening') {
           setMicLevel(0);
         }
         const prev = prevVisualStateRef.current;
-        const hasConfirm = Boolean(ev.payload.confirm);
+        const hasConfirm = Boolean(ev.payload.has_confirm);
         const confirmCleared = prevHasConfirm && !hasConfirm;
         prevHasConfirm = hasConfirm;
         prevVisualStateRef.current = next;
@@ -870,17 +894,38 @@ export function FloatingAssistant() {
           (next === 'waiting-for-user' && prev !== 'waiting-for-user') ||
           (next === 'error' && prev !== 'error')
         ) {
-          void refresh();
+          const terminalOrConfirm =
+            confirmCleared ||
+            ((prev === 'working' || prev === 'listening') &&
+              (next === 'done' || next === 'error' || next === 'idle')) ||
+            next === 'error';
+          if (expandedRef.current && terminalOrConfirm) {
+            void refresh();
+          } else {
+            void refreshCore();
+          }
         }
       },
     ).then((fn) => {
       if (cancelled) fn();
       else unlisten = fn;
     });
+    void listen<boolean>('session://mode-changed', () => {
+      if (!cancelled) {
+        void refreshCore();
+      }
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenMode = fn;
+    });
     void listen<boolean>('session://takeover', () => {
       if (!cancelled) {
         setLiveProgress(null);
-        void refresh();
+        if (expandedRef.current) {
+          void refresh();
+        } else {
+          void refreshCore();
+        }
       }
     }).then((fn) => {
       if (cancelled) fn();
@@ -893,7 +938,7 @@ export function FloatingAssistant() {
       } else {
         setLiveProgress(ev.payload);
         if (ev.payload.phase === 'confirm') {
-          void refresh();
+          void refreshCore();
         }
       }
     }).then((fn) => {
@@ -939,11 +984,12 @@ export function FloatingAssistant() {
     return () => {
       cancelled = true;
       unlisten?.();
+      unlistenMode?.();
       unlistenTakeover?.();
       unlistenProgress?.();
       unlistenBlur?.();
     };
-  }, [refresh]);
+  }, [refresh, refreshCore]);
 
   const handleSaveLiveConfig = async () => {
     if (!isTauriHost() || saveLiveBusyRef.current) return;
@@ -2511,7 +2557,8 @@ export function FloatingAssistant() {
     setTargetPid(value);
     if (!isTauriHost()) return;
     try {
-      const pid = value ? Number(value) : null;
+      const pidPart = value.split(':')[0] ?? '';
+      const pid = pidPart ? Number(pidPart) : null;
       await invoke('set_target_window', { pid });
     } catch (err) {
       showError(err);
@@ -2745,7 +2792,12 @@ export function FloatingAssistant() {
         ? 'live'
         : 'none';
   const uiState = interactionState(attached, status, microphoneOn);
-  const targetLabel = windows.find((w) => String(w.pid) === targetPid)?.owner_name ?? t('deck.targetNone');
+  const targetLabel = targetPid
+    ? (windows.find(
+        (w) =>
+          `${w.pid}:${w.window_id}` === targetPid || String(w.pid) === (targetPid.split(':')[0] ?? ''),
+      )?.owner_name ?? t('deck.targetNone'))
+    : t('deck.targetNone');
 
   const currentModeDef = MODES.find((m) => m.id === (status?.mode ?? 'dry-run')) ?? MODES[0];
 
@@ -2842,7 +2894,13 @@ export function FloatingAssistant() {
         onCancelTask={() => void handleCancelTask()}
         onResetKill={() => void handleResetKill()}
         onRecenter={() => void handleRecenter()}
-        onToggleExpand={() => setExpanded((prev) => !prev)}
+        onToggleExpand={() =>
+          setExpanded((prev) => {
+            const next = !prev;
+            if (next) void refresh();
+            return next;
+          })
+        }
         t={t}
       />
 

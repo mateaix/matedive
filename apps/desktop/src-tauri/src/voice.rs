@@ -853,7 +853,11 @@ impl VoiceController {
                 let _ = flush_preroll;
                 #[cfg(target_os = "macos")]
                 if let (Some(speech), Some(pcm)) = (native_speech.as_ref(), forward_chunk) {
-                    speech.append_pcm16(&pcm);
+                    let speech_clone = speech.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        speech_clone.append_pcm16(&pcm);
+                    })
+                    .await;
                 }
                 #[cfg(not(target_os = "macos"))]
                 let _ = forward_chunk;
@@ -1158,7 +1162,11 @@ impl VoiceController {
                 speculative_hit: false,
             });
         }
-        let (trimmed_audio, vad_end_reason) = trim_silence_with_vad(&audio, DEFAULT_CAPTURE_RATE);
+        let (trimmed_audio, vad_end_reason) = tokio::task::spawn_blocking(move || {
+            trim_silence_with_vad(&audio, DEFAULT_CAPTURE_RATE)
+        })
+        .await
+        .map_err(|e| format!("VAD trim task failed: {e}"))?;
         let sent_ms =
             ((trimmed_audio.len() / 2) as u64 * 1000 / DEFAULT_CAPTURE_RATE as u64) as u32;
         let stt_opt = self.effective_http_stt();

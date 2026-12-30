@@ -202,6 +202,16 @@ pub fn linux_backends_with_abort(
     hook_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     should_abort: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
 ) -> (Backends, std::sync::Arc<parking_lot::Mutex<Vec<dive_protocol::Rect>>>) {
+    linux_backends_with_hooks(hook_active, should_abort, None)
+}
+
+/// Same as [`linux_backends_with_abort`], additionally wiring a live `PointerObserver`
+/// so the overlay AI cursor stays lockstep-aligned with X11 pointer events during Drive.
+pub fn linux_backends_with_hooks(
+    hook_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    should_abort: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    pointer_observer: Option<dive_action::PointerObserver>,
+) -> (Backends, std::sync::Arc<parking_lot::Mutex<Vec<dive_protocol::Rect>>>) {
     let secure_rects = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
     #[cfg(target_os = "linux")]
     {
@@ -211,15 +221,16 @@ pub fn linux_backends_with_abort(
                 let atspi = std::sync::Arc::new(crate::linux_atspi::LiveLinuxAccessibility::new(
                     secure_rects.clone(),
                 ));
-                crate::x11_backend::x11_backends_with_abort(
+                crate::x11_backend::x11_backends_with_hooks(
                     hook_active,
                     secure_rects.clone(),
                     Some(atspi),
                     should_abort,
+                    pointer_observer,
                 )
             }
             crate::session::DisplayServer::Wayland => {
-                let _ = should_abort;
+                let _ = (should_abort, pointer_observer);
                 let atspi = std::sync::Arc::new(crate::linux_atspi::LiveLinuxAccessibility::new(
                     secure_rects.clone(),
                 ));
@@ -230,7 +241,7 @@ pub fn linux_backends_with_abort(
                 )
             }
             crate::session::DisplayServer::Unknown => {
-                let _ = should_abort;
+                let _ = (should_abort, pointer_observer);
                 Backends {
                     capture: Box::new(LinuxCapture),
                     ax: Box::new(LinuxAccessibility),
@@ -243,7 +254,7 @@ pub fn linux_backends_with_abort(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (hook_active, should_abort);
+        let _ = (hook_active, should_abort, pointer_observer);
         (
             Backends {
                 capture: Box::new(LinuxCapture),

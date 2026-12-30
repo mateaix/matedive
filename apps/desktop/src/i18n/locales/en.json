@@ -441,5 +441,15 @@
   "voiceCall.muteMic": "Mute microphone (Space)",
   "voiceCall.unmuteMic": "Unmute microphone (Space)",
   "voiceCall.micMuted": "Mic muted · click orb or Space",
-  "voiceCall.micSilent": "No mic audio · check Sound Input"
+  "voiceCall.micSilent": "No mic audio · check Sound Input",
+  "progress.clicking": "Clicking…",
+  "progress.typing": "Typing…",
+  "progress.pressingKey": "Pressing shortcut…",
+  "progress.scrolling": "Scrolling…",
+  "progress.dragging": "Dragging…",
+  "progress.opening": "Opening…",
+  "progress.waiting": "Waiting…",
+  "progress.inspecting": "Inspecting…",
+  "confirm.shortcutHint": "⌘/Ctrl+Enter approve · Esc cancel",
+  "perms.searchWindow": "Filter windows…"
 }
