@@ -451,5 +451,15 @@
   "progress.waiting": "Esperando…",
   "progress.inspecting": "Inspeccionando…",
   "confirm.shortcutHint": "⌘/Ctrl+Enter aprobar · Esc cancelar",
-  "perms.searchWindow": "Filtrar ventanas…"
+  "perms.searchWindow": "Filtrar ventanas…",
+  "voiceCall.liveBadge": "En vivo",
+  "voiceCall.reconnecting": "Reconectando sesión en vivo…",
+  "ink.toggle": "Marcar región en pantalla",
+  "ink.activeBadge": "Trazo",
+  "ink.pen": "Lápiz",
+  "ink.box": "Marco",
+  "ink.clear": "Limpiar",
+  "ink.done": "Listo",
+  "ink.cancel": "Cancelar",
+  "ink.hint": "Rodea o encuadra lo que indicas · Esc cancelar"
 }

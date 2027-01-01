@@ -10,7 +10,10 @@ use image::RgbImage;
 const MAX_ANNOTATE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ANNOTATE_DIM: u32 = 8_192;
 const MAX_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
-const MAX_OVERLAY_COUNT: usize = 32;
+pub const MAX_OVERLAY_COUNT: usize = 32;
+pub const MAX_USER_STROKES: usize = 16;
+pub const MAX_POINTS_PER_STROKE: usize = 256;
+pub const USER_INK_ORANGE: [u8; 3] = [255, 92, 56];
 const CROSSHAIR_RED: [u8; 3] = [255, 36, 36];
 const HALO_WHITE: [u8; 3] = [255, 255, 255];
 const HALO_DARK: [u8; 3] = [18, 22, 30];
@@ -40,16 +43,24 @@ pub struct MirroredOverlay {
     pub keep: bool,
 }
 
+/// One user-drawn freehand stroke or box outline in normalized `[0.0, 1.0]` frame coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InkStroke {
+    pub points: Vec<(f64, f64)>,
+    pub color: [u8; 3],
+}
+
 /// Combined visual feedback rendered strictly onto the outbound model JPEG.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FrameFeedback {
     pub pointer: Option<PointerMarker>,
     pub overlays: Vec<MirroredOverlay>,
+    pub user_strokes: Vec<InkStroke>,
 }
 
 impl FrameFeedback {
     pub fn is_empty(&self) -> bool {
-        self.pointer.is_none() && self.overlays.is_empty()
+        self.pointer.is_none() && self.overlays.is_empty() && self.user_strokes.is_empty()
     }
 }
 
@@ -327,6 +338,40 @@ fn draw_line_overlay(
     }
 }
 
+fn draw_user_strokes(img: &mut RgbImage, strokes: &[InkStroke]) {
+    let iw = img.width();
+    let ih = img.height();
+    let flush = |img: &mut RgbImage, pts: &mut Vec<(i32, i32)>, color: [u8; 3]| {
+        if pts.is_empty() {
+            return;
+        }
+        if pts.len() == 1 {
+            let (x, y) = pts[0];
+            fill_disc(img, x, y, 4, HALO_DARK);
+            fill_disc(img, x, y, 3, color);
+        } else {
+            for pair in pts.windows(2) {
+                stroke_line(img, pair[0].0, pair[0].1, pair[1].0, pair[1].1, 3, HALO_DARK);
+            }
+            for pair in pts.windows(2) {
+                stroke_line(img, pair[0].0, pair[0].1, pair[1].0, pair[1].1, 2, color);
+            }
+        }
+        pts.clear();
+    };
+    for stroke in strokes.iter().take(MAX_USER_STROKES) {
+        let mut seg: Vec<(i32, i32)> = Vec::new();
+        for &(nx, ny) in stroke.points.iter().take(MAX_POINTS_PER_STROKE) {
+            if let (Some(vx), Some(vy)) = (valid_norm(nx), valid_norm(ny)) {
+                seg.push((to_px(vx, iw), to_px(vy, ih)));
+            } else {
+                flush(img, &mut seg, stroke.color);
+            }
+        }
+        flush(img, &mut seg, stroke.color);
+    }
+}
+
 fn draw_pointer_marker(img: &mut RgbImage, marker: PointerMarker) {
     let (Some(nx), Some(ny)) = (valid_norm(marker.x), valid_norm(marker.y)) else {
         return;
@@ -453,6 +498,10 @@ pub fn annotate_and_resize_jpeg_for_model(
         }
     }
 
+    if !feedback.user_strokes.is_empty() {
+        draw_user_strokes(&mut rgb, &feedback.user_strokes);
+    }
+
     if let Some(marker) = feedback.pointer {
         draw_pointer_marker(&mut rgb, marker);
     }
@@ -502,6 +551,7 @@ mod tests {
                     keep: false,
                 },
             ],
+            user_strokes: Vec::new(),
         };
 
         let annotated =
@@ -554,6 +604,7 @@ mod tests {
                     keep: false,
                 },
             ],
+            user_strokes: Vec::new(),
         };
         let out = annotate_jpeg_for_model(&base, &feedback, 78)
             .expect("must not panic on weird coords")
@@ -566,6 +617,7 @@ mod tests {
         let feedback = FrameFeedback {
             pointer: Some(PointerMarker { x: 0.5, y: 0.5, drag_from: None }),
             overlays: Vec::new(),
+            user_strokes: Vec::new(),
         };
         assert!(annotate_jpeg_for_model(b"invalid-jpeg-bytes", &feedback, 78).is_err());
     }
@@ -590,6 +642,7 @@ mod tests {
         let fb = FrameFeedback {
             pointer: Some(PointerMarker { x: 0.5, y: 0.5, drag_from: None }),
             overlays: Vec::new(),
+            user_strokes: Vec::new(),
         };
         let (both, bw, bh) =
             annotate_and_resize_jpeg_for_model(&base, &fb, Some(320), 72).unwrap().unwrap();
@@ -597,5 +650,33 @@ mod tests {
         let img = image::load_from_memory(&both).unwrap().into_rgb8();
         let center = img.get_pixel(160, 80);
         assert!(center[0] > 200 && center[1] < 90 && center[2] < 90, "center={center:?}");
+    }
+
+    #[test]
+    fn user_strokes_render_and_ignore_non_finite_safely() {
+        let base = solid_jpeg(320, 200, [240, 240, 240]);
+        let fb = FrameFeedback {
+            user_strokes: vec![
+                InkStroke { points: vec![(0.2, 0.5), (0.8, 0.5)], color: USER_INK_ORANGE },
+                InkStroke {
+                    points: vec![(f64::NAN, 0.2), (0.1, f64::INFINITY)],
+                    color: USER_INK_ORANGE,
+                },
+                InkStroke { points: vec![(0.5, 0.2)], color: USER_INK_ORANGE },
+            ],
+            ..FrameFeedback::default()
+        };
+        let out = annotate_jpeg_for_model(&base, &fb, 85).unwrap().expect("annotated bytes");
+        let img = image::load_from_memory(&out).unwrap().into_rgb8();
+        let line_px = img.get_pixel(160, 100);
+        assert!(
+            line_px[0] > 200 && line_px[1] < 130 && line_px[2] < 100,
+            "expected orange user stroke at center, got {line_px:?}"
+        );
+        let dot_px = img.get_pixel(160, 40);
+        assert!(
+            dot_px[0] > 200 && dot_px[1] < 130 && dot_px[2] < 100,
+            "expected orange single-point dot, got {dot_px:?}"
+        );
     }
 }

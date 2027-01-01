@@ -77,6 +77,12 @@ pub fn hide_assistant(app: &AppHandle) -> tauri::Result<()> {
     if let Some(state) = app.try_state::<AppState>() {
         state.input_arbiter.set_hud_bounds(None);
         state.input_arbiter.set_hud_focused(false);
+        if state.overlay.is_user_ink_mode() {
+            state.overlay.set_user_ink_mode(false);
+            crate::overlay::reset_click_through(app);
+            let _ =
+                app.emit_to("main", "overlay://ink-mode", serde_json::json!({ "active": false }));
+        }
         if !state.session.agent_busy.load(std::sync::atomic::Ordering::SeqCst) {
             state.overlay.dismiss_idle_cursor();
         }

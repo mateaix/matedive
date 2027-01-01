@@ -132,6 +132,7 @@ export interface OverlaySnapshot {
   chord_toast?: ChordToastSnapshot | null;
   subtitle?: SubtitleSnapshot | null;
   safe_insets?: SafeAreaInsets | null;
+  user_ink_mode?: boolean;
 }
 
 export function cubicEaseOut(t: number): number {

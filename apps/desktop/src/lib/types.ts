@@ -338,6 +338,8 @@ export interface LiveUiStatus {
   has_api_key: boolean;
   mic_streaming: boolean;
   video_streaming: boolean;
+  mic_muted?: boolean;
+  speaker_muted?: boolean;
   usage: LiveUsage;
   stats?: LiveStreamStats;
   last_error: string | null;

@@ -136,3 +136,43 @@ export function shouldAutoResumeVoiceCall(
   }
   return 'resume';
 }
+
+export function isLoopbackWsUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') return false;
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+    if (host === 'localhost' || host === '::1' || host === '[::1]') return true;
+    const v4 = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+    if (v4) {
+      return Number(v4[1]) <= 255 && Number(v4[2]) <= 255 && Number(v4[3]) <= 255;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Decides whether clicking the unified HUD Voice Orb should launch full-duplex
+ * Channel 2 Live (OpenAI Realtime / Gemini Live) or fall back to local VAD+STT+TTS.
+ */
+export function shouldUseLiveForVoiceCall(
+  liveStatus: { model?: string; url?: string; has_api_key?: boolean } | null | undefined,
+  keepLocal: boolean,
+): boolean {
+  if (!liveStatus) return false;
+  const model = (liveStatus.model ?? '').trim();
+  const url = (liveStatus.url ?? '').trim();
+  if (!model || !url) return false;
+  const loopback = isLoopbackWsUrl(url);
+  if (keepLocal && !loopback) return false;
+  if (!liveStatus.has_api_key && !loopback) return false;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') return false;
+  } catch {
+    return false;
+  }
+  return true;
+}

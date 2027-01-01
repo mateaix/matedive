@@ -619,8 +619,20 @@ async fn set_target_window(
     state.secure_rects.lock().clear();
     state.session.clear_paused_prompt();
     state.overlay.cancel_confirm("Target window changed");
+    let scope_changed = *state.target_scope.lock() != scope;
     *state.target_scope.lock() = scope;
     state.session.set_scope(scope);
+    if scope_changed {
+        let app = window.app_handle();
+        if state.overlay.is_user_ink_mode() {
+            state.overlay.set_user_ink_mode(false);
+            overlay::reset_click_through(app);
+            let _ =
+                app.emit_to("main", "overlay://ink-mode", serde_json::json!({ "active": false }));
+        }
+        let _ = app.emit_to("overlay", "overlay://ink-cleared", true);
+        let _ = app.emit_to("main", "overlay://ink-committed", serde_json::json!({ "count": 0 }));
+    }
     if let CaptureScope::Private(binding) = scope {
         let target_pid = binding.pid;
         let disp_opt = tauri::async_runtime::spawn_blocking(move || {
@@ -806,6 +818,7 @@ pub fn emergency_stop(app: &AppHandle, reason: &str) {
     state.session.governance.clear_queued_tasks();
     state.live.stop_sync();
     state.voice.stop_all();
+    state.overlay.set_user_ink_mode(false);
     state.overlay.cancel_confirm("Emergency stop");
     state.overlay.clear_annotations();
     state.overlay.clear_interactive_rects();
@@ -813,6 +826,9 @@ pub fn emergency_stop(app: &AppHandle, reason: &str) {
     state.overlay.clear_subtitle();
     state.input_arbiter.set_approval_ui_rects(Vec::new());
     state.overlay.set_state(BuddyVisualState::Error, Some("Emergency stop".into()));
+    let _ = app.emit_to("overlay", "overlay://ink-cleared", true);
+    let _ = app.emit_to("main", "overlay://ink-mode", serde_json::json!({ "active": false }));
+    let _ = app.emit_to("main", "overlay://ink-committed", serde_json::json!({ "count": 0 }));
     let _ = app.emit_to("main", "voice://ui-cancelled", through_epoch.to_string());
     let _ = app.emit_to(
         "main",
@@ -1727,6 +1743,14 @@ async fn run_agent_prompt(
     };
     if !matches!(rep.status, RunStatus::Stopped) || !state.session.is_interrupted() {
         state.session.clear_paused_prompt();
+    }
+    if state.session.peek_user_ink().is_none() {
+        let _ = window.app_handle().emit_to("overlay", "overlay://ink-cleared", true);
+        let _ = window.app_handle().emit_to(
+            "main",
+            "overlay://ink-committed",
+            serde_json::json!({ "count": 0 }),
+        );
     }
     if let Some((cmd, reason)) = rep.pending_confirm {
         queue_overlay_confirm(&state, cmd, reason);
@@ -2889,10 +2913,155 @@ async fn live_start(
             Arc::new(dive_model::LocalDecider),
             state.provider.clone(),
             state.secure_rects.clone(),
+            state.input_arbiter.clone(),
             speak_audio,
             send_screen,
         )
         .await
+}
+
+#[tauri::command]
+fn live_set_mic_muted(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    muted: bool,
+) -> Result<LiveUiStatus, String> {
+    require_window(&window, "main")?;
+    Ok(state.live.set_mic_muted(&app, muted))
+}
+
+#[tauri::command]
+fn live_set_speaker_muted(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    muted: bool,
+) -> Result<LiveUiStatus, String> {
+    require_window(&window, "main")?;
+    Ok(state.live.set_speaker_muted(&app, muted))
+}
+
+fn require_main_or_overlay(win: &WebviewWindow) -> Result<(), String> {
+    if !matches!(win.label(), "main" | "overlay") {
+        return Err("command restricted to `main` or `overlay` window".to_string());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_user_ink_mode(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    require_main_or_overlay(&window)?;
+    if enabled && state.session.kill_switch.is_killed() {
+        return Err("kill switch active".to_string());
+    }
+    if enabled {
+        let disp = state.overlay.active_display();
+        overlay::sync_overlay_display(&app, &state.overlay, disp);
+    }
+    state.overlay.set_user_ink_mode(enabled);
+    state.overlay.set_ignore_cursor_state(!enabled);
+    if enabled {
+        overlay::sync_overlay_window_visibility(&app, &state.overlay, true);
+    }
+    let app_clone = app.clone();
+    let ctrl = state.overlay.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(ov_win) = app_clone.get_webview_window("overlay") {
+            let ignore = ctrl.is_ignoring_cursor();
+            let _ = ov_win.set_ignore_cursor_events(ignore);
+            if !ignore && ctrl.is_user_ink_mode() {
+                let _ = ov_win.set_focus();
+            }
+        }
+    });
+    let _ = app.emit_to("main", "overlay://ink-mode", serde_json::json!({ "active": enabled }));
+    Ok(enabled)
+}
+
+#[tauri::command]
+fn commit_user_ink(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    strokes: Vec<dive_runtime::UserInkStroke>,
+) -> Result<usize, String> {
+    require_main_or_overlay(&window)?;
+    if state.session.kill_switch.is_killed() {
+        state.overlay.set_user_ink_mode(false);
+        reset_click_through(&app);
+        let _ = app.emit_to("main", "overlay://ink-mode", serde_json::json!({ "active": false }));
+        return Err("kill switch active".to_string());
+    }
+    let display = state.overlay.active_display();
+    let min_gx = display.origin.x;
+    let max_gx = display.origin.x + display.width_pt.max(0.0);
+    let min_gy = display.origin.y;
+    let max_gy = display.origin.y + display.height_pt.max(0.0);
+    let mut global_strokes = Vec::with_capacity(strokes.len().min(dive_capture::MAX_USER_STROKES));
+    let mut bounds = Vec::new();
+    for s in strokes.into_iter().take(dive_capture::MAX_USER_STROKES) {
+        let mut pts = Vec::with_capacity(s.points.len().min(dive_capture::MAX_POINTS_PER_STROKE));
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for p in s.points.into_iter().take(dive_capture::MAX_POINTS_PER_STROKE) {
+            if !p.x.is_finite() || !p.y.is_finite() {
+                continue;
+            }
+            let raw_gp = overlay::local_pt_to_global(&display, p);
+            let gp = Point::new(raw_gp.x.clamp(min_gx, max_gx), raw_gp.y.clamp(min_gy, max_gy));
+            min_x = min_x.min(gp.x);
+            min_y = min_y.min(gp.y);
+            max_x = max_x.max(gp.x);
+            max_y = max_y.max(gp.y);
+            pts.push(gp);
+        }
+        if pts.is_empty() {
+            continue;
+        }
+        let raw_w = (max_x - min_x).max(0.0);
+        let raw_h = (max_y - min_y).max(0.0);
+        let w = raw_w.max(24.0);
+        let h = raw_h.max(24.0);
+        let bx = if raw_w < 24.0 { min_x - (24.0 - raw_w) / 2.0 } else { min_x };
+        let by = if raw_h < 24.0 { min_y - (24.0 - raw_h) / 2.0 } else { min_y };
+        bounds.push(Rect::new(bx, by, w, h));
+        global_strokes
+            .push(dive_runtime::UserInkStroke { points: pts, color: validate_color(s.color) });
+    }
+    let count = state.session.set_user_ink(if global_strokes.is_empty() {
+        None
+    } else {
+        Some(dive_runtime::UserInkRegion { strokes: global_strokes, bounds, display })
+    })?;
+    state.overlay.set_user_ink_mode(false);
+    reset_click_through(&app);
+    let _ = app.emit_to("main", "overlay://ink-mode", serde_json::json!({ "active": false }));
+    let _ = app.emit_to("main", "overlay://ink-committed", serde_json::json!({ "count": count }));
+    Ok(count)
+}
+
+#[tauri::command]
+fn clear_user_ink(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    require_main_or_overlay(&window)?;
+    state.session.clear_user_ink();
+    state.overlay.set_user_ink_mode(false);
+    reset_click_through(&app);
+    let _ = app.emit_to("overlay", "overlay://ink-cleared", true);
+    let _ = app.emit_to("main", "overlay://ink-mode", serde_json::json!({ "active": false }));
+    let _ = app.emit_to("main", "overlay://ink-committed", serde_json::json!({ "count": 0 }));
+    Ok(())
 }
 
 #[tauri::command]
@@ -3960,6 +4129,7 @@ pub fn run() {
                             let through_epoch = talk_tap.force_clear();
                             live_tap.stop_sync();
                             voice_tap.stop_all();
+                            ov.set_user_ink_mode(false);
                             ov.cancel_confirm("Emergency stop (Esc ×2)");
                             ov.clear_annotations();
                             ov.clear_interactive_rects();
@@ -3976,6 +4146,17 @@ pub fn run() {
                             });
                             let h3 = h2.clone();
                             let _ = h2.run_on_main_thread(move || {
+                                let _ = h3.emit_to("overlay", "overlay://ink-cleared", true);
+                                let _ = h3.emit_to(
+                                    "main",
+                                    "overlay://ink-mode",
+                                    serde_json::json!({ "active": false }),
+                                );
+                                let _ = h3.emit_to(
+                                    "main",
+                                    "overlay://ink-committed",
+                                    serde_json::json!({ "count": 0 }),
+                                );
                                 let _ = h3.emit_to(
                                     "main",
                                     "voice://ui-cancelled",
@@ -4157,6 +4338,11 @@ pub fn run() {
             toggle_assistant_window,
             hide_assistant_window,
             set_hud_focusable,
+            live_set_mic_muted,
+            live_set_speaker_muted,
+            set_user_ink_mode,
+            commit_user_ink,
+            clear_user_ink,
             updater::check_desktop_update,
             updater::install_desktop_update
         ])

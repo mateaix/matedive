@@ -451,5 +451,15 @@
   "progress.waiting": "대기 중…",
   "progress.inspecting": "확인 중…",
   "confirm.shortcutHint": "⌘/Ctrl+Enter 승인 · Esc 취소",
-  "perms.searchWindow": "창 필터…"
+  "perms.searchWindow": "창 필터…",
+  "voiceCall.liveBadge": "라이브",
+  "voiceCall.reconnecting": "라이브 세션 재연결 중…",
+  "ink.toggle": "화면 영역 표시",
+  "ink.activeBadge": "표시",
+  "ink.pen": "펜",
+  "ink.box": "상자",
+  "ink.clear": "지우기",
+  "ink.done": "완료",
+  "ink.cancel": "취소",
+  "ink.hint": "가리킬 영역을 표시 · Esc 취소"
 }

@@ -451,5 +451,15 @@
   "progress.waiting": "待機中…",
   "progress.inspecting": "確認中…",
   "confirm.shortcutHint": "⌘/Ctrl+Enter 承認 · Esc キャンセル",
-  "perms.searchWindow": "ウィンドウを絞り込む…"
+  "perms.searchWindow": "ウィンドウを絞り込む…",
+  "voiceCall.liveBadge": "ライブ",
+  "voiceCall.reconnecting": "ライブセッションに再接続中…",
+  "ink.toggle": "画面領域を囲む",
+  "ink.activeBadge": "描画",
+  "ink.pen": "ペン",
+  "ink.box": "枠",
+  "ink.clear": "クリア",
+  "ink.done": "完了",
+  "ink.cancel": "キャンセル",
+  "ink.hint": "対象を囲むか枠で指定 · Esc キャンセル"
 }

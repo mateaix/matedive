@@ -59,6 +59,24 @@ pub(crate) fn map_command_to_global(cmd: &Command, frame: Option<&dive_capture::
     }
 }
 
+/// One user-drawn stroke stored in display-local or global coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UserInkStroke {
+    pub points: Vec<Point>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+}
+
+/// User-circled region of interest consumed on the next Channel 3 turn and excluded
+/// whenever overlapping masked password/secure fields. Stored in global OS coordinates
+/// (`display.origin` + monitor-space coords) so `dive-runtime` stays OS-agnostic.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UserInkRegion {
+    pub strokes: Vec<UserInkStroke>,
+    pub bounds: Vec<Rect>,
+    pub display: dive_protocol::DisplayGeometry,
+}
+
 pub const MAX_CLIPBOARD_READBACK_BYTES: usize = 4096;
 const MAX_CLIPBOARD_SCAN_BYTES: usize = 65_536;
 
@@ -262,6 +280,7 @@ pub struct Session {
     run_cancelled: AtomicBool,
     paused_prompt: Mutex<Option<String>>,
     approved_clipboard_note: Mutex<Option<String>>,
+    user_ink: Mutex<Option<UserInkRegion>>,
     custom_instructions: Mutex<String>,
     cancel_notify: tokio::sync::Notify,
     mode: Mutex<Mode>,
@@ -302,6 +321,7 @@ impl Session {
             run_cancelled: AtomicBool::new(false),
             paused_prompt: Mutex::new(None),
             approved_clipboard_note: Mutex::new(None),
+            user_ink: Mutex::new(None),
             custom_instructions: Mutex::new(String::new()),
             cancel_notify: tokio::sync::Notify::new(),
             mode: Mutex::new(Mode::DryRun),
@@ -341,6 +361,61 @@ impl Session {
         self.observe_epoch.load(Ordering::SeqCst)
     }
 
+    pub fn set_user_ink(&self, ink: Option<UserInkRegion>) -> Result<usize, String> {
+        let Some(mut region) = ink else {
+            *self.user_ink.lock() = None;
+            return Ok(0);
+        };
+        if region.strokes.len() > dive_capture::MAX_USER_STROKES {
+            region.strokes.truncate(dive_capture::MAX_USER_STROKES);
+        }
+        let mut clean_strokes = Vec::with_capacity(region.strokes.len());
+        for mut s in region.strokes {
+            s.points.retain(|p| p.x.is_finite() && p.y.is_finite());
+            if s.points.len() > dive_capture::MAX_POINTS_PER_STROKE {
+                let step = s.points.len() as f64 / dive_capture::MAX_POINTS_PER_STROKE as f64;
+                s.points = (0..dive_capture::MAX_POINTS_PER_STROKE)
+                    .map(|i| {
+                        let idx = ((i as f64 * step).floor() as usize).min(s.points.len() - 1);
+                        s.points[idx]
+                    })
+                    .collect();
+            }
+            if !s.points.is_empty() {
+                clean_strokes.push(s);
+            }
+        }
+        if clean_strokes.is_empty() {
+            *self.user_ink.lock() = None;
+            return Ok(0);
+        }
+        region.bounds.retain(|r| {
+            r.x.is_finite()
+                && r.y.is_finite()
+                && r.w.is_finite()
+                && r.h.is_finite()
+                && r.w > 0.0
+                && r.h > 0.0
+        });
+        region.bounds.truncate(dive_capture::MAX_USER_STROKES);
+        let count = clean_strokes.len();
+        region.strokes = clean_strokes;
+        *self.user_ink.lock() = Some(region);
+        Ok(count)
+    }
+
+    pub fn peek_user_ink(&self) -> Option<UserInkRegion> {
+        self.user_ink.lock().clone()
+    }
+
+    pub fn take_user_ink(&self) -> Option<UserInkRegion> {
+        self.user_ink.lock().take()
+    }
+
+    pub fn clear_user_ink(&self) {
+        *self.user_ink.lock() = None;
+    }
+
     pub fn set_scope(&self, scope: CaptureScope) {
         self.approvals.cancel();
         self.clear_approved_clipboard_note();
@@ -348,6 +423,7 @@ impl Session {
         if *cur != scope {
             self.observe_epoch.fetch_add(1, Ordering::SeqCst);
             *self.last_observed.lock() = None;
+            self.clear_user_ink();
         }
         *cur = scope;
         drop(cur);
@@ -671,6 +747,7 @@ impl Session {
         self.observe_epoch.fetch_add(1, Ordering::SeqCst);
         *self.last_observed.lock() = None;
         self.session_memory.clear();
+        self.clear_user_ink();
         self.release_all_inputs();
         self.cancel_notify.notify_waiters();
     }

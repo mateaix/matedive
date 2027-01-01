@@ -8,6 +8,7 @@ import {
   Loader2,
   Mic,
   MicOff,
+  PenTool,
   RotateCcw,
   SlidersHorizontal,
   Square,
@@ -45,7 +46,11 @@ export interface HudPillProps {
   voiceCallMuted?: boolean;
   voiceCallMicMuted?: boolean;
   voiceCallBlockedByAlert?: boolean;
+  voiceCallLive?: boolean;
+  voiceCallReconnecting?: boolean;
   micSilentWarning?: boolean;
+  inkModeActive?: boolean;
+  inkCount?: number;
   expanded: boolean;
   prompt: string;
   setPrompt: (value: string) => void;
@@ -57,6 +62,7 @@ export interface HudPillProps {
   onInterruptVoiceCall?: () => void;
   onToggleVoiceCallMute?: () => void;
   onSendVoiceCallEarly?: () => void;
+  onToggleInk?: () => void;
   onCancelTask: () => void;
   onResetKill: () => void;
   onRecenter?: () => void;
@@ -70,9 +76,9 @@ const WAVE_FACTORS = [0.45, 0.8, 1.0, 0.72, 0.4];
 export function HudPill({
   modeLabel, stateLabel, uiState, micLevel = 0, disabled, liveConnected, agentBusy, working = false,
   submitPulse = false, liveProgress = null, listening, listeningMode, transcribing = false, voicePartial = '',
-  voiceCallPhase = 'off', voiceCallMuted = false, voiceCallMicMuted = false, voiceCallBlockedByAlert = false, micSilentWarning = false, expanded, prompt,
+  voiceCallPhase = 'off', voiceCallMuted = false, voiceCallMicMuted = false, voiceCallBlockedByAlert = false, voiceCallLive = false, voiceCallReconnecting = false, micSilentWarning = false, inkModeActive = false, inkCount = 0, expanded, prompt,
   setPrompt, onSubmit, onTalk, onTalkCancel, onStartVoiceCall, onExitVoiceCall,
-  onInterruptVoiceCall, onToggleVoiceCallMute, onSendVoiceCallEarly,
+  onInterruptVoiceCall, onToggleVoiceCallMute, onSendVoiceCallEarly, onToggleInk,
   onCancelTask, onResetKill, onRecenter, onRequestInputFocus, onToggleExpand, t,
 }: HudPillProps) {
   const composing = useRef(false);
@@ -160,8 +166,10 @@ export function HudPill({
               : t('voiceCall.resume')
             : t('brand.name');
     const centerText =
-      voiceCallPhase === 'hearing'
-        ? voicePartial.trim() || t('voiceCall.hearing')
+      voiceCallReconnecting
+        ? t('voiceCall.reconnecting')
+        : voiceCallPhase === 'hearing'
+          ? voicePartial.trim() || t('voiceCall.hearing')
         : voiceCallPhase === 'transcribing'
           ? t('hud.transcribing')
           : voiceCallPhase === 'thinking'
@@ -242,6 +250,11 @@ export function HudPill({
           >
             {centerText}
           </span>
+          {voiceCallLive && (
+            <span className="shrink-0 rounded-full border border-emerald-400/45 bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-emerald-200">
+              {t('voiceCall.liveBadge')}
+            </span>
+          )}
           {showTimer && (
             <span className="hud-voice-timer" aria-hidden="true">
               {formatElapsedSeconds(elapsedMs)}
@@ -355,6 +368,11 @@ export function HudPill({
                 {voicePartial.trim() || listeningHint}
               </span>
             </>
+          )}
+          {voiceCallLive && (
+            <span className="shrink-0 rounded-full border border-emerald-400/45 bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-emerald-200">
+              {t('voiceCall.liveBadge')}
+            </span>
           )}
           {showTimer && (
             <span className="hud-voice-timer" aria-hidden="true">
@@ -532,6 +550,31 @@ export function HudPill({
           disabled={!isTauriHost()}
         >
           <RotateCcw aria-hidden="true" size={16} />
+        </button>
+      )}
+      {!listening && !transcribing && effectiveState !== 'stopped' && onToggleInk && (
+        <button
+          id="hud-ink-btn"
+          type="button"
+          className={`intent-tool relative${
+            inkModeActive || inkCount > 0
+              ? ' intent-tool--selected'
+              : !expanded && !isWorking && !prompt.trim()
+                ? ' intent-tool--secondary'
+                : ''
+          }`}
+          title={t('ink.toggle')}
+          aria-label={t('ink.toggle')}
+          aria-pressed={inkModeActive}
+          disabled={disabled}
+          onClick={() => onToggleInk()}
+        >
+          <PenTool aria-hidden="true" size={15} />
+          {inkCount > 0 && !inkModeActive && (
+            <span className="pointer-events-none absolute -top-0.5 -right-0.5 flex h-3.5 min-w-[14px] items-center justify-center rounded-full bg-[#ff5c38] px-1 text-[9px] font-bold leading-none text-white">
+              {inkCount}
+            </span>
+          )}
         </button>
       )}
       {!listening && !transcribing && effectiveState !== 'stopped' && onStartVoiceCall && (

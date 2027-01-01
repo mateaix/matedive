@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { OctagonX, X } from 'lucide-react';
+import { Check, OctagonX, PenTool, Square, Trash2, X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { DIVE_MARK_PATH } from '../lib/brandGeometry';
 import {
@@ -46,7 +46,60 @@ const INITIAL_SNAPSHOT: OverlaySnapshot = {
   confirm: null,
   chord_toast: null,
   subtitle: null,
+  user_ink_mode: false,
 };
+
+const MAX_USER_STROKES = 16;
+const MAX_POINTS_PER_STROKE = 256;
+const USER_INK_COLOR = '#ff5c38';
+
+interface LocalInkStroke {
+  points: Array<{ x: number; y: number }>;
+  color?: string;
+}
+
+function drawInkStrokes(
+  ctx: CanvasRenderingContext2D,
+  strokes: LocalInkStroke[],
+  draft: LocalInkStroke | null,
+  alpha: number,
+) {
+  const all = draft ? [...strokes, draft] : strokes;
+  if (all.length === 0) return;
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  for (const s of all) {
+    if (s.points.length === 0) continue;
+    const pts = s.points.length >= 3 ? smoothCatmullRom(s.points, 3) : s.points;
+    if (pts.length === 1) {
+      ctx.fillStyle = 'rgba(7, 23, 38, 0.55)';
+      ctx.beginPath();
+      ctx.arc(pts[0].x, pts[0].y, 6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = s.color ?? USER_INK_COLOR;
+      ctx.beginPath();
+      ctx.arc(pts[0].x, pts[0].y, 4, 0, Math.PI * 2);
+      ctx.fill();
+      continue;
+    }
+    const build = () => {
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < pts.length; i += 1) ctx.lineTo(pts[i].x, pts[i].y);
+    };
+    ctx.strokeStyle = 'rgba(7, 23, 38, 0.55)';
+    ctx.lineWidth = 7;
+    build();
+    ctx.stroke();
+    ctx.strokeStyle = s.color ?? USER_INK_COLOR;
+    ctx.lineWidth = 3.5;
+    build();
+    ctx.stroke();
+  }
+  ctx.restore();
+}
 
 function drawDiveCursor(
   ctx: CanvasRenderingContext2D,
@@ -347,6 +400,14 @@ export function OverlayStage() {
   const rafRef = useRef<number>(0);
   const [snap, setSnap] = useState<OverlaySnapshot>(INITIAL_SNAPSHOT);
   const [reducedMotion, setReducedMotion] = useState(false);
+  const [inkTool, setInkTool] = useState<'pen' | 'box'>('pen');
+  const [inkStrokes, setInkStrokes] = useState<LocalInkStroke[]>([]);
+  const [inkCommitted, setInkCommitted] = useState<LocalInkStroke[]>([]);
+  const [draftStroke, setDraftStroke] = useState<LocalInkStroke | null>(null);
+  const inkStrokesRef = useRef<LocalInkStroke[]>([]);
+  const inkCommittedRef = useRef<LocalInkStroke[]>([]);
+  const draftStrokeRef = useRef<LocalInkStroke | null>(null);
+  const inkStartPtRef = useRef<{ x: number; y: number } | null>(null);
   const [viewport, setViewport] = useState(() => ({
     w: window.innerWidth,
     h: window.innerHeight,
@@ -383,8 +444,14 @@ export function OverlayStage() {
       const canvas = canvasRef.current;
       const cur = snapRef.current;
       if (canvas) {
+        const hasInk =
+          Boolean(cur.user_ink_mode) ||
+          inkStrokesRef.current.length > 0 ||
+          inkCommittedRef.current.length > 0 ||
+          draftStrokeRef.current != null;
         const needsCanvas =
-          cur.visible && (cur.annotations.length > 0 || shouldDrawBuddyCursor(cur));
+          cur.visible &&
+          (cur.annotations.length > 0 || shouldDrawBuddyCursor(cur) || hasInk);
         if (!needsCanvas) {
           if (canvas.width !== 0 || canvas.height !== 0) {
             canvas.width = 0;
@@ -404,6 +471,12 @@ export function OverlayStage() {
             ctx.clearRect(0, 0, w, h);
             for (const item of cur.annotations) {
               drawAnnotation(ctx, item, reducedMotion);
+            }
+            if (inkCommittedRef.current.length > 0) {
+              drawInkStrokes(ctx, inkCommittedRef.current, null, 0.55);
+            }
+            if (cur.user_ink_mode) {
+              drawInkStrokes(ctx, inkStrokesRef.current, draftStrokeRef.current, 0.96);
             }
             if (shouldDrawBuddyCursor(cur)) {
               drawDiveCursor(ctx, cur.buddy, tsMs / 1000, reducedMotion);
@@ -471,6 +544,7 @@ export function OverlayStage() {
 
     let cancelled = false;
     let unlisten: (() => void) | undefined;
+    let unlistenInkClear: (() => void) | undefined;
     if (isTauriHost()) {
       void invoke<OverlaySnapshot>('get_overlay_snapshot')
         .then((initial) => {
@@ -479,14 +553,42 @@ export function OverlayStage() {
           setSnap(initial);
         })
         .catch(() => undefined);
+      void listen<boolean>('overlay://ink-cleared', () => {
+        if (cancelled) return;
+        inkStrokesRef.current = [];
+        inkCommittedRef.current = [];
+        draftStrokeRef.current = null;
+        inkStartPtRef.current = null;
+        setInkStrokes([]);
+        setInkCommitted([]);
+        setDraftStroke(null);
+        scheduleDraw();
+      }).then((fn) => {
+        if (cancelled) fn();
+        else unlistenInkClear = fn;
+      });
       void listen<OverlaySnapshot>('overlay://snapshot', (ev) => {
         if (cancelled) return;
+        const prevInkMode = Boolean(snapRef.current.user_ink_mode);
+        const nextInkMode = Boolean(ev.payload.user_ink_mode);
         snapRef.current = ev.payload;
+        if (prevInkMode && !nextInkMode) {
+          inkStrokesRef.current = [];
+          draftStrokeRef.current = null;
+          inkStartPtRef.current = null;
+          setInkStrokes([]);
+          setDraftStroke(null);
+        }
         const canvas = canvasRef.current;
         if (canvas) {
+          const hasInk =
+            Boolean(ev.payload.user_ink_mode) ||
+            inkStrokesRef.current.length > 0 ||
+            inkCommittedRef.current.length > 0 ||
+            draftStrokeRef.current != null;
           const needsCanvas =
             ev.payload.visible &&
-            (ev.payload.annotations.length > 0 || shouldDrawBuddyCursor(ev.payload));
+            (ev.payload.annotations.length > 0 || shouldDrawBuddyCursor(ev.payload) || hasInk);
           if (!needsCanvas && (canvas.width !== 0 || canvas.height !== 0)) {
             canvas.width = 0;
             canvas.height = 0;
@@ -517,6 +619,7 @@ export function OverlayStage() {
       mq?.removeEventListener('change', onChange);
       window.removeEventListener('resize', onResize);
       unlisten?.();
+      unlistenInkClear?.();
       if (rafRef.current) {
         window.cancelAnimationFrame(rafRef.current);
         rafRef.current = 0;
@@ -527,6 +630,39 @@ export function OverlayStage() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229 || e.repeat) return;
+      if (snapRef.current.user_ink_mode) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          inkStrokesRef.current = [];
+          draftStrokeRef.current = null;
+          inkStartPtRef.current = null;
+          setInkStrokes([]);
+          setDraftStroke(null);
+          if (isTauriHost()) {
+            void invoke('clear_user_ink').catch(() => undefined);
+          }
+        } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+          e.preventDefault();
+          if (inkStrokesRef.current.length === 0) {
+            if (isTauriHost()) {
+              void invoke('set_user_ink_mode', { enabled: false }).catch(() => undefined);
+            }
+            return;
+          }
+          const committed = inkStrokesRef.current;
+          inkCommittedRef.current = committed;
+          inkStrokesRef.current = [];
+          draftStrokeRef.current = null;
+          inkStartPtRef.current = null;
+          setInkCommitted(committed);
+          setInkStrokes([]);
+          setDraftStroke(null);
+          if (isTauriHost()) {
+            void invoke('commit_user_ink', { strokes: committed }).catch(() => undefined);
+          }
+        }
+        return;
+      }
       const confirm = snapRef.current.confirm;
       if (!confirm || !isTauriHost()) return;
       if (e.key === 'Escape') {
@@ -625,6 +761,9 @@ export function OverlayStage() {
       if (isTauriHost()) {
         lastRectsSigRef.current = '[]';
         void invoke('overlay_set_interactive_rects', { rects: [] }).catch(() => undefined);
+        if (snapRef.current.user_ink_mode) {
+          void invoke('set_user_ink_mode', { enabled: false }).catch(() => undefined);
+        }
       }
     };
   }, []);
@@ -674,9 +813,184 @@ export function OverlayStage() {
     120,
   );
 
+  const inkModeActive = Boolean(snap.user_ink_mode);
+  const finishInk = () => {
+    if (inkStrokesRef.current.length === 0) {
+      if (isTauriHost()) {
+        void invoke('set_user_ink_mode', { enabled: false }).catch(() => undefined);
+      }
+      return;
+    }
+    const committed = inkStrokesRef.current;
+    inkCommittedRef.current = committed;
+    inkStrokesRef.current = [];
+    draftStrokeRef.current = null;
+    inkStartPtRef.current = null;
+    setInkCommitted(committed);
+    setInkStrokes([]);
+    setDraftStroke(null);
+    if (isTauriHost()) {
+      void invoke('commit_user_ink', { strokes: committed }).catch(() => undefined);
+    }
+    scheduleDraw();
+  };
+  const cancelInk = () => {
+    inkStrokesRef.current = [];
+    inkCommittedRef.current = [];
+    draftStrokeRef.current = null;
+    inkStartPtRef.current = null;
+    setInkStrokes([]);
+    setInkCommitted([]);
+    setDraftStroke(null);
+    if (isTauriHost()) {
+      void invoke('clear_user_ink').catch(() => undefined);
+    }
+    scheduleDraw();
+  };
+  const clearDraftInk = () => {
+    inkStrokesRef.current = [];
+    draftStrokeRef.current = null;
+    inkStartPtRef.current = null;
+    setInkStrokes([]);
+    setDraftStroke(null);
+    scheduleDraw();
+  };
+
   return (
-    <div ref={rootRef} className="pointer-events-none fixed inset-0 overflow-hidden select-none">
+    <div
+      ref={rootRef}
+      className={`pointer-events-none fixed inset-0 overflow-hidden select-none${
+        inkModeActive ? ' ring-2 ring-inset ring-[#ff5c38]/55' : ''
+      }`}
+    >
       <canvas ref={canvasRef} className="fixed inset-0 h-full w-full" />
+
+      {inkModeActive && (
+        <>
+          <div
+            className="pointer-events-auto fixed inset-0 cursor-crosshair"
+            onPointerDown={(e) => {
+              if (e.button !== 0 || inkStrokesRef.current.length >= MAX_USER_STROKES) return;
+              try {
+                e.currentTarget.setPointerCapture(e.pointerId);
+              } catch {
+                // Ignore synthetic capture failures.
+              }
+              const pt = { x: e.clientX, y: e.clientY };
+              inkStartPtRef.current = pt;
+              const next: LocalInkStroke = { points: [pt], color: USER_INK_COLOR };
+              draftStrokeRef.current = next;
+              setDraftStroke(next);
+              scheduleDraw();
+            }}
+            onPointerMove={(e) => {
+              const start = inkStartPtRef.current;
+              const cur = draftStrokeRef.current;
+              if (!start || !cur) return;
+              const pt = { x: e.clientX, y: e.clientY };
+              const next: LocalInkStroke =
+                inkTool === 'box'
+                  ? {
+                      color: USER_INK_COLOR,
+                      points: [
+                        start,
+                        { x: pt.x, y: start.y },
+                        pt,
+                        { x: start.x, y: pt.y },
+                        start,
+                      ],
+                    }
+                  : {
+                      color: USER_INK_COLOR,
+                      points:
+                        cur.points.length >= MAX_POINTS_PER_STROKE
+                          ? cur.points
+                          : [...cur.points, pt],
+                    };
+              draftStrokeRef.current = next;
+              setDraftStroke(next);
+              scheduleDraw();
+            }}
+            onPointerUp={() => {
+              const finished = draftStrokeRef.current;
+              inkStartPtRef.current = null;
+              draftStrokeRef.current = null;
+              setDraftStroke(null);
+              if (finished && finished.points.length > 0) {
+                const updated = [...inkStrokesRef.current, finished].slice(0, MAX_USER_STROKES);
+                inkStrokesRef.current = updated;
+                setInkStrokes(updated);
+              }
+              scheduleDraw();
+            }}
+            onPointerCancel={() => {
+              inkStartPtRef.current = null;
+              draftStrokeRef.current = null;
+              setDraftStroke(null);
+              scheduleDraw();
+            }}
+          />
+          <div
+            className="pointer-events-auto fixed flex items-center gap-1.5 rounded-full border border-[#ff5c38]/55 bg-slate-950/92 px-3 py-1.5 text-xs text-slate-100 shadow-2xl backdrop-blur-xl"
+            style={{
+              left: stack.centerX,
+              top: safeTop + 68,
+              transform: 'translateX(-50%)',
+              maxWidth: Math.max(200, stack.usableW),
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => setInkTool('pen')}
+              className={`flex items-center gap-1 rounded-full px-2.5 py-1 transition ${
+                inkTool === 'pen' ? 'bg-[#ff5c38] font-semibold text-white' : 'hover:bg-slate-800'
+              }`}
+            >
+              <PenTool className="h-3.5 w-3.5" />
+              <span>{t('ink.pen')}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setInkTool('box')}
+              className={`flex items-center gap-1 rounded-full px-2.5 py-1 transition ${
+                inkTool === 'box' ? 'bg-[#ff5c38] font-semibold text-white' : 'hover:bg-slate-800'
+              }`}
+            >
+              <Square className="h-3.5 w-3.5" />
+              <span>{t('ink.box')}</span>
+            </button>
+            <span className="hidden max-w-[200px] truncate px-1.5 text-[11px] text-slate-300 sm:inline">
+              {t('ink.hint')}
+            </span>
+            <button
+              type="button"
+              onClick={clearDraftInk}
+              disabled={inkStrokes.length === 0}
+              aria-label={t('ink.clear')}
+              title={t('ink.clear')}
+              className="rounded-full p-1 text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-40"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={cancelInk}
+              className="rounded-full border border-slate-700 bg-slate-800 px-2.5 py-1 text-slate-200 hover:bg-slate-700"
+            >
+              {t('ink.cancel')}
+            </button>
+            <button
+              type="button"
+              onClick={finishInk}
+              disabled={inkStrokes.length === 0}
+              className="flex items-center gap-1 rounded-full bg-emerald-500 px-2.5 py-1 font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-40"
+            >
+              <Check className="h-3.5 w-3.5" />
+              <span>{t('ink.done')}</span>
+            </button>
+          </div>
+        </>
+      )}
 
       {showCursor && snap.buddy.bubble && (
         <div

@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   extractSpokenSummary,
+  isLoopbackWsUrl,
   shouldAutoResumeVoiceCall,
+  shouldUseLiveForVoiceCall,
   voiceOrbAction,
   type VoiceCallPhase,
 } from './voiceSession';
@@ -106,5 +108,38 @@ describe('voiceOrbAction', () => {
     expect(voiceOrbAction('thinking', false)).toBe('none');
     expect(voiceOrbAction('speaking', false)).toBe('interrupt-and-listen');
     expect(voiceOrbAction('paused', false)).toBe('resume-listening');
+  });
+});
+
+describe('shouldUseLiveForVoiceCall', () => {
+  it('routes cloud live when key present and keepLocal is off, blocks when keepLocal is on', () => {
+    const cloud = {
+      model: 'gemini-2.5-flash',
+      url: 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent',
+      has_api_key: true,
+    };
+    expect(shouldUseLiveForVoiceCall(cloud, false)).toBe(true);
+    expect(shouldUseLiveForVoiceCall(cloud, true)).toBe(false);
+    expect(shouldUseLiveForVoiceCall({ ...cloud, has_api_key: false }, false)).toBe(false);
+  });
+
+  it('allows loopback ws live without api key even under keepLocal', () => {
+    expect(isLoopbackWsUrl('ws://127.0.0.1:9001/live')).toBe(true);
+    expect(isLoopbackWsUrl('ws://127.0.0.2:9001/live')).toBe(true);
+    expect(isLoopbackWsUrl('ws://localhost.:9001/live')).toBe(true);
+    expect(isLoopbackWsUrl('wss://[::1]:9443/live')).toBe(true);
+    expect(isLoopbackWsUrl('https://127.0.0.1:9001/live')).toBe(false);
+    expect(
+      shouldUseLiveForVoiceCall(
+        { model: 'local-live', url: 'ws://127.0.0.1:9001/live', has_api_key: false },
+        true,
+      ),
+    ).toBe(true);
+    expect(
+      shouldUseLiveForVoiceCall(
+        { model: 'bad', url: 'not-a-url', has_api_key: true },
+        false,
+      ),
+    ).toBe(false);
   });
 });

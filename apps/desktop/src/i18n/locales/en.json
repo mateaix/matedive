@@ -451,5 +451,15 @@
   "progress.waiting": "Waiting…",
   "progress.inspecting": "Inspecting…",
   "confirm.shortcutHint": "⌘/Ctrl+Enter approve · Esc cancel",
-  "perms.searchWindow": "Filter windows…"
+  "perms.searchWindow": "Filter windows…",
+  "voiceCall.liveBadge": "Live",
+  "voiceCall.reconnecting": "Reconnecting live session…",
+  "ink.toggle": "Circle screen region",
+  "ink.activeBadge": "Ink",
+  "ink.pen": "Pen",
+  "ink.box": "Box",
+  "ink.clear": "Clear",
+  "ink.done": "Done",
+  "ink.cancel": "Cancel",
+  "ink.hint": "Circle or box what you mean · Esc cancel"
 }

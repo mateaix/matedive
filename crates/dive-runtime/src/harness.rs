@@ -2228,6 +2228,8 @@ impl Brain {
         let mut context = crate::context::ContextMemory::new(initial_content);
         let mut last_turn_pointer: Option<dive_capture::PointerMarker> = None;
         let mut active_overlays: Vec<dive_capture::MirroredOverlay> = Vec::new();
+        let mut pending_user_ink =
+            if screen_unavailable { None } else { self.session.take_user_ink() };
 
         let mut turns = 0u32;
         let mut stall_streak = 0u32;
@@ -2308,12 +2310,243 @@ impl Brain {
             let latest_table =
                 if screen_unavailable { None } else { self.session.elements.latest() };
             let els = latest_table.as_ref().map(|t| t.elements.clone()).unwrap_or_default();
+            // Consume any pending user-drawn ink region on Turn 1 ONLY, filtering out any
+            // stroke points or bounding boxes overlapping masked password/secure fields.
+            let mut turn_user_strokes: Vec<dive_capture::InkStroke> = Vec::new();
+            let mut user_marked_region_block: Option<String> = None;
+            if let Some(ink) = pending_user_ink.take()
+                && let Some(frame) = frame_opt.as_ref()
+                && let Some(frame_disp) = frame
+                    .display
+                    .as_ref()
+                    .or_else(|| latest_table.as_ref().and_then(|t| t.display.as_ref()))
+                && let Some(mapping) =
+                    dive_protocol::Mapping::new(frame_disp.clone(), frame.width, frame.height)
+            {
+                let disp_overlaps = ink.display.id == frame_disp.id
+                    || (ink.display.origin.x < frame_disp.origin.x + frame_disp.width_pt
+                        && frame_disp.origin.x < ink.display.origin.x + ink.display.width_pt
+                        && ink.display.origin.y < frame_disp.origin.y + frame_disp.height_pt
+                        && frame_disp.origin.y < ink.display.origin.y + ink.display.height_pt);
+                if disp_overlaps {
+                    let sess_sec = self.session.clone();
+                    let secure_res = tokio::task::spawn_blocking(move || {
+                        sess_sec.backends.ax.secure_rects(scope)
+                    })
+                    .await;
+                    // Fail closed: if secure_rects probing fails, drop user ink entirely.
+                    if secure_res.is_err() {
+                        self.emit(HarnessEvent::Status {
+                            status: "user_ink_dropped",
+                            detail: Some("secure_rects check failed; failing closed".to_string()),
+                        });
+                    } else if let Ok(mut secure_rects) = secure_res {
+                        if let Some(table) = latest_table.as_ref() {
+                            for el in &table.elements {
+                                let is_sensitive = el.is_secure_field()
+                                    || [
+                                        el.title.as_deref(),
+                                        el.label.as_deref(),
+                                        el.placeholder.as_deref(),
+                                        el.help.as_deref(),
+                                        el.id.as_deref(),
+                                        el.ancestor.as_deref(),
+                                    ]
+                                    .into_iter()
+                                    .flatten()
+                                    .any(dive_safety::is_sensitive_field);
+                                if is_sensitive
+                                    && el.frame.w > 0.0
+                                    && el.frame.h > 0.0
+                                    && el.frame.x.is_finite()
+                                    && el.frame.y.is_finite()
+                                    && el.frame.w.is_finite()
+                                    && el.frame.h.is_finite()
+                                {
+                                    secure_rects.push(el.frame);
+                                }
+                            }
+                        }
+                        let pad = 4.0;
+                        let point_in_secure = |p: Point| {
+                            secure_rects.iter().any(|r| {
+                                r.w > 0.0
+                                    && r.h > 0.0
+                                    && p.x >= r.x - pad
+                                    && p.x <= r.x + r.w + pad
+                                    && p.y >= r.y - pad
+                                    && p.y <= r.y + r.h + pad
+                            })
+                        };
+                        // Liang-Barsky segment-vs-AABB intersection so bridging strokes cannot cross passwords.
+                        let segment_hits_rect =
+                            |a: Point, b: Point, r: dive_protocol::Rect| -> bool {
+                                let dx = b.x - a.x;
+                                let dy = b.y - a.y;
+                                let mut t0 = 0.0_f64;
+                                let mut t1 = 1.0_f64;
+                                for (p, q) in [
+                                    (-dx, a.x - r.x),
+                                    (dx, r.x + r.w - a.x),
+                                    (-dy, a.y - r.y),
+                                    (dy, r.y + r.h - a.y),
+                                ] {
+                                    if p == 0.0 {
+                                        if q < 0.0 {
+                                            return false;
+                                        }
+                                    } else {
+                                        let t = q / p;
+                                        if p < 0.0 {
+                                            if t > t1 {
+                                                return false;
+                                            }
+                                            if t > t0 {
+                                                t0 = t;
+                                            }
+                                        } else {
+                                            if t < t0 {
+                                                return false;
+                                            }
+                                            if t < t1 {
+                                                t1 = t;
+                                            }
+                                        }
+                                    }
+                                }
+                                t0 <= t1
+                            };
+                        let seg_hits_secure = |a: Point, b: Point| {
+                            secure_rects.iter().any(|r| {
+                                if r.w <= 0.0 || r.h <= 0.0 {
+                                    return false;
+                                }
+                                segment_hits_rect(
+                                    a,
+                                    b,
+                                    dive_protocol::Rect::new(
+                                        r.x - pad,
+                                        r.y - pad,
+                                        r.w + pad * 2.0,
+                                        r.h + pad * 2.0,
+                                    ),
+                                )
+                            })
+                        };
+                        let rect_hits_secure = |b: dive_protocol::Rect| {
+                            secure_rects.iter().any(|r| {
+                                r.w > 0.0
+                                    && r.h > 0.0
+                                    && b.x < r.x + r.w + pad
+                                    && r.x - pad < b.x + b.w
+                                    && b.y < r.y + r.h + pad
+                                    && r.y - pad < b.y + b.h
+                            })
+                        };
+                        let fw = frame.width.max(1) as f64;
+                        let fh = frame.height.max(1) as f64;
+                        for stroke in ink.strokes.iter().take(dive_capture::MAX_USER_STROKES) {
+                            let color = dive_capture::parse_overlay_color(
+                                stroke.color.as_deref(),
+                                dive_capture::USER_INK_ORANGE,
+                            );
+                            // Split strokes whenever a point OR segment touches/bridges a secure rect.
+                            let mut seg: Vec<(f64, f64)> = Vec::new();
+                            let mut prev_pt: Option<Point> = None;
+                            for &pt in
+                                stroke.points.iter().take(dive_capture::MAX_POINTS_PER_STROKE)
+                            {
+                                let blocked = !pt.x.is_finite()
+                                    || !pt.y.is_finite()
+                                    || point_in_secure(pt)
+                                    || prev_pt.is_some_and(|prev| seg_hits_secure(prev, pt));
+                                if blocked {
+                                    if !seg.is_empty() {
+                                        turn_user_strokes.push(dive_capture::InkStroke {
+                                            points: std::mem::take(&mut seg),
+                                            color,
+                                        });
+                                    }
+                                    if pt.x.is_finite() && pt.y.is_finite() && !point_in_secure(pt)
+                                    {
+                                        let sp = mapping.to_shot(pt.x, pt.y);
+                                        let nx = sp.x / fw;
+                                        let ny = sp.y / fh;
+                                        if (0.0..=1.0).contains(&nx) && (0.0..=1.0).contains(&ny) {
+                                            seg.push((nx, ny));
+                                        }
+                                        prev_pt = Some(pt);
+                                    } else {
+                                        prev_pt = None;
+                                    }
+                                    continue;
+                                }
+                                let sp = mapping.to_shot(pt.x, pt.y);
+                                let nx = sp.x / fw;
+                                let ny = sp.y / fh;
+                                if (0.0..=1.0).contains(&nx) && (0.0..=1.0).contains(&ny) {
+                                    seg.push((nx, ny));
+                                }
+                                prev_pt = Some(pt);
+                            }
+                            if !seg.is_empty() {
+                                turn_user_strokes
+                                    .push(dive_capture::InkStroke { points: seg, color });
+                            }
+                        }
+                        let mut region_lines = Vec::new();
+                        for b in ink.bounds.iter().take(dive_capture::MAX_USER_STROKES) {
+                            if !b.x.is_finite()
+                                || !b.y.is_finite()
+                                || !b.w.is_finite()
+                                || !b.h.is_finite()
+                                || b.w <= 0.0
+                                || b.h <= 0.0
+                                || rect_hits_secure(*b)
+                            {
+                                continue;
+                            }
+                            let raw_sr = mapping.rect_to_shot(*b);
+                            let x0 = raw_sr.x.clamp(0.0, fw);
+                            let y0 = raw_sr.y.clamp(0.0, fh);
+                            let x1 = (raw_sr.x + raw_sr.w).clamp(0.0, fw);
+                            let y1 = (raw_sr.y + raw_sr.h).clamp(0.0, fh);
+                            let sr = dive_protocol::Rect::new(
+                                x0,
+                                y0,
+                                (x1 - x0).max(0.0),
+                                (y1 - y0).max(0.0),
+                            );
+                            if sr.w <= 0.0 || sr.h <= 0.0 {
+                                continue;
+                            }
+                            let (x, y, w, h) = match self.provider.coordinate_space() {
+                                CoordinateSpace::Norm1000 => (
+                                    sr.x * 1000.0 / fw,
+                                    sr.y * 1000.0 / fh,
+                                    sr.w * 1000.0 / fw,
+                                    sr.h * 1000.0 / fh,
+                                ),
+                                CoordinateSpace::Pixel => (sr.x, sr.y, sr.w, sr.h),
+                            };
+                            region_lines.push(format!("- box {x:.0} {y:.0} {w:.0} {h:.0}"));
+                        }
+                        if !region_lines.is_empty() {
+                            user_marked_region_block = Some(format!(
+                                "<USER_MARKED_REGION>\n{}\n</USER_MARKED_REGION>",
+                                region_lines.join("\n")
+                            ));
+                        }
+                    }
+                }
+            }
             // Single-pass JPEG resize + closed-loop annotation (decodes & encodes at most once).
             let send_frame_opt = if let Some(frame) = frame_opt.as_ref() {
                 let max_edge = self.provider.vision_max_edge();
                 let feedback = dive_capture::FrameFeedback {
                     pointer: last_turn_pointer,
                     overlays: active_overlays.clone(),
+                    user_strokes: turn_user_strokes,
                 };
                 let needs_work = !feedback.is_empty()
                     || max_edge.is_some_and(|cap| frame.width.max(frame.height) > cap);
@@ -2405,6 +2638,9 @@ impl Brain {
                     notes_block.as_deref(),
                     session_memory_block.as_deref(),
                 );
+                if let Some(region_block) = user_marked_region_block.as_deref() {
+                    ctx_block = format!("{ctx_block}\n\n{region_block}");
+                }
                 if self.provider.coordinate_space() == CoordinateSpace::Pixel
                     && let Some((fw, fh)) = frame_dims
                     && fw > 0
@@ -7164,6 +7400,7 @@ mod tests {
                 color: [56, 189, 248],
                 keep: true,
             }],
+            user_strokes: Vec::new(),
         };
         let expected_jpeg =
             dive_capture::annotate_jpeg_for_model(&raw_jpeg, &expected_feedback, 72)
@@ -7831,5 +8068,208 @@ mod tests {
         let r2 = brain_default.run("summarize").await.unwrap();
         assert_eq!(r2.status, RunStatus::Completed);
         assert_eq!(scopes.lock().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn user_ink_renders_turn1_only_preserves_frame_ring_and_excludes_secure_rects() {
+        let rgb = vec![240u8; 320 * 200 * 3];
+        let raw_jpeg = dive_capture::encode_rgb_jpeg(&rgb, 320, 200, 90).unwrap();
+        let disp = dive_protocol::DisplayGeometry {
+            id: 1,
+            width_pt: 320.0,
+            height_pt: 200.0,
+            scale: 1.0,
+            origin: dive_protocol::Point::new(0.0, 0.0),
+        };
+        struct InkTestCapture {
+            jpeg: bytes::Bytes,
+            disp: dive_protocol::DisplayGeometry,
+            seq: parking_lot::Mutex<u64>,
+        }
+        impl dive_capture::CaptureBackend for InkTestCapture {
+            fn displays(&self) -> Vec<dive_protocol::DisplayGeometry> {
+                vec![self.disp.clone()]
+            }
+            fn grab(&self, _: CaptureScope) -> Result<dive_capture::Frame, String> {
+                let mut s = self.seq.lock();
+                *s += 1;
+                Ok(dive_capture::Frame {
+                    seq: *s,
+                    width: 320,
+                    height: 200,
+                    captured_at: std::time::Instant::now(),
+                    display: Some(self.disp.clone()),
+                    changed: true,
+                    changed_rect: None,
+                    jpeg: self.jpeg.clone(),
+                })
+            }
+        }
+        struct SecureAx;
+        impl dive_action::AccessibilityBackend for SecureAx {
+            fn elements(&self, _: CaptureScope) -> Vec<dive_protocol::AxElement> {
+                Vec::new()
+            }
+            fn secure_rects(&self, _: CaptureScope) -> Vec<dive_protocol::Rect> {
+                vec![dive_protocol::Rect::new(200.0, 100.0, 60.0, 30.0)]
+            }
+        }
+        let seen: Arc<parking_lot::Mutex<Vec<(String, bytes::Bytes)>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen_clone = seen.clone();
+        let outs = Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::from([
+            "wait 10\n".to_string(),
+            "done \"explained\"\n".to_string(),
+        ])));
+        struct InkProvider {
+            seen: Arc<parking_lot::Mutex<Vec<(String, bytes::Bytes)>>>,
+            outs: Arc<parking_lot::Mutex<std::collections::VecDeque<String>>>,
+        }
+        #[async_trait::async_trait]
+        impl Provider for InkProvider {
+            fn name(&self) -> &str {
+                "fake"
+            }
+            fn is_offline(&self) -> bool {
+                true
+            }
+            async fn stream(
+                &self,
+                req: StreamRequest,
+            ) -> Result<dive_model::ProviderStream, ProviderError> {
+                let user_msg = req.messages.last().unwrap().content.clone();
+                let img = req.images.first().map(|f| f.jpeg.clone()).unwrap_or_default();
+                self.seen.lock().push((user_msg, img));
+                let out = self.outs.lock().pop_front().unwrap_or_else(|| "done \"ok\"\n".into());
+                Ok(Box::pin(futures_util::stream::iter([
+                    Ok(dive_model::StreamChunk::Plain(out)),
+                    Ok(dive_model::StreamChunk::Done { truncated: false }),
+                ])))
+            }
+        }
+
+        let mut backends = dive_action::fake_backends();
+        backends.capture = Box::new(InkTestCapture {
+            jpeg: raw_jpeg.clone(),
+            disp: disp.clone(),
+            seq: parking_lot::Mutex::new(0),
+        });
+        backends.ax = Box::new(SecureAx);
+        let session = Arc::new(Session::new(backends, Arc::new(LocalGovernance::new(None))));
+        session
+            .set_user_ink(Some(crate::session::UserInkRegion {
+                strokes: vec![
+                    crate::session::UserInkStroke {
+                        points: vec![Point::new(40.0, 50.0), Point::new(120.0, 50.0)],
+                        color: None,
+                    },
+                    // Bridging segment whose endpoints sit outside secure rect [200,100,60,30].
+                    crate::session::UserInkStroke {
+                        points: vec![Point::new(180.0, 115.0), Point::new(280.0, 115.0)],
+                        color: None,
+                    },
+                ],
+                bounds: vec![
+                    Rect::new(40.0, 40.0, 80.0, 20.0),
+                    Rect::new(210.0, 105.0, 40.0, 20.0), // overlaps password rect -> must be dropped!
+                ],
+                display: disp.clone(),
+            }))
+            .unwrap();
+        let brain =
+            Brain::new(session.clone(), Arc::new(InkProvider { seen: seen_clone, outs }), 3);
+        let rep = brain.run("explain this").await.unwrap();
+        assert_eq!(rep.status, RunStatus::Completed);
+        assert!(session.peek_user_ink().is_none());
+        // Session FrameRing stays unmutated.
+        assert_eq!(session.frames.latest().unwrap().jpeg, raw_jpeg);
+
+        {
+            let captured = seen.lock();
+            assert_eq!(captured.len(), 2);
+            // Turn 1 includes safe marked box exactly once, excludes password box, and draws orange ink on JPEG.
+            assert_eq!(captured[0].0.matches("<USER_MARKED_REGION>").count(), 1);
+            assert!(captured[0].0.contains("box 40 40 80 20"));
+            assert!(!captured[0].0.contains("210 105"));
+            assert_ne!(captured[0].1, raw_jpeg);
+            // Decode-free exact check: bridging stroke across [200,100,60,30] must render identically
+            // to the safe stroke plus two isolated endpoint dots (zero connecting pixels across password rect).
+            let expected_fb = dive_capture::FrameFeedback {
+                pointer: None,
+                overlays: Vec::new(),
+                user_strokes: vec![
+                    dive_capture::InkStroke {
+                        points: vec![(40.0 / 320.0, 50.0 / 200.0), (120.0 / 320.0, 50.0 / 200.0)],
+                        color: dive_capture::USER_INK_ORANGE,
+                    },
+                    dive_capture::InkStroke {
+                        points: vec![(180.0 / 320.0, 115.0 / 200.0)],
+                        color: dive_capture::USER_INK_ORANGE,
+                    },
+                    dive_capture::InkStroke {
+                        points: vec![(280.0 / 320.0, 115.0 / 200.0)],
+                        color: dive_capture::USER_INK_ORANGE,
+                    },
+                ],
+            };
+            let (expected_jpeg, _, _) =
+                dive_capture::annotate_and_resize_jpeg_for_model(&raw_jpeg, &expected_fb, None, 72)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                captured[0].1, expected_jpeg,
+                "bridging stroke must split around secure rect"
+            );
+            // Turn 2 does NOT repeat Turn 1's ink or marked region.
+            assert!(!captured[1].0.contains("<USER_MARKED_REGION>"));
+            assert_eq!(captured[1].1, raw_jpeg);
+        }
+
+        // Panicking secure_rects backend must fail closed (drop ink & marked region).
+        struct PanicAx;
+        impl dive_action::AccessibilityBackend for PanicAx {
+            fn elements(&self, _: CaptureScope) -> Vec<dive_protocol::AxElement> {
+                Vec::new()
+            }
+            fn secure_rects(&self, _: CaptureScope) -> Vec<dive_protocol::Rect> {
+                panic!("simulated ax failure");
+            }
+        }
+        let mut fail_backends = dive_action::fake_backends();
+        fail_backends.capture = Box::new(InkTestCapture {
+            jpeg: raw_jpeg.clone(),
+            disp: disp.clone(),
+            seq: parking_lot::Mutex::new(0),
+        });
+        fail_backends.ax = Box::new(PanicAx);
+        let fail_session =
+            Arc::new(Session::new(fail_backends, Arc::new(LocalGovernance::new(None))));
+        fail_session
+            .set_user_ink(Some(crate::session::UserInkRegion {
+                strokes: vec![crate::session::UserInkStroke {
+                    points: vec![Point::new(40.0, 50.0), Point::new(120.0, 50.0)],
+                    color: None,
+                }],
+                bounds: vec![Rect::new(40.0, 40.0, 80.0, 20.0)],
+                display: disp,
+            }))
+            .unwrap();
+        let fail_seen: Arc<parking_lot::Mutex<Vec<(String, bytes::Bytes)>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let fail_brain = Brain::new(
+            fail_session,
+            Arc::new(InkProvider {
+                seen: fail_seen.clone(),
+                outs: Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::from([
+                    "done \"ok\"\n".to_string(),
+                ]))),
+            }),
+            2,
+        );
+        let fail_rep = fail_brain.run("explain this").await.unwrap();
+        assert_eq!(fail_rep.status, RunStatus::Completed);
+        let fail_cap = fail_seen.lock();
+        assert!(!fail_cap[0].0.contains("<USER_MARKED_REGION>"));
+        assert_eq!(fail_cap[0].1, raw_jpeg);
     }
 }

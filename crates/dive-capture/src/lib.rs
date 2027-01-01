@@ -5,8 +5,9 @@ pub mod annotate;
 pub mod privacy;
 
 pub use annotate::{
-    FrameFeedback, MirroredOverlay, MirroredShape, PointerMarker,
-    annotate_and_resize_jpeg_for_model, annotate_jpeg_for_model, parse_overlay_color,
+    FrameFeedback, InkStroke, MAX_POINTS_PER_STROKE, MAX_USER_STROKES, MirroredOverlay,
+    MirroredShape, PointerMarker, USER_INK_ORANGE, annotate_and_resize_jpeg_for_model,
+    annotate_jpeg_for_model, parse_overlay_color,
 };
 pub use privacy::{WindowLayer, is_password_manager_window, visible_parts, visible_vault_rects};
 

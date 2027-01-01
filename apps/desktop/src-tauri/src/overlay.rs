@@ -42,6 +42,8 @@ pub struct OverlaySnapshot {
     pub subtitle: Option<SubtitleSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub safe_insets: Option<SafeAreaInsets>,
+    #[serde(default)]
+    pub user_ink_mode: bool,
 }
 
 impl OverlaySnapshot {
@@ -51,6 +53,7 @@ impl OverlaySnapshot {
     pub fn has_visual_content(&self) -> bool {
         self.visible
             && (self.spatial_active
+                || self.user_ink_mode
                 || !self.annotations.is_empty()
                 || self.confirm.is_some()
                 || self.chord_toast.is_some()
@@ -61,6 +64,7 @@ impl OverlaySnapshot {
 struct OverlayInner {
     visible: bool,
     spatial_active: bool,
+    user_ink_mode: bool,
     state_dirty: bool,
     active_display: DisplayGeometry,
     safe_insets: Option<SafeAreaInsets>,
@@ -133,6 +137,7 @@ impl OverlayController {
             inner: Mutex::new(OverlayInner {
                 visible: true,
                 spatial_active: false,
+                user_ink_mode: false,
                 state_dirty: false,
                 active_display: default_display(),
                 safe_insets: None,
@@ -226,6 +231,7 @@ impl OverlayController {
             chord_toast: s.chord_toast.snapshot(),
             subtitle: s.subtitle.snapshot(),
             safe_insets: s.safe_insets,
+            user_ink_mode: s.user_ink_mode,
         }
     }
 
@@ -288,6 +294,7 @@ impl OverlayController {
             chord_toast: s.chord_toast.snapshot(),
             subtitle: s.subtitle.snapshot(),
             safe_insets: s.safe_insets,
+            user_ink_mode: s.user_ink_mode,
         };
         let keep_ticking = snap.visible
             && (snap.buddy.active_anim
@@ -295,6 +302,7 @@ impl OverlayController {
                 || confirm_active
                 || toast_keep
                 || sub_keep
+                || s.user_ink_mode
                 || ((cfg!(any(target_os = "macos", target_os = "windows")) || is_linux_x11())
                     && !s.interactive_rects.is_empty()));
         let should_emit = ext_dirty
@@ -306,6 +314,27 @@ impl OverlayController {
             || confirm_tick_dirty
             || confirm_expired;
         (snap, keep_ticking, should_emit)
+    }
+
+    pub fn is_user_ink_mode(&self) -> bool {
+        self.inner.lock().user_ink_mode
+    }
+
+    pub fn set_user_ink_mode(&self, enabled: bool) -> bool {
+        let changed = {
+            let mut s = self.inner.lock();
+            if s.user_ink_mode == enabled {
+                false
+            } else {
+                s.user_ink_mode = enabled;
+                s.state_dirty = true;
+                true
+            }
+        };
+        if changed {
+            self.wake_loop();
+        }
+        changed
     }
 
     pub fn set_reduced_motion(&self, enabled: bool) {
@@ -442,6 +471,10 @@ impl OverlayController {
 
     pub fn set_ignore_cursor_state(&self, ignore: bool) -> bool {
         self.ignore_cursor.swap(ignore, std::sync::atomic::Ordering::SeqCst) != ignore
+    }
+
+    pub fn is_ignoring_cursor(&self) -> bool {
+        self.ignore_cursor.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn set_window_shown_state(&self, shown: bool) -> bool {
@@ -1065,6 +1098,29 @@ pub fn sync_overlay_display(
     });
 }
 
+/// Inverse of `global_to_local_pt`: converts a display-local CSS logical point into
+/// global OS coordinates (Quartz points on macOS, physical pixels on Windows/Linux).
+pub fn local_pt_to_global(display: &DisplayGeometry, local_css: Point) -> Point {
+    #[cfg(target_os = "macos")]
+    {
+        Point::new(display.origin.x + local_css.x, display.origin.y + local_css.y)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let scale = dive_windows::sanitized_scale(display.scale);
+        Point::new(display.origin.x + local_css.x * scale, display.origin.y + local_css.y * scale)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let scale = dive_linux::sanitized_scale(display.scale);
+        Point::new(display.origin.x + local_css.x * scale, display.origin.y + local_css.y * scale)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        Point::new(display.origin.x + local_css.x, display.origin.y + local_css.y)
+    }
+}
+
 fn global_to_local_pt(display: &DisplayGeometry, pt: Point) -> Point {
     #[cfg(target_os = "macos")]
     {
@@ -1280,7 +1336,9 @@ pub fn spawn_overlay_loop(app: AppHandle, controller: Arc<OverlayController>) {
                 }
                 #[cfg(target_os = "macos")]
                 {
-                    let ignore = if controller.has_interactive_rects() {
+                    let ignore = if controller.is_user_ink_mode() {
+                        false
+                    } else if controller.has_interactive_rects() {
                         !dive_macos::current_mouse_location_quartz()
                             .is_some_and(|pt| controller.interactive_hit_test(pt))
                     } else {
@@ -1300,7 +1358,9 @@ pub fn spawn_overlay_loop(app: AppHandle, controller: Arc<OverlayController>) {
                 }
                 #[cfg(target_os = "windows")]
                 {
-                    let ignore = if controller.has_interactive_rects() {
+                    let ignore = if controller.is_user_ink_mode() {
+                        false
+                    } else if controller.has_interactive_rects() {
                         !dive_windows::current_cursor_pos_px()
                             .is_some_and(|pt| controller.interactive_hit_test(pt))
                     } else {
@@ -1321,7 +1381,9 @@ pub fn spawn_overlay_loop(app: AppHandle, controller: Arc<OverlayController>) {
                 #[cfg(target_os = "linux")]
                 {
                     if is_linux_x11() {
-                        let ignore = if controller.has_interactive_rects() {
+                        let ignore = if controller.is_user_ink_mode() {
+                            false
+                        } else if controller.has_interactive_rects() {
                             let pt = tauri::async_runtime::spawn_blocking(
                                 dive_linux::current_x11_cursor_pos_px,
                             )

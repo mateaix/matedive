@@ -45,6 +45,7 @@ import {
   VOICE_CALL_TTS_POLL_MS,
   extractSpokenSummary,
   shouldAutoResumeVoiceCall,
+  shouldUseLiveForVoiceCall,
   voiceOrbAction,
   type VoiceCallPhase,
 } from '../lib/voiceSession';
@@ -239,6 +240,15 @@ export function FloatingAssistant() {
   const voiceCallInterruptRef = useRef<() => void>(() => {});
   const voiceCallExitRef = useRef<() => void>(() => {});
   const voiceCallSendEarlyRef = useRef<() => void>(() => {});
+  const voiceCallViaLiveRef = useRef(false);
+  const liveReconnectingRef = useRef(false);
+  const liveConnectedRef = useRef(false);
+  const liveLastErrorRef = useRef<string | null>(null);
+  const [voiceCallViaLive, setVoiceCallViaLive] = useState(false);
+  const [liveReconnecting, setLiveReconnecting] = useState(false);
+  const [inkModeActive, setInkModeActive] = useState(false);
+  const [inkCount, setInkCount] = useState(0);
+  const inkModeActiveRef = useRef(false);
   const setVoiceCallPhase = useCallback((next: VoiceCallPhase) => {
     voiceCallPhaseRef.current = next;
     setVoiceCallPhaseState(next);
@@ -652,6 +662,7 @@ export function FloatingAssistant() {
         if (voiceCallPhaseRef.current !== 'off') {
           voiceCallSeqRef.current += 1;
           clearVoiceCallTimer();
+          resetVoiceCallLiveFlags();
           setVoiceCallMicMuted(false);
           setVoiceCallPhase('off');
           voiceCallErrorsRef.current = 0;
@@ -664,6 +675,7 @@ export function FloatingAssistant() {
         if (voiceCallPhaseRef.current !== 'off') {
           voiceCallSeqRef.current += 1;
           clearVoiceCallTimer();
+          resetVoiceCallLiveFlags();
           setVoiceCallMicMuted(false);
           setVoiceCallPhase('off');
           voiceCallErrorsRef.current = 0;
@@ -850,12 +862,89 @@ export function FloatingAssistant() {
     if (!isTauriHost()) return;
     let cancelled = false;
     let unlistenState: (() => void) | undefined;
+    let unlistenActivity: (() => void) | undefined;
     let unlistenTx: (() => void) | undefined;
+    let unlistenInkMode: (() => void) | undefined;
+    let unlistenInkCommitted: (() => void) | undefined;
     void listen<LiveUiStatus>('live://state', (ev) => {
-      if (!cancelled) setLiveStatus(ev.payload);
+      if (cancelled) return;
+      liveConnectedRef.current = Boolean(ev.payload.connected);
+      liveLastErrorRef.current = ev.payload.last_error ?? null;
+      setLiveStatus(ev.payload);
+      if (
+        voiceCallViaLiveRef.current &&
+        !ev.payload.connected &&
+        !liveReconnectingRef.current &&
+        voiceCallPhaseRef.current !== 'off'
+      ) {
+        if (ev.payload.last_error) {
+          showError(ev.payload.last_error);
+        }
+        voiceCallViaLiveRef.current = false;
+        setVoiceCallViaLive(false);
+        liveReconnectingRef.current = false;
+        setLiveReconnecting(false);
+        voiceCallExitRef.current();
+      }
     }).then((fn) => {
       if (cancelled) fn();
       else unlistenState = fn;
+    });
+    void listen<string>('live://activity', (ev) => {
+      if (cancelled || !voiceCallViaLiveRef.current) return;
+      const act = ev.payload;
+      if (act === 'reconnecting') {
+        liveReconnectingRef.current = true;
+        setLiveReconnecting(true);
+        setVoiceCallPhase('thinking');
+      } else if (act === 'idle') {
+        liveReconnectingRef.current = false;
+        setLiveReconnecting(false);
+        // Only exit here if live://state already reported disconnected; otherwise keep
+        // voiceCallViaLiveRef true so the immediately following live://state(last_error)
+        // displays the error and exits cleanly.
+        if (!liveConnectedRef.current && voiceCallPhaseRef.current !== 'off') {
+          if (liveLastErrorRef.current) {
+            showError(liveLastErrorRef.current);
+          }
+          voiceCallViaLiveRef.current = false;
+          setVoiceCallViaLive(false);
+          voiceCallExitRef.current();
+        }
+      } else {
+        liveReconnectingRef.current = false;
+        setLiveReconnecting(false);
+        if (act === 'speaking') {
+          setVoiceCallPhase('speaking');
+        } else if (act === 'thinking') {
+          setVoiceCallPhase('thinking');
+        } else if (act === 'listening') {
+          setVoiceCallPhase(voiceCallMicMutedRef.current ? 'paused' : 'listening');
+        }
+      }
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenActivity = fn;
+    });
+    void listen<{ active?: boolean }>('overlay://ink-mode', (ev) => {
+      if (cancelled) return;
+      const active = Boolean(ev.payload?.active);
+      inkModeActiveRef.current = active;
+      setInkModeActive(active);
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenInkMode = fn;
+    });
+    void listen<{ count?: number }>('overlay://ink-committed', (ev) => {
+      if (cancelled) return;
+      const count = typeof ev.payload?.count === 'number' ? Math.max(0, ev.payload.count) : 0;
+      setInkCount(count);
+      if (count > 0) {
+        requestHudInputFocus(false);
+      }
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenInkCommitted = fn;
     });
     void listen<LiveTranscriptEvent>('live://transcript', (ev) => {
       if (cancelled) return;
@@ -885,9 +974,12 @@ export function FloatingAssistant() {
     return () => {
       cancelled = true;
       unlistenState?.();
+      unlistenActivity?.();
       unlistenTx?.();
+      unlistenInkMode?.();
+      unlistenInkCommitted?.();
     };
-  }, []);
+  }, [requestHudInputFocus, setVoiceCallPhase, setVoiceCallMicMuted]);
 
   useEffect(() => {
     void refresh();
@@ -1725,14 +1817,28 @@ export function FloatingAssistant() {
     }
   };
 
+  const resetVoiceCallLiveFlags = () => {
+    voiceCallViaLiveRef.current = false;
+    setVoiceCallViaLive(false);
+    liveReconnectingRef.current = false;
+    setLiveReconnecting(false);
+  };
+
   const exitVoiceCall = () => {
     voiceCallSeqRef.current += 1;
     clearVoiceCallTimer();
     voiceCallErrorsRef.current = 0;
+    const wasLive = voiceCallViaLiveRef.current;
+    resetVoiceCallLiveFlags();
     setVoiceCallMicMuted(false);
     setMicSilentWarning(false);
     setVoiceCallPhase('off');
     if (isTauriHost()) {
+      if (wasLive) {
+        void invoke<LiveUiStatus>('live_stop')
+          .then((st) => setLiveStatus(st))
+          .catch(() => undefined);
+      }
       void invoke('voice_stop_speaking').catch(() => undefined);
       void invoke('voice_set_tts_muted', { muted: false }).catch(() => undefined);
     }
@@ -1916,13 +2022,53 @@ export function FloatingAssistant() {
     void invoke('voice_set_tts_muted', { muted: false }).catch(() => undefined);
     void invoke('voice_stop_speaking').catch(() => undefined);
     playSoundCue('listen-start', soundCuesRef.current);
+    const startLiveOrFallback = () => {
+      if (shouldUseLiveForVoiceCall(liveStatus, Boolean(statusRef.current?.keep_local))) {
+        voiceCallViaLiveRef.current = true;
+        setVoiceCallViaLive(true);
+        liveReconnectingRef.current = false;
+        setLiveReconnecting(false);
+        setVoiceCallPhase('listening');
+        void invoke<LiveUiStatus>('live_start', { speakAudio: true, sendScreen: true })
+          .then((st) => {
+            if (seq === voiceCallSeqRef.current) {
+              liveConnectedRef.current = Boolean(st.connected);
+              liveLastErrorRef.current = st.last_error ?? null;
+              setLiveStatus(st);
+            } else {
+              void invoke('live_stop').catch(() => undefined);
+            }
+          })
+          .catch((err) => {
+            if (seq !== voiceCallSeqRef.current) return;
+            voiceCallViaLiveRef.current = false;
+            setVoiceCallViaLive(false);
+            const msg = String(err);
+            if (
+              statusRef.current?.killed ||
+              /kill switch|policy|disallowed|keep_local|blocked|cancelled/i.test(msg)
+            ) {
+              showError(msg);
+              exitVoiceCall();
+            } else {
+              void startVoiceCallTurn(seq);
+            }
+          });
+        return;
+      }
+      setVoiceCallPhase('listening');
+      void startVoiceCallTurn(seq);
+    };
     if (liveStatus?.mic_streaming) {
       void invoke<LiveUiStatus>('live_stop')
         .then((st) => {
           setLiveStatus(st);
-          void startVoiceCallTurn(seq);
+          startLiveOrFallback();
         })
-        .catch(() => void startVoiceCallTurn(seq));
+        .catch((err) => {
+          showError(err);
+          exitVoiceCall();
+        });
       return;
     }
     if (talkHeldRef.current && talkTokenRef.current && !talkStoppingRef.current) {
@@ -1930,13 +2076,12 @@ export function FloatingAssistant() {
       const token = talkTokenRef.current;
       void stopAndDiscard(gesture, token).then(() => {
         if (seq === voiceCallSeqRef.current) {
-          void startVoiceCallTurn(seq);
+          startLiveOrFallback();
         }
       });
       return;
     }
-    setVoiceCallPhase('listening');
-    void startVoiceCallTurn(seq);
+    startLiveOrFallback();
   };
 
   const handleInterruptVoiceCall = async () => {
@@ -1946,6 +2091,15 @@ export function FloatingAssistant() {
     );
     if (action === 'none') return;
     if (action === 'mute-mic') {
+      if (voiceCallViaLiveRef.current) {
+        setVoiceCallMicMuted(true);
+        setVoiceCallPhase('paused');
+        playSoundCue('listen-end', soundCuesRef.current);
+        void invoke<LiveUiStatus>('live_set_mic_muted', { muted: true })
+          .then((st) => setLiveStatus(st))
+          .catch(() => undefined);
+        return;
+      }
       if (talkStoppingRef.current) return;
       voiceCallSeqRef.current += 1;
       clearVoiceCallTimer();
@@ -1966,10 +2120,29 @@ export function FloatingAssistant() {
       return;
     }
     if (action === 'resume-listening') {
+      if (voiceCallViaLiveRef.current) {
+        setVoiceCallMicMuted(false);
+        setVoiceCallPhase('listening');
+        playSoundCue('listen-start', soundCuesRef.current);
+        void invoke<LiveUiStatus>('live_set_mic_muted', { muted: false })
+          .then((st) => setLiveStatus(st))
+          .catch(() => undefined);
+        return;
+      }
       const seq = ++voiceCallSeqRef.current;
       clearVoiceCallTimer();
       playSoundCue('listen-start', soundCuesRef.current);
       void startVoiceCallTurn(seq);
+      return;
+    }
+    if (voiceCallViaLiveRef.current) {
+      setVoiceCallMicMuted(false);
+      setVoiceCallPhase('listening');
+      playSoundCue('listen-start', soundCuesRef.current);
+      await invoke('live_interrupt').catch(() => undefined);
+      await invoke<LiveUiStatus>('live_set_mic_muted', { muted: false })
+        .then((st) => setLiveStatus(st))
+        .catch(() => undefined);
       return;
     }
     setVoiceCallMicMuted(false);
@@ -1988,6 +2161,12 @@ export function FloatingAssistant() {
   const handleToggleVoiceCallMute = async () => {
     const next = !voiceCallMutedRef.current;
     setVoiceCallMuted(next);
+    if (voiceCallViaLiveRef.current) {
+      await invoke<LiveUiStatus>('live_set_speaker_muted', { muted: next })
+        .then((st) => setLiveStatus(st))
+        .catch(() => undefined);
+      return;
+    }
     await invoke('voice_set_tts_muted', { muted: next }).catch(() => undefined);
     if (next && voiceCallPhaseRef.current === 'speaking') {
       const seq = voiceCallSeqRef.current;
@@ -2308,6 +2487,15 @@ export function FloatingAssistant() {
         return;
       }
       if (e.key !== 'Escape') return;
+      if (inkModeActiveRef.current) {
+        e.preventDefault();
+        inkModeActiveRef.current = false;
+        setInkModeActive(false);
+        if (isTauriHost()) {
+          void invoke('clear_user_ink').catch(() => undefined);
+        }
+        return;
+      }
       if (voiceCallPhaseRef.current !== 'off') {
         e.preventDefault();
         voiceCallExitRef.current();
@@ -2777,6 +2965,7 @@ export function FloatingAssistant() {
       if (voiceCallPhaseRef.current !== 'off') {
         voiceCallSeqRef.current += 1;
         clearVoiceCallTimer();
+        resetVoiceCallLiveFlags();
         setVoiceCallMicMuted(false);
         setVoiceCallPhase('off');
         voiceCallErrorsRef.current = 0;
@@ -2800,6 +2989,7 @@ export function FloatingAssistant() {
       if (voiceCallPhaseRef.current !== 'off') {
         voiceCallSeqRef.current += 1;
         clearVoiceCallTimer();
+        resetVoiceCallLiveFlags();
         setVoiceCallMicMuted(false);
         setVoiceCallPhase('off');
         voiceCallErrorsRef.current = 0;
@@ -2919,7 +3109,18 @@ export function FloatingAssistant() {
         voiceCallMuted={voiceCallMuted}
         voiceCallMicMuted={voiceCallMicMuted}
         voiceCallBlockedByAlert={Boolean(status?.pending_approval || status?.user_interrupted)}
+        voiceCallLive={voiceCallViaLive}
+        voiceCallReconnecting={liveReconnecting}
         micSilentWarning={micSilentWarning}
+        inkModeActive={inkModeActive}
+        inkCount={inkCount}
+        onToggleInk={() => {
+          if (!isTauriHost()) return;
+          const next = !inkModeActiveRef.current;
+          void invoke<boolean>('set_user_ink_mode', { enabled: next }).catch((err) =>
+            showError(err),
+          );
+        }}
         uiState={uiState}
         micLevel={micLevel}
         stateLabel={t(`deck.state.${uiState}`)}

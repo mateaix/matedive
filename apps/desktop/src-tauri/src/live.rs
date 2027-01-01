@@ -18,12 +18,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tauri::async_runtime::JoinHandle;
 use tauri::{AppHandle, Emitter};
 
 const MAX_CONCURRENT_LIVE_TOOLS: usize = 16;
+const MAX_GOAWAY_RECONNECTS: u32 = 3;
 const MAX_FIND_REFS: usize = 64;
 const MAX_LIVE_DRAW_LINES: usize = 12;
 const MAX_LIVE_LINE_BYTES: usize = 512;
@@ -318,6 +319,29 @@ pub(crate) fn decide_live_frame(
     LiveFrameAction::SendFull
 }
 
+pub(crate) fn can_reconnect_after_goaway(
+    attempt: u32,
+    has_handle: bool,
+    same_gen: bool,
+    killed: bool,
+) -> bool {
+    same_gen && !killed && has_handle && attempt < MAX_GOAWAY_RECONNECTS
+}
+
+fn compute_pcm16_rms(chunk: &[u8]) -> f64 {
+    let sample_count = chunk.len() / 2;
+    if sample_count == 0 {
+        return 0.0;
+    }
+    let mut sum_sq = 0.0_f64;
+    let (pairs, _) = chunk.as_chunks::<2>();
+    for pair in pairs {
+        let sample = i16::from_le_bytes(*pair) as f64 / 32_768.0;
+        sum_sq += sample * sample;
+    }
+    (sum_sq / sample_count as f64).sqrt().clamp(0.0, 1.0)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct LiveUiStatus {
     pub connected: bool,
@@ -327,6 +351,8 @@ pub struct LiveUiStatus {
     pub has_api_key: bool,
     pub mic_streaming: bool,
     pub video_streaming: bool,
+    pub mic_muted: bool,
+    pub speaker_muted: bool,
     pub usage: Usage,
     pub stats: LiveStreamStats,
     pub last_error: Option<String>,
@@ -342,6 +368,8 @@ impl Default for LiveUiStatus {
             has_api_key: false,
             mic_streaming: false,
             video_streaming: false,
+            mic_muted: false,
+            speaker_muted: false,
             usage: Usage::default(),
             stats: LiveStreamStats::default(),
             last_error: None,
@@ -403,6 +431,9 @@ async fn check_live_policy(
 /// and immediate generation-guarded teardown on emergency stop.
 pub struct LiveController {
     generation: Arc<AtomicU64>,
+    mic_muted: Arc<AtomicBool>,
+    speaker_muted: Arc<AtomicBool>,
+    resumption_handle: Mutex<Option<LiveSecret>>,
     cfg: Mutex<Option<LiveConfig>>,
     active: Mutex<Option<ActiveLive>>,
     status: Mutex<LiveUiStatus>,
@@ -424,10 +455,38 @@ impl LiveController {
     pub fn new() -> Self {
         Self {
             generation: Arc::new(AtomicU64::new(0)),
+            mic_muted: Arc::new(AtomicBool::new(false)),
+            speaker_muted: Arc::new(AtomicBool::new(false)),
+            resumption_handle: Mutex::new(None),
             cfg: Mutex::new(None),
             active: Mutex::new(None),
             status: Mutex::new(LiveUiStatus::default()),
         }
+    }
+
+    pub fn set_mic_muted(&self, app: &AppHandle, muted: bool) -> LiveUiStatus {
+        self.mic_muted.store(muted, Ordering::Release);
+        let snap = {
+            let mut st = self.status.lock();
+            st.mic_muted = muted;
+            st.clone()
+        };
+        let _ = app.emit_to("main", "live://state", snap.clone());
+        snap
+    }
+
+    pub fn set_speaker_muted(&self, app: &AppHandle, muted: bool) -> LiveUiStatus {
+        self.speaker_muted.store(muted, Ordering::Release);
+        if muted && let Some(p) = self.active.lock().as_ref().and_then(|a| a.player.clone()) {
+            p.interrupt();
+        }
+        let snap = {
+            let mut st = self.status.lock();
+            st.speaker_muted = muted;
+            st.clone()
+        };
+        let _ = app.emit_to("main", "live://state", snap.clone());
+        snap
     }
 
     pub fn status(&self) -> LiveUiStatus {
@@ -527,6 +586,7 @@ impl LiveController {
         }
         *cfg_guard = Some(cfg);
         drop(cfg_guard);
+        *self.resumption_handle.lock() = None;
 
         let mut st = self.status.lock();
         st.kind = input.kind;
@@ -542,6 +602,7 @@ impl LiveController {
             return Err("stop the active live session before clearing configuration".to_string());
         }
         *self.cfg.lock() = None;
+        *self.resumption_handle.lock() = None;
         let mut st = self.status.lock();
         st.model.clear();
         st.url.clear();
@@ -559,152 +620,247 @@ impl LiveController {
         decider: Arc<dyn Decider>,
         provider_slot: SharedProviderSlot,
         secure_rects: Arc<Mutex<Vec<Rect>>>,
+        input_arbiter: Arc<dive_safety::InputArbiter>,
         speak_audio: bool,
         send_screen: bool,
     ) -> Result<LiveUiStatus, String> {
-        let cfg =
-            self.cfg.lock().clone().ok_or_else(|| "live provider not configured".to_string())?;
-        let model = cfg.validate_model_name().map_err(|e| e.to_string())?;
-        let ws_url = cfg.validate_ws_url().map_err(|e| e.to_string())?;
-        let secret_plain =
-            cfg.api_key.as_ref().filter(|k| !k.is_empty()).map(|k| k.expose().to_string());
-        let provider_name = match cfg.kind {
-            LiveKind::OpenaiRealtime => format!("openai-realtime:{model}"),
-            LiveKind::GeminiLive => format!("gemini-live:{model}"),
-        };
-        let ws_url_str = ws_url.as_str().to_string();
-
-        // Pre-connect egress + governance + kill-switch check.
-        check_live_policy(&session, &provider_name, &ws_url_str).await?;
-
-        self.stop_sync();
-        let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-
-        let backend = connect_live(cfg).await.map_err(|e| {
-            let safe = redact_with_secret(&e.to_string(), secret_plain.as_deref());
-            if self.generation.load(Ordering::SeqCst) == my_gen {
-                let mut st = self.status.lock();
-                st.last_error = Some(safe.clone());
-                let _ = app.emit_to("main", "live://state", st.clone());
-            }
-            safe
-        })?;
-
-        // Post-handshake re-check: catch privacy/policy changes or emergency stop during connect.
-        if self.generation.load(Ordering::SeqCst) != my_gen {
-            backend.shutdown_sync();
-            let _ = backend.close().await;
-            return Err("live session cancelled".to_string());
-        }
-        if let Err(reason) = check_live_policy(&session, &provider_name, &ws_url_str).await {
-            backend.shutdown_sync();
-            let _ = backend.close().await;
-            return Err(reason);
-        }
-
-        let Some(mut events_rx) = backend.take_events() else {
-            backend.shutdown_sync();
-            let _ = backend.close().await;
-            return Err("live backend did not provide event stream".to_string());
-        };
-
-        let audio_rate = backend.audio_rate();
-        let (player, mic_pair) = tokio::task::spawn_blocking(move || {
-            let p = if speak_audio { AudioPlayer::start().ok().map(Arc::new) } else { None };
-            let m = MicCapture::start(audio_rate).ok();
-            (p, m)
-        })
+        self.start_internal(
+            app,
+            session,
+            overlay,
+            decider,
+            provider_slot,
+            secure_rects,
+            input_arbiter,
+            speak_audio,
+            send_screen,
+            None,
+            0,
+            None,
+        )
         .await
-        .map_err(|e| format!("audio init task failed: {e}"))?;
-        let (mic, mic_rx) = match mic_pair {
-            Some((m, rx)) => (Some(m), Some(rx)),
-            None => (None, None),
-        };
-        let mic_streaming = mic.is_some();
-        let video_streaming = send_screen && backend.max_fps() > 0.0;
-        let in_flight_tools: Arc<Mutex<BTreeMap<String, JoinHandle<()>>>> =
-            Arc::new(Mutex::new(BTreeMap::new()));
+    }
 
-        // Publish ActiveLive BEFORE spawning pumps so an immediate Error/Closed/policy-block
-        // can never be swallowed and leave a zombie connected: true session.
-        let initial_snap = {
-            let mut active = self.active.lock();
-            if self.generation.load(Ordering::SeqCst) != my_gen || session.kill_switch.is_killed() {
-                drop(active);
-                if let Some(p) = player {
-                    p.interrupt();
+    #[allow(clippy::too_many_arguments)]
+    fn start_internal(
+        self: &Arc<Self>,
+        app: AppHandle,
+        session: Arc<Session>,
+        overlay: Arc<OverlayController>,
+        decider: Arc<dyn Decider>,
+        provider_slot: SharedProviderSlot,
+        secure_rects: Arc<Mutex<Vec<Rect>>>,
+        input_arbiter: Arc<dive_safety::InputArbiter>,
+        speak_audio: bool,
+        send_screen: bool,
+        resumption: Option<LiveSecret>,
+        reconnect_attempt: u32,
+        expected_gen: Option<u64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<LiveUiStatus, String>> + Send>>
+    {
+        let this = Arc::clone(self);
+        Box::pin(async move {
+            if let Some(eg) = expected_gen
+                && this.generation.load(Ordering::SeqCst) != eg
+            {
+                return Err("live reconnect superseded".to_string());
+            }
+            let mut cfg = this
+                .cfg
+                .lock()
+                .clone()
+                .ok_or_else(|| "live provider not configured".to_string())?;
+            if reconnect_attempt == 0 {
+                this.mic_muted.store(false, Ordering::Release);
+                this.speaker_muted.store(false, Ordering::Release);
+                *this.resumption_handle.lock() = None;
+            }
+            cfg.resumption_handle = resumption;
+            let model = cfg.validate_model_name().map_err(|e| e.to_string())?;
+            let ws_url = cfg.validate_ws_url().map_err(|e| e.to_string())?;
+            let secret_plain =
+                cfg.api_key.as_ref().filter(|k| !k.is_empty()).map(|k| k.expose().to_string());
+            let provider_name = match cfg.kind {
+                LiveKind::OpenaiRealtime => format!("openai-realtime:{model}"),
+                LiveKind::GeminiLive => format!("gemini-live:{model}"),
+            };
+            let ws_url_str = ws_url.as_str().to_string();
+
+            // Pre-connect egress + governance + kill-switch check.
+            check_live_policy(&session, &provider_name, &ws_url_str).await?;
+
+            if let Some(eg) = expected_gen
+                && this.generation.load(Ordering::SeqCst) != eg
+            {
+                return Err("live reconnect superseded".to_string());
+            }
+            let my_gen = if let Some(eg) = expected_gen {
+                if this
+                    .generation
+                    .compare_exchange(eg, eg.wrapping_add(1), Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    return Err("live reconnect superseded".to_string());
                 }
-                if let Some(mut m) = mic {
-                    m.stop();
-                }
+                this.stop_sync_preserving_reconnect_inner(reconnect_attempt > 0, false);
+                eg.wrapping_add(1)
+            } else {
+                this.stop_sync_preserving_reconnect(reconnect_attempt > 0);
+                this.generation.fetch_add(1, Ordering::SeqCst) + 1
+            };
+
+            let backend = connect_live(cfg).await.map_err(|e| {
+                let safe = redact_with_secret(&e.to_string(), secret_plain.as_deref());
+                this.fail_connect_attempt(&app, my_gen, &safe);
+                safe
+            })?;
+
+            // Post-handshake re-check: catch privacy/policy changes or emergency stop during connect.
+            if this.generation.load(Ordering::SeqCst) != my_gen {
                 backend.shutdown_sync();
                 let _ = backend.close().await;
                 return Err("live session cancelled".to_string());
             }
-            *active = Some(ActiveLive {
-                generation: my_gen,
-                provider_name: provider_name.clone(),
-                endpoint_url: ws_url_str.clone(),
-                secret_plain: secret_plain.clone(),
-                backend: backend.clone(),
-                mic,
-                player: player.clone(),
-                tasks: Vec::new(),
-                in_flight_tools: in_flight_tools.clone(),
-            });
-            let mut st = self.status.lock();
-            st.connected = true;
-            st.mic_streaming = mic_streaming;
-            st.video_streaming = video_streaming;
-            st.usage = Usage::default();
-            st.stats = LiveStreamStats::default();
-            st.last_error = None;
-            st.clone()
-        };
+            if let Err(reason) = check_live_policy(&session, &provider_name, &ws_url_str).await {
+                backend.shutdown_sync();
+                let _ = backend.close().await;
+                this.fail_connect_attempt(&app, my_gen, &reason);
+                return Err(reason);
+            }
 
-        let mut spawned: Vec<JoinHandle<()>> = Vec::new();
+            let Some(mut events_rx) = backend.take_events() else {
+                backend.shutdown_sync();
+                let _ = backend.close().await;
+                let err = "live backend did not provide event stream".to_string();
+                this.fail_connect_attempt(&app, my_gen, &err);
+                return Err(err);
+            };
 
-        // 1. Mic PCM16 pump (re-checks keep_local & allowed_providers periodically).
-        if let Some(mut rx) = mic_rx {
-            let b = backend.clone();
-            let s = session.clone();
-            let gen_ref = self.generation.clone();
-            let ctrl = self.clone();
-            let app_m = app.clone();
-            let pname = provider_name.clone();
-            let url_m = ws_url_str.clone();
-            let rate = backend.audio_rate();
-            spawned.push(tauri::async_runtime::spawn(async move {
-                let mut last_check = Instant::now() - Duration::from_secs(2);
-                while let Some(chunk) = rx.recv().await {
-                    if gen_ref.load(Ordering::SeqCst) != my_gen || s.kill_switch.is_killed() {
-                        break;
+            let audio_rate = backend.audio_rate();
+            let (player, mic_pair) = tokio::task::spawn_blocking(move || {
+                let p = if speak_audio { AudioPlayer::start().ok().map(Arc::new) } else { None };
+                let m = MicCapture::start(audio_rate).ok();
+                (p, m)
+            })
+            .await
+            .map_err(|e| {
+                let err = format!("audio init task failed: {e}");
+                backend.shutdown_sync();
+                this.fail_connect_attempt(&app, my_gen, &err);
+                err
+            })?;
+            let (mic, mic_rx) = match mic_pair {
+                Some((m, rx)) => (Some(m), Some(rx)),
+                None => (None, None),
+            };
+            let mic_streaming = mic.is_some();
+            let video_streaming = send_screen && backend.max_fps() > 0.0;
+            let in_flight_tools: Arc<Mutex<BTreeMap<String, JoinHandle<()>>>> =
+                Arc::new(Mutex::new(BTreeMap::new()));
+
+            // Publish ActiveLive BEFORE spawning pumps so an immediate Error/Closed/policy-block
+            // can never be swallowed and leave a zombie connected: true session.
+            let initial_snap = {
+                let mut active = this.active.lock();
+                if this.generation.load(Ordering::SeqCst) != my_gen
+                    || session.kill_switch.is_killed()
+                {
+                    drop(active);
+                    if let Some(p) = player {
+                        p.interrupt();
                     }
-                    if last_check.elapsed() >= Duration::from_millis(500) {
-                        last_check = Instant::now();
-                        if let Err(reason) = check_live_policy(&s, &pname, &url_m).await {
-                            ctrl.finish_with_error(&app_m, my_gen, Some(reason));
+                    if let Some(mut m) = mic {
+                        m.stop();
+                    }
+                    backend.shutdown_sync();
+                    let _ = backend.close().await;
+                    this.fail_connect_attempt(&app, my_gen, "live session cancelled");
+                    return Err("live session cancelled".to_string());
+                }
+                *active = Some(ActiveLive {
+                    generation: my_gen,
+                    provider_name: provider_name.clone(),
+                    endpoint_url: ws_url_str.clone(),
+                    secret_plain: secret_plain.clone(),
+                    backend: backend.clone(),
+                    mic,
+                    player: player.clone(),
+                    tasks: Vec::new(),
+                    in_flight_tools: in_flight_tools.clone(),
+                });
+                let mut st = this.status.lock();
+                st.connected = true;
+                st.mic_streaming = mic_streaming;
+                st.video_streaming = video_streaming;
+                st.mic_muted = this.mic_muted.load(Ordering::Acquire);
+                st.speaker_muted = this.speaker_muted.load(Ordering::Acquire);
+                if reconnect_attempt == 0 {
+                    st.usage = Usage::default();
+                    st.stats = LiveStreamStats::default();
+                }
+                st.last_error = None;
+                st.clone()
+            };
+
+            let mut spawned: Vec<JoinHandle<()>> = Vec::new();
+
+            // 1. Mic PCM16 pump (re-checks keep_local & allowed_providers periodically).
+            if let Some(mut rx) = mic_rx {
+                let b = backend.clone();
+                let s = session.clone();
+                let gen_ref = this.generation.clone();
+                let ctrl = this.clone();
+                let app_m = app.clone();
+                let pname = provider_name.clone();
+                let url_m = ws_url_str.clone();
+                let rate = backend.audio_rate();
+                let mic_muted_ref = this.mic_muted.clone();
+                let ov_m = overlay.clone();
+                spawned.push(tauri::async_runtime::spawn(async move {
+                    let mut last_check = Instant::now() - Duration::from_secs(2);
+                    let mut last_rms_emit = Instant::now() - Duration::from_secs(1);
+                    while let Some(chunk) = rx.recv().await {
+                        if gen_ref.load(Ordering::SeqCst) != my_gen || s.kill_switch.is_killed() {
+                            break;
+                        }
+                        if last_check.elapsed() >= Duration::from_millis(500) {
+                            last_check = Instant::now();
+                            if let Err(reason) = check_live_policy(&s, &pname, &url_m).await {
+                                ctrl.finish_with_error(&app_m, my_gen, Some(reason));
+                                break;
+                            }
+                        }
+                        if mic_muted_ref.load(Ordering::Acquire) {
+                            if last_rms_emit.elapsed() >= Duration::from_millis(120) {
+                                let dt = last_rms_emit.elapsed().as_secs_f64().clamp(0.01, 0.25);
+                                last_rms_emit = Instant::now();
+                                ov_m.set_mic_level(0.0, dt);
+                            }
+                            continue;
+                        }
+                        if last_rms_emit.elapsed() >= Duration::from_millis(80) {
+                            let dt = last_rms_emit.elapsed().as_secs_f64().clamp(0.01, 0.25);
+                            last_rms_emit = Instant::now();
+                            ov_m.set_mic_level(compute_pcm16_rms(&chunk), dt);
+                        }
+                        if b.send_audio(&chunk, rate).await.is_err() {
                             break;
                         }
                     }
-                    if b.send_audio(&chunk, rate).await.is_err() {
-                        break;
-                    }
-                }
-            }));
-        }
+                }));
+            }
 
-        // 2. Screen frame pump (with per-tick kill_switch, keep_local, allowed_providers & scope match).
-        if video_streaming {
-            let b = backend.clone();
-            let s = session.clone();
-            let gen_ref = self.generation.clone();
-            let ctrl = self.clone();
-            let app_v = app.clone();
-            let pname = provider_name.clone();
-            let url_v = ws_url_str.clone();
-            let interval_ms = (1000.0 / backend.max_fps().clamp(0.2, 2.0)).round() as u64;
-            spawned.push(tauri::async_runtime::spawn(async move {
+            // 2. Screen frame pump (with per-tick kill_switch, keep_local, allowed_providers & scope match).
+            if video_streaming {
+                let b = backend.clone();
+                let s = session.clone();
+                let gen_ref = this.generation.clone();
+                let ctrl = this.clone();
+                let app_v = app.clone();
+                let pname = provider_name.clone();
+                let url_v = ws_url_str.clone();
+                let interval_ms = (1000.0 / backend.max_fps().clamp(0.2, 2.0)).round() as u64;
+                spawned.push(tauri::async_runtime::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
                 let mut frames_sent = 0u64;
                 loop {
@@ -816,218 +972,306 @@ impl LiveController {
                     }
                 }
             }));
-        }
+            }
 
-        // 3. Live event pump (audio playback, instant barge-in, redacted transcripts, 9 safety-gated tools).
-        {
-            let b = backend.clone();
-            let s = session.clone();
-            let ov = overlay.clone();
-            let dec = decider.clone();
-            let prov_slot = provider_slot.clone();
-            let sec_store = secure_rects.clone();
-            let find_cache = Arc::new(Mutex::new(LiveFindCache::default()));
-            let p_ref = player.clone();
-            let tools_map = in_flight_tools.clone();
-            let gen_ref = self.generation.clone();
-            let ctrl = self.clone();
-            let app_e = app.clone();
-            let sec_e = secret_plain.clone();
-            spawned.push(tauri::async_runtime::spawn(async move {
-                const MAX_SUB_BUF_BYTES: usize = 1024;
-                let mut sub_buf = String::new();
-                let mut err_out: Option<String> = None;
-                while let Some(ev) = events_rx.recv().await {
-                    if gen_ref.load(Ordering::SeqCst) != my_gen || s.kill_switch.is_killed() {
-                        ov.clear_subtitle();
-                        break;
-                    }
-                    match ev {
-                        LiveEvent::AudioOut { pcm_24k } => {
-                            if let Some(p) = &p_ref
-                                && !s.kill_switch.is_killed()
-                            {
-                                let p_clone = Arc::clone(p);
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    p_clone.push_pcm16(&pcm_24k, 24_000);
-                                })
-                                .await;
-                            }
+            // 3. Live event pump (audio playback, instant barge-in, redacted transcripts, 9 safety-gated tools).
+            {
+                let b = backend.clone();
+                let s = session.clone();
+                let ov = overlay.clone();
+                let dec = decider.clone();
+                let prov_slot = provider_slot.clone();
+                let sec_store = secure_rects.clone();
+                let find_cache = Arc::new(Mutex::new(LiveFindCache::default()));
+                let p_ref = player.clone();
+                let tools_map = in_flight_tools.clone();
+                let gen_ref = this.generation.clone();
+                let ctrl = this.clone();
+                let app_e = app.clone();
+                let sec_e = secret_plain.clone();
+                let spk_muted_ref = this.speaker_muted.clone();
+                let arbiter_e = input_arbiter.clone();
+                let pname_e = provider_name.clone();
+                let url_e = ws_url_str.clone();
+                spawned.push(tauri::async_runtime::spawn(async move {
+                    const MAX_SUB_BUF_BYTES: usize = 1024;
+                    let mut sub_buf = String::new();
+                    let mut err_out: Option<String> = None;
+                    let mut reconnecting = false;
+                    let mut last_activity: &'static str = "listening";
+                    let emit_activity = |next: &'static str, last: &mut &'static str| {
+                        if *last != next {
+                            *last = next;
+                            let _ = app_e.emit_to("main", "live://activity", next);
                         }
-                        LiveEvent::Interrupted | LiveEvent::Activity { active: true } => {
-                            sub_buf.clear();
+                    };
+                    let _ = app_e.emit_to("main", "live://activity", "listening");
+                    while let Some(ev) = events_rx.recv().await {
+                        if gen_ref.load(Ordering::SeqCst) != my_gen || s.kill_switch.is_killed() {
                             ov.clear_subtitle();
-                            if let Some(p) = &p_ref {
-                                p.interrupt();
-                            }
-                            ov.set_state(BuddyVisualState::Listening, None);
+                            break;
                         }
-                        LiveEvent::Activity { active: false } => {}
-                        LiveEvent::TranscriptIn { text, is_final } => {
-                            if is_final && is_stop(&text) {
-                                crate::emergency_stop(&app_e, "live voice stop word");
-                                break;
+                        match ev {
+                            LiveEvent::AudioOut { pcm_24k } => {
+                                if spk_muted_ref.load(Ordering::Acquire) {
+                                    continue;
+                                }
+                                emit_activity("speaking", &mut last_activity);
+                                if let Some(p) = &p_ref
+                                    && !s.kill_switch.is_killed()
+                                {
+                                    let p_clone = Arc::clone(p);
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        p_clone.push_pcm16(&pcm_24k, 24_000);
+                                    })
+                                    .await;
+                                }
                             }
-                            let safe = redact_with_secret(&text, sec_e.as_deref());
-                            let _ = app_e.emit_to(
-                                "main",
-                                "live://transcript",
-                                LiveTranscriptEvent { role: "user", text: safe, is_final },
-                            );
-                        }
-                        LiveEvent::TranscriptOut { text } => {
-                            sub_buf.push_str(&text);
-                            if sub_buf.len() > MAX_SUB_BUF_BYTES {
-                                let start = sub_buf.ceil_char_boundary(
-                                    sub_buf.len().saturating_sub(MAX_SUB_BUF_BYTES),
+                            LiveEvent::Interrupted | LiveEvent::Activity { active: true } => {
+                                sub_buf.clear();
+                                ov.clear_subtitle();
+                                if let Some(p) = &p_ref {
+                                    p.interrupt();
+                                }
+                                emit_activity("listening", &mut last_activity);
+                                ov.set_state(BuddyVisualState::Listening, None);
+                            }
+                            LiveEvent::Activity { active: false } => {}
+                            LiveEvent::TranscriptIn { text, is_final } => {
+                                if is_final && is_stop(&text) {
+                                    crate::emergency_stop(&app_e, "live voice stop word");
+                                    break;
+                                }
+                                let safe = redact_with_secret(&text, sec_e.as_deref());
+                                let _ = app_e.emit_to(
+                                    "main",
+                                    "live://transcript",
+                                    LiveTranscriptEvent { role: "user", text: safe, is_final },
                                 );
-                                sub_buf.drain(..start);
                             }
-                            let safe_full = redact_with_secret(&sub_buf, sec_e.as_deref());
-                            let safe_delta = redact_with_secret(&text, sec_e.as_deref());
-                            ov.show_subtitle(&safe_full, false);
-                            let _ = app_e.emit_to(
-                                "main",
-                                "live://transcript",
-                                LiveTranscriptEvent {
-                                    role: "agent",
-                                    text: safe_delta,
-                                    is_final: false,
-                                },
-                            );
-                        }
-                        LiveEvent::ToolCall { call_id, name, args } => {
-                            if !LIVE_ALLOWED_TOOLS.contains(&name.as_str()) {
-                                let _ = b
+                            LiveEvent::TranscriptOut { text } => {
+                                sub_buf.push_str(&text);
+                                if sub_buf.len() > MAX_SUB_BUF_BYTES {
+                                    let start = sub_buf.ceil_char_boundary(
+                                        sub_buf.len().saturating_sub(MAX_SUB_BUF_BYTES),
+                                    );
+                                    sub_buf.drain(..start);
+                                }
+                                let safe_full = redact_with_secret(&sub_buf, sec_e.as_deref());
+                                let safe_delta = redact_with_secret(&text, sec_e.as_deref());
+                                ov.show_subtitle(&safe_full, false);
+                                let _ = app_e.emit_to(
+                                    "main",
+                                    "live://transcript",
+                                    LiveTranscriptEvent {
+                                        role: "agent",
+                                        text: safe_delta,
+                                        is_final: false,
+                                    },
+                                );
+                            }
+                            LiveEvent::ToolCall { call_id, name, args } => {
+                                if !LIVE_ALLOWED_TOOLS.contains(&name.as_str()) {
+                                    let _ = b
                                     .send_tool_result(
                                         &call_id,
                                         &name,
                                         &json!({ "error": "tool not allowlisted in live mode" }),
                                     )
                                     .await;
-                                continue;
-                            }
-                            if name == "matedive_stop" {
-                                crate::emergency_stop(&app_e, "live tool stop");
-                                break;
-                            }
-                            let over_limit = {
-                                let mut map_guard = tools_map.lock();
-                                // Abort any previous task sharing the same call_id before overwriting.
-                                if let Some(prev) = map_guard.remove(&call_id) {
-                                    prev.abort();
+                                    continue;
                                 }
-                                if map_guard.len() >= MAX_CONCURRENT_LIVE_TOOLS {
-                                    true
-                                } else {
-                                    let b_t = b.clone();
-                                    let s_t = s.clone();
-                                    let ov_t = ov.clone();
-                                    let d_t = dec.clone();
-                                    let prov_t = prov_slot.clone();
-                                    let sec_t = sec_store.clone();
-                                    let fc_t = find_cache.clone();
-                                    let app_t = app_e.clone();
-                                    let tm = tools_map.clone();
-                                    let gen_t = gen_ref.clone();
-                                    let cid = call_id.clone();
-                                    let n_t = name.clone();
-                                    let tool_job = tauri::async_runtime::spawn(async move {
-                                        let payload = dispatch_live_tool(
-                                            &n_t, args, &s_t, &ov_t, &d_t, &prov_t, &sec_t, &fc_t,
-                                            &app_t,
+                                if name == "matedive_stop" {
+                                    crate::emergency_stop(&app_e, "live tool stop");
+                                    break;
+                                }
+                                let over_limit = {
+                                    let mut map_guard = tools_map.lock();
+                                    // Abort any previous task sharing the same call_id before overwriting.
+                                    if let Some(prev) = map_guard.remove(&call_id) {
+                                        prev.abort();
+                                    }
+                                    if map_guard.len() >= MAX_CONCURRENT_LIVE_TOOLS {
+                                        true
+                                    } else {
+                                        let b_t = b.clone();
+                                        let s_t = s.clone();
+                                        let ov_t = ov.clone();
+                                        let d_t = dec.clone();
+                                        let prov_t = prov_slot.clone();
+                                        let sec_t = sec_store.clone();
+                                        let fc_t = find_cache.clone();
+                                        let app_t = app_e.clone();
+                                        let tm = tools_map.clone();
+                                        let gen_t = gen_ref.clone();
+                                        let arb_t = arbiter_e.clone();
+                                        let cid = call_id.clone();
+                                        let n_t = name.clone();
+                                        emit_activity("thinking", &mut last_activity);
+                                        let tool_job = tauri::async_runtime::spawn(async move {
+                                            let payload = dispatch_live_tool(
+                                                &n_t, args, &s_t, &ov_t, &d_t, &prov_t, &sec_t,
+                                                &arb_t, &fc_t, &app_t,
+                                            )
+                                            .await;
+                                            tm.lock().remove(&cid);
+                                            if gen_t.load(Ordering::SeqCst) == my_gen
+                                                && !s_t.kill_switch.is_killed()
+                                            {
+                                                let _ = b_t
+                                                    .send_tool_result(&cid, &n_t, &payload)
+                                                    .await;
+                                            }
+                                        });
+                                        map_guard.insert(call_id.clone(), tool_job);
+                                        false
+                                    }
+                                };
+                                if over_limit {
+                                    let _ = b
+                                        .send_tool_result(
+                                            &call_id,
+                                            &name,
+                                            &json!({ "error": "too many concurrent tool calls" }),
                                         )
                                         .await;
-                                        tm.lock().remove(&cid);
-                                        if gen_t.load(Ordering::SeqCst) == my_gen
-                                            && !s_t.kill_switch.is_killed()
+                                    continue;
+                                }
+                            }
+                            LiveEvent::ToolCancel { ids } => {
+                                let mut map_guard = tools_map.lock();
+                                for id in ids {
+                                    if let Some(h) = map_guard.remove(&id) {
+                                        h.abort();
+                                    }
+                                }
+                            }
+                            LiveEvent::TurnComplete => {
+                                sub_buf.clear();
+                                ov.mark_subtitle_done();
+                                emit_activity("listening", &mut last_activity);
+                                ov.set_state(BuddyVisualState::Listening, None);
+                            }
+                            LiveEvent::SessionResumption { handle, resumable } => {
+                                // Never log or forward session resumption handles to the frontend.
+                                if resumable && !handle.expose().trim().is_empty() {
+                                    *ctrl.resumption_handle.lock() = Some(handle);
+                                } else {
+                                    *ctrl.resumption_handle.lock() = None;
+                                }
+                            }
+                            LiveEvent::GoAway { .. } => {
+                                let saved = ctrl.resumption_handle.lock().take();
+                                let same_gen = gen_ref.load(Ordering::SeqCst) == my_gen;
+                                if can_reconnect_after_goaway(
+                                    reconnect_attempt,
+                                    saved.is_some(),
+                                    same_gen,
+                                    s.kill_switch.is_killed(),
+                                ) && let Some(handle) = saved
+                                {
+                                    if let Err(reason) =
+                                        check_live_policy(&s, &pname_e, &url_e).await
+                                    {
+                                        err_out = Some(reason);
+                                        break;
+                                    }
+                                    reconnecting = true;
+                                    emit_activity("reconnecting", &mut last_activity);
+                                    let ctrl_r = ctrl.clone();
+                                    let app_r = app_e.clone();
+                                    let s_r = s.clone();
+                                    let ov_r = ov.clone();
+                                    let d_r = dec.clone();
+                                    let prov_r = prov_slot.clone();
+                                    let sec_r = sec_store.clone();
+                                    let arb_r = arbiter_e.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        if let Err(err) = Box::pin(ctrl_r.start_internal(
+                                            app_r.clone(),
+                                            s_r,
+                                            ov_r,
+                                            d_r,
+                                            prov_r,
+                                            sec_r,
+                                            arb_r,
+                                            speak_audio,
+                                            send_screen,
+                                            Some(handle),
+                                            reconnect_attempt.saturating_add(1),
+                                            Some(my_gen),
+                                        ))
+                                        .await
+                                            && err != "live reconnect superseded"
                                         {
-                                            let _ =
-                                                b_t.send_tool_result(&cid, &n_t, &payload).await;
+                                            ctrl_r.finish_with_error(&app_r, my_gen, Some(err));
+                                            if ctrl_r.active.lock().is_none() {
+                                                let _ = app_r.emit_to(
+                                                    "main",
+                                                    "live://activity",
+                                                    "idle",
+                                                );
+                                            }
                                         }
                                     });
-                                    map_guard.insert(call_id.clone(), tool_job);
-                                    false
-                                }
-                            };
-                            if over_limit {
-                                let _ = b
-                                    .send_tool_result(
-                                        &call_id,
-                                        &name,
-                                        &json!({ "error": "too many concurrent tool calls" }),
-                                    )
-                                    .await;
-                                continue;
-                            }
-                        }
-                        LiveEvent::ToolCancel { ids } => {
-                            let mut map_guard = tools_map.lock();
-                            for id in ids {
-                                if let Some(h) = map_guard.remove(&id) {
-                                    h.abort();
+                                    break;
                                 }
                             }
-                        }
-                        LiveEvent::TurnComplete => {
-                            sub_buf.clear();
-                            ov.mark_subtitle_done();
-                            ov.set_state(BuddyVisualState::Idle, None);
-                        }
-                        LiveEvent::SessionResumption { .. } | LiveEvent::GoAway { .. } => {
-                            // Never log or forward session resumption handles to the frontend.
-                        }
-                        LiveEvent::Usage(u) => {
-                            let snap = {
-                                let mut st = ctrl.status.lock();
-                                st.usage.in_text += u.in_text;
-                                st.usage.in_audio += u.in_audio;
-                                st.usage.in_image += u.in_image;
-                                st.usage.out_text += u.out_text;
-                                st.usage.out_audio += u.out_audio;
-                                st.clone()
-                            };
-                            let _ = app_e.emit_to("main", "live://state", snap);
-                        }
-                        LiveEvent::Error(msg) => {
-                            sub_buf.clear();
-                            ov.clear_subtitle();
-                            err_out = Some(redact_with_secret(&msg, sec_e.as_deref()));
-                            break;
-                        }
-                        LiveEvent::Closed => {
-                            sub_buf.clear();
-                            ov.clear_subtitle();
-                            break;
+                            LiveEvent::Usage(u) => {
+                                let snap = {
+                                    let mut st = ctrl.status.lock();
+                                    st.usage.in_text += u.in_text;
+                                    st.usage.in_audio += u.in_audio;
+                                    st.usage.in_image += u.in_image;
+                                    st.usage.out_text += u.out_text;
+                                    st.usage.out_audio += u.out_audio;
+                                    st.clone()
+                                };
+                                let _ = app_e.emit_to("main", "live://state", snap);
+                            }
+                            LiveEvent::Error(msg) => {
+                                sub_buf.clear();
+                                ov.clear_subtitle();
+                                err_out = Some(redact_with_secret(&msg, sec_e.as_deref()));
+                                break;
+                            }
+                            LiveEvent::Closed => {
+                                sub_buf.clear();
+                                ov.clear_subtitle();
+                                break;
+                            }
                         }
                     }
-                }
-                if err_out.is_some() || s.kill_switch.is_killed() {
-                    ov.clear_subtitle();
-                }
-                ctrl.finish_with_error(&app_e, my_gen, err_out);
-            }));
-        }
-
-        // Attach spawned handles if this generation is still active; otherwise abort immediately.
-        {
-            let mut active = self.active.lock();
-            if let Some(a) = active.as_mut()
-                && a.generation == my_gen
-            {
-                a.tasks = spawned;
-            } else {
-                drop(active);
-                for t in spawned {
-                    t.abort();
-                }
-                return Ok(self.status());
+                    if !reconnecting {
+                        if err_out.is_some() || s.kill_switch.is_killed() {
+                            ov.clear_subtitle();
+                        }
+                        emit_activity("idle", &mut last_activity);
+                        ctrl.finish_with_error(&app_e, my_gen, err_out);
+                    }
+                }));
             }
-        }
 
-        overlay.set_state(BuddyVisualState::Listening, Some("Live connected".into()));
-        let _ = app.emit_to("main", "live://state", initial_snap.clone());
-        Ok(initial_snap)
+            // Attach spawned handles if this generation is still active; otherwise abort immediately.
+            {
+                let mut active = this.active.lock();
+                if let Some(a) = active.as_mut()
+                    && a.generation == my_gen
+                {
+                    a.tasks = spawned;
+                } else {
+                    drop(active);
+                    for t in spawned {
+                        t.abort();
+                    }
+                    return Ok(this.status());
+                }
+            }
+
+            overlay.set_state(BuddyVisualState::Listening, Some("Live connected".into()));
+            let _ = app.emit_to("main", "live://state", initial_snap.clone());
+            Ok(initial_snap)
+        })
     }
 
     pub async fn send_text(&self, session: &Session, text: &str) -> Result<(), String> {
@@ -1084,12 +1328,35 @@ impl LiveController {
     }
 
     fn stop_sync_take_backend(&self) -> Option<Arc<dyn LiveBackend>> {
-        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.stop_sync_preserving_reconnect(false)
+    }
+
+    fn stop_sync_preserving_reconnect(&self, preserve_flags: bool) -> Option<Arc<dyn LiveBackend>> {
+        self.stop_sync_preserving_reconnect_inner(preserve_flags, true)
+    }
+
+    fn stop_sync_preserving_reconnect_inner(
+        &self,
+        preserve_flags: bool,
+        bump_generation: bool,
+    ) -> Option<Arc<dyn LiveBackend>> {
+        if bump_generation {
+            self.generation.fetch_add(1, Ordering::SeqCst);
+        }
         let old = self.active.lock().take();
+        if !preserve_flags {
+            *self.resumption_handle.lock() = None;
+            self.mic_muted.store(false, Ordering::Release);
+            self.speaker_muted.store(false, Ordering::Release);
+        }
         let mut st = self.status.lock();
         st.connected = false;
         st.mic_streaming = false;
         st.video_streaming = false;
+        if !preserve_flags {
+            st.mic_muted = false;
+            st.speaker_muted = false;
+        }
         drop(st);
         if let Some(a) = old {
             for t in a.tasks {
@@ -1111,6 +1378,28 @@ impl LiveController {
         }
     }
 
+    fn fail_connect_attempt(&self, app: &AppHandle, target_gen: u64, err: &str) {
+        if self.generation.load(Ordering::SeqCst) != target_gen {
+            return;
+        }
+        *self.resumption_handle.lock() = None;
+        self.mic_muted.store(false, Ordering::Release);
+        self.speaker_muted.store(false, Ordering::Release);
+        let snap = {
+            let mut st = self.status.lock();
+            st.connected = false;
+            st.mic_streaming = false;
+            st.video_streaming = false;
+            st.mic_muted = false;
+            st.speaker_muted = false;
+            st.last_error = Some(err.to_string());
+            st.clone()
+        };
+        // Emit idle BEFORE disconnected live://state so UI clears reconnecting flags first.
+        let _ = app.emit_to("main", "live://activity", "idle");
+        let _ = app.emit_to("main", "live://state", snap);
+    }
+
     fn finish_with_error(&self, app: &AppHandle, target_gen: u64, err: Option<String>) {
         let secret = {
             let g = self.active.lock();
@@ -1127,6 +1416,7 @@ impl LiveController {
             }
             st.clone()
         };
+        let _ = app.emit_to("main", "live://activity", "idle");
         let _ = app.emit_to("main", "live://state", snap);
     }
 }
@@ -1140,6 +1430,7 @@ async fn dispatch_live_tool(
     decider: &Arc<dyn Decider>,
     provider_slot: &SharedProviderSlot,
     secure_rects: &Arc<Mutex<Vec<Rect>>>,
+    input_arbiter: &Arc<dive_safety::InputArbiter>,
     find_cache: &Arc<Mutex<LiveFindCache>>,
     app: &AppHandle,
 ) -> Value {
@@ -1434,7 +1725,16 @@ async fn dispatch_live_tool(
                     let s_bg = session.clone();
                     let o_bg = overlay.clone();
                     let d_bg = decider.clone();
+                    let arb_bg = input_arbiter.clone();
                     let jh = tauri::async_runtime::spawn(async move {
+                        struct LiveArbiterResetGuard(Arc<dive_safety::InputArbiter>);
+                        impl Drop for LiveArbiterResetGuard {
+                            fn drop(&mut self) {
+                                self.0.reset_moves();
+                            }
+                        }
+                        arb_bg.clear_moves_only();
+                        let _arb_guard = LiveArbiterResetGuard(arb_bg);
                         let brain = Brain::new(s_bg.clone(), provider, 6)
                             .with_verify_after_mutation(true)
                             .with_decider(d_bg);
@@ -1680,5 +1980,29 @@ mod tests {
             });
         }
         assert!(cache.get("t1").is_none());
+    }
+
+    #[test]
+    fn goaway_reconnect_guard_and_resumption_handle_clearing() {
+        assert!(can_reconnect_after_goaway(0, true, true, false));
+        assert!(can_reconnect_after_goaway(2, true, true, false));
+        assert!(!can_reconnect_after_goaway(3, true, true, false));
+        assert!(!can_reconnect_after_goaway(0, false, true, false));
+        assert!(!can_reconnect_after_goaway(0, true, false, false));
+        assert!(!can_reconnect_after_goaway(0, true, true, true));
+
+        let ctrl = LiveController::new();
+        *ctrl.resumption_handle.lock() = Some(LiveSecret::new("secret-handle"));
+        ctrl.mic_muted.store(true, Ordering::Release);
+        ctrl.speaker_muted.store(true, Ordering::Release);
+        ctrl.stop_sync();
+        assert!(ctrl.resumption_handle.lock().is_none());
+        assert!(!ctrl.mic_muted.load(Ordering::Acquire));
+        assert!(!ctrl.speaker_muted.load(Ordering::Acquire));
+
+        assert!((compute_pcm16_rms(&[]) - 0.0).abs() < 1e-6);
+        let loud = 16_384i16.to_le_bytes().repeat(4);
+        let rms = compute_pcm16_rms(&loud);
+        assert!(rms > 0.45 && rms < 0.55, "unexpected rms={rms}");
     }
 }

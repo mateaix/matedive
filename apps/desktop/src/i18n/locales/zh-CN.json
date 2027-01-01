@@ -451,5 +451,15 @@
   "progress.waiting": "正在等待…",
   "progress.inspecting": "正在查看…",
   "confirm.shortcutHint": "⌘/Ctrl+Enter 批准 · Esc 取消",
-  "perms.searchWindow": "搜索窗口…"
+  "perms.searchWindow": "搜索窗口…",
+  "voiceCall.liveBadge": "实时",
+  "voiceCall.reconnecting": "正在重连实时会话…",
+  "ink.toggle": "圈选屏幕区域",
+  "ink.activeBadge": "批注",
+  "ink.pen": "画笔",
+  "ink.box": "方框",
+  "ink.clear": "清空",
+  "ink.done": "完成",
+  "ink.cancel": "取消",
+  "ink.hint": "圈出或框选你要指的区域 · Esc 取消"
 }
