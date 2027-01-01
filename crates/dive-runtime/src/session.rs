@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -252,6 +252,7 @@ pub struct Session {
     pub steering: SteeringQueue,
     pub tasks: TaskManager,
     pub notes: AppNotesStore,
+    pub session_memory: crate::memory::SessionMemory,
     pub history: RunHistoryStore,
     pub budget: crate::guards::BudgetGuard,
     pub egress: Mutex<EgressPolicy>,
@@ -271,6 +272,8 @@ pub struct Session {
     held_journal: Mutex<Option<crate::journal::HeldJournal>>,
     pointer: Mutex<Point>,
     scope: Mutex<CaptureScope>,
+    observe_epoch: AtomicU64,
+    last_observed: Mutex<Option<(Instant, CaptureScope, u64)>>,
     gate_cfg: Mutex<GateConfig>,
     action_timestamps: Mutex<VecDeque<Instant>>,
 }
@@ -289,6 +292,7 @@ impl Session {
             steering: SteeringQueue::new(),
             tasks: TaskManager::new(),
             notes: AppNotesStore::new(),
+            session_memory: crate::memory::SessionMemory::new(),
             history: RunHistoryStore::new(),
             budget: crate::guards::BudgetGuard::new(None),
             egress: Mutex::new(EgressPolicy::default()),
@@ -308,6 +312,8 @@ impl Session {
             held_journal: Mutex::new(None),
             pointer: Mutex::new(Point::new(640.0, 400.0)),
             scope: Mutex::new(CaptureScope::FullScreen),
+            observe_epoch: AtomicU64::new(0),
+            last_observed: Mutex::new(None),
             gate_cfg: Mutex::new(GateConfig::default()),
             action_timestamps: Mutex::new(VecDeque::new()),
         }
@@ -331,10 +337,20 @@ impl Session {
         Some(format!("<USER_CUSTOM_INSTRUCTIONS>\n{text}\n</USER_CUSTOM_INSTRUCTIONS>"))
     }
 
+    pub fn observe_epoch(&self) -> u64 {
+        self.observe_epoch.load(Ordering::SeqCst)
+    }
+
     pub fn set_scope(&self, scope: CaptureScope) {
         self.approvals.cancel();
         self.clear_approved_clipboard_note();
-        *self.scope.lock() = scope;
+        let mut cur = self.scope.lock();
+        if *cur != scope {
+            self.observe_epoch.fetch_add(1, Ordering::SeqCst);
+            *self.last_observed.lock() = None;
+        }
+        *cur = scope;
+        drop(cur);
         self.backends.capture.reset_frame_guard();
         self.backends.input.set_target(scope);
     }
@@ -426,6 +442,8 @@ impl Session {
         self.clear_approved_clipboard_note();
         self.tasks.stop_all();
         self.approvals.cancel();
+        self.observe_epoch.fetch_add(1, Ordering::SeqCst);
+        *self.last_observed.lock() = None;
         self.release_all_inputs();
         self.cancel_notify.notify_waiters();
     }
@@ -650,6 +668,9 @@ impl Session {
         self.clear_approved_clipboard_note();
         self.tasks.stop_all();
         self.approvals.cancel();
+        self.observe_epoch.fetch_add(1, Ordering::SeqCst);
+        *self.last_observed.lock() = None;
+        self.session_memory.clear();
         self.release_all_inputs();
         self.cancel_notify.notify_waiters();
     }
@@ -1419,25 +1440,92 @@ impl Session {
         }
         self.approvals.cancel();
         self.clear_approved_clipboard_note();
+        self.observe_epoch.fetch_add(1, Ordering::SeqCst);
+        *self.last_observed.lock() = None;
         *self.mode.lock() = next;
         Ok(next)
+    }
+
+    /// Returns `true` when a successful observation for the exact `scope` occurred within
+    /// `max_age` (measured from `frame.captured_at`) and both frame & element sequences match.
+    pub fn has_fresh_observation(&self, scope: CaptureScope, max_age: Duration) -> bool {
+        let Some((captured_at, obs_scope, seq)) = *self.last_observed.lock() else {
+            return false;
+        };
+        obs_scope == scope
+            && captured_at.elapsed() <= max_age
+            && self.frames.latest().is_some_and(|f| f.seq == seq)
+            && self.elements.latest().is_some_and(|t| t.frame_seq == seq)
     }
 
     /// Scans AX elements (updating `secure_rects`) **before** capturing pixels so password
     /// fields are masked on the very first observation and never leaked unmasked to JPEG.
     pub fn observe_once(&self, scope: CaptureScope) -> Result<(), String> {
+        let epoch = self.observe_epoch();
+        let _ = self.observe_once_if_current(scope, epoch, false)?;
+        Ok(())
+    }
+
+    /// Like `observe_once`, but commits `elements`, `frames`, and `last_observed` ONLY if
+    /// `observe_epoch`, `scope`, `kill_switch`, and (when `require_idle`) `agent_busy` are
+    /// unchanged when blocking capture returns. Returns `Ok(false)` when dropped as stale.
+    pub fn observe_once_if_current(
+        &self,
+        scope: CaptureScope,
+        expected_epoch: u64,
+        require_idle: bool,
+    ) -> Result<bool, String> {
+        if self.kill_switch.is_killed()
+            || self.observe_epoch() != expected_epoch
+            || self.scope() != scope
+            || (require_idle && self.agent_busy.load(Ordering::SeqCst))
+        {
+            return Ok(false);
+        }
         let els = self.backends.ax.elements(scope);
         let frame = self.backends.capture.grab(scope)?;
+        let seq = frame.seq;
+        let captured_at = frame.captured_at;
+
+        // Canonical lock order: acquire `self.scope` BEFORE `self.last_observed` to match
+        // `set_scope` and prevent AB-BA deadlocks during concurrent scope switches.
+        let scope_guard = self.scope.lock();
+        let mut last_guard = self.last_observed.lock();
+        if self.kill_switch.is_killed()
+            || self.observe_epoch() != expected_epoch
+            || *scope_guard != scope
+            || (require_idle && self.agent_busy.load(Ordering::SeqCst))
+        {
+            return Ok(false);
+        }
         self.elements.push(ElementTable {
-            id: format!("e{}", frame.seq),
-            frame_seq: frame.seq,
+            id: format!("e{seq}"),
+            frame_seq: seq,
             width: frame.width,
             height: frame.height,
             display: frame.display.clone(),
             elements: els,
         });
         self.frames.push(frame);
-        Ok(())
+        *last_guard = Some((captured_at, scope, seq));
+        drop(last_guard);
+        drop(scope_guard);
+        Ok(true)
+    }
+
+    /// Runs `observe_once_if_current` off the Tokio worker pool for speculative pre-observation.
+    pub async fn observe_once_if_current_async(
+        self: &Arc<Self>,
+        scope: CaptureScope,
+        expected_epoch: u64,
+        require_idle: bool,
+    ) -> Result<bool, String> {
+        let sess = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            sess.observe_once_if_current(scope, expected_epoch, require_idle)
+        })
+        .await
+        .map_err(|e| format!("observe task failed: {e}"))?
     }
 
     /// Runs `observe_once` off the Tokio worker pool so native capture / AX IPC never stalls async tasks.
@@ -2564,5 +2652,48 @@ mod tests {
         let taken_drop = session.take_approval_for_resolution("cid-drop").await.unwrap();
         drop(taken_drop);
         assert!(rx.await.is_err());
+    }
+
+    #[test]
+    fn has_fresh_observation_tracks_scope_age_and_stop() {
+        let gov = Arc::new(LocalGovernance::new(None));
+        let session = Session::new(dive_action::fake_backends(), gov);
+        assert!(!session.has_fresh_observation(CaptureScope::FullScreen, Duration::from_secs(1)));
+
+        session.observe_once(CaptureScope::FullScreen).unwrap();
+        assert!(session.has_fresh_observation(CaptureScope::FullScreen, Duration::from_secs(1)));
+
+        // Expired max_age returns false.
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(!session.has_fresh_observation(CaptureScope::FullScreen, Duration::from_millis(5)));
+
+        // Re-observe and verify scope change invalidates freshness.
+        session.observe_once(CaptureScope::FullScreen).unwrap();
+        let priv_scope =
+            CaptureScope::Private(dive_capture::TargetBinding { pid: 9999, start_time_us: 123 });
+        session.set_scope(priv_scope);
+        assert!(!session.has_fresh_observation(CaptureScope::FullScreen, Duration::from_secs(1)));
+        assert!(!session.has_fresh_observation(priv_scope, Duration::from_secs(1)));
+
+        // Re-observe and verify emergency_stop_sync invalidates freshness and clears session memory.
+        session.session_memory.record_turn("hi", "hello", "completed", "pid-9999-123", vec![]);
+        session.observe_once(priv_scope).unwrap();
+        assert!(session.has_fresh_observation(priv_scope, Duration::from_secs(1)));
+        session.emergency_stop_sync("test");
+        assert!(!session.has_fresh_observation(priv_scope, Duration::from_secs(1)));
+        assert!(session.session_memory.is_empty());
+
+        // Stale epoch / busy guard refuses commit in observe_once_if_current.
+        let gov2 = Arc::new(LocalGovernance::new(None));
+        let s2 = Session::new(dive_action::fake_backends(), gov2);
+        let epoch0 = s2.observe_epoch();
+        s2.set_scope(priv_scope);
+        assert!(!s2.observe_once_if_current(CaptureScope::FullScreen, epoch0, false).unwrap());
+        assert!(s2.frames.latest().is_none());
+
+        s2.agent_busy.store(true, Ordering::SeqCst);
+        let epoch1 = s2.observe_epoch();
+        assert!(!s2.observe_once_if_current(priv_scope, epoch1, true).unwrap());
+        assert!(s2.frames.latest().is_none());
     }
 }

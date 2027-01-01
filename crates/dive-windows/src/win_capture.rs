@@ -22,8 +22,9 @@ use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, ClientToScreen, CreateCompatibleDC,
     CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GdiFlush, GetDC,
-    GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW,
-    MonitorFromWindow, ReleaseDC, SRCCOPY, SelectObject,
+    GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTONULL, MONITORINFOEXW, MonitorFromRect, MonitorFromWindow, ReleaseDC, SRCCOPY,
+    SelectObject,
 };
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -278,6 +279,43 @@ pub fn primary_monitor_work_area_px() -> Option<(Rect, f64)> {
         }
     }
     fallback
+}
+
+/// Queries `(top, right, bottom, left)` logical CSS-pixel safe-area insets for the given
+/// physical-pixel Windows display using `MonitorFromRect` + `GetMonitorInfoW`.
+pub fn safe_insets_for_display_css(display: &DisplayGeometry) -> Option<(f64, f64, f64, f64)> {
+    if !display.origin.x.is_finite()
+        || !display.origin.y.is_finite()
+        || !display.width_pt.is_finite()
+        || !display.height_pt.is_finite()
+        || display.width_pt <= 0.0
+        || display.height_pt <= 0.0
+    {
+        return None;
+    }
+    let rect = RECT {
+        left: display.origin.x.round() as i32,
+        top: display.origin.y.round() as i32,
+        right: (display.origin.x + display.width_pt).round() as i32,
+        bottom: (display.origin.y + display.height_pt).round() as i32,
+    };
+    let hmon = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONULL) };
+    if hmon.is_null() {
+        return None;
+    }
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    if unsafe { GetMonitorInfoW(hmon, (&raw mut info).cast()) } == 0 {
+        return None;
+    }
+    let w = info.monitorInfo.rcWork;
+    let work = Rect::new(
+        w.left as f64,
+        w.top as f64,
+        w.right.saturating_sub(w.left).max(0) as f64,
+        w.bottom.saturating_sub(w.top).max(0) as f64,
+    );
+    Some(display::compute_work_area_safe_insets_css(display, work))
 }
 
 fn is_window_cloaked(hwnd: HWND) -> bool {

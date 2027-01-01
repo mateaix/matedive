@@ -25,7 +25,8 @@ pub use keys::{evdev_keycode, keysym};
 #[cfg(target_os = "linux")]
 pub use linux_atspi::LiveLinuxAccessibility;
 pub use session::{
-    DisplayServer, LinuxOpenPlan, LinuxSessionEnv, LinuxTargetWindow, detect_display_server,
+    DisplayServer, LinuxOpenPlan, LinuxSessionEnv, LinuxTargetWindow,
+    compute_work_area_safe_insets_css, compute_x11_strut_insets_css, detect_display_server,
     detect_env_scale, display_for_rect, local_css_size, local_css_to_physical_rect,
     parse_ppm_p6_to_bgra, parse_xft_dpi, physical_to_local_css_pt, physical_to_local_css_rect,
     plan_linux_open_target, sanitized_scale, validate_x11_fullscreen_grab,
@@ -34,7 +35,8 @@ pub use session::{
 pub use x11_backend::{
     AbortCheck, LinuxTakeoverCallback, LiveLinuxProcessProbe, LiveX11Capture, LiveX11Input,
     XInput2TakeoverMonitor, current_x11_cursor_pos_px, enumerate_x11_displays_live,
-    list_x11_onscreen_windows, primary_x11_work_area_px, yield_focus_to_foreign_x11_window,
+    list_x11_onscreen_windows, primary_x11_work_area_px, safe_insets_for_x11_display_css,
+    yield_focus_to_foreign_x11_window,
 };
 
 pub fn platform() -> Platform {

@@ -1,7 +1,7 @@
 use dive_overlay::{
     AnnotationItem, BuddyAnimator, BuddySnapshot, BuddyVisualState, ChordToast, ChordToastSnapshot,
     ConfirmGuard, ConfirmSnapshot, DEFAULT_CHORD_TOAST_TTL_S, DrawBoard, DrawBoardError,
-    SubtitlePlatter, SubtitleSnapshot, asks_for_secret, strip_links,
+    SafeAreaInsets, SubtitlePlatter, SubtitleSnapshot, asks_for_secret, strip_links,
 };
 use dive_protocol::{DisplayGeometry, DrawCommand, Mapping, Point, Rect};
 use parking_lot::Mutex;
@@ -40,6 +40,8 @@ pub struct OverlaySnapshot {
     pub chord_toast: Option<ChordToastSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<SubtitleSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safe_insets: Option<SafeAreaInsets>,
 }
 
 impl OverlaySnapshot {
@@ -61,6 +63,7 @@ struct OverlayInner {
     spatial_active: bool,
     state_dirty: bool,
     active_display: DisplayGeometry,
+    safe_insets: Option<SafeAreaInsets>,
     buddy: BuddyAnimator,
     board: DrawBoard,
     confirm: Option<ConfirmGuard>,
@@ -132,6 +135,7 @@ impl OverlayController {
                 spatial_active: false,
                 state_dirty: false,
                 active_display: default_display(),
+                safe_insets: None,
                 buddy: BuddyAnimator::new(Point::new(640.0, 96.0)),
                 board: DrawBoard::new(),
                 confirm: None,
@@ -221,6 +225,7 @@ impl OverlayController {
             confirm,
             chord_toast: s.chord_toast.snapshot(),
             subtitle: s.subtitle.snapshot(),
+            safe_insets: s.safe_insets,
         }
     }
 
@@ -282,6 +287,7 @@ impl OverlayController {
             confirm,
             chord_toast: s.chord_toast.snapshot(),
             subtitle: s.subtitle.snapshot(),
+            safe_insets: s.safe_insets,
         };
         let keep_ticking = snap.visible
             && (snap.buddy.active_anim
@@ -305,6 +311,29 @@ impl OverlayController {
     pub fn set_reduced_motion(&self, enabled: bool) {
         self.inner.lock().buddy.reduced_motion = enabled;
         self.wake_loop();
+    }
+
+    /// Records native OS display safe-area insets (CSS logical px), sanitizing against
+    /// the active display size and waking the emit loop only on meaningful change.
+    pub fn set_safe_insets(&self, insets: Option<SafeAreaInsets>) {
+        let changed = {
+            let mut s = self.inner.lock();
+            let (local_w, local_h) = overlay_local_size(&s.active_display);
+            let clean = insets.map(|i| i.sanitized(local_w, local_h));
+            let diff = match (s.safe_insets, clean) {
+                (None, None) => false,
+                (Some(a), Some(b)) => !a.approx_eq(b),
+                _ => true,
+            };
+            if diff {
+                s.safe_insets = clean;
+                s.state_dirty = true;
+            }
+            diff
+        };
+        if changed {
+            self.wake_loop();
+        }
     }
 
     pub fn set_cursor_speed(&self, speed: f64) {
@@ -842,6 +871,37 @@ pub fn sync_overlay_window_visibility(
     }
 }
 
+fn query_native_safe_insets(display: &DisplayGeometry) -> Option<SafeAreaInsets> {
+    #[cfg(target_os = "macos")]
+    {
+        dive_macos::window::safe_insets_for_display(
+            display.origin,
+            display.width_pt,
+            display.height_pt,
+        )
+        .map(|(top, right, bottom, left)| SafeAreaInsets { top, right, bottom, left })
+    }
+    #[cfg(target_os = "windows")]
+    {
+        dive_windows::safe_insets_for_display_css(display)
+            .map(|(top, right, bottom, left)| SafeAreaInsets { top, right, bottom, left })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if is_linux_x11() {
+            dive_linux::safe_insets_for_x11_display_css(display)
+                .map(|(top, right, bottom, left)| SafeAreaInsets { top, right, bottom, left })
+        } else {
+            None
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = display;
+        None
+    }
+}
+
 /// Configures the transparent overlay window (click-through, all spaces), sizes it to the
 /// primary display, and keeps it hidden until visual content arrives so idle memory stays low.
 pub fn configure_overlay_window(app: &AppHandle, controller: &OverlayController) {
@@ -863,6 +923,7 @@ pub fn configure_overlay_window(app: &AppHandle, controller: &OverlayController)
         }
         if let Some(geom) = dive_macos::window::primary_screen_frame() {
             controller.set_active_display(geom.clone());
+            controller.set_safe_insets(query_native_safe_insets(&geom));
             // Set size BEFORE position on macOS AppKit so growing height never shifts top-left Y negative.
             let _ = win.set_size(LogicalSize::new(geom.width_pt, geom.height_pt));
             let _ = win.set_position(LogicalPosition::new(geom.origin.x, geom.origin.y));
@@ -878,6 +939,7 @@ pub fn configure_overlay_window(app: &AppHandle, controller: &OverlayController)
             .and_then(|d| d.into_iter().next())
             .unwrap_or_else(default_display);
         controller.set_active_display(geom.clone());
+        controller.set_safe_insets(query_native_safe_insets(&geom));
         let _ = win.set_size(PhysicalSize::new(
             geom.width_pt.round().max(1.0) as u32,
             geom.height_pt.round().max(1.0) as u32,
@@ -916,6 +978,7 @@ pub fn configure_overlay_window(app: &AppHandle, controller: &OverlayController)
                 .unwrap_or_else(default_display)
         };
         controller.set_active_display(geom.clone());
+        controller.set_safe_insets(query_native_safe_insets(&geom));
         let _ = win.set_position(PhysicalPosition::new(
             geom.origin.x.round() as i32,
             geom.origin.y.round() as i32,
@@ -968,35 +1031,38 @@ pub fn sync_overlay_display(
     {
         return;
     }
-    if controller.set_active_display(display.clone()) {
-        let app_clone = app.clone();
-        let _ = app.run_on_main_thread(move || {
-            if let Some(win) = app_clone.get_webview_window("overlay") {
-                #[cfg(any(target_os = "windows", target_os = "linux"))]
-                {
-                    // Position BEFORE resize so crossing onto a monitor with a different DPI
-                    // applies the target scale before sizing the overlay window.
-                    let _ = win.set_position(PhysicalPosition::new(
-                        display.origin.x.round() as i32,
-                        display.origin.y.round() as i32,
-                    ));
-                    let _ = win.set_size(PhysicalSize::new(
-                        display.width_pt.round().max(1.0) as u32,
-                        display.height_pt.round().max(1.0) as u32,
-                    ));
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    // Set size BEFORE position on macOS AppKit so growing height never shifts top-left Y negative.
-                    let _ = win.set_size(LogicalSize::new(display.width_pt, display.height_pt));
-                    let _ =
-                        win.set_position(LogicalPosition::new(display.origin.x, display.origin.y));
-                }
-                #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-                let _ = &win;
+    let display_changed = controller.set_active_display(display.clone());
+    let app_clone = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        // Always refresh native safe-area insets on the main thread so auto-hiding,
+        // moving, or resizing the Dock/taskbar on the same monitor updates cleanly.
+        if let Some(state) = app_clone.try_state::<crate::AppState>() {
+            state.overlay.set_safe_insets(query_native_safe_insets(&display));
+        }
+        if display_changed && let Some(win) = app_clone.get_webview_window("overlay") {
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            {
+                // Position BEFORE resize so crossing onto a monitor with a different DPI
+                // applies the target scale before sizing the overlay window.
+                let _ = win.set_position(PhysicalPosition::new(
+                    display.origin.x.round() as i32,
+                    display.origin.y.round() as i32,
+                ));
+                let _ = win.set_size(PhysicalSize::new(
+                    display.width_pt.round().max(1.0) as u32,
+                    display.height_pt.round().max(1.0) as u32,
+                ));
             }
-        });
-    }
+            #[cfg(target_os = "macos")]
+            {
+                // Set size BEFORE position on macOS AppKit so growing height never shifts top-left Y negative.
+                let _ = win.set_size(LogicalSize::new(display.width_pt, display.height_pt));
+                let _ = win.set_position(LogicalPosition::new(display.origin.x, display.origin.y));
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+            let _ = &win;
+        }
+    });
 }
 
 fn global_to_local_pt(display: &DisplayGeometry, pt: Point) -> Point {

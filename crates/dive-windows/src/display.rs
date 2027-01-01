@@ -128,6 +128,52 @@ pub fn classify_enumeration(
     }
 }
 
+/// Computes `(top, right, bottom, left)` logical CSS-pixel safe-area insets for a Windows
+/// display given its physical-pixel `rcWork` rectangle (top-left virtual-desktop origin).
+pub fn compute_work_area_safe_insets_css(
+    display: &DisplayGeometry,
+    work_area_px: Rect,
+) -> (f64, f64, f64, f64) {
+    let finite = [
+        display.origin.x,
+        display.origin.y,
+        display.width_pt,
+        display.height_pt,
+        work_area_px.x,
+        work_area_px.y,
+        work_area_px.w,
+        work_area_px.h,
+    ]
+    .iter()
+    .all(|v| v.is_finite());
+    if !finite
+        || display.width_pt <= 0.0
+        || display.height_pt <= 0.0
+        || work_area_px.w <= 0.0
+        || work_area_px.h <= 0.0
+    {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let scale = sanitized_scale(display.scale);
+    let dx0 = display.origin.x;
+    let dy0 = display.origin.y;
+    let dx1 = dx0 + display.width_pt;
+    let dy1 = dy0 + display.height_pt;
+    let ix0 = dx0.max(work_area_px.x);
+    let iy0 = dy0.max(work_area_px.y);
+    let ix1 = dx1.min(work_area_px.x + work_area_px.w);
+    let iy1 = dy1.min(work_area_px.y + work_area_px.h);
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    (
+        (iy0 - dy0).max(0.0) / scale,
+        (dx1 - ix1).max(0.0) / scale,
+        (dy1 - iy1).max(0.0) / scale,
+        (ix0 - dx0).max(0.0) / scale,
+    )
+}
+
 /// Places the primary display (origin `(0, 0)`) first while preserving deterministic ordering.
 pub fn sort_displays_primary_first(displays: &mut [DisplayGeometry]) {
     displays.sort_by(|a, b| {
@@ -242,5 +288,31 @@ mod tests {
             Some(3)
         );
         assert_eq!(display_for_rect(&all, Rect::new(100.0, 100.0, 0.0, 50.0)).map(|d| d.id), None);
+    }
+
+    #[test]
+    fn computes_work_area_safe_insets_in_css_pixels() {
+        let disp = DisplayGeometry {
+            id: 1,
+            width_pt: 2560.0,
+            height_pt: 1440.0,
+            scale: 1.5,
+            origin: Point::new(0.0, 0.0),
+        };
+        // Bottom 72px taskbar at 150% DPI -> 48 CSS px.
+        assert_eq!(
+            compute_work_area_safe_insets_css(&disp, Rect::new(0.0, 0.0, 2560.0, 1368.0)),
+            (0.0, 0.0, 48.0, 0.0)
+        );
+        // Side taskbar (60px left, 30px top).
+        assert_eq!(
+            compute_work_area_safe_insets_css(&disp, Rect::new(60.0, 30.0, 2500.0, 1410.0)),
+            (20.0, 0.0, 0.0, 40.0)
+        );
+        // Disjoint work area yields zero insets.
+        assert_eq!(
+            compute_work_area_safe_insets_css(&disp, Rect::new(5000.0, 0.0, 1000.0, 1000.0)),
+            (0.0, 0.0, 0.0, 0.0)
+        );
     }
 }

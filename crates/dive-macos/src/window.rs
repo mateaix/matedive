@@ -101,6 +101,83 @@ pub fn menu_bar_inset_for_display(origin: Point, width_pt: f64, height_pt: f64) 
     best_inset.unwrap_or_else(primary_menu_bar_inset)
 }
 
+/// Computes `(top, right, bottom, left)` logical-point safe-area insets from AppKit
+/// `NSScreen` `frame` and `visibleFrame` rectangles (bottom-left origin).
+pub fn compute_appkit_safe_insets(frame: Rect, visible: Rect) -> (f64, f64, f64, f64) {
+    let finite = [frame.x, frame.y, frame.w, frame.h, visible.x, visible.y, visible.w, visible.h]
+        .iter()
+        .all(|v| v.is_finite());
+    if !finite || frame.w <= 0.0 || frame.h <= 0.0 || visible.w <= 0.0 || visible.h <= 0.0 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let left = (visible.x - frame.x).max(0.0);
+    let bottom = (visible.y - frame.y).max(0.0);
+    let right = ((frame.x + frame.w) - (visible.x + visible.w)).max(0.0);
+    let top = ((frame.y + frame.h) - (visible.y + visible.h)).max(0.0);
+    (top, right, bottom, left)
+}
+
+/// Returns `(top, right, bottom, left)` logical-point safe-area insets for the macOS display
+/// matching the given Quartz top-left geometry. Returns `None` if off main thread, dimensions
+/// are invalid, or no `NSScreen` is available.
+#[cfg(target_os = "macos")]
+pub fn safe_insets_for_display(
+    origin: Point,
+    width_pt: f64,
+    height_pt: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSScreen;
+
+    if !origin.x.is_finite()
+        || !origin.y.is_finite()
+        || !width_pt.is_finite()
+        || !height_pt.is_finite()
+        || width_pt <= 0.0
+        || height_pt <= 0.0
+    {
+        return None;
+    }
+    let mtm = MainThreadMarker::new()?;
+    let screens = NSScreen::screens(mtm);
+    let first = screens.firstObject()?;
+    let main_h = first.frame().size.height;
+    let target = Rect::new(origin.x, origin.y, width_pt, height_pt);
+    let mut best_overlap = 0.0_f64;
+    let mut best_insets: Option<(f64, f64, f64, f64)> = None;
+
+    for i in 0..screens.count() {
+        let screen = screens.objectAtIndex(i);
+        let f = screen.frame();
+        let v = screen.visibleFrame();
+        let qx = f.origin.x;
+        let qy = main_h - (f.origin.y + f.size.height);
+        let qw = f.size.width;
+        let qh = f.size.height;
+        let insets = compute_appkit_safe_insets(
+            Rect::new(f.origin.x, f.origin.y, f.size.width, f.size.height),
+            Rect::new(v.origin.x, v.origin.y, v.size.width, v.size.height),
+        );
+        if (qx - origin.x).abs() <= 2.0
+            && (qy - origin.y).abs() <= 2.0
+            && (qw - width_pt).abs() <= 2.0
+            && (qh - height_pt).abs() <= 2.0
+        {
+            return Some(insets);
+        }
+        let ix0 = target.x.max(qx);
+        let iy0 = target.y.max(qy);
+        let ix1 = (target.x + target.w).min(qx + qw);
+        let iy1 = (target.y + target.h).min(qy + qh);
+        let area = (ix1 - ix0).max(0.0) * (iy1 - iy0).max(0.0);
+        if area > best_overlap {
+            best_overlap = area;
+            best_insets = Some(insets);
+        }
+    }
+    best_insets
+}
+
 /// Computes a notch-safe floating panel origin (in top-left logical coordinates).
 /// Guards against non-finite anchors and narrow screens.
 pub fn notch_safe_panel_origin(
@@ -217,6 +294,34 @@ pub unsafe fn configure_assistant_nswindow(
             | NSWindowCollectionBehavior::FullScreenAuxiliary,
     );
     window.setHidesOnDeactivate(false);
+    Ok(())
+}
+
+/// Shows the assistant HUD `NSWindow` without activating MateDive or stealing keyboard focus.
+/// Pairs with `TaoWindow::set_focusable(false)` so passive buttons never disturb the active app.
+///
+/// # Safety
+/// Caller must pass a valid live Objective-C `NSWindow*` pointer (or null, which returns `Err`).
+#[cfg(target_os = "macos")]
+pub unsafe fn show_assistant_nswindow_nonactivating(
+    ns_window_ptr: *mut std::ffi::c_void,
+) -> Result<(), String> {
+    use objc2::{ClassType, MainThreadMarker, runtime::AnyObject};
+    use objc2_app_kit::NSWindow;
+
+    let _mtm = MainThreadMarker::new()
+        .ok_or("show_assistant_nswindow_nonactivating must run on main thread")?;
+    if ns_window_ptr.is_null() {
+        return Err("null NSWindow pointer".to_string());
+    }
+    let obj = unsafe { &*(ns_window_ptr as *const AnyObject) };
+    if !obj.class().responds_to(objc2::sel!(orderFrontRegardless))
+        || !unsafe { objc2::msg_send![obj, isKindOfClass: NSWindow::class()] }
+    {
+        return Err("pointer is not an NSWindow instance".to_string());
+    }
+    let window = unsafe { &*(ns_window_ptr as *const NSWindow) };
+    window.orderFrontRegardless();
     Ok(())
 }
 
@@ -589,6 +694,64 @@ mod dock_icon_tests {
         assert!(
             error.contains("main thread") || error.contains("null"),
             "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn show_assistant_nswindow_nonactivating_fails_closed_off_main_thread_or_null() {
+        let error = std::thread::spawn(|| unsafe {
+            super::show_assistant_nswindow_nonactivating(std::ptr::null_mut())
+        })
+        .join()
+        .expect("worker panicked")
+        .expect_err("background or null call must fail closed");
+        assert!(
+            error.contains("main thread") || error.contains("null"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn computes_appkit_safe_insets_for_dock_positions() {
+        // Bottom Dock (87pt) + menu bar (30pt) on 1920x1080.
+        assert_eq!(
+            super::compute_appkit_safe_insets(
+                super::Rect::new(0.0, 0.0, 1920.0, 1080.0),
+                super::Rect::new(0.0, 87.0, 1920.0, 963.0),
+            ),
+            (30.0, 0.0, 87.0, 0.0)
+        );
+        // Left Dock (64pt) + menu bar (25pt).
+        assert_eq!(
+            super::compute_appkit_safe_insets(
+                super::Rect::new(0.0, 0.0, 1440.0, 900.0),
+                super::Rect::new(64.0, 0.0, 1376.0, 875.0),
+            ),
+            (25.0, 0.0, 0.0, 64.0)
+        );
+        // Right Dock (72pt) + menu bar (25pt).
+        assert_eq!(
+            super::compute_appkit_safe_insets(
+                super::Rect::new(0.0, 0.0, 1440.0, 900.0),
+                super::Rect::new(0.0, 0.0, 1368.0, 875.0),
+            ),
+            (25.0, 72.0, 0.0, 0.0)
+        );
+        // Oversized Dock (140pt).
+        assert_eq!(
+            super::compute_appkit_safe_insets(
+                super::Rect::new(0.0, 0.0, 1920.0, 1080.0),
+                super::Rect::new(0.0, 140.0, 1920.0, 916.0),
+            ),
+            (24.0, 0.0, 140.0, 0.0)
+        );
+        // Auto-hidden Dock (0pt bottom, 25pt top).
+        assert_eq!(
+            super::compute_appkit_safe_insets(
+                super::Rect::new(0.0, 0.0, 1440.0, 900.0),
+                super::Rect::new(0.0, 0.0, 1440.0, 875.0),
+            ),
+            (25.0, 0.0, 0.0, 0.0)
         );
     }
 }

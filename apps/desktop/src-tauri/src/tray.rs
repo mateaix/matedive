@@ -8,9 +8,39 @@ use tauri::{AppHandle, Emitter, Manager};
 pub fn show_assistant(app: &AppHandle) -> tauri::Result<()> {
     if let Some(win) = app.get_webview_window("main") {
         crate::configure_assistant_window(app);
+        #[cfg(target_os = "macos")]
+        let _ = win.set_focusable(true);
         win.unminimize()?;
         win.show()?;
         win.set_focus()?;
+        crate::sync_hud_window_state(app);
+        branding::sync(app);
+        crate::maybe_warm_current_provider(app);
+    }
+    Ok(())
+}
+
+/// Shows the assistant HUD without activating MateDive or stealing keyboard focus
+/// from the user's current app (used on startup so passive pill buttons work non-activatingly).
+pub fn show_assistant_passive(app: &AppHandle) -> tauri::Result<()> {
+    if let Some(win) = app.get_webview_window("main") {
+        crate::configure_assistant_window(app);
+        win.unminimize()?;
+        #[cfg(target_os = "macos")]
+        {
+            let _ = win.set_focusable(false);
+            let win_clone = win.clone();
+            let _ = app.run_on_main_thread(move || {
+                if let Ok(ptr) = win_clone.ns_window() {
+                    let _ =
+                        unsafe { dive_macos::window::show_assistant_nswindow_nonactivating(ptr) };
+                }
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            win.show()?;
+        }
         crate::sync_hud_window_state(app);
         branding::sync(app);
         crate::maybe_warm_current_provider(app);

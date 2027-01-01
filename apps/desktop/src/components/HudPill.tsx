@@ -60,6 +60,7 @@ export interface HudPillProps {
   onCancelTask: () => void;
   onResetKill: () => void;
   onRecenter?: () => void;
+  onRequestInputFocus?: () => void;
   onToggleExpand: () => void;
   t: TranslateFn;
 }
@@ -72,7 +73,7 @@ export function HudPill({
   voiceCallPhase = 'off', voiceCallMuted = false, voiceCallMicMuted = false, voiceCallBlockedByAlert = false, micSilentWarning = false, expanded, prompt,
   setPrompt, onSubmit, onTalk, onTalkCancel, onStartVoiceCall, onExitVoiceCall,
   onInterruptVoiceCall, onToggleVoiceCallMute, onSendVoiceCallEarly,
-  onCancelTask, onResetKill, onRecenter, onToggleExpand, t,
+  onCancelTask, onResetKill, onRecenter, onRequestInputFocus, onToggleExpand, t,
 }: HudPillProps) {
   const composing = useRef(false);
   const isWorking = Boolean(working || agentBusy);
@@ -368,6 +369,7 @@ export function HudPill({
             aria-label={isWorking ? t('hud.steerPlaceholder') : t('command.placeholder')}
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
+            onPointerDown={() => onRequestInputFocus?.()}
             onCompositionStart={() => { composing.current = true; }}
             onCompositionEnd={() => { composing.current = false; }}
             onBlur={() => { composing.current = false; }}

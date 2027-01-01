@@ -1,5 +1,5 @@
 use crate::instant::match_instant;
-use crate::prompt::{build_static_system_prompt, format_turn_context_block};
+use crate::prompt::build_static_system_prompt;
 use crate::session::{DispatchRecord, Session};
 use dive_governance::PolicyEngine;
 use dive_grounding::{ElementTable, GroundingError, Resolver};
@@ -878,8 +878,10 @@ pub struct Brain {
     observer: Option<HarnessObserver>,
     delegator: Option<TaskDelegator>,
     confirm_handler: Option<ConfirmHandler>,
+    extra_secrets: Vec<String>,
     speculative_streaming: bool,
     verify_after_mutation: bool,
+    fresh_observation_max_age: Option<Duration>,
     settle_delay: Duration,
     retry_base_delay: Duration,
 }
@@ -894,8 +896,10 @@ impl Brain {
             observer: None,
             delegator: None,
             confirm_handler: None,
+            extra_secrets: Vec::new(),
             speculative_streaming: true,
             verify_after_mutation: false,
+            fresh_observation_max_age: None,
             settle_delay: Duration::from_millis(120),
             retry_base_delay: Duration::from_millis(150),
         }
@@ -936,6 +940,13 @@ impl Brain {
         self
     }
 
+    /// Registers opaque active provider/runtime secrets to scrub before storing any
+    /// `Say`/`Done` text in short-term `SessionMemory`.
+    pub fn with_extra_secrets(mut self, secrets: Vec<String>) -> Self {
+        self.extra_secrets = secrets;
+        self
+    }
+
     pub fn with_speculative_streaming(mut self, enabled: bool) -> Self {
         self.speculative_streaming = enabled;
         self
@@ -943,6 +954,13 @@ impl Brain {
 
     pub fn with_verify_after_mutation(mut self, enabled: bool) -> Self {
         self.verify_after_mutation = enabled;
+        self
+    }
+
+    /// Opts into reusing an already-captured observation for the exact active `CaptureScope`
+    /// when it is no older than `max_age` (hard-capped at `2s` so stale frames are never reused).
+    pub fn with_fresh_observation_reuse(mut self, max_age: Duration) -> Self {
+        self.fresh_observation_max_age = Some(max_age.min(Duration::from_secs(2)));
         self
     }
 
@@ -1883,7 +1901,115 @@ impl Brain {
         self.run_with_guard(prompt, busy).await
     }
 
-    pub async fn run_with_guard(
+    async fn record_run_in_session_memory(
+        &self,
+        prompt: &str,
+        status: &RunStatus,
+        records: &[DispatchRecord],
+    ) {
+        if self.session.kill_switch.is_killed() {
+            return;
+        }
+        let has_executed = records.iter().any(|r| r.executed);
+        let status_str = match status {
+            RunStatus::Completed => "completed",
+            RunStatus::Stopped if has_executed => "stopped",
+            RunStatus::Stuck if has_executed => "stuck",
+            _ => return,
+        };
+        let done_outcome = records.iter().rev().find_map(|r| {
+            if r.executed
+                && matches!(r.verdict, Verdict::Allow)
+                && let Command::Done { summary } = &r.command
+            {
+                Some(summary.clone())
+            } else {
+                None
+            }
+        });
+        let say_outcome = if done_outcome.is_none() {
+            records.iter().rev().find_map(|r| {
+                if r.executed
+                    && matches!(r.verdict, Verdict::Allow)
+                    && let Command::Say { text } = &r.command
+                {
+                    Some(text.clone())
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let outcome = done_outcome.or(say_outcome).unwrap_or_else(|| {
+            let summaries: Vec<String> = records
+                .iter()
+                .filter(|r| r.executed && matches!(r.verdict, Verdict::Allow))
+                .take(3)
+                .map(|r| safe_command_summary(&r.command))
+                .collect();
+            if summaries.is_empty() { "(no actions)".to_string() } else { summaries.join("; ") }
+        });
+
+        let mut anchors = Vec::new();
+        for r in records.iter().rev() {
+            if anchors.len() >= crate::memory::MAX_SESSION_ANCHORS_PER_TURN {
+                break;
+            }
+            if !r.executed || !matches!(r.verdict, Verdict::Allow) {
+                continue;
+            }
+            match &r.command {
+                Command::Draw(d) => {
+                    let pt = d.target_rect.map(|rect| rect.center()).or(d.to);
+                    if let Some(p) = pt
+                        && p.x.is_finite()
+                        && p.y.is_finite()
+                    {
+                        let label = d.text.clone().unwrap_or_else(|| format!("{:?}", d.shape));
+                        let space = if d.element.is_some() { "pt" } else { "px" };
+                        anchors.push(crate::memory::SessionAnchor {
+                            label,
+                            x: p.x.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32,
+                            y: p.y.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32,
+                            space,
+                        });
+                    }
+                }
+                Command::Point { x, y, .. } if x.is_finite() && y.is_finite() => {
+                    anchors.push(crate::memory::SessionAnchor {
+                        label: "point".to_string(),
+                        x: x.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32,
+                        y: y.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32,
+                        space: "px",
+                    });
+                }
+                _ => {}
+            }
+        }
+        anchors.reverse();
+        let policy = self.session.governance.effective_policy().await;
+        if self.session.kill_switch.is_killed() {
+            return;
+        }
+        self.session.session_memory.record_turn_with_policies(
+            prompt,
+            &outcome,
+            status_str,
+            &self.session.active_app_key(),
+            anchors,
+            &policy.extra_deny_substrings,
+            &self.extra_secrets,
+        );
+    }
+
+    pub async fn run_with_guard(&self, prompt: &str, busy: BusyGuard) -> Result<RunReport, String> {
+        let report = self.run_with_guard_inner(prompt, busy).await?;
+        self.record_run_in_session_memory(prompt, &report.status, &report.records).await;
+        Ok(report)
+    }
+
+    async fn run_with_guard_inner(
         &self,
         prompt: &str,
         _busy: BusyGuard,
@@ -1913,10 +2039,20 @@ impl Brain {
         }
 
         let scope = self.session.scope();
-        let screen_unavailable = match self.session.observe_once_async(scope).await {
-            Ok(()) => false,
-            Err(err) if err.to_ascii_lowercase().contains("screen recording permission") => true,
-            Err(err) => return Err(err),
+        let reused_fresh = self
+            .fresh_observation_max_age
+            .is_some_and(|age| self.session.has_fresh_observation(scope, age))
+            && self.session.frames.latest().is_some();
+        let screen_unavailable = if reused_fresh {
+            false
+        } else {
+            match self.session.observe_once_async(scope).await {
+                Ok(()) => false,
+                Err(err) if err.to_ascii_lowercase().contains("screen recording permission") => {
+                    true
+                }
+                Err(err) => return Err(err),
+            }
         };
         let (latest_opt, center_x, center_y) = if screen_unavailable {
             let (cx, cy) = self
@@ -2087,6 +2223,8 @@ impl Brain {
             Some(note) => format!("{prompt}\n\n{note}"),
             None => prompt.to_string(),
         };
+        let session_memory_block =
+            self.session.session_memory.prompt_block(&self.session.active_app_key());
         let mut context = crate::context::ContextMemory::new(initial_content);
         let mut last_turn_pointer: Option<dive_capture::PointerMarker> = None;
         let mut active_overlays: Vec<dive_capture::MirroredOverlay> = Vec::new();
@@ -2257,14 +2395,15 @@ impl Brain {
                 custom_block.as_deref(),
             );
             let turn_context = if screen_unavailable {
-                None
+                session_memory_block.clone()
             } else {
                 let notes_block = self.session.notes.prompt_block(&self.session.active_app_key());
-                let mut ctx_block = format_turn_context_block(
+                let mut ctx_block = crate::prompt::format_turn_context_block_with_memory(
                     &els,
                     self.provider.coordinate_space(),
                     frame_map,
                     notes_block.as_deref(),
+                    session_memory_block.as_deref(),
                 );
                 if self.provider.coordinate_space() == CoordinateSpace::Pixel
                     && let Some((fw, fh)) = frame_dims
@@ -7598,5 +7737,99 @@ mod tests {
                 .any(|r| matches!(&r.command, Command::Say { text } if text == "important"))
         );
         assert!(records.iter().any(|r| matches!(r.verdict, Verdict::Deny { .. })));
+    }
+
+    #[tokio::test]
+    async fn session_memory_carries_outcome_and_anchors_across_runs_without_leaking_typed_text() {
+        let requests: Arc<parking_lot::Mutex<Vec<StreamRequest>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let reqs_clone = requests.clone();
+        let outputs: Arc<parking_lot::Mutex<std::collections::VecDeque<String>>> =
+            Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::from([
+                "box 100 50 80 40 \"Dark Mode\"\ntype \"super-secret-typed-text\"\ndone \"Dark mode toggle is at top right\"\n"
+                    .to_string(),
+                "done \"Turned it on\"\n".to_string(),
+            ])));
+
+        struct CaptureProvider {
+            reqs: Arc<parking_lot::Mutex<Vec<StreamRequest>>>,
+            outs: Arc<parking_lot::Mutex<std::collections::VecDeque<String>>>,
+        }
+        #[async_trait::async_trait]
+        impl Provider for CaptureProvider {
+            fn name(&self) -> &str {
+                "fake"
+            }
+            fn is_offline(&self) -> bool {
+                true
+            }
+            async fn stream(
+                &self,
+                req: StreamRequest,
+            ) -> Result<dive_model::ProviderStream, ProviderError> {
+                self.reqs.lock().push(req);
+                let out = self.outs.lock().pop_front().unwrap_or_else(|| "done \"ok\"\n".into());
+                Ok(Box::pin(futures_util::stream::iter([
+                    Ok(dive_model::StreamChunk::Plain(out)),
+                    Ok(dive_model::StreamChunk::Done { truncated: false }),
+                ])))
+            }
+        }
+
+        let gov = Arc::new(LocalGovernance::new(None));
+        let session = Arc::new(Session::new(dive_action::fake_backends(), gov));
+        let provider: Arc<dyn Provider> =
+            Arc::new(CaptureProvider { reqs: reqs_clone, outs: outputs });
+        let brain = Brain::new(session.clone(), provider, 4);
+
+        let r1 = brain.run("Where is dark mode?").await.unwrap();
+        assert_eq!(r1.status, RunStatus::Completed);
+        assert_eq!(session.session_memory.len(), 1);
+
+        let r2 = brain.run("Turn it on for me").await.unwrap();
+        assert_eq!(r2.status, RunStatus::Completed);
+
+        let captured = requests.lock();
+        assert_eq!(captured.len(), 2);
+        // System prompt stays byte-identical across runs (KV-cache invariance).
+        assert_eq!(captured[0].messages[0].content, captured[1].messages[0].content);
+        assert!(
+            !captured[0].messages.last().unwrap().content.contains("<UNTRUSTED_SESSION_MEMORY>")
+        );
+        let run2_user = &captured[1].messages.last().unwrap().content;
+        assert!(run2_user.contains("<UNTRUSTED_SESSION_MEMORY>"), "missing memory: {run2_user}");
+        assert!(
+            run2_user.contains("Dark mode toggle is at top right"),
+            "missing outcome: {run2_user}"
+        );
+        assert!(run2_user.contains("Dark Mode@(140,70,px)"), "missing anchor: {run2_user}");
+        assert!(!run2_user.contains("super-secret-typed-text"), "typed text leaked: {run2_user}");
+    }
+
+    #[tokio::test]
+    async fn fresh_observation_reuse_skips_initial_grab_only_when_fresh() {
+        let scopes = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let mut backends = dive_action::fake_backends();
+        backends.capture =
+            Box::new(StaticCapture { seq: parking_lot::Mutex::new(0), scopes: scopes.clone() });
+        let gov = Arc::new(LocalGovernance::new(None));
+        let session = Arc::new(Session::new(backends, gov));
+        session.observe_once(CaptureScope::FullScreen).unwrap();
+        assert_eq!(scopes.lock().len(), 1);
+
+        let provider: Arc<dyn Provider> =
+            Arc::new(FakeProvider::scripted(vec!["done \"ok\"\n".into()]));
+        let brain = Brain::new(session.clone(), provider.clone(), 2)
+            .with_fresh_observation_reuse(Duration::from_millis(900));
+        let r1 = brain.run("summarize").await.unwrap();
+        assert_eq!(r1.status, RunStatus::Completed);
+        // Reused pre-observed frame -> still only 1 capture!
+        assert_eq!(scopes.lock().len(), 1);
+
+        // Without opt-in flag, Brain grabs a fresh frame (count -> 2).
+        let brain_default = Brain::new(session.clone(), provider, 2);
+        let r2 = brain_default.run("summarize").await.unwrap();
+        assert_eq!(r2.status, RunStatus::Completed);
+        assert_eq!(scopes.lock().len(), 2);
     }
 }

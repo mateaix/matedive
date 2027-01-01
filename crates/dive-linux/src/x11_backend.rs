@@ -80,6 +80,7 @@ struct X11Atoms {
     wm_window_type: Option<u32>,
     wm_window_type_dock: Option<u32>,
     wm_window_type_desktop: Option<u32>,
+    wm_strut_partial: Option<u32>,
 }
 
 impl X11Atoms {
@@ -98,6 +99,7 @@ impl X11Atoms {
             wm_window_type: intern_atom(conn, "_NET_WM_WINDOW_TYPE"),
             wm_window_type_dock: intern_atom(conn, "_NET_WM_WINDOW_TYPE_DOCK"),
             wm_window_type_desktop: intern_atom(conn, "_NET_WM_WINDOW_TYPE_DESKTOP"),
+            wm_strut_partial: intern_atom(conn, "_NET_WM_STRUT_PARTIAL"),
         }
     }
 }
@@ -848,36 +850,120 @@ pub fn current_x11_cursor_pos_px() -> Option<Point> {
     }
 }
 
-/// Returns the X11 `_NET_WORKAREA` rectangle in physical pixels together with effective scale.
+/// Returns the active virtual desktop's X11 `_NET_WORKAREA` rectangle in physical pixels
+/// together with effective scale.
 pub fn primary_x11_work_area_px() -> Option<(Rect, f64)> {
     with_helper_conn(|h| {
         let Some(wa) = h.atoms.workarea else {
             return Ok(None);
         };
+        let desktop_idx = h
+            .atoms
+            .current_desktop
+            .and_then(|cd| {
+                h.conn.get_property(false, h.root, cd, AtomEnum::CARDINAL, 0, 1).ok()?.reply().ok()
+            })
+            .and_then(|r| r.value32()?.next())
+            .unwrap_or(0) as usize;
         let reply = h
             .conn
-            .get_property(false, h.root, wa, AtomEnum::CARDINAL, 0, 4)
+            .get_property(false, h.root, wa, AtomEnum::CARDINAL, 0, 256)
             .map_err(|_| ())?
             .reply()
             .map_err(|_| ())?;
         let Some(iter) = reply.value32() else {
             return Ok(None);
         };
-        let vals: Vec<u32> = iter.take(4).collect();
-        if vals.len() < 4 || vals[2] == 0 || vals[3] == 0 {
+        let all: Vec<u32> = iter.collect();
+        let base = if desktop_idx.saturating_mul(4).saturating_add(4) <= all.len() {
+            desktop_idx * 4
+        } else {
+            0
+        };
+        if all.len() < base + 4 || all[base + 2] == 0 || all[base + 3] == 0 {
             return Ok(None);
         }
         let scale = detect_x11_scale(&h.conn, h.root);
         Ok(Some((
             Rect::new(
-                f64::from(vals[0]),
-                f64::from(vals[1]),
-                f64::from(vals[2]),
-                f64::from(vals[3]),
+                f64::from(all[base]),
+                f64::from(all[base + 1]),
+                f64::from(all[base + 2]),
+                f64::from(all[base + 3]),
             ),
             scale,
         )))
     })
+}
+
+/// Queries `(top, right, bottom, left)` logical CSS-pixel safe-area insets for an X11
+/// display. Uses per-monitor `_NET_WM_STRUT_PARTIAL` dock struts on multi-monitor setups
+/// (avoiding global `_NET_WORKAREA` distortion across mixed-height monitors), falling back
+/// to active-desktop `_NET_WORKAREA` only for single-monitor setups.
+pub fn safe_insets_for_x11_display_css(display: &DisplayGeometry) -> Option<(f64, f64, f64, f64)> {
+    let monitor_count = enumerate_x11_displays_live().map(|d| d.len()).unwrap_or(1);
+    let strut_res = with_helper_conn(|h| {
+        let (Some(list_atom), Some(type_atom), Some(dock_atom), Some(strut_atom)) = (
+            h.atoms.client_list_stacking,
+            h.atoms.wm_window_type,
+            h.atoms.wm_window_type_dock,
+            h.atoms.wm_strut_partial,
+        ) else {
+            return Ok(None);
+        };
+        let geom = h.conn.get_geometry(h.root).map_err(|_| ())?.reply().map_err(|_| ())?;
+        let root_w = f64::from(geom.width);
+        let root_h = f64::from(geom.height);
+        let list_reply = h
+            .conn
+            .get_property(false, h.root, list_atom, AtomEnum::WINDOW, 0, 4096)
+            .map_err(|_| ())?
+            .reply()
+            .map_err(|_| ())?;
+        let Some(wins) = list_reply.value32() else {
+            return Ok(None);
+        };
+        let mut struts = Vec::new();
+        for w in wins.take(64) {
+            let Ok(Ok(wt)) =
+                h.conn.get_property(false, w, type_atom, AtomEnum::ATOM, 0, 16).map(|c| c.reply())
+            else {
+                continue;
+            };
+            let is_dock = wt.value32().is_some_and(|mut it| it.any(|a| a == dock_atom));
+            if !is_dock {
+                continue;
+            }
+            let Ok(Ok(sr)) = h
+                .conn
+                .get_property(false, w, strut_atom, AtomEnum::CARDINAL, 0, 12)
+                .map(|c| c.reply())
+            else {
+                continue;
+            };
+            let Some(vals) = sr.value32().map(|it| it.take(12).collect::<Vec<_>>()) else {
+                continue;
+            };
+            if vals.len() == 12 {
+                let mut arr = [0u32; 12];
+                arr.copy_from_slice(&vals);
+                struts.push(arr);
+            }
+        }
+        Ok(Some((root_w, root_h, struts)))
+    });
+    if let Some((root_w, root_h, struts)) = strut_res
+        && !struts.is_empty()
+    {
+        return Some(crate::session::compute_x11_strut_insets_css(
+            display, root_w, root_h, &struts,
+        ));
+    }
+    if monitor_count > 1 {
+        return None;
+    }
+    let (work, _) = primary_x11_work_area_px()?;
+    Some(crate::session::compute_work_area_safe_insets_css(display, work))
 }
 
 /// Lists visible, non-hidden, non-dock/desktop foreign top-level X11 windows (capped at 40).

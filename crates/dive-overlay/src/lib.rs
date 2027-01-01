@@ -29,6 +29,41 @@ pub use toast::{
     MAX_CHORD_TOAST_CHARS, format_key_chord_badge,
 };
 
+use serde::{Deserialize, Serialize};
+
+/// Logical CSS-pixel safe-area insets reported by the native OS for the active display
+/// (e.g., macOS menu bar & Dock, Windows taskbar `rcWork`, Linux `_NET_WORKAREA`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct SafeAreaInsets {
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+    pub left: f64,
+}
+
+impl SafeAreaInsets {
+    /// Clamps each edge to `0.0..=(axis * 0.25)` and normalizes non-finite values to `0.0`.
+    pub fn sanitized(self, max_w: f64, max_h: f64) -> Self {
+        let cap_x = if max_w.is_finite() && max_w > 0.0 { max_w * 0.25 } else { 0.0 };
+        let cap_y = if max_h.is_finite() && max_h > 0.0 { max_h * 0.25 } else { 0.0 };
+        let clamp = |v: f64, cap: f64| if v.is_finite() && v > 0.0 { v.min(cap) } else { 0.0 };
+        Self {
+            top: clamp(self.top, cap_y),
+            right: clamp(self.right, cap_x),
+            bottom: clamp(self.bottom, cap_y),
+            left: clamp(self.left, cap_x),
+        }
+    }
+
+    /// Returns `true` if every edge agrees within `0.5` CSS pixels.
+    pub fn approx_eq(self, other: Self) -> bool {
+        (self.top - other.top).abs() <= 0.5
+            && (self.right - other.right).abs() <= 0.5
+            && (self.bottom - other.bottom).abs() <= 0.5
+            && (self.left - other.left).abs() <= 0.5
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -603,5 +638,29 @@ mod tests {
         rm.reduced_motion = true;
         rm.trigger_scroll(Point::new(300.0, 300.0), 0.0, -5.0);
         assert!(rm.step(0.016, None).scroll_cue.is_none());
+    }
+
+    #[test]
+    fn safe_area_insets_sanitized_and_approx_eq() {
+        let raw = SafeAreaInsets { top: f64::NAN, right: 500.0, bottom: 87.5, left: -12.0 };
+        let clean = raw.sanitized(1280.0, 800.0);
+        assert_eq!(clean, SafeAreaInsets { top: 0.0, right: 320.0, bottom: 87.5, left: 0.0 });
+        assert!(clean.approx_eq(SafeAreaInsets {
+            top: 0.2,
+            right: 320.0,
+            bottom: 87.8,
+            left: 0.0
+        }));
+        assert!(!clean.approx_eq(SafeAreaInsets {
+            top: 0.0,
+            right: 320.0,
+            bottom: 89.0,
+            left: 0.0
+        }));
+        assert_eq!(
+            SafeAreaInsets { top: f64::INFINITY, right: 10.0, bottom: 10.0, left: 10.0 }
+                .sanitized(0.0, -10.0),
+            SafeAreaInsets::default()
+        );
     }
 }

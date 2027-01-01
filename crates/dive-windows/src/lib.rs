@@ -26,7 +26,8 @@ use dive_protocol::Platform;
 pub use win_capture::{
     LiveWindowsCapture, capture_rect_bgra, configure_overlay_hwnd, current_cursor_pos_px,
     enumerate_monitors, exclude_hwnd_from_capture, list_onscreen_windows,
-    primary_monitor_work_area_px, set_overlay_hwnd_visible, yield_focus_to_foreign_window,
+    primary_monitor_work_area_px, safe_insets_for_display_css, set_overlay_hwnd_visible,
+    yield_focus_to_foreign_window,
 };
 #[cfg(target_os = "windows")]
 pub use win_cred::{cred_delete, cred_get, cred_set};
@@ -50,8 +51,8 @@ pub use capture::{
     resolve_windows_shell_target,
 };
 pub use display::{
-    EnumerationOutcome, classify_enumeration, display_for_rect, effective_dpi_scale,
-    local_css_size, local_css_to_physical_rect, physical_to_local_css_pt,
+    EnumerationOutcome, classify_enumeration, compute_work_area_safe_insets_css, display_for_rect,
+    effective_dpi_scale, local_css_size, local_css_to_physical_rect, physical_to_local_css_pt,
     physical_to_local_css_rect, sanitized_scale, sort_displays_primary_first,
 };
 pub use elevation::{

@@ -435,6 +435,106 @@ pub fn validate_x11_fullscreen_grab(compositing: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Computes `(top, right, bottom, left)` logical CSS-pixel safe-area insets for a Linux
+/// display given its physical-pixel `_NET_WORKAREA` rectangle (top-left root origin).
+pub fn compute_work_area_safe_insets_css(
+    display: &DisplayGeometry,
+    work_area_px: Rect,
+) -> (f64, f64, f64, f64) {
+    let finite = [
+        display.origin.x,
+        display.origin.y,
+        display.width_pt,
+        display.height_pt,
+        work_area_px.x,
+        work_area_px.y,
+        work_area_px.w,
+        work_area_px.h,
+    ]
+    .iter()
+    .all(|v| v.is_finite());
+    if !finite
+        || display.width_pt <= 0.0
+        || display.height_pt <= 0.0
+        || work_area_px.w <= 0.0
+        || work_area_px.h <= 0.0
+    {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let scale = sanitized_scale(display.scale);
+    let dx0 = display.origin.x;
+    let dy0 = display.origin.y;
+    let dx1 = dx0 + display.width_pt;
+    let dy1 = dy0 + display.height_pt;
+    let ix0 = dx0.max(work_area_px.x);
+    let iy0 = dy0.max(work_area_px.y);
+    let ix1 = dx1.min(work_area_px.x + work_area_px.w);
+    let iy1 = dy1.min(work_area_px.y + work_area_px.h);
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    (
+        (iy0 - dy0).max(0.0) / scale,
+        (dx1 - ix1).max(0.0) / scale,
+        (dy1 - iy1).max(0.0) / scale,
+        (ix0 - dx0).max(0.0) / scale,
+    )
+}
+
+/// Applies X11 `_NET_WM_STRUT_PARTIAL` (12 cardinals: `left, right, top, bottom,
+/// left_start_y, left_end_y, right_start_y, right_end_y, top_start_x, top_end_x,
+/// bottom_start_x, bottom_end_x`) struts against a target monitor within the root screen,
+/// returning `(top, right, bottom, left)` in logical CSS pixels.
+pub fn compute_x11_strut_insets_css(
+    display: &DisplayGeometry,
+    root_w: f64,
+    root_h: f64,
+    struts: &[[u32; 12]],
+) -> (f64, f64, f64, f64) {
+    if !display.origin.x.is_finite()
+        || !display.origin.y.is_finite()
+        || !display.width_pt.is_finite()
+        || !display.height_pt.is_finite()
+        || display.width_pt <= 0.0
+        || display.height_pt <= 0.0
+        || !root_w.is_finite()
+        || !root_h.is_finite()
+        || root_w <= 0.0
+        || root_h <= 0.0
+    {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let dx0 = display.origin.x;
+    let dy0 = display.origin.y;
+    let dx1 = dx0 + display.width_pt;
+    let dy1 = dy0 + display.height_pt;
+    let mut top = 0.0_f64;
+    let mut right = 0.0_f64;
+    let mut bottom = 0.0_f64;
+    let mut left = 0.0_f64;
+    let span_overlaps = |a0: f64, a1: f64, b0: f64, b1: f64| a0 <= b1 && b0 <= a1;
+
+    for s in struts {
+        let (sl, sr, st, sb) = (f64::from(s[0]), f64::from(s[1]), f64::from(s[2]), f64::from(s[3]));
+        if sl > 0.0 && span_overlaps(f64::from(s[4]), f64::from(s[5]), dy0, dy1 - 1.0) {
+            left = left.max((sl - dx0).max(0.0).min(display.width_pt * 0.25));
+        }
+        if sr > 0.0 && span_overlaps(f64::from(s[6]), f64::from(s[7]), dy0, dy1 - 1.0) {
+            let edge = root_w - sr;
+            right = right.max((dx1 - edge).max(0.0).min(display.width_pt * 0.25));
+        }
+        if st > 0.0 && span_overlaps(f64::from(s[8]), f64::from(s[9]), dx0, dx1 - 1.0) {
+            top = top.max((st - dy0).max(0.0).min(display.height_pt * 0.25));
+        }
+        if sb > 0.0 && span_overlaps(f64::from(s[10]), f64::from(s[11]), dx0, dx1 - 1.0) {
+            let edge = root_h - sb;
+            bottom = bottom.max((dy1 - edge).max(0.0).min(display.height_pt * 0.25));
+        }
+    }
+    let scale = sanitized_scale(display.scale);
+    (top / scale, right / scale, bottom / scale, left / scale)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,5 +699,48 @@ mod tests {
         assert!(parse_ppm_p6_to_bgra(b"P6\n1 1\n255\n1234").is_err());
         assert!(parse_ppm_p6_to_bgra(b"P6\n1 1\n65535\n123456").is_err());
         assert!(parse_ppm_p6_to_bgra(b"P6\n0 1\n255\n").is_err());
+
+        let linux_disp = DisplayGeometry {
+            id: 1,
+            width_pt: 2560.0,
+            height_pt: 1600.0,
+            scale: 2.0,
+            origin: Point::new(0.0, 0.0),
+        };
+        assert_eq!(
+            compute_work_area_safe_insets_css(&linux_disp, Rect::new(0.0, 64.0, 2560.0, 1440.0)),
+            (32.0, 0.0, 48.0, 0.0)
+        );
+        assert_eq!(
+            compute_work_area_safe_insets_css(&linux_disp, Rect::new(3000.0, 0.0, 800.0, 600.0)),
+            (0.0, 0.0, 0.0, 0.0)
+        );
+
+        // Multi-monitor mixed-height struts: panel only on left 1920x1080 monitor must not
+        // add a bogus bottom inset on the right 2560x1440 monitor.
+        let left_mon = DisplayGeometry {
+            id: 1,
+            width_pt: 1920.0,
+            height_pt: 1080.0,
+            scale: 1.0,
+            origin: Point::new(0.0, 0.0),
+        };
+        let right_mon = DisplayGeometry {
+            id: 2,
+            width_pt: 2560.0,
+            height_pt: 1440.0,
+            scale: 1.0,
+            origin: Point::new(1920.0, 0.0),
+        };
+        // Bottom strut spans x=[0, 1919] with height 408px from root bottom (360px height delta + 48px panel).
+        let struts = [[0, 0, 0, 408, 0, 0, 0, 0, 0, 0, 0, 1919]];
+        assert_eq!(
+            compute_x11_strut_insets_css(&left_mon, 4480.0, 1440.0, &struts),
+            (0.0, 0.0, 48.0, 0.0)
+        );
+        assert_eq!(
+            compute_x11_strut_insets_css(&right_mon, 4480.0, 1440.0, &struts),
+            (0.0, 0.0, 0.0, 0.0)
+        );
     }
 }

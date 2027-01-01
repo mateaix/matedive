@@ -216,6 +216,8 @@ export function FloatingAssistant() {
   const prevTakeoverActiveRef = useRef(false);
   const prefsSeqRef = useRef(0);
   const statusSeqRef = useRef(0);
+  const hudFocusEpochRef = useRef(0);
+  const lastInputFocusReqAtRef = useRef(0);
 
   const talkHeldRef = useRef(false);
   const talkLatchedRef = useRef(false);
@@ -361,6 +363,35 @@ export function FloatingAssistant() {
   useEffect(() => {
     dockActiveRef.current = dockActive;
   }, [dockActive]);
+  const requestHudFocus = useCallback((focusable: boolean, focus = false) => {
+    if (!isTauriHost()) return Promise.resolve();
+    const epoch = ++hudFocusEpochRef.current;
+    if (focusable && focus) {
+      lastInputFocusReqAtRef.current = Date.now();
+    }
+    return invoke('set_hud_focusable', { focusable, focus, focusEpoch: epoch }).catch(
+      () => undefined,
+    );
+  }, []);
+  const requestHudInputFocus = useCallback((selectAll = false) => {
+    const focusEl = () => {
+      const el = document.getElementById('matedive-intent') as HTMLInputElement | null;
+      if (el) {
+        el.focus();
+        if (selectAll && el.value) el.select();
+      }
+    };
+    if (!isTauriHost()) {
+      focusEl();
+      return;
+    }
+    void requestHudFocus(true, true).then(focusEl);
+  }, [requestHudFocus]);
+  useEffect(() => {
+    if (expanded || dockActive || hasBlockingAlert) {
+      void requestHudFocus(true, !hasBlockingAlert || expanded);
+    }
+  }, [expanded, dockActive, hasBlockingAlert, requestHudFocus]);
   useEffect(() => {
     showFloatingResultRef.current = showFloatingResult;
     hasBlockingAlertRef.current = hasBlockingAlert;
@@ -947,6 +978,18 @@ export function FloatingAssistant() {
     });
     void listen<boolean>('hud://blurred', () => {
       if (cancelled) return;
+      const recentlyRequestedFocus = Date.now() - lastInputFocusReqAtRef.current < 250;
+      const activeEl = document.activeElement;
+      const composingOrInput =
+        activeEl?.id === 'matedive-intent' && recentlyRequestedFocus;
+      if (
+        !expandedRef.current &&
+        !dockActiveRef.current &&
+        !hasBlockingAlertRef.current &&
+        !composingOrInput
+      ) {
+        void requestHudFocus(false, false);
+      }
       if (
         !expandedRef.current ||
         providerOpenRef.current ||
@@ -977,6 +1020,9 @@ export function FloatingAssistant() {
         return;
       }
       setExpanded(false);
+      if (!recentlyRequestedFocus) {
+        void requestHudFocus(false, false);
+      }
     }).then((fn) => {
       if (cancelled) fn();
       else unlistenBlur = fn;
@@ -989,7 +1035,7 @@ export function FloatingAssistant() {
       unlistenProgress?.();
       unlistenBlur?.();
     };
-  }, [refresh, refreshCore]);
+  }, [refresh, refreshCore, requestHudFocus]);
 
   const handleSaveLiveConfig = async () => {
     if (!isTauriHost() || saveLiveBusyRef.current) return;
@@ -1147,9 +1193,9 @@ export function FloatingAssistant() {
     setResultPaused(false);
     setDialogResult(null);
     if (focusInside) {
-      document.getElementById('matedive-intent')?.focus();
+      requestHudInputFocus(false);
     }
-  }, []);
+  }, [requestHudInputFocus]);
 
   const showInfo = useCallback((text: string, kind: DialogResultKind = 'instant') => {
     setResultPaused(false);
@@ -1231,15 +1277,16 @@ export function FloatingAssistant() {
         };
       }
     }
+    if (runBusyRef.current) return null;
+    runBusyRef.current = true;
     const isDriveMode = statusRef.current?.mode === 'drive';
     if (isDriveMode) {
       if (document.activeElement instanceof HTMLElement) {
         document.activeElement.blur();
       }
       setExpanded(false);
+      void requestHudFocus(false, false);
     }
-    if (runBusyRef.current) return null;
-    runBusyRef.current = true;
     setRunning(true);
     if (!preserveDraftOnSteer) setPrompt('');
     setVisualState('working');
@@ -2175,11 +2222,7 @@ export function FloatingAssistant() {
           return;
         }
         e.preventDefault();
-        const el = document.getElementById('matedive-intent') as HTMLInputElement | null;
-        if (el) {
-          el.focus();
-          if (el.value) el.select();
-        }
+        requestHudInputFocus(true);
         return;
       }
       if (
@@ -2586,6 +2629,7 @@ export function FloatingAssistant() {
         document.activeElement.blur();
       }
       setExpanded(false);
+      void invoke('set_hud_focusable', { focusable: false, focus: false }).catch(() => undefined);
     }
     // Hide TakeoverBanner synchronously on click so the HUD shrinks back to the compact working
     // pill immediately instead of appearing frozen while the resumed task executes.
@@ -2894,6 +2938,7 @@ export function FloatingAssistant() {
         onCancelTask={() => void handleCancelTask()}
         onResetKill={() => void handleResetKill()}
         onRecenter={() => void handleRecenter()}
+        onRequestInputFocus={requestHudInputFocus}
         onToggleExpand={() =>
           setExpanded((prev) => {
             const next = !prev;
@@ -3002,7 +3047,7 @@ export function FloatingAssistant() {
                 }}
                 onDraft={(text) => {
                   setPrompt(text);
-                  document.getElementById('matedive-intent')?.focus();
+                  requestHudInputFocus(false);
                 }}
                 t={t}
               />
@@ -3036,8 +3081,7 @@ export function FloatingAssistant() {
           onRerun={(text) => void handleRun(text)}
           onFillDraft={(text) => {
             setPrompt(text);
-            const el = document.getElementById('matedive-intent') as HTMLInputElement | null;
-            el?.focus();
+            requestHudInputFocus(false);
           }}
           onClearHistory={() => {
             if (!isTauriHost()) return;

@@ -116,6 +116,13 @@ export interface SubtitleSnapshot {
   opacity: number;
 }
 
+export interface SafeAreaInsets {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
+
 export interface OverlaySnapshot {
   visible: boolean;
   spatial_active?: boolean;
@@ -124,6 +131,7 @@ export interface OverlaySnapshot {
   confirm: ConfirmSnapshot | null;
   chord_toast?: ChordToastSnapshot | null;
   subtitle?: SubtitleSnapshot | null;
+  safe_insets?: SafeAreaInsets | null;
 }
 
 export function cubicEaseOut(t: number): number {
@@ -297,24 +305,32 @@ export function measureBottomDockInset(screenMetrics?: ScreenMetrics): number {
   return Math.min(bottomInset, height * 0.25);
 }
 
-function effectiveBottomClearance(viewportH: number, bottomDockInset = 0): number {
+function effectiveBottomClearance(
+  viewportH: number,
+  bottomDockInset = 0,
+  nativeInset = false,
+): number {
   const safeH = Number.isFinite(viewportH) && viewportH > 0 ? viewportH : 800;
-  const base = safeH >= 480 ? BOTTOM_DOCK_SAFE_CLEARANCE_PX : COMPACT_BOTTOM_CLEARANCE_PX;
   const inset =
     Number.isFinite(bottomDockInset) && bottomDockInset > 0
       ? Math.min(bottomDockInset, safeH * 0.25)
       : 0;
-  return Math.max(base, inset > 0 ? Math.round(inset + 16) : 0);
+  if (nativeInset) {
+    return inset > 0 ? Math.ceil(inset + 16) : COMPACT_BOTTOM_CLEARANCE_PX;
+  }
+  const base = safeH >= 480 ? BOTTOM_DOCK_SAFE_CLEARANCE_PX : COMPACT_BOTTOM_CLEARANCE_PX;
+  return Math.max(base, inset > 0 ? Math.ceil(inset + 16) : 0);
 }
 
 export function computeStopPillPosition(
   viewportW: number,
   viewportH: number,
   bottomDockInset = 0,
+  nativeInset = false,
 ): Point {
   const safeW = Number.isFinite(viewportW) && viewportW > 0 ? viewportW : 1280;
   const safeH = Number.isFinite(viewportH) && viewportH > 0 ? viewportH : 800;
-  const clearance = effectiveBottomClearance(safeH, bottomDockInset);
+  const clearance = effectiveBottomClearance(safeH, bottomDockInset, nativeInset);
   const desiredY = safeH - clearance - STOP_PILL_H;
   return clampOverlayPill(
     safeW / 2 - STOP_PILL_W / 2,
@@ -332,9 +348,10 @@ export function computeSubtitleBottomOffset(
   viewportH: number,
   showStopPill: boolean,
   bottomDockInset = 0,
+  nativeInset = false,
 ): number {
   const safeH = Number.isFinite(viewportH) && viewportH > 0 ? viewportH : 800;
-  const clearance = effectiveBottomClearance(safeH, bottomDockInset);
+  const clearance = effectiveBottomClearance(safeH, bottomDockInset, nativeInset);
   const rawBottom = showStopPill
     ? clearance + STOP_PILL_H + STOP_TO_SUBTITLE_GAP_PX
     : clearance;
@@ -347,22 +364,103 @@ export function computeChordToastPosition(
   subtitleVisible = false,
   showStopPill = true,
   bottomDockInset = 0,
+  nativeInset = false,
 ): Point {
   const safeW = Number.isFinite(viewportW) && viewportW > 0 ? viewportW : 1280;
   const safeH = Number.isFinite(viewportH) && viewportH > 0 ? viewportH : 800;
   let desiredY: number;
   if (subtitleVisible) {
-    const subBottom = computeSubtitleBottomOffset(safeH, showStopPill, bottomDockInset);
+    const subBottom = computeSubtitleBottomOffset(
+      safeH,
+      showStopPill,
+      bottomDockInset,
+      nativeInset,
+    );
     desiredY = safeH - subBottom - SUBTITLE_MAX_H - STACK_GAP_PX - CHORD_TOAST_H;
   } else if (showStopPill) {
-    const stopY = computeStopPillPosition(safeW, safeH, bottomDockInset).y;
+    const stopY = computeStopPillPosition(safeW, safeH, bottomDockInset, nativeInset).y;
     desiredY = stopY - (CHORD_TOAST_H + STACK_GAP_PX);
   } else {
-    desiredY = safeH - effectiveBottomClearance(safeH, bottomDockInset) - CHORD_TOAST_H;
+    desiredY =
+      safeH - effectiveBottomClearance(safeH, bottomDockInset, nativeInset) - CHORD_TOAST_H;
   }
   return {
     x: safeW / 2,
     y: Math.max(12, desiredY),
+  };
+}
+
+export interface SafeOverlayStackLayout {
+  safeLeft: number;
+  safeRight: number;
+  safeTop: number;
+  usableW: number;
+  centerX: number;
+  stopPos: Point;
+  subtitleBottom: number;
+  subtitleMaxWidth: number;
+  showChordToast: boolean;
+  chordPos: Point;
+}
+
+/**
+ * Single bottom-up layout pass for Stop pill, Subtitle platter, and Chord toast so
+ * asymmetric side Docks center cleanly and narrow/short viewports never clip or collide.
+ */
+export function computeSafeOverlayStack(
+  viewportW: number,
+  viewportH: number,
+  nativeInsets: SafeAreaInsets | null,
+  fallbackBottomInset: number,
+  showStopPill: boolean,
+  subtitleVisible: boolean,
+  chordVisible: boolean,
+): SafeOverlayStackLayout {
+  const safeW = Number.isFinite(viewportW) && viewportW > 0 ? viewportW : 1280;
+  const safeH = Number.isFinite(viewportH) && viewportH > 0 ? viewportH : 800;
+  const hasNative = nativeInsets != null;
+  const bottomInset = hasNative ? nativeInsets.bottom : fallbackBottomInset;
+  const safeLeft = hasNative ? Math.max(12, Math.ceil(nativeInsets.left + 12)) : 12;
+  const safeRight = hasNative ? Math.max(12, Math.ceil(nativeInsets.right + 12)) : 12;
+  const safeTop = hasNative ? Math.max(12, Math.ceil(nativeInsets.top + 8)) : 12;
+  const usableW = Math.max(0, safeW - safeLeft - safeRight);
+  const centerX = safeLeft + usableW / 2;
+  const bottomClearance = effectiveBottomClearance(safeH, bottomInset, hasNative);
+
+  let cursorBottom = bottomClearance;
+  const stopW = Math.min(STOP_PILL_W, Math.max(0, usableW));
+  let stopY = safeH - bottomClearance - STOP_PILL_H;
+  if (showStopPill) {
+    stopY = Math.max(safeTop, safeH - cursorBottom - STOP_PILL_H);
+    cursorBottom = safeH - stopY + STOP_TO_SUBTITLE_GAP_PX;
+  }
+  const stopX =
+    stopW >= STOP_PILL_W
+      ? Math.max(safeLeft, Math.min(safeW - safeRight - STOP_PILL_W, centerX - STOP_PILL_W / 2))
+      : Math.max(0, (safeW - stopW) / 2);
+
+  let subtitleBottom = cursorBottom;
+  if (subtitleVisible) {
+    const maxSubBottom = Math.max(bottomClearance, safeH - safeTop - SUBTITLE_MAX_H);
+    subtitleBottom = Math.min(cursorBottom, maxSubBottom);
+    cursorBottom = subtitleBottom + SUBTITLE_MAX_H + STACK_GAP_PX;
+  }
+
+  const availableAbove = safeH - cursorBottom - safeTop;
+  const showChordToast = chordVisible && availableAbove >= CHORD_TOAST_H;
+  const chordY = Math.max(safeTop, safeH - cursorBottom - CHORD_TOAST_H);
+
+  return {
+    safeLeft,
+    safeRight,
+    safeTop,
+    usableW,
+    centerX,
+    stopPos: { x: stopX, y: stopY },
+    subtitleBottom,
+    subtitleMaxWidth: Math.min(680, Math.max(0, usableW - 8)),
+    showChordToast,
+    chordPos: { x: centerX, y: chordY },
   };
 }
 

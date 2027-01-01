@@ -7,10 +7,8 @@ import { DIVE_MARK_PATH } from '../lib/brandGeometry';
 import {
   clampOverlayPill,
   computeAnnotationChipPosition,
-  computeChordToastPosition,
+  computeSafeOverlayStack,
   computeScrollCueVisual,
-  computeStopPillPosition,
-  computeSubtitleBottomOffset,
   cubicEaseOut,
   estimateAnnotationChipWidth,
   isTauriHost,
@@ -610,7 +608,17 @@ export function OverlayStage() {
       window.removeEventListener('resize', schedule);
       if (raf) window.cancelAnimationFrame(raf);
     };
-  }, [interactiveKey, snap.visible, viewport.w, viewport.h, viewport.dockInset]);
+  }, [
+    interactiveKey,
+    snap.visible,
+    viewport.w,
+    viewport.h,
+    viewport.dockInset,
+    snap.safe_insets?.top,
+    snap.safe_insets?.right,
+    snap.safe_insets?.bottom,
+    snap.safe_insets?.left,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -627,42 +635,43 @@ export function OverlayStage() {
       ? Math.max(0, Math.min(1, confirm.remaining_s / confirm.countdown_s))
       : 0;
   const circumference = 2 * Math.PI * 14;
-  const bubblePos = clampOverlayPill(
-    snap.buddy.pos.x,
-    snap.buddy.pos.y,
-    248,
-    64,
-    viewport.w,
-    viewport.h,
-    30,
-    -6,
-  );
-  // Stationary bottom-center emergency Stop pill positioned cleanly above the macOS Dock
-  // so users never chase a moving 60Hz cursor and it never overlaps multi-line speech bubbles.
-  const stopPos = computeStopPillPosition(viewport.w, viewport.h, viewport.dockInset);
-  const confirmPos = clampOverlayPill(
-    snap.buddy.pos.x,
-    snap.buddy.pos.y,
-    356,
-    120,
-    viewport.w,
-    viewport.h,
-    28,
-    34,
-  );
+  const nativeInsets = snap.safe_insets ?? null;
   const subtitle = snap.subtitle ?? null;
   const chordToast = snap.chord_toast;
-  const chordPos = computeChordToastPosition(
+  const stack = computeSafeOverlayStack(
     viewport.w,
     viewport.h,
+    nativeInsets,
+    viewport.dockInset,
+    showStopPill,
     Boolean(subtitle),
-    showStopPill,
-    viewport.dockInset,
+    Boolean(chordToast),
   );
-  const subtitleBottom = computeSubtitleBottomOffset(
-    viewport.h,
-    showStopPill,
-    viewport.dockInset,
+  const { safeLeft, safeRight, safeTop, stopPos, subtitleBottom, chordPos } = stack;
+  const safeBottomMargin =
+    nativeInsets != null ? Math.max(12, Math.ceil(nativeInsets.bottom + 8)) : 12;
+  const clampInSafeArea = (raw: { x: number; y: number }, w: number, h: number) => ({
+    x: Math.max(safeLeft, Math.min(Math.max(safeLeft, viewport.w - safeRight - w), raw.x)),
+    y: Math.max(safeTop, Math.min(Math.max(safeTop, viewport.h - safeBottomMargin - h), raw.y)),
+  });
+  const bubblePos = clampInSafeArea(
+    clampOverlayPill(snap.buddy.pos.x, snap.buddy.pos.y, 248, 64, viewport.w, viewport.h, 30, -6),
+    248,
+    64,
+  );
+  const confirmPos = clampInSafeArea(
+    clampOverlayPill(
+      snap.buddy.pos.x,
+      snap.buddy.pos.y,
+      356,
+      120,
+      viewport.w,
+      viewport.h,
+      28,
+      34,
+    ),
+    356,
+    120,
   );
 
   return (
@@ -686,9 +695,10 @@ export function OverlayStage() {
         <div
           aria-hidden="true"
           style={{
-            left: '50%',
+            left: stack.centerX,
             bottom: subtitleBottom,
             transform: 'translateX(-50%)',
+            maxWidth: stack.subtitleMaxWidth,
             opacity: reducedMotion ? 1 : subtitle.opacity,
           }}
           className="pointer-events-none fixed flex max-w-[min(680px,calc(100vw-32px))] items-center gap-2.5 rounded-2xl border border-white/15 bg-slate-950/88 px-4 py-2 text-[13px] font-medium leading-snug text-slate-50 shadow-2xl backdrop-blur-xl"
@@ -704,11 +714,11 @@ export function OverlayStage() {
         </div>
       )}
 
-      {chordToast && (
+      {chordToast && stack.showChordToast && (
         <div
           aria-hidden="true"
           style={{
-            left: '50%',
+            left: chordPos.x,
             top: chordPos.y,
             transform: 'translateX(-50%)',
             opacity: reducedMotion ? 1 : chordToast.opacity,
@@ -744,15 +754,19 @@ export function OverlayStage() {
         const opacity = ann.opacity ?? 1;
 
         if (ann.shape === 'step') {
-          const stepPos = clampOverlayPill(
-            ann.rect.x,
-            ann.rect.y,
+          const stepPos = clampInSafeArea(
+            clampOverlayPill(
+              ann.rect.x,
+              ann.rect.y,
+              ann.text ? 200 : 56,
+              32,
+              viewport.w,
+              viewport.h,
+              0,
+              0,
+            ),
             ann.text ? 200 : 56,
             32,
-            viewport.w,
-            viewport.h,
-            0,
-            0,
           );
           const pop = stepPopTransform(ann.progress, reducedMotion);
           return (
@@ -798,15 +812,10 @@ export function OverlayStage() {
         }
 
         if ((ann.shape === 'answer' || ann.shape === 'card') && ann.text) {
-          const cardPos = clampOverlayPill(
-            ann.rect.x,
-            ann.rect.y,
+          const cardPos = clampInSafeArea(
+            clampOverlayPill(ann.rect.x, ann.rect.y, 340, 120, viewport.w, viewport.h, 0, 0),
             340,
             120,
-            viewport.w,
-            viewport.h,
-            0,
-            0,
           );
           return (
             <div
@@ -842,7 +851,11 @@ export function OverlayStage() {
 
         if (!ann.text) return null;
         const estChipW = estimateAnnotationChipWidth(ann.text, 260);
-        const annPos = computeAnnotationChipPosition(ann, viewport.w, viewport.h, estChipW, 22);
+        const annPos = clampInSafeArea(
+          computeAnnotationChipPosition(ann, viewport.w, viewport.h, estChipW, 22),
+          estChipW,
+          22,
+        );
         return (
           <div
             key={ann.id}

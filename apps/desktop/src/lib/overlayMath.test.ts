@@ -13,6 +13,7 @@ import {
   computeAnnotationChipPosition,
   computeChordToastPosition,
   computeHudLayoutMode,
+  computeSafeOverlayStack,
   computeScrollCueVisual,
   computeStopPillPosition,
   computeSubtitleBottomOffset,
@@ -462,5 +463,58 @@ describe('overlay math helpers', () => {
       estimateAnnotationChipWidth('abcde'),
     );
     expect(estimateAnnotationChipWidth('长'.repeat(40))).toBe(260);
+  });
+
+  it('uses exact native safe-area bottom insets with ceil rounding and compact fallback', () => {
+    // Native bottom Dock 87.4pt -> ceil(87.4 + 16) = 104px clearance.
+    expect(computeSubtitleBottomOffset(1080, false, 87.4, true)).toBe(104);
+    // Native oversized Dock 140pt -> 156px clearance.
+    expect(computeSubtitleBottomOffset(1080, false, 140, true)).toBe(156);
+    // Native bottom=0 (auto-hidden / side Dock / secondary monitor) -> compact 28px.
+    expect(computeSubtitleBottomOffset(1080, false, 0, true)).toBe(28);
+    expect(computeStopPillPosition(1920, 1080, 0, true).y).toBe(1080 - 28 - 34);
+    // Non-native fallback keeps conservative 104px bottom clearance on >= 480px viewport.
+    expect(computeSubtitleBottomOffset(800, false, 0, false)).toBe(BOTTOM_DOCK_SAFE_CLEARANCE_PX);
+  });
+
+  it('prevents clipping and collisions on narrow/short viewports and centers with side Docks', () => {
+    // Asymmetric left Dock centers Stop, Subtitle, and Chord toast on usable region.
+    const sideDock = computeSafeOverlayStack(
+      1280,
+      800,
+      { top: 25, right: 0, bottom: 0, left: 64 },
+      0,
+      true,
+      true,
+      true,
+    );
+    expect(sideDock.centerX).toBeCloseTo(76 + (1280 - 76 - 12) / 2, 1);
+    expect(sideDock.stopPos.x + 58).toBeCloseTo(sideDock.centerX, 1);
+    expect(sideDock.showChordToast).toBe(true);
+
+    // Narrow viewport with left Dock never overflows right edge.
+    const narrow = computeSafeOverlayStack(
+      150,
+      600,
+      { top: 20, right: 0, bottom: 0, left: 64 },
+      0,
+      true,
+      true,
+      false,
+    );
+    expect(narrow.subtitleMaxWidth).toBeLessThanOrEqual(narrow.usableW);
+    expect(narrow.stopPos.x).toBeGreaterThanOrEqual(0);
+
+    // Ultra-short viewport suppresses low-priority chord toast to avoid overlap.
+    const short = computeSafeOverlayStack(
+      800,
+      140,
+      { top: 36, right: 0, bottom: 40, left: 0 },
+      0,
+      true,
+      true,
+      true,
+    );
+    expect(short.showChordToast).toBe(false);
   });
 });

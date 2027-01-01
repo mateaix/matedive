@@ -400,6 +400,8 @@ pub struct AppState {
     pub target_write_mu: Arc<tokio::sync::Mutex<()>>,
     pub discovery_cache: Mutex<Option<model_hub::DiscoveryReport>>,
     pub talk: Arc<TalkGuard>,
+    pub voice_pre_observe_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    pub hud_focus_epoch: std::sync::atomic::AtomicU64,
     pub input_arbiter: Arc<dive_safety::InputArbiter>,
     pub updater_busy: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(target_os = "macos")]
@@ -1569,6 +1571,10 @@ async fn run_agent_prompt(
                 CaptureScope::FullScreen => None,
             };
             refocus_before_approved_command(preferred_pid).await;
+            #[cfg(target_os = "macos")]
+            if !window.is_minimized().unwrap_or(true) {
+                let _ = window.set_focusable(false);
+            }
         }
     }
     let settle_delay = state.settings.lock().cursor_speed.settle_delay();
@@ -1677,6 +1683,8 @@ async fn run_agent_prompt(
     });
     let brain = Brain::unbounded(state.session.clone(), provider)
         .with_verify_after_mutation(true)
+        .with_fresh_observation_reuse(std::time::Duration::from_millis(900))
+        .with_extra_secrets(extra_secrets.clone())
         .with_settle_delay(settle_delay)
         .with_decider(Arc::new(dive_model::LocalDecider))
         .with_confirm_handler(confirm_handler)
@@ -2085,6 +2093,7 @@ async fn clear_task_memory(
     tauri::async_runtime::spawn_blocking(move || {
         session.history.clear()?;
         session.notes.clear_all()?;
+        session.session_memory.clear();
         if !session.agent_busy.load(std::sync::atomic::Ordering::SeqCst) {
             session.clear_paused_prompt();
         }
@@ -2533,6 +2542,46 @@ async fn set_stt_config(
     Ok(status)
 }
 
+fn spawn_voice_pre_observe(session: Arc<Session>, in_flight: Arc<std::sync::atomic::AtomicBool>) {
+    if session.kill_switch.is_killed()
+        || session.agent_busy.load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if !dive_macos::permissions::check_permissions().screen_recording {
+        return;
+    }
+    if in_flight
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        struct ResetGuard(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _guard = ResetGuard(in_flight);
+        if session.kill_switch.is_killed()
+            || session.agent_busy.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        let scope = session.scope();
+        let epoch = session.observe_epoch();
+        let _ = session.observe_once_if_current_async(scope, epoch, true).await;
+    });
+}
+
 #[tauri::command]
 async fn voice_start_listening(
     window: WebviewWindow,
@@ -2572,11 +2621,16 @@ async fn voice_start_listening(
     });
     let app_vad = app.clone();
     let talk_vad = state.talk.clone();
+    let session_vad = state.session.clone();
+    let pre_obs_vad = state.voice_pre_observe_in_flight.clone();
     let on_vad: voice::VadEventCallback = Arc::new(move |ev_state, reason| {
         if (!auto_endpoint && !matches!(ev_state, "mic_silent" | "mic_active"))
             || !talk_vad.is_current(token)
         {
             return;
+        }
+        if ev_state == "speech_start" {
+            spawn_voice_pre_observe(session_vad.clone(), pre_obs_vad.clone());
         }
         let _ = app_vad.emit_to(
             "main",
@@ -2653,6 +2707,8 @@ async fn voice_stop_and_transcribe(
         "voice://partial",
         serde_json::json!({ "source": "clear", "token": "", "text": "" }),
     );
+    // Capture/AX in parallel with STT finalization so Brain can reuse the fresh observation.
+    spawn_voice_pre_observe(state.session.clone(), state.voice_pre_observe_in_flight.clone());
     let mut res =
         state.voice.stop_and_transcribe_for_generation(&state.session, expected_generation).await?;
     if res.cancelled
@@ -3530,6 +3586,55 @@ fn toggle_assistant_window(window: WebviewWindow, app: AppHandle) -> Result<(), 
 }
 
 #[tauri::command]
+fn set_hud_focusable(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    focusable: bool,
+    focus: Option<bool>,
+    focus_epoch: Option<u64>,
+) -> Result<(), String> {
+    require_window(&window, "main")?;
+    if let Some(epoch) = focus_epoch {
+        // Monotonic latest-wins guard prevents stale blur events from stripping focusability
+        // after a newer click/shortcut already requested input focus.
+        let mut cur = state.hud_focus_epoch.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            if epoch < cur {
+                return Ok(());
+            }
+            match state.hud_focus_epoch.compare_exchange_weak(
+                cur,
+                epoch,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+    let want_focus = focus.unwrap_or(false);
+    #[cfg(target_os = "macos")]
+    {
+        window.set_focusable(focusable).map_err(|e| format!("set_focusable failed: {e}"))?;
+        if focusable && want_focus {
+            window.set_focus().map_err(|e| format!("set_focus failed: {e}"))?;
+        } else if !focusable {
+            state.input_arbiter.set_hud_focused(false);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if focusable && want_focus {
+            let _ = window.set_focus();
+        } else if !focusable {
+            state.input_arbiter.set_hud_focused(false);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn hide_assistant_window(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
     require_window(&window, "main")?;
     tray::hide_assistant(&app).map_err(|e| e.to_string())?;
@@ -3787,6 +3892,8 @@ pub fn run() {
             target_write_mu: Arc::new(tokio::sync::Mutex::new(())),
             discovery_cache: Mutex::new(storage::load_discovery_cache()),
             talk: talk.clone(),
+            voice_pre_observe_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hud_focus_epoch: std::sync::atomic::AtomicU64::new(0),
             input_arbiter,
             updater_busy,
             #[cfg(target_os = "macos")]
@@ -3811,6 +3918,7 @@ pub fn run() {
             configure_assistant_window(&handle);
             overlay::configure_overlay_window(&handle, &overlay);
             overlay::spawn_overlay_loop(handle.clone(), overlay.clone());
+            let _ = tray::show_assistant_passive(&handle);
             {
                 let voice_bg = voice.clone();
                 tauri::async_runtime::spawn(async move {
@@ -4048,6 +4156,7 @@ pub fn run() {
             recenter_hud,
             toggle_assistant_window,
             hide_assistant_window,
+            set_hud_focusable,
             updater::check_desktop_update,
             updater::install_desktop_update
         ])

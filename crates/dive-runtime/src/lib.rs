@@ -11,6 +11,7 @@ pub mod history;
 pub mod instant;
 pub mod journal;
 pub mod mcp;
+pub mod memory;
 pub mod notes;
 pub mod prompt;
 pub mod session;
@@ -39,6 +40,10 @@ pub use history::{RunHistoryEntry, RunHistoryStore};
 pub use instant::match_instant;
 pub use journal::{HeldJournal, MAX_JOURNAL_BYTES};
 pub use mcp::{McpTaskRecord, SessionMcpHandler};
+pub use memory::{
+    MAX_SESSION_ANCHORS_PER_TURN, MAX_SESSION_MEMORY_PROMPT_BYTES, MAX_SESSION_MEMORY_TURNS,
+    SESSION_MEMORY_TTL, SessionAnchor, SessionMemory, SessionTurnEntry,
+};
 pub use notes::{AppNote, AppNotesStore, normalize_app_key};
 pub use prompt::build_system_prompt;
 pub use session::{
